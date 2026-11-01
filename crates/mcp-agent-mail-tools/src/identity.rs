@@ -17,10 +17,12 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 use crate::messaging::try_dispatch_archive_write;
+#[cfg(test)]
+use crate::tool_util::get_db_pool;
 use crate::tool_util::{
     db_error_to_mcp_error, db_outcome_to_mcp_result, get_authoritative_live_db_pool,
-    get_coalescer_bypass_read_db_pool, get_db_pool, get_read_db_pool, legacy_tool_error,
-    resolve_existing_project, resolve_project,
+    get_coalescer_bypass_read_db_pool, get_db_pool_for_request, get_read_db_pool,
+    legacy_tool_error, resolve_existing_project, resolve_project,
 };
 
 /// Classify a [`mcp_agent_mail_db::DbError`] as retryable at the tool layer
@@ -1415,7 +1417,7 @@ fn health_check_semantic_readiness(config: &Config) -> SemanticReadinessResponse
         );
     }
 
-    let archive = mcp_agent_mail_db::scan_archive_message_inventory(&config.storage_root);
+    let archive = crate::tool_util::read_archive_inventory(&config.storage_root);
     let rows = match conn.query_sync(
         "SELECT \
             (SELECT COUNT(*) FROM projects) AS project_count, \
@@ -1560,9 +1562,12 @@ pub(crate) fn try_write_agent_profile(
 }
 
 /// Serialize the durable, non-secret portion of an agent profile for the Git
-/// archive. Keeping lifecycle fields in the profile makes reconstruction
-/// preserve routing state without ever archiving the registration token.
-pub(crate) fn agent_archive_profile_json(
+/// archive.
+///
+/// Keeping lifecycle fields in the profile makes reconstruction preserve
+/// routing state without ever archiving the registration token.
+#[must_use]
+pub fn agent_archive_profile_json(
     agent: &mcp_agent_mail_db::AgentRow,
     deregistered_at: Option<i64>,
 ) -> serde_json::Value {
@@ -1644,6 +1649,10 @@ pub struct HealthCheckResponse {
     /// `not_observed` before the first pooled write connection opened.
     #[serde(default)]
     pub sqlite_autocommit_write_mode: String,
+    /// MVCC and write-contention conflict/retry telemetry, including per-minute
+    /// rolling rates (br-kp1in.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mvcc_retries: Option<mcp_agent_mail_db::MvccRetryMetrics>,
     pub semantic_readiness: SemanticReadinessResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_utilization: Option<PoolUtilizationResponse>,
@@ -1673,7 +1682,7 @@ pub struct HealthCheckResponse {
     pub verdicts: HealthVerdicts,
     /// Names of the verdicts that are not green, worst-first, so consumers can
     /// point directly at the failing subsystem.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_verdicts: Vec<String>,
     /// Every input that can raise `health_level` beyond the verdict roll-up
     /// (GH#300): the roll-up itself, live pressure, archive materialization
@@ -1788,7 +1797,7 @@ pub struct DiskHealthResponse {
     pub warning_threshold_mb: u64,
     pub critical_threshold_mb: u64,
     pub fatal_threshold_mb: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
 
@@ -2508,6 +2517,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                 None => "not_observed",
             }
             .to_string(),
+        mvcc_retries: Some(mcp_agent_mail_db::mvcc_retry_metrics()),
         semantic_readiness,
         pool_utilization: pool.as_ref().map(|_| PoolUtilizationResponse {
             active: metrics.db.pool_active_connections,
@@ -2692,7 +2702,7 @@ Check that all parameters have valid values."
     let base_config = Config::get();
     let config = maybe_reroute_ephemeral_storage(&base_config, &human_key).unwrap_or(base_config);
     let config = &config;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     // Log identity_mode if provided (future: resolve project identity via git remotes, etc.)
     if let Some(mode) = identity_mode {
@@ -2859,7 +2869,7 @@ pub(crate) async fn register_agent_with_token_policy(
         ));
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
@@ -2975,22 +2985,92 @@ Check that all parameters have valid values."
     }
 
     let mut row = if let Some(agent_name) = explicit_name {
-        // Explicit name: documented upsert/idempotent-re-registration
-        // semantics (refresh program/model/task, bump last_active_ts).
-        db_outcome_to_mcp_result(
-            register_agent_db_with_retry(
-                ctx,
+        // Under session-bound identity, "absent" from the preflight cannot
+        // authorize a later upsert: another session may create the same name
+        // between the SELECT and UPDATE. Claim a genuinely fresh row first.
+        // If the unique constraint says another writer won, resolve that row
+        // and authorize it before any profile/token mutation.
+        if crate::session_identity::enabled() && existing_before.is_none() {
+            match mcp_agent_mail_db::queries::create_agent(
+                ctx.cx(),
                 &pool,
                 project_id,
                 &agent_name,
                 &program,
                 &model,
                 task_description.as_deref(),
-                &policy,
-                reaper_exempt,
+                Some(&policy),
             )
-            .await,
-        )?
+            .await
+            {
+                Outcome::Ok(created) if reaper_exempt != Some(true) => created,
+                Outcome::Ok(_) => db_outcome_to_mcp_result(
+                    register_agent_db_with_retry(
+                        ctx,
+                        &pool,
+                        project_id,
+                        &agent_name,
+                        &program,
+                        &model,
+                        task_description.as_deref(),
+                        &policy,
+                        reaper_exempt,
+                    )
+                    .await,
+                )?,
+                Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
+                    let raced = db_outcome_to_mcp_result(
+                        mcp_agent_mail_db::queries::get_agent(
+                            ctx.cx(),
+                            &pool,
+                            project_id,
+                            &agent_name,
+                        )
+                        .await,
+                    )?;
+                    crate::session_identity::authorize_actor(ctx, &raced, false, "re-register")?;
+                    db_outcome_to_mcp_result(
+                        register_agent_db_with_retry(
+                            ctx,
+                            &pool,
+                            project_id,
+                            &agent_name,
+                            &program,
+                            &model,
+                            task_description.as_deref(),
+                            &policy,
+                            reaper_exempt,
+                        )
+                        .await,
+                    )?
+                }
+                Outcome::Err(error) => return Err(db_error_to_mcp_error(error)),
+                Outcome::Cancelled(_) => return Err(McpError::request_cancelled()),
+                Outcome::Panicked(panic) => {
+                    return Err(McpError::internal_error(format!(
+                        "Internal panic: {}",
+                        panic.message()
+                    )));
+                }
+            }
+        } else {
+            // Explicit name: documented upsert/idempotent-re-registration
+            // semantics (refresh program/model/task, bump last_active_ts).
+            db_outcome_to_mcp_result(
+                register_agent_db_with_retry(
+                    ctx,
+                    &pool,
+                    project_id,
+                    &agent_name,
+                    &program,
+                    &model,
+                    task_description.as_deref(),
+                    &policy,
+                    reaper_exempt,
+                )
+                .await,
+            )?
+        }
     } else {
         // No name given: draw a FRESH name. A random draw that collides with
         // an already-registered agent must redraw, never merge onto that
@@ -3238,7 +3318,7 @@ pub async fn create_agent_identity(
         ));
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
@@ -3580,7 +3660,7 @@ pub async fn sweep_stale_agents(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let actor = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -3677,7 +3757,7 @@ pub async fn retire_agent(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let agent = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -3751,7 +3831,7 @@ pub async fn unretire_agent(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let agent = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -3812,7 +3892,7 @@ pub async fn deregister_agent(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let agent = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -5617,6 +5697,7 @@ mod tests {
             database_url: "sqlite:///data/test.db".into(),
             storage_root: "/data".into(),
             sqlite_autocommit_write_mode: "mvcc_concurrent".into(),
+            mvcc_retries: None,
             semantic_readiness: SemanticReadinessResponse {
                 status: "ok".into(),
                 detail: "aligned".into(),
@@ -6170,6 +6251,7 @@ mod tests {
             database_url: "sqlite:///:memory:".into(),
             storage_root: "/tmp/agent-mail-test".into(),
             sqlite_autocommit_write_mode: "not_observed".into(),
+            mvcc_retries: None,
             semantic_readiness: SemanticReadinessResponse {
                 status: "ok".into(),
                 detail: "memory".into(),
@@ -6917,6 +6999,139 @@ body
             type_name.contains("FrankenConnection"),
             "health_check must use the FrankenSQLite connection type on the normal path: {type_name}"
         );
+    }
+
+    #[test]
+    fn health_check_archive_inventory_is_amortized_o1_via_epoch_cache() {
+        let _guard = crate::tool_util::READ_POOL_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::tool_util::reset_read_archive_inventory_cache();
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_root = temp.path().join("storage");
+        let db_path = temp.path().join("health-cache.sqlite3");
+        let repo = git2::Repository::init(&storage_root).expect("init archive repo");
+
+        let project_dir = storage_root.join("projects").join("cache-project");
+        let agent_dir = project_dir.join("agents").join("Alice");
+        let message_dir = project_dir.join("messages").join("2026").join("07");
+        std::fs::create_dir_all(&agent_dir).expect("create agent dir");
+        std::fs::create_dir_all(&message_dir).expect("create message dir");
+        std::fs::write(
+            project_dir.join("project.json"),
+            r#"{"slug":"cache-project","human_key":"/cache-project"}"#,
+        )
+        .expect("write project metadata");
+        std::fs::write(
+            agent_dir.join("profile.json"),
+            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-07-01T12:00:00Z","last_active_ts":"2026-07-01T12:00:00Z"}"#,
+        )
+        .expect("write agent profile");
+        std::fs::write(
+            message_dir.join("2026-07-01T12-00-00Z__first__1.md"),
+            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[],\"subject\":\"First\"}\n---\nbody\n",
+        )
+        .expect("write first message");
+
+        {
+            let mut index = repo.index().expect("open git index");
+            index
+                .add_all(["projects"], git2::IndexAddOption::DEFAULT, None)
+                .expect("stage archive tree");
+            index.write().expect("write git index");
+            let tree_id = index.write_tree().expect("write git tree");
+            let tree = repo.find_tree(tree_id).expect("load git tree");
+            let sig = git2::Signature::now("test", "test@example.com").expect("git signature");
+            repo.commit(Some("HEAD"), &sig, &sig, "seed archive", &tree, &[])
+                .expect("commit archive tree");
+        }
+        std::fs::write(
+            storage_root
+                .join(".git")
+                .join(mcp_agent_mail_storage::ARCHIVE_EPOCH_FILE_NAME),
+            format!("1{}", "aa".repeat(16)),
+        )
+        .expect("write epoch token");
+
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open db");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("init schema");
+        conn.query_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'cache-project', '/cache-project', 0)",
+            &[],
+        )
+        .expect("insert project");
+        conn.query_sync(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (1, 1, 'Alice', 'coder', 'test', '', 0, 0, 'auto', 'auto')",
+            &[],
+        )
+        .expect("insert agent");
+        conn.query_sync(
+            "INSERT INTO messages (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments) \
+             VALUES (1, 1, 1, 'First', 'body', 'normal', 0, 0, '[]')",
+            &[],
+        )
+        .expect("insert message");
+        drop(conn);
+
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
+                ("STORAGE_ROOT", &storage_root.display().to_string()),
+            ],
+            || {
+                Config::reset_cached();
+                crate::tool_util::reset_read_archive_inventory_cache();
+                let cx = Cx::for_testing();
+                let ctx = McpContext::new(cx, 1);
+                for call_idx in 0..5 {
+                    let raw = health_check(&ctx).expect("health_check ok");
+                    let value: serde_json::Value =
+                        serde_json::from_str(&raw).expect("parse health_check json");
+                    assert_eq!(value["status"], "ok", "call {call_idx}: {value}");
+                    assert_eq!(
+                        value["semantic_readiness"]["status"], "ok",
+                        "call {call_idx}: {value}"
+                    );
+                }
+                assert_eq!(
+                    crate::tool_util::read_archive_inventory_scan_count(),
+                    1,
+                    "repeated health_check calls on an unchanged epoch-stamped archive must scan only once (O(1) amortized)"
+                );
+
+                // Simulate a new archive message landing with an epoch token advance while SQLite lags.
+                std::fs::write(
+                    message_dir.join("2026-07-01T12-01-00Z__second__2.md"),
+                    "---json\n{\"id\":2,\"from\":\"Alice\",\"to\":[],\"subject\":\"Second\"}\n---\nbody\n",
+                )
+                .expect("write second message");
+                std::fs::write(
+                    storage_root
+                        .join(".git")
+                        .join(mcp_agent_mail_storage::ARCHIVE_EPOCH_FILE_NAME),
+                    format!("1{}", "bb".repeat(16)),
+                )
+                .expect("advance epoch token");
+
+                let raw = health_check(&ctx).expect("health_check after drift");
+                let value: serde_json::Value =
+                    serde_json::from_str(&raw).expect("parse health_check json");
+                assert_eq!(
+                    crate::tool_util::read_archive_inventory_scan_count(),
+                    2,
+                    "epoch token advance must invalidate cached archive inventory on next health_check"
+                );
+                assert_eq!(
+                    value["status"], "error",
+                    "health_check must report error when archive advances ahead of SQLite: {value}"
+                );
+            },
+        );
+        crate::tool_util::reset_read_archive_inventory_cache();
     }
 
     #[test]

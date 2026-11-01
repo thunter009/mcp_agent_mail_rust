@@ -2804,6 +2804,103 @@ pub fn schema_migrations() -> Vec<Migration> {
         String::new(),
     ));
 
+    // Event sequences are global, while retained history is recipient-scoped.
+    // Keep issued tails and observed losses independently of retained events.
+    // These durable observations deliberately have no live-row foreign keys:
+    // removing identity metadata must not erase a monitor's cursor history.
+    migrations.push(Migration::new(
+        "v34_create_inbox_delivery_cursor_state".to_string(),
+        "retain recipient delivery tails and loss watermarks across retention".to_string(),
+        "CREATE TABLE IF NOT EXISTS inbox_delivery_cursor_state (\
+            project_id INTEGER NOT NULL,\
+            scope TEXT NOT NULL CHECK (scope IN ('agent', 'project')),\
+            scope_id INTEGER NOT NULL,\
+            tail_seq INTEGER NOT NULL CHECK (tail_seq >= 0),\
+            pruned_through_seq INTEGER NOT NULL CHECK (pruned_through_seq >= 0 AND pruned_through_seq <= tail_seq),\
+            PRIMARY KEY (project_id, scope, scope_id),\
+            CHECK (scope = 'agent' OR (scope = 'project' AND scope_id = project_id))\
+        )"
+        .to_string(),
+        String::new(),
+    ));
+    migrations.push(Migration::new(
+        "v34_backfill_inbox_delivery_cursor_state".to_string(),
+        "preserve issued pre-upgrade cursors without inventing recipient history loss".to_string(),
+        // Before v34, retention did not record who lost an event. The global
+        // AUTOINCREMENT ceiling still bounds every issued cursor, even after
+        // complete pruning. Seed existing scopes at that known ceiling, with
+        // no invented loss. Fresh scopes continue tracking their exact tails.
+        "INSERT OR IGNORE INTO inbox_delivery_cursor_state \
+            (project_id, scope, scope_id, tail_seq, pruned_through_seq) \
+         SELECT a.project_id, 'agent', a.id, \
+                COALESCE((SELECT MAX(seq) FROM sqlite_sequence WHERE name = 'inbox_delivery_events'), 0), 0 \
+         FROM agents a \
+         UNION ALL \
+         SELECT p.id, 'project', p.id, \
+                COALESCE((SELECT MAX(seq) FROM sqlite_sequence WHERE name = 'inbox_delivery_events'), 0), 0 \
+         FROM projects p"
+            .to_string(),
+        String::new(),
+    ));
+    migrations.push(Migration::new(
+        "v34_trg_inbox_delivery_cursor_insert".to_string(),
+        "advance the durable delivery tail in the event insertion transaction".to_string(),
+        "CREATE TRIGGER IF NOT EXISTS trg_inbox_delivery_cursor_insert \
+         AFTER INSERT ON inbox_delivery_events BEGIN \
+             INSERT INTO inbox_delivery_cursor_state \
+                 (project_id, scope, scope_id, tail_seq, pruned_through_seq) \
+             VALUES (NEW.project_id, CASE WHEN NEW.agent_id IS NULL THEN 'project' ELSE 'agent' END, \
+                     COALESCE(NEW.agent_id, NEW.project_id), NEW.seq, 0) \
+             ON CONFLICT (project_id, scope, scope_id) DO UPDATE SET \
+                 tail_seq = MAX(inbox_delivery_cursor_state.tail_seq, excluded.tail_seq); \
+         END"
+        .to_string(),
+        String::new(),
+    ));
+    migrations.push(Migration::new(
+        "v34_trg_inbox_delivery_cursor_delete".to_string(),
+        "record lost deliveries only for their direct or visible shared recipients".to_string(),
+        concat!(
+            "CREATE TRIGGER IF NOT EXISTS trg_inbox_delivery_cursor_delete ",
+            "AFTER DELETE ON inbox_delivery_events BEGIN ",
+                "INSERT INTO inbox_delivery_cursor_state ",
+                    "(project_id, scope, scope_id, tail_seq, pruned_through_seq) ",
+                "VALUES (OLD.project_id, CASE WHEN OLD.agent_id IS NULL THEN 'project' ELSE 'agent' END, ",
+                        "COALESCE(OLD.agent_id, OLD.project_id), OLD.seq, ",
+                        "CASE WHEN OLD.agent_id IS NULL THEN 0 ELSE OLD.seq END) ",
+                "ON CONFLICT (project_id, scope, scope_id) DO UPDATE SET ",
+                    "tail_seq = MAX(inbox_delivery_cursor_state.tail_seq, excluded.tail_seq), ",
+                    "pruned_through_seq = MAX(inbox_delivery_cursor_state.pruned_through_seq, excluded.pruned_through_seq); ",
+                // Only deletion records per-viewer loss; shared deliveries
+                // still have one event, with no send/registration fanout.
+                // Membership is evaluated before message authority is removed.
+                "INSERT INTO inbox_delivery_cursor_state ",
+                    "(project_id, scope, scope_id, tail_seq, pruned_through_seq) ",
+                "SELECT OLD.project_id, 'agent', viewer.id, OLD.seq, OLD.seq ",
+                "FROM agents AS viewer ",
+                "JOIN messages AS m ON m.id = OLD.message_id ",
+                "JOIN project_mailbox_deliveries AS d ON d.message_id = m.id ",
+                "WHERE OLD.agent_id IS NULL AND OLD.kind = 'project' AND ",
+                crate::project_mailbox::visible_to_viewer_sql!(),
+                " ON CONFLICT (project_id, scope, scope_id) DO UPDATE SET ",
+                    "tail_seq = MAX(inbox_delivery_cursor_state.tail_seq, excluded.tail_seq), ",
+                    "pruned_through_seq = MAX(inbox_delivery_cursor_state.pruned_through_seq, excluded.pruned_through_seq); ",
+            "END"
+        )
+        .to_string(),
+        String::new(),
+    ));
+    migrations.push(Migration::new(
+        "v34_trg_messages_cascade_inbox_delivery_events".to_string(),
+        "record cursor loss before deleting message visibility authority".to_string(),
+        "CREATE TRIGGER IF NOT EXISTS trg_messages_cascade_inbox_delivery_events \
+         BEFORE DELETE ON messages BEGIN \
+             DELETE FROM inbox_delivery_events WHERE message_id = OLD.id; \
+         END"
+        .to_string(),
+        String::new(),
+    ));
+
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
     // however, their columns do not exist until the explicit evolution
@@ -3475,6 +3572,7 @@ pub async fn validate_startup_schema_gate<C: Connection>(
         "messages",
         "message_recipients",
         "inbox_delivery_events",
+        "inbox_delivery_cursor_state",
         "message_delivery_signal_receipts",
         "file_reservations",
         "file_reservation_releases",
@@ -3495,6 +3593,9 @@ pub async fn validate_startup_schema_gate<C: Connection>(
     const REQUIRED_TRIGGERS: &[&str] = &[
         "trg_messages_default_recipients_json",
         "trg_inbox_delivery_events_recipient_insert",
+        "trg_inbox_delivery_cursor_insert",
+        "trg_inbox_delivery_cursor_delete",
+        "trg_messages_cascade_inbox_delivery_events",
     ];
     const FORBIDDEN_FTS_TABLES: &[&str] = &["fts_messages", "fts_agents", "fts_projects"];
     const FORBIDDEN_FTS_TRIGGERS: &[&str] = &[
@@ -3557,6 +3658,16 @@ pub async fn validate_startup_schema_gate<C: Connection>(
                 "message_id",
                 "kind",
                 "delivered_ts",
+            ],
+        ),
+        (
+            "inbox_delivery_cursor_state",
+            &[
+                "project_id",
+                "scope",
+                "scope_id",
+                "tail_seq",
+                "pruned_through_seq",
             ],
         ),
         (
@@ -3731,6 +3842,9 @@ pub async fn validate_startup_schema_gate<C: Connection>(
     if problems.is_empty() {
         Outcome::Ok(())
     } else {
+        mcp_agent_mail_core::global_metrics()
+            .corruption
+            .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::SchemaSmoke);
         Outcome::Err(format_schema_gate_failure(&problems))
     }
 }
@@ -4040,16 +4154,21 @@ async fn query_text_pairs<C: Connection>(
     second: &str,
 ) -> Outcome<Vec<(String, String)>, SqlError> {
     match conn.query(cx, sql, &[]).await {
-        Outcome::Ok(rows) => Outcome::Ok(
-            rows.iter()
-                .filter_map(|row| {
-                    Some((
-                        row.get_named::<String>(first).ok()?,
-                        row.get_named::<String>(second).ok()?,
+        Outcome::Ok(rows) => {
+            let pairs = rows
+                .iter()
+                .map(|row| {
+                    Ok((
+                        row.get_named::<String>(first)?,
+                        row.get_named::<String>(second)?,
                     ))
                 })
-                .collect(),
-        ),
+                .collect::<Result<Vec<_>, SqlError>>();
+            match pairs {
+                Ok(pairs) => Outcome::Ok(pairs),
+                Err(error) => Outcome::Err(error),
+            }
+        }
         Outcome::Err(err) => Outcome::Err(err),
         Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => Outcome::Panicked(payload),
@@ -4093,11 +4212,76 @@ async fn execute_project_event_scope_migration<C: Connection>(
     execute_statements(cx, conn, &statements).await
 }
 
+async fn v15_owned_cursor_delete_trigger<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+) -> Outcome<Option<String>, SqlError> {
+    let rows = match conn
+        .query(
+            cx,
+            "SELECT type, name, tbl_name, sql FROM sqlite_master \
+             WHERE LOWER(name) = 'trg_inbox_delivery_cursor_delete'",
+            &[],
+        )
+        .await
+    {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    if rows.is_empty() {
+        return Outcome::Ok(None);
+    }
+    let authored = schema_migrations()
+        .into_iter()
+        .find(|migration| migration.id == "v34_trg_inbox_delivery_cursor_delete");
+    let Some(authored) = authored else {
+        return Outcome::Err(SqlError::Custom(
+            "v15 rebuild cannot verify its authored cursor-delete trigger".to_string(),
+        ));
+    };
+    // SQLite and the pinned runtime store this creation prefix without
+    // IF NOT EXISTS. Compare the rest byte-for-byte: whitespace folding or
+    // lowercasing string literals would accept a changed visibility policy.
+    let stored_authored = authored
+        .up
+        .strip_prefix("CREATE TRIGGER IF NOT EXISTS ")
+        .map(|body| format!("CREATE TRIGGER {body}"));
+    let sql = rows[0].get_named::<String>("sql");
+    let verified = rows.len() == 1
+        && rows[0]
+            .get_named::<String>("type")
+            .is_ok_and(|kind| kind == "trigger")
+        && rows[0]
+            .get_named::<String>("name")
+            .is_ok_and(|name| name == "trg_inbox_delivery_cursor_delete")
+        && rows[0]
+            .get_named::<String>("tbl_name")
+            .is_ok_and(|table| table == "inbox_delivery_events")
+        && sql.as_ref().is_ok_and(|sql| {
+            sql == &authored.up
+                || stored_authored
+                    .as_ref()
+                    .is_some_and(|expected| sql == expected)
+        });
+    if !verified {
+        return Outcome::Err(SqlError::Custom(
+            "v15 rebuild refuses unsupported definition of trg_inbox_delivery_cursor_delete; preserve or migrate this schema before retrying"
+                .to_string(),
+        ));
+    }
+    match sql {
+        Ok(sql) => Outcome::Ok(Some(sql)),
+        Err(error) => Outcome::Err(error),
+    }
+}
+
 async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
     cx: &Cx,
     conn: &C,
 ) -> Outcome<(), SqlError> {
-    const DROP_TRIGGERS: [&str; 12] = [
+    const DROP_TRIGGERS: [&str; 11] = [
         "DROP TRIGGER IF EXISTS fts_messages_ai",
         "DROP TRIGGER IF EXISTS fts_messages_ad",
         "DROP TRIGGER IF EXISTS fts_messages_au",
@@ -4113,7 +4297,6 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         // have run on a historical database).
         "DROP TRIGGER IF EXISTS trg_inbox_delivery_events_recipient_insert",
         "DROP TRIGGER IF EXISTS trg_messages_default_recipients_json",
-        "DROP TABLE IF EXISTS messages_v15_rebuild",
     ];
     const V15_INDEXES: [&str; 8] = [
         "CREATE INDEX IF NOT EXISTS idx_messages_project_created ON messages(project_id, created_ts)",
@@ -4126,12 +4309,6 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         "CREATE INDEX IF NOT EXISTS idx_messages_ack_required_id ON messages(ack_required, id)",
     ];
 
-    let drops = DROP_TRIGGERS.map(String::from);
-    match execute_statements(cx, conn, &drops).await {
-        Outcome::Ok(()) => {}
-        other => return other,
-    }
-
     // On a legacy (Python-shaped) mailbox the base pass defers this migration
     // to the canonical pass, after later migrations have already added
     // columns, indexes and triggers to `messages` and recorded them as
@@ -4140,25 +4317,80 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
     // the lexical-clock triggers), leaving a mailbox the startup schema gate
     // refuses. Carry every later column that has an authored definition, and
     // every index and trigger still on the table, across the rebuild.
-    let later_columns: Vec<(String, String)> =
-        match query_text_pairs(cx, conn, "PRAGMA table_info(messages)", "name", "name").await {
-            Outcome::Ok(columns) => columns
-                .into_iter()
-                .map(|(name, _)| name)
-                .filter(|name| {
-                    !V15_MESSAGES_COLUMNS
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(name))
-                })
-                .filter_map(|name| {
-                    authored_messages_column_definition(&name).map(|definition| (name, definition))
-                })
-                .collect(),
-            Outcome::Err(err) => return Outcome::Err(err),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    let columns = match conn.query(cx, "PRAGMA table_xinfo(messages)", &[]).await {
+        Outcome::Ok(columns) => columns,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let mut later_columns = Vec::new();
+    for column in columns {
+        let name = match column.get_named::<String>("name") {
+            Ok(name) => name,
+            Err(error) => return Outcome::Err(error),
         };
-    let dependents = match query_text_pairs(
+        // SQLite's seventh table_xinfo value is `hidden`. The runtime
+        // adapter currently labels it `_c6`; decode its required position
+        // strictly on both engines rather than defaulting missing metadata.
+        let hidden = match column.get_as::<i64>(6) {
+            Ok(hidden) => hidden,
+            Err(error) => return Outcome::Err(error),
+        };
+        if hidden != 0 {
+            return Outcome::Err(SqlError::Custom(format!(
+                "v15 rebuild refuses unsupported generated or hidden messages column {name}; preserve or migrate this schema before retrying"
+            )));
+        }
+        if V15_MESSAGES_COLUMNS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let Some(definition) = authored_messages_column_definition(&name) else {
+            return Outcome::Err(SqlError::Custom(format!(
+                "v15 rebuild refuses unsupported messages column {name}; preserve or migrate this schema before retrying"
+            )));
+        };
+        later_columns.push((name, definition));
+    }
+    let external_cursor_delete = match v15_owned_cursor_delete_trigger(cx, conn).await {
+        Outcome::Ok(sql) => sql,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    match conn
+        .query(
+            cx,
+            "SELECT name FROM sqlite_master WHERE LOWER(name) = 'messages_v15_rebuild'",
+            &[],
+        )
+        .await
+    {
+        Outcome::Ok(rows) if rows.is_empty() => {}
+        Outcome::Ok(_) => {
+            return Outcome::Err(SqlError::Custom(
+                "v15 rebuild refuses an occupied messages_v15_rebuild slot; preserve this schema before retrying"
+                    .to_string(),
+            ));
+        }
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    }
+
+    let mut drops = DROP_TRIGGERS.map(String::from).to_vec();
+    if external_cursor_delete.is_some() {
+        // This trigger lives on another table and references messages. Remove
+        // only its verified authored definition during the DROP/RENAME gap.
+        drops.push("DROP TRIGGER trg_inbox_delivery_cursor_delete".to_string());
+    }
+    match execute_statements(cx, conn, &drops).await {
+        Outcome::Ok(()) => {}
+        other => return other,
+    }
+    let mut dependents = match query_text_pairs(
         cx,
         conn,
         "SELECT name, sql FROM sqlite_master \
@@ -4174,6 +4406,9 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
+    if let Some(sql) = external_cursor_delete {
+        dependents.push(("trg_inbox_delivery_cursor_delete".to_string(), sql));
+    }
 
     let carried = later_columns
         .iter()
@@ -5126,6 +5361,7 @@ mod tests {
             .position(|migration| migration.id == PROJECT_EVENT_SCOPE_MIGRATION)
             .expect("v33 migration");
         let migration = migrations.remove(position);
+        migrations.retain(|migration| !migration.id.starts_with("v34_"));
         run_specific_migrations(cx, conn, migrations)
             .await
             .into_result()
@@ -5177,6 +5413,28 @@ mod tests {
                 .into_result()
                 .expect("idempotent restart migration"),
             Vec::<String>::new()
+        );
+        let cursor_migrations: Vec<_> = schema_migrations_base()
+            .into_iter()
+            .filter(|migration| migration.id.starts_with("v34_"))
+            .collect();
+        run_specific_migrations(cx, conn, cursor_migrations.clone())
+            .await
+            .into_result()
+            .expect("upgrade durable cursor state after the historical event rebuild");
+        assert_eq!(
+            run_specific_migrations(cx, conn, cursor_migrations)
+                .await
+                .into_result()
+                .expect("cursor state migration is idempotent"),
+            Vec::<String>::new()
+        );
+        let upgraded_tail = crate::sync::inbox_delivery_events_from_conn(conn, 1, 2, Some(700), 10)
+            .expect("an issued cursor remains valid even when its old event was pruned");
+        assert_eq!(upgraded_tail.tail_cursor, 700);
+        assert_eq!(
+            upgraded_tail.events,
+            [] as [crate::sync::InboxDeliveryEvent; 0]
         );
         let rows = conn
             .query_sync(
@@ -5310,19 +5568,17 @@ mod tests {
             drop(conn);
             let reopened =
                 DbConn::open_file(path.display().to_string()).expect("reopen runtime database");
-            let after_cursor = if prune_all {
-                let expired =
-                    crate::sync::inbox_delivery_events_from_conn(&reopened, 1, 2, Some(700), 10)
-                        .expect_err("cursor before pruned cascade deletion is expired");
-                match expired {
-                    crate::sync::InboxDeliveryEventError::CursorExpired {
-                        after: 700,
-                        oldest_available,
-                    } => oldest_available.saturating_sub(1),
-                    other => panic!("expected CursorExpired, got {other:?}"),
-                }
-            } else {
-                700
+            // The shared event for message 4 was deleted after v34, so
+            // cursor 700 missed it even if older direct events still survive.
+            let expired =
+                crate::sync::inbox_delivery_events_from_conn(&reopened, 1, 2, Some(700), 10)
+                    .expect_err("cursor before pruned cascade deletion is expired");
+            let after_cursor = match expired {
+                crate::sync::InboxDeliveryEventError::CursorExpired {
+                    after: 700,
+                    oldest_available,
+                } => oldest_available.saturating_sub(1),
+                other => panic!("expected CursorExpired, got {other:?}"),
             };
             let page = crate::sync::inbox_delivery_events_from_conn(
                 &reopened,
@@ -6254,6 +6510,378 @@ mod tests {
             .collect();
         let lost: Vec<&String> = before.difference(&after).collect();
         assert!(lost.is_empty(), "the v15 rebuild dropped {lost:?}");
+    }
+
+    async fn seed_v15_owned_trigger_fixture<C: Connection>(cx: &Cx, conn: &C) {
+        let pragmas = PRAGMA_DB_INIT_SQL
+            .split(';')
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        execute_statements(cx, conn, &pragmas)
+            .await
+            .into_result()
+            .expect("apply the actual runtime/canonical-follow-up startup policy");
+        let foreign_keys = conn
+            .query(cx, "PRAGMA foreign_keys", &[])
+            .await
+            .into_result()
+            .unwrap();
+        assert_eq!(foreign_keys.len(), 1);
+        assert_eq!(foreign_keys[0].get_as::<i64>(0).unwrap(), 0);
+        conn.execute(
+            cx,
+            "CREATE TABLE messages (\
+                id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, \
+                sender_id INTEGER NOT NULL, thread_id TEXT, subject TEXT NOT NULL, \
+                body_md TEXT NOT NULL, importance TEXT NOT NULL DEFAULT 'normal', \
+                ack_required INTEGER NOT NULL DEFAULT 0, created_ts INTEGER NOT NULL, \
+                attachments TEXT NOT NULL DEFAULT '[]')",
+            &[],
+        )
+        .await
+        .into_result()
+        .expect("create legacy messages without recipients_json");
+        migrate_to_latest_base(cx, conn)
+            .await
+            .into_result()
+            .expect("install real base migrations including v34 cursor authority");
+        let statements = [
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'v15','/v15',0)",
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts,contact_policy) \
+             VALUES(1,1,'Sender','test','test',0,0,'auto'),\
+                   (2,1,'Viewer','test','test',0,0,'auto'),\
+                   (3,1,'Blocked','test','test',0,0,'block_all')",
+            "INSERT INTO messages(id,project_id,sender_id,thread_id,subject,body_md,importance,ack_required,created_ts,attachments,topic,archive_metadata_json) \
+             VALUES(1,1,1,'direct','direct subject','direct body','high',1,100,'[]','Release','{}'),\
+                   (2,1,1,'shared','shared subject','shared body','normal',0,200,'[]','Release','{\"reply_to\":1}')",
+            "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES(2,1,'to',200)",
+            "INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) VALUES(1,NULL,2,'project',200)",
+            "CREATE TABLE v15_custom_audit(message_id INTEGER, body TEXT)",
+            "CREATE INDEX v15_custom_subject ON messages(subject)",
+            "CREATE TRIGGER v15_custom_message_update AFTER UPDATE ON messages BEGIN \
+             INSERT INTO v15_custom_audit(message_id,body) VALUES(NEW.id,NEW.body_md); END",
+        ]
+        .map(String::from);
+        execute_statements(cx, conn, &statements)
+            .await
+            .into_result()
+            .expect("seed rows, later-column data, custom index and trigger");
+    }
+
+    fn v15_fixture_rows<C: crate::pool::SyncQuery>(conn: &C, sql: &str) -> Vec<Vec<Value>> {
+        conn.query_sync(sql, &[])
+            .unwrap_or_else(|error| panic!("snapshot query {sql}: {error}"))
+            .iter()
+            .map(|row| row.values().cloned().collect())
+            .collect()
+    }
+
+    fn v15_fixture_snapshot<C: crate::pool::SyncQuery>(conn: &C) -> Vec<(String, Vec<Vec<Value>>)> {
+        let mut snapshot = vec![(
+            "sqlite_master".to_string(),
+            v15_fixture_rows(
+                conn,
+                "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name",
+            ),
+        )];
+        for row in conn
+            .query_sync(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
+                &[],
+            )
+            .expect("enumerate every persisted fixture table")
+        {
+            let table = row.get_named::<String>("name").unwrap();
+            let quoted = table.replace('"', "\"\"");
+            let mut rows = v15_fixture_rows(conn, &format!("SELECT * FROM \"{quoted}\""));
+            rows.sort_by_cached_key(|row| format!("{row:?}"));
+            snapshot.push((table, rows));
+        }
+        snapshot
+    }
+
+    async fn assert_v15_owned_trigger_rollback_and_retry<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) {
+        seed_v15_owned_trigger_fixture(cx, conn).await;
+        assert!(
+            conn.query_sync("PRAGMA table_xinfo(messages)", &[])
+                .unwrap()
+                .iter()
+                .all(|row| row.get_named::<String>("name").unwrap() != "recipients_json")
+        );
+        let migration = schema_migrations()
+            .into_iter()
+            .find(|migration| migration.id == "v15_add_recipients_json_to_messages")
+            .unwrap();
+        conn.execute(
+            cx,
+            &format!(
+                "CREATE TRIGGER reject_v15_ledger BEFORE INSERT ON {MIGRATIONS_TABLE_NAME} \
+                 WHEN NEW.id = 'v15_add_recipients_json_to_messages' BEGIN \
+                 SELECT RAISE(ABORT, 'v15 ledger failure'); END"
+            ),
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let before_failure = v15_fixture_snapshot(conn);
+        let error = run_single_migration_with_lock_retry(cx, conn, &migration)
+            .await
+            .into_result()
+            .expect_err("ledger failure must follow the real table and trigger rebuild");
+        assert!(error.to_string().contains("v15 ledger failure"), "{error}");
+        assert_eq!(
+            v15_fixture_snapshot(conn),
+            before_failure,
+            "complete schema and data roll back"
+        );
+        conn.execute(cx, "DROP TRIGGER reject_v15_ledger", &[])
+            .await
+            .into_result()
+            .unwrap();
+
+        const MESSAGE_DATA: &str = "SELECT id,project_id,sender_id,thread_id,subject,body_md,importance,ack_required,created_ts,attachments,topic,archive_metadata_json FROM messages ORDER BY id";
+        const OBJECTS: &str = "SELECT type,name,tbl_name,sql FROM sqlite_master \
+             WHERE type IN ('index','trigger') AND sql IS NOT NULL \
+             AND name NOT IN ('trg_inbox_stats_insert','trg_inbox_stats_mark_read','trg_inbox_stats_ack') \
+             ORDER BY type,name";
+        let messages = v15_fixture_rows(conn, MESSAGE_DATA);
+        let objects = v15_fixture_rows(conn, OBJECTS);
+        let children: Vec<_> = v15_fixture_snapshot(conn)
+            .into_iter()
+            .filter(|(table, _)| {
+                table != "sqlite_master" && table != "messages" && table != MIGRATIONS_TABLE_NAME
+            })
+            .collect();
+        run_single_migration_with_lock_retry(cx, conn, &migration)
+            .await
+            .into_result()
+            .expect("the original pending v15 migration must genuinely retry");
+        assert_eq!(v15_fixture_rows(conn, MESSAGE_DATA), messages);
+        assert_eq!(
+            v15_fixture_rows(conn, OBJECTS),
+            objects,
+            "every other index/trigger retains its exact SQL"
+        );
+        let after_children: Vec<_> = v15_fixture_snapshot(conn)
+            .into_iter()
+            .filter(|(table, _)| {
+                table != "sqlite_master" && table != "messages" && table != MIGRATIONS_TABLE_NAME
+            })
+            .collect();
+        assert_eq!(
+            after_children, children,
+            "all other persisted rows survive the rebuild"
+        );
+        let migrated = conn
+            .query_sync(
+                "SELECT recipients_json FROM messages WHERE topic='release' ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            migrated.len(),
+            2,
+            "the authored NOCASE topic definition survives"
+        );
+        assert!(
+            migrated
+                .iter()
+                .all(|row| row.get_named::<String>("recipients_json").unwrap() == "{}")
+        );
+        assert_v15_restored_trigger_effects(cx, conn).await;
+    }
+
+    async fn assert_v15_restored_trigger_effects<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) {
+        let shared_seq = conn
+            .query_sync(
+                "SELECT seq FROM inbox_delivery_events WHERE message_id=2 AND agent_id IS NULL",
+                &[],
+            )
+            .unwrap()[0]
+            .get_named::<i64>("seq")
+            .unwrap();
+        conn.execute(
+            cx,
+            "DELETE FROM inbox_delivery_events WHERE message_id=2",
+            &[],
+        )
+        .await
+        .into_result()
+        .expect("exercise the restored external cursor-delete trigger");
+        let loss = conn
+            .query_sync(
+                "SELECT pruned_through_seq FROM inbox_delivery_cursor_state \
+                 WHERE project_id=1 AND scope='agent' AND scope_id=2",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            loss[0].get_named::<i64>("pruned_through_seq").unwrap(),
+            shared_seq
+        );
+        assert!(
+            conn.query_sync(
+                "SELECT scope_id FROM inbox_delivery_cursor_state \
+                 WHERE project_id=1 AND scope='agent' AND scope_id=3",
+                &[],
+            )
+            .unwrap()
+            .is_empty(),
+            "the authored trigger must keep blocked viewers excluded"
+        );
+        conn.execute(
+            cx,
+            "UPDATE messages SET body_md='updated after rebuild' WHERE id=1",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let audit = conn
+            .query_sync("SELECT message_id,body FROM v15_custom_audit", &[])
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].get_named::<i64>("message_id").unwrap(), 1);
+        assert_eq!(
+            audit[0].get_named::<String>("body").unwrap(),
+            "updated after rebuild"
+        );
+    }
+
+    #[test]
+    fn v15_owned_external_cursor_trigger_survives_canonical_and_runtime_rollback_retry() {
+        let canonical = crate::CanonicalDbConn::open_memory().unwrap();
+        block_on(|cx| async move {
+            assert_v15_owned_trigger_rollback_and_retry(&cx, &canonical).await;
+        });
+        let runtime = DbConn::open_memory().unwrap();
+        block_on(|cx| async move {
+            assert_v15_owned_trigger_rollback_and_retry(&cx, &runtime).await;
+        });
+    }
+
+    #[test]
+    fn v15_foreign_key_enforced_rebuild_refuses_and_preserves_complete_state() {
+        let canonical = crate::CanonicalDbConn::open_memory().unwrap();
+        block_on(|cx| async move {
+            seed_v15_owned_trigger_fixture(&cx, &canonical).await;
+            canonical
+                .execute(&cx, "PRAGMA foreign_keys = ON", &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                canonical.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1
+            );
+            let before = v15_fixture_snapshot(&canonical);
+            let migration = schema_migrations()
+                .into_iter()
+                .find(|migration| migration.id == "v15_add_recipients_json_to_messages")
+                .unwrap();
+            let error = run_single_migration_with_lock_retry(&cx, &canonical, &migration)
+                .await
+                .into_result()
+                .expect_err("an FK-enforced rebuild must retain its real refusal");
+            assert!(
+                error.to_string().contains("FOREIGN KEY constraint failed"),
+                "{error}"
+            );
+            assert_eq!(v15_fixture_snapshot(&canonical), before);
+            assert_eq!(
+                canonical.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1,
+                "migration must never disable enforcement to bypass a refusal"
+            );
+        });
+    }
+
+    async fn assert_v15_unsupported_schema_is_retained<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+        mutations: &[String],
+        expected: &str,
+    ) {
+        seed_v15_owned_trigger_fixture(cx, conn).await;
+        execute_statements(cx, conn, mutations)
+            .await
+            .into_result()
+            .unwrap();
+        let before = v15_fixture_snapshot(conn);
+        let migration = schema_migrations()
+            .into_iter()
+            .find(|migration| migration.id == "v15_add_recipients_json_to_messages")
+            .unwrap();
+        let error = run_single_migration_with_lock_retry(cx, conn, &migration)
+            .await
+            .into_result()
+            .expect_err("unknown authority must refuse before destructive DDL");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(
+            v15_fixture_snapshot(conn),
+            before,
+            "unknown schema and every populated row remain authoritative"
+        );
+    }
+
+    #[test]
+    fn v15_refuses_unknown_columns_trigger_definitions_and_occupied_rebuild_slots() {
+        let authored = schema_migrations()
+            .into_iter()
+            .find(|migration| migration.id == "v34_trg_inbox_delivery_cursor_delete")
+            .unwrap()
+            .up;
+        for (mutations, expected) in [
+            (
+                vec![
+                    "ALTER TABLE messages ADD COLUMN custom_payload TEXT".to_string(),
+                    "UPDATE messages SET custom_payload='retained custom data'".to_string(),
+                ],
+                "unsupported messages column custom_payload",
+            ),
+            (
+                vec!["ALTER TABLE messages ADD COLUMN custom_projection TEXT GENERATED ALWAYS AS (subject || body_md) VIRTUAL".to_string()],
+                "unsupported generated or hidden messages column custom_projection",
+            ),
+            (
+                vec![
+                    "DROP TRIGGER trg_inbox_delivery_cursor_delete".to_string(),
+                    authored.replace("'block_all'", "'BLOCK_ALL'"),
+                ],
+                "unsupported definition of trg_inbox_delivery_cursor_delete",
+            ),
+            (
+                vec![
+                    "CREATE TABLE messages_v15_rebuild(payload BLOB)".to_string(),
+                    "INSERT INTO messages_v15_rebuild VALUES(X'00FF01')".to_string(),
+                ],
+                "occupied messages_v15_rebuild slot",
+            ),
+        ] {
+            let mutations = mutations.as_slice();
+            let canonical = crate::CanonicalDbConn::open_memory().unwrap();
+            block_on(|cx| async move {
+                assert_v15_unsupported_schema_is_retained(&cx, &canonical, mutations, expected).await;
+            });
+            let runtime = DbConn::open_memory().unwrap();
+            block_on(|cx| async move {
+                assert_v15_unsupported_schema_is_retained(&cx, &runtime, mutations, expected).await;
+            });
+        }
     }
 
     #[test]

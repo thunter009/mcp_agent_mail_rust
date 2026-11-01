@@ -1,5 +1,827 @@
 # Bridge Plan: MCP Agent Mail (Rust)
 
+## October 29 credential, transport and recovery follow-through (22:37 UTC)
+
+The useful changes through `addc201f` are preserved alongside the incoming
+checkpoint work through `b12861ad`. These are bounded repairs; the failed full
+workspace result and the engine, platform, durability and performance holds below
+remain authoritative.
+
+- Rejected legacy `DATABASE_URL` values no longer appear in diagnostics.
+  The retained installed executable reproduced the disclosure using synthetic
+  credentials. A fresh development executable refuses the same input with an
+  actionable static hint, prints neither credential marker nor the full URL, and
+  creates neither target database nor archive. All **66/66** native legacy tests
+  pass, including valid SQLite controls and three rejected URL schemes checked
+  through both Display and Debug. The full changed-file static scan still reports
+  four critical findings on reviewed metadata comparisons/test markers; it is not
+  an overall clean scan. `.73` is closed at that original scope.
+- GNU tar on the native Windows worker now respects the existing directory
+  exclusions in `.rchignore`. Actual extraction succeeds and all 3,774 frozen
+  project files match. Six tracked historical benchmark receipts remain included;
+  they are not compile-time inputs. `.72` closes the transfer defect only.
+- The stdio suite now supplies a private archive as well as a private database.
+  The old fixture correctly refused the live mailbox's owner lock. The same
+  executable passes the unchanged **18/18** assertions with private storage; a
+  fresh solo recheck also passes, with no skips. Tool listing, negotiation,
+  malformed requests, project creation and reservation release execute. Listing
+  45 tools is not functional testing of all 45. `.74` is closed; the shared
+  installed binary and live mailbox were not replaced or repaired.
+- Recovery preflight now uses the existing Windows no-follow handle/link-count
+  helpers instead of accepting aliased primary files unconditionally. The expanded
+  existing test covers both aliases and both promotion attempts, preserving
+  bytes, inode identity and candidate permissions. **10/10** native Linux recovery
+  tests pass, including real missing-primary reconstruction and parent-swap
+  refusal. Linux does not execute the new Windows branch. `br-8asz3` remains in
+  progress for native Windows and the original broader parent/engine authority
+  criteria; `br-xzgcj` and `br-hb3mk` also remain open.
+
+Workspace all-target, separate production, strict Clippy and formatting checks
+pass on merged `addc201f`; both fresh check processes match all 3,777 frozen
+inputs. Clippy's older source observer failed on incoming storage changes and is
+retained as a failure. The newer `b12861ad` checkpoint changes have been read and
+preserved; their required integrated compiler checks and native checkpoint
+re-execution are still pending in this entry. The running earlier checkpoint
+suite remains bound to `addc201f`, rather than being relabeled as newer-source
+evidence. Its actual runner/compiler inputs match all 3,777 frozen files.
+
+The native Windows default-feature core/share build reached its unchanged
+14,400-second timeout with **zero observed tests**. RCH could not confirm remote
+cleanup on Windows. The remaining original compiler was stopped through a
+guard-approved, identity-pinned single-process action; a subsequent native
+process query found no Cargo, Nextest or compiler tree. Three ordinary RCH
+cancellation attempts timed out. A fresh strict portable request then refused
+admission because the worker was unavailable. No drain override, shared-daemon
+restart, file removal or substitute platform result was used. `.49` and the
+remaining platform acceptance stay open; official native tool installation and
+source transfer are not crypto execution evidence.
+
+These closures use fresh solo re-execution against the original acceptance
+criteria, not independent review. The honesty review records excessive process
+volume; tracker updates and this bridge earn no capability credit. Detailed
+current tasks and retained command logs remain in Beads and
+`/tmp/am-agency-20261027/remaining-verification-todo-0642.md`.
+
+## October 29 native verification follow-through (06:04 UTC)
+
+This entry supersedes the pending results in the October 28 entries below.
+The completed native workspace run executed **20,435 tests: 20,431 passed,
+three failed and one timed out**, with 54 existing skips. It is a failed workspace
+run, not release qualification. Of the 95 distinct failures retained from the
+earlier matrix, 93 now pass; archive-header preservation and the empty-directory
+retention deadline still fail. The two additional failures exposed test-fixture
+problems, addressed separately without changing production safeguards.
+
+- Cross-project reply archives now retain their existing database parent.
+  Seventeen real integration/idempotency cases pass. A fresh development binary
+  passes the unchanged 46-check HTTP/CLI/stdio flow: seven database/canonical
+  messages, 21 committed canonical/inbox/outbox copies and seven immutable Git
+  objects converge in 1.039 seconds within the original 30-second bound. The first
+  run of that same binary failed initial database readiness and remains recorded;
+  the successful repeat does not establish startup reliability under load.
+  `.69` is closed; `.35` retains its original large-archive/300-second requirement.
+- Malformed setup TOML exposed an existing bearer through the parser's error
+  excerpt. Diagnostics now retain only a fixed category and numeric span. The
+  actual CLI refuses the original malformed bytes without printing either bearer
+  or changing the file. All 227 native setup cases execute successfully, including
+  the original opt-in foreign-owner fixture. `br-3cqr4` remains open for native
+  Windows and directory-durability requirements.
+- Original `.57`, `.62`, then `.53` close against their named assertions in the
+  completed run and current compiler/lint checks. These are scoped fixture/build
+  repairs, not additional features or a green workspace. That run recorded the
+  mapped-reader fixture's final reclaim failure, the original retention
+  timeout, ATC fixture project admission and archive-header preservation.
+- Commit `48440b09` repairs the ATC fixture's private project precondition and
+  isolates the sole intentional opaque same-user reader with Nextest's existing
+  full-capacity reservation. Two-core same-binary probes demonstrate that the
+  opaque fixture makes an unrelated mapping test refuse reclamation; before and
+  after that fixture, the original mapping assertions pass. All original reader
+  protections, refusal assertions and deadlines remain. The first focused native
+  run passes all five reader protections and seven project
+  guards, while ATC reaches a second fixture defect: its setup retains one
+  request's writer lease across independent tools, blocking a cold bootstrap.
+  The final fixture retains the real pool and releases that bootstrap request
+  lease. All **13/13** cases now pass with two test threads, including original
+  grants, denials, deadlock detection, release and independently reopened durable
+  same-project/other-project resolution assertions. Final all-target, separate
+  production, strict Clippy, formatting and changed-server static checks pass;
+  all 3,770 frozen project inputs match the actual compiler namespaces. `.70`
+  and `.71` are closed. The earlier 12-pass/one-fail run remains recorded.
+  The whole native workspace has not been rerun after these test-only repairs.
+  No production cache/barrier fix or performance credit is claimed.
+- The three bounded procfs buffer allocations do not establish a speedup. Both
+  retained baseline and candidate time out on the original 16,641-directory case;
+  both separately fail a permission refusal on the original 720-generation case.
+  That periodic case passes in the full run, while the empty-directory case still
+  times out at 240 seconds. Preserve both histories and keep `.63` open.
+- `.52` still publishes runtime snapshot header values 0/0 instead of 231/4242.
+  `.46` still needs the qualified published engine; `.49` needs actual native
+  Windows execution, which ordinary RCH admission refuses; a later read-only
+  status still reports its worker unreachable. No platform override, substitute
+  backend or weakened assertion was used. `br-xzgcj` remains open: four real authority controls pass,
+  but retained directory authority does not yet span the decisive engine opens.
+  `br-hb3mk` likewise still needs ownership held across format detection and open.
+
+Four additional writer-barrier controls pass on retained native producer `70f…`;
+their component source matches the current source byte for byte. Held-writer
+refusal, fresh idle handoff and original file-generation preservation still work.
+This is retained-component evidence: the fresh four-case RCH attempt timed out
+in admission without executing tests. It is separate from the current 13-case
+pass and supplies no whole-binary, engine-I/O or performance qualification.
+
+Incoming `8c80b6f3` adds a GH353 CI qualifier and unapplied patch artifacts, with
+no Rust/Cargo changes or overlap. Its classifier self-test, Python syntax and
+pinned patch hashes pass static checks. No candidate patch or native CI workload
+was executed here. Its source guard pins `48440b09`; qualification against later
+main source needs refreshed inputs and another actual run. Original `.35` and
+`.46` requirements remain open; the source guard must stay intact.
+
+The native and compiler receipts identify the actual frozen inputs and distinguish
+development/test artifacts from production checks. Changed server-file UBS has
+zero critical findings (3,239 warnings, 1,697 informational); the separate setup
+scan retains two critical findings on synthetic test-token literals, so there is
+no overall clean-scan claim. This is
+solo verification, not independent review. Detailed actions and exact local logs
+remain in `/tmp/am-agency-20261027/remaining-verification-todo-0642.md` and Beads.
+
+## October 28 integration follow-through (19:18 UTC)
+
+The fixes through `d37756f8` were pushed, then eight incoming commits were
+preserved through `972d6f08`. Integration repair `549f9aba` restores the inbox
+test build and actual server startup. Fifteen assessed Beads have closed against
+their individual criteria; the remaining release and persistence gates stay open.
+
+- `.67`: three old full-row hydration calls now pass the required argument;
+  equivalent strict lint repairs preserve the existing fixtures and assertions.
+  The original compiler/lint failures remain recorded. Fifteen real inbox and
+  priority tests pass. This is build/fixture maintenance, with no performance credit.
+- `.68`: registering ordinary and query-specific project templates terminated
+  actual HTTP startup at FastMCP final admission. One admitted handler now reads
+  the original URI and preserves exact/ancestor resolution and encoded delimiters.
+  Prepared current development binary `34c6e21c…` starts HTTP and stdio, advertises
+  45 tools/25 templates and exits cleanly. Actual encoded-path, missing-project,
+  no-write and invalid-option controls pass; an authenticated retirement probe
+  passes nine checks including missing-token refusal and no reactivation.
+- The unchanged 46-check live flow produces **45 pass, one fail**. Completed
+  passive snapshots show seven DB/seven archive messages, but the cross-project
+  reply's archive lacks `reply_to` although SQLite records its parent. The terminal
+  deadline observation's `TimeoutError` does not erase that earlier mismatch or
+  establish a database outage. `.69` tracks this distinct observed defect; its
+  routed-envelope fix and real archive/DB/replay assertions are implemented, with
+  native acceptance blocked by repeated remote failures. Original `.35` remains open with its original
+  large-archive orphan and unchanged 300-second gate.
+- All-target, separate production, strict Clippy and formatting checks pass for
+  the `75194424…` integration source. Its completed five-file UBS scan retains
+  zero critical, 7,591 warning and 3,071 informational findings. After the reply
+  fix and incoming recovery change, all-target and production checks also pass;
+  final formatting and the three-file UBS scan pass with zero critical findings
+  and 1,432 warnings. Final-source strict Clippy and native results remain
+  unconfirmed after repeated SSH/source-authority failures. Do not carry the
+  earlier Clippy or full-workspace claim forward to the changed source.
+- The current prepared development executable came from a parent build that
+  exited 137. It supplies scoped real runtime evidence, not a completed-parent,
+  normal-production or release qualification. The earlier native matrix was
+  interrupted with its 63 observed failures retained. Subsequent obsolete
+  compilation stopped 143 before tests; its remote completion was read directly,
+  while RCH acknowledgment still failed. Complete current native acceptance for
+  `.53`, `.57` and `.62` remains open; no partial sum is a workspace pass.
+- `.52` remains a real snapshot failure: the canonical-engine branch preserves
+  header values 231/4242; the runtime branch writes them into WAL but publishes a
+  copy with 0/0. No fixture normalization, mixed-snapshot header read or unqualified
+  engine adoption was used. `.46`'s qualified engine, `.49`'s native Windows,
+  `.63`'s original 240-second retention cases and authority/platform work remain.
+
+The incoming committed-ancestor recovery patch now has compiler evidence and
+standard formatting, but its new native regressions remain unverified. Preserve
+its fail-closed Git authority checks. RCH failures are retained without local
+fallback, lock clearing, drain overrides or peer-process interruption. Detailed
+current actions and exact manifests/logs remain in
+`/tmp/am-agency-20261027/remaining-verification-todo-0642.md` and Beads. This is
+self-verification; no independent runtime or application-performance claim is made.
+
+## October 28 implementation follow-through (12:35 UTC)
+
+The October 27 assessment below is historical. Its actionable crypto, compiler,
+schema-rebuild and recovery-owner defects now have implementation and scoped native
+evidence. The project still fails the original large-archive recovery and snapshot
+metadata gates; these repairs do not establish release readiness.
+
+- Real official-age 1.2.1 interoperability passes through a prepared normal production
+  `am`: 18 detailed cases, 32 commands and five publication races, plus separately
+  executed missing-input and conflicting-option controls. Exact candidate SHA-256 is
+  `3f278c873b714562f395f445f06907b314daf234e5607589bf56b57e855f339b`.
+  Passphrase whitespace/TAB, identity/default-output positives and tamper/wrong-secret/
+  overwrite refusals retain byte witnesses. `.48` is closed; native Windows publication
+  evidence remains required by `.49`.
+- The original archive-save failures now pass real save/restore/scope/scrub paths in a
+  536/536 CLI library batch. Private snapshot namespace evidence stays outside published
+  payloads, and handoff failures retain their stages. `.58` remains open while dedicated
+  lower-level handoff/rollback coverage runs.
+- Legacy schema migration preserves the exact owned external cursor trigger and later
+  columns/indexes/triggers, rejects unsupported definitions before data loss, and retains
+  rollback/retry controls. Original decisive DB cases passed; `.60` is closed. This does
+  not repair `.52`'s retained `user_version` 231-to-0 engine failure.
+- Initializing-owner recovery and failed namespace promotions have real positive and
+  rollback evidence (`.61`). The original 400-message startup keeper now uses separate
+  cold child processes (`.64`), without presenting mixed live-engine checkpoints as an
+  engine-corruption proof. Real unprivileged reader/readonly controls execute through
+  retained ELF authority on Linux RCH targets (`.65`).
+- A real one-slot pool timeout exposed a separate MCP conversion defect. The mapper now
+  preserves the existing pool-exhaustion classification without widening classifiers,
+  retries or identity policy. The entire tools library passes 1,160/1,160 with zero
+  skipped; `.66` is closed. The merged storage library passes 928/928 with two unchanged
+  skips. These are named component results, not their sum presented as a workspace pass.
+- Strict all-target, production lib/bins, Clippy and formatting checks pass on final code
+  manifest `4f7c83559aabe4d8dd07d4fafecdcf4e51bfad14a5d7dbbfedd85586a9427945`.
+  Native tools/workspace snapshot `581ea000…` precedes only three explanatory UBS comments
+  and an equivalent ATC branch inversion. Static scans have zero critical findings with
+  substantial warnings retained. The full current native workspace lane is still running;
+  `.53`, `.57`, `.59` and `.62` remain open for their complete acceptance.
+- The release oracle now compares durable contents passively after workers stop, rather
+  than polling MCP and trusting equal counts. Forty oracle tests pass; an actual equal-
+  count/changed-body negative exposes the former false positive. Candidate and incumbent
+  still fail the original release workload; retained orphan 20195 misses the unchanged
+  300-second bound. `.35`, `.63`, qualified upstream-engine adoption, native-platform and
+  remaining authority/performance work stay open. No application performance win is claimed.
+
+Implementation and scoped receipts are linked from the corresponding Beads. Detailed
+logs and the requested granular TODO are retained under `/tmp/am-agency-20261027/`;
+they are host-local evidence, not portable release certification. Verification here is
+self-reverification with bounded peer source review, not independent runtime certification.
+
+## October 27, 2026 assessment (source aed1b90b; published v0.3.39)
+
+**Agent Mail is a real, useful coordination product, but it is not finished or fully
+qualified at the current source.** The ordinary coordination loop works. The remaining
+critical work is sustained archive convergence, current-candidate correctness and release
+enforcement, plus concrete crypto and ATC persistence-boundary defects and a retained
+full-snapshot metadata regression requiring current-candidate confirmation. Fresh validation
+also found a CLI test-build failure: the production graph compiles, but the all-target
+graph does not.
+Finishing a large number of beads is not a substitute for those outcomes.
+
+This section supersedes the October 22 judgment. Older observations below remain evidence
+for their named source, executable and workload; they are not current failure counts.
+
+### Scope and evidence identity
+
+- Read all 1,394 lines of repository AGENTS.md, all 2,267 lines of README.md and all
+  663 lines of the suite instructions before substantive assessment. Read both vision
+  copies and the existing bridge. Three read-only investigations covered every current
+  SPEC, the architecture/port/transition plans, the full historical Python structure,
+  the release/rollout contracts, verification ledger, and relevant security/doctor audits.
+  Identical root/planning copies were compared; divergent sections were reviewed. In
+  particular root UPGRADE_LOG.md has 799 lines, versus the planning copy's 114, and contains
+  newer native Windows evidence. Historical Search V3 proposals and TUI parity inventories
+  are explicitly superseded; they do not create missing-feature claims against new code.
+- Source inspected: `aed1b90bc3b2c525ad52e63cefeeb735f2b76fa6`, main. Initially there were
+  no tracked edits, only pre-existing Beads WAL-index and RCH directories. Those were
+  preserved. This assessment changes only this plan and the Beads graph.
+- GitHub's live release API reports **v0.3.39**, published **2026-10-13 22:10:49 UTC**,
+  with six platform archives, their checksum files, a release-smoke evidence archive,
+  SHA256SUMS and its minisign signature. Local installed `am` is **0.3.38**, SHA-256
+  `171713fa43e891f8a3430fc4f0218ff966c78465f53a79eb65253370762dfe3c`.
+  Source, installed and published binaries are separate subjects.
+- Fresh published-artifact verification downloaded v0.3.39's Linux musl archive and
+  verified SHA256SUMS with the installer's pinned minisign key, then the archive digest.
+  Its `am` SHA-256 is `aeb222d8efbc9199cc00bb93f1875bca672ded4daabaaf0e6d990f04b34d5805`,
+  matching the retained swarm control. Its server binary reports 0.3.39 and has SHA-256
+  `a9fd508c0d8ab303651d694e7b3c2d032ab3596d7808d8a6d472d089e90cc8d2`.
+- Fresh isolated installed-binary HTTP/CLI probe: **34 checks passed**, including the
+  actual send/read/ack/reply/receipt/search/reservation loop, broadcast refusal, exact-key
+  replay/conflict, qualified cross-project send and reply-back, four HTTP routes and
+  robot/doctor JSON. Twenty-five resource templates were advertised. All seven accepted
+  fixture messages reached the archive; SIGTERM completed with exit 0. This is a small
+  fixture, not swarm, repair, crypto or current-source qualification.
+- The first scratch stdio probe omitted the required `notifications/initialized` and
+  correctly received -32600 on operating requests. A causal handshake check reproduced
+  that refusal and then obtained tools after the notification. Its initial failed
+  receipt is retained as a harness error, not a product regression. A subsequent scratch
+  assertion also incorrectly treated absent optional `isError` as true. The final saved
+  harness fixes those two protocol mistakes and explicitly retains the pre-initialized
+  refusal as a negative control: **46/46 checks pass on each of installed 0.3.38 and
+  signature-verified published 0.3.39**, comprising 37 HTTP/CLI/archive/shutdown and
+  nine stdio checks per binary. JSON, stderr and re-executable `bounded_probe.py` are
+  retained in the scratch root. These are fresh functional results, not a performance
+  A/B, full installer transaction, repair, all-resource behavior or swarm qualification.
+- Fresh official **age v1.2.1** execution rejects the exact `-d -p` combination used by
+  the share implementation, exit 1. This establishes the external-command defect;
+  it is not an executed test of a rebuilt current Rust binary.
+- Current source compilation/testing results are recorded in the terminal validation
+  note below. Strict source-content/clean-overlay attempts initially refused before
+  compilation because RCH treated excluded standalone WASM/fuzz Cargo manifests as
+  selected sibling dependencies. An ordinary strict-remote invocation was then used;
+  no local fallback or deletion of those manifests was permitted.
+- Evidence scratch root: `/tmp/am-reality-20261027T1933Z/`. It retains original failures,
+  runtime JSON/logs, upstream-tool diagnostics, GitHub API snapshots and remote logs.
+  No shared mailbox repair, service replacement, publication, feature-default change,
+  paid provider request, source fix or performance claim is part of this assessment.
+
+### What is working, and where that proof stops
+
+The 12-member architecture is coherent. Native entrypoints feed FastMCP and shared tools;
+FrankenSQLite holds live mailbox rows; storage writes canonical Git artifacts through
+the write-behind and reconciliation machinery. CLI, robot, TUI and authenticated HTML
+consume that state. C SQLite remains in canonical verification/recovery and the isolated
+ATC sidecar; it is not the normal mailbox driver. Asupersync is the async runtime.
+
+All sixteen TUI screens construct real implementations. All nineteen robot commands,
+the mail UI, search, doctor mutations, import, share, installer and update paths have
+substantive code. Placeholder-screen test fixtures, intentional detect-only doctor FMs
+and explicit 501s for deferred live browser parity are not fake shipped functionality.
+Portable lexical search uses the local Tantivy bridge; optional hybrid integrates
+FrankenSearch. Current manifests select registry FastMCP **0.13.0**, contrary to the
+active documentation's older 0.10 Git-pin description.
+
+The strongest tracked operational evidence remains the two October 26 release-smoke
+receipts under `docs/evidence/release_smoke/`:
+
+| Subject | Ordinary flow/storm/crash | Mixed soak | 60-agent swarm | Archive gap after 300 s idle |
+|---|---|---|---|---|
+| main `62740a64`, dynamic ELF `0180807e…`, both orders | PASS | PASS | FAIL | 813 / 853 messages |
+| published v0.3.39, static ELF `aeb222d8…`, both orders | PASS | FAIL: drain windows/verdict | FAIL | 1,900 / 1,600 messages |
+
+The receipts identify host, load, governor and exact binaries. Both arms retain every
+acknowledged message across their deliberate SIGKILL and pass independent stopped-server
+integrity checks. That does **not** establish eventual Git recovery-ledger completeness:
+the same runs miss archive convergence and encounter tool errors. These compare dynamic
+main with static musl release artifacts, so they are operational artifact comparisons,
+not isolated algorithm measurements or a competitive benchmark win.
+
+The newer October 27 `br-bx73n` rs27/sw27 comments report substantial maintenance gains:
+reservation/release p99 around 1.2–1.7 s, 34–39% more acknowledged sends, and advancing
+WBQ windows. `br-9ott5` is legitimately closed on its own named reservation probe.
+However, the full trigger was **not met**: send p99 was 6.18/4.41 s against 3.72/3.56 s
+for v0.3.39, tool errors persisted, and archive convergence passed only one order.
+Those full newer receipts were not yet among the tracked evidence files inspected;
+the comments are recorded experimental evidence, not a new independently rerun verdict.
+Do not repeat October 22's reservation-refusal rate as today's result or reopen its
+closed repair merely because a broader release remains unqualified.
+
+The sw27 attribution records increased closed-loop send waiting after lease waits shrank,
+an engine BusySnapshot after restart, throughput decay and two never-visited crash orphans.
+It is useful direction, not permission to waive the p99 gate or adopt an unqualified engine
+tip. `br-kp1in.46` owns adoption of the engine release containing the relevant upstream
+repairs; `.35` still owns archive completeness. The current reconciler already has real
+tail/history/retry lanes and generation-bound checkpoints; asking to implement those
+again would miss the remaining real-path failure.
+
+### Numbered vision checklist and complete gap coverage
+
+`WORKING` is bounded to the named executed path. `PARTIAL` means implemented with an
+observed remaining defect or incomplete acceptance. `UNPROVEN` means this assessment has
+no decisive current execution, not that code or prior evidence is absent.
+
+| # | Testable goal | Current assessment | Evidence / remaining owner |
+|---|---|---|---|
+| 1 | Discoverable 45 tools / 25 resources | WORKING for installed discovery and sampled handlers; full current conformance UNPROVEN | fresh HTTP probe; conformance modules and current gate |
+| 2 | Send/reply/read/ack and durable receipts | WORKING on fresh isolated small fixtures | final 46-check per-binary probes; broader `.1/.2` |
+| 3 | Broadcast refused | WORKING | fresh negative plus real handler refusal; never enable it |
+| 4 | DB-to-Git convergence without a helpful client | PARTIAL | tracked swarm gaps and newer orphan evidence; `br-8j6cb`, `.35` |
+| 5 | No loss/duplicates/corruption across concurrent failure | PARTIAL | retained acknowledged-ID survival; long-horizon SIGBUS/corruption incidents remain `br-0flbu`, `br-htobc`, `.33`, `.1/.2/.9/.10` |
+| 6 | Stable-authority, recoverable mailbox state | PARTIAL | real owner/promotion/generation machinery; `br-xzgcj`, `br-8asz3`, `br-cdsge`, `br-oyget`, `br-3p187`, `br-cxsgx` |
+| 7 | Bounded engine/pool resources | PARTIAL | short retained descriptor evidence; `.44/.46`, `br-eru3j`, `br-oiok2`; no extrapolated ten-day heap verdict on this host |
+| 8 | Identity/contact/topic/session isolation | WORKING for exercised cross-project path; full opt-in session matrix UNPROVEN | current token-required HTTP lifecycle; `br-sgaee`, current conformance |
+| 9 | Leases, symmetric conflicts, TTL and real Git guard | WORKING for sampled tools; whole scale/guard contract PARTIAL | fresh lease lifecycle; closed `br-9ott5` scoped probe; `.19`, `br-gh368` |
+| 10 | Product bus and advisory build slots | Implemented; not freshly exercised here | gated by WORKTREES_ENABLED/GIT_IDENTITY_ENABLED; `.1/.2` |
+| 11 | Safe bare am launch and explicit setup | Implemented; docs PARTIAL | startup preserves configs; interactive coexistence defaults to ask; `.51` |
+| 12 | Safe client credentials/config authority | PARTIAL | real setup implementation and retained Windows positives; `br-3cqr4`, `br-x2jf5`, `br-yfzgx`, `br-17tyc` |
+| 13 | Responsive sixteen-screen TUI | Implemented; current interaction/soak UNPROVEN | concrete screen constructors; `br-drvoq`, `br-bdo5g`, `br-l4fk6`; source fixes are not new native receipts |
+| 14 | Web inspection and usable private share/export | web sampled WORKING; crypto/full-copy PARTIAL | four fresh routes; **new `.48/.49/.52`**; `.52` starts from retained native evidence |
+| 15 | Fast truthful robot/doctor state | WORKING on fresh small fixture; scale PARTIAL | fresh JSON; `.18/.44`, `br-am-health-endpoint-slow-false-fail-45e0e`, `br-eru3j` |
+| 16 | Reversible, owner-safe doctor repair/undo | Implemented; current mutation qualification UNPROVEN | seven-op chokepoint and real tests; recovery owner probes required |
+| 17 | Scoped lexical and optional hybrid search | lexical sampled WORKING; optional quality UNPROVEN | local Tantivy plus model-bound semantic paths; `.7/.8` |
+| 18 | Useful real optional summaries/TOON | PARTIAL proof | heuristic/provider/encoder paths exist; stub lanes do not establish quality; `.7/.8` |
+| 19 | Quiet, bounded and private ATC learning | PARTIAL | shadow/write-off defaults; real append/resolve; **new `.50`**; `br-au76r`, `br-hwney`, `.2` |
+| 20 | Signed install/update and advertised native artifacts | Implemented; complete current delivery acceptance PARTIAL | public v0.3.39; `br-bx73n`, `br-nq2kb`, `br-54v1u`, `br-quq4r`, `br-p9zor`, `br-s1ejh`, `br-r1say`, `.45` |
+| 21 | Legacy import and deliberate Python/crates.io transition | PARTIAL / decisions tracked | real import; `br-lkhxw`, `br-dbt24`, `br-hb3mk`, `br-ajiq8`, `br-95spu` |
+| 22 | Complete current correctness and installed parity | **FAIL: current CLI test graph does not compile; production graph PASS** | four fresh E0599 errors now `.53`; retained full-copy red `.52`; `br-bx73n`, `.3/.4/.28`, `br-ah0au` |
+| 23 | Current latency/capacity/resource budgets | PARTIAL | retained release-bound failures, dated budgets; `.5/.6`, `br-qbhs0`, `br-v0ucm` |
+| 24 | Accurate active guidance | PARTIAL | **new `.51`**; newer dependency/startup/format/auth contradictions |
+| 25 | Privacy-safe public WASM replay | Implemented; current bundle qualification UNPROVEN | `br-f9avw/.10`, `br-mq9q1`; live browser mirror stays deferred |
+
+The native Windows setup evidence is real: root UPGRADE_LOG records 1,873 native core
+tests on SURFACEBOOKJE. It does not prove Windows installer interruption recovery or
+today's release. Likewise the macOS production st_dev fix is present; `br-ah0au` remains
+open for native test/Clippy proof, not proof that the old source compile bug still exists.
+The web CDN gap has narrowed to the Tailwind exemption under `.43`; the old description
+of fifteen mutable, unhashed scripts is no longer current.
+
+### New uncovered gaps and granular bridge
+
+Before this pass, JSONL had **58 open, 22 in progress, 2 blocked, 2,514 closed and
+208 tombstones**: 82 unfinished. An ordinary import restored the missing local
+materialization row; no recovery files or database were rebuilt/deleted. The graph
+already covered every major feature family, but lacked active ownership of three
+concrete boundary defects, a retained full-snapshot metadata regression, the freshly
+observed CLI test-build failure and current user-facing documentation drift.
+
+The local materialization also retained nine equal-timestamp CLOSED records despite
+committed JSONL's OPEN status. Export exposed that disagreement. Supported `br reopen`
+restored the already-authoritative committed status, with the old closure reasons
+preserved in reconciliation comments. This is no new decision against peer work or
+fresh closure validation. Existing comments were preserved; importer-renumbered comment
+IDs are metadata changes, not added or lost comment text.
+
+| New bead | Priority | Specific implementation and decisive acceptance |
+|---|---|---|
+| `br-kp1in.48` | P1 | Repair real age passphrase exchange. Official age rejects current `-d -p`; stdin-only secret piping is also not its terminal protocol. Prove actual CLI successful/wrong-secret/tampered-file paths, preserve original fixtures and output refusals, and stop arbitrary encrypt errors silently passing the real-dependency lane. |
+| `br-kp1in.49` | P1 | Make crypto/signature publication atomically no-replace under retained parent authority. Absence preflight followed by ordinary rename/write can overwrite a concurrent result or follow a raced signature symlink. Causal raced-destination/parent tests, complete concurrent winner and real crypto positives must pass. This race is source-supported, not a claimed executed exploit. |
+| `br-kp1in.50` | P1 | Enforce bounded ATC content validation at actual append/resolve/context mutations. Runtime bypasses insert_experience validation; even row.validate omits nested outcome.evidence. Real sidecar negatives must leave state/rollups unchanged after reopen. This is a missing fail-closed invariant, not evidence of a live secret leak. |
+| `br-kp1in.51` | P2 | Correct existing launch/format/dependency/search/auth guidance against source/help and locked graph. Preserve historical ambitions, current safety and functionality. This is documentation work, never feature closure. |
+| `br-kp1in.52` | P1 | Reproduce and repair full archive copy losing user_version/application_id. `br-uwvwz` records deterministic native user_version=0 versus expected 231 on earlier main cuts; the current guarded VACUUM INTO copy still lacks metadata preservation. The existing populated schema/unknown-payload test must pass without weakening its 231/4242 assertions; current execution remains separate from that retained failure. |
+| `br-kp1in.53` | P1 | Restore the CLI test build without removing its real pagination test. At robot_commands.rs:29295/29300/29301, SQL `BigInt`/`Text` expressions resolve to the test module's serde_json::Value. The current all-target check emits four E0599 errors. Preserve the real database traversal and invalid-window assertions; run them after correcting the import/qualification. |
+
+Each bead embeds source context, reasoning, implementation scope, realistic positives,
+a negative a naive fix fails, E2E logging, and closure evidence. Implementation and tests
+stay in one logical bead, as the suite's scope-splitting prohibition requires.
+
+#### Search rendered-text retention (adjacent to `br-kp1in.44`, October 27)
+
+Source review at `789efef153c3aaa458c96980f260e0d1eef85073` found that the search
+screen independently retained rendered Markdown and composed detail text until each
+map exceeded 512 entries. Full message bodies were preserved, with no byte admission
+limit. This is a concrete cache-retention gap, not attribution of the historical
+8.8 GB daemon observation and not a measured memory or latency improvement.
+
+The commit containing this note replaces those maps with one fixed-capacity FIFO:
+8 MiB of accounted retained storage, at most 2 MiB per admitted render, and 512 entries
+across both layers. Accounting includes actual line/span vector capacities, owned text
+and hyperlink string capacities, the Text allocation and Arc counters, and queue
+metadata. The ownership-preserving vector roundtrip is checked against pinned
+`ftui-text 0.7.0`; the implementation documents that dependency. Admission inspection
+stops after the bounded prefix needed to reject an entry, moving the remaining text
+back intact. Oversized entries remain available for complete display without evicting
+ordinary cached entries in the current theme. Hits clone an Arc; eviction is bounded.
+
+Theme changes release both old render layers. Detail-context changes release the old
+detail generation while keeping reusable Markdown, including when the generation
+counter is saturated. The actual screen rendering path now requests composed detail
+once, avoiding a second Markdown parse per frame when an oversized body bypasses
+retention. JSON mode and complete message bodies remain unchanged. The budget covers
+cache ownership; full result bodies, active caller Arcs, transient widget/rendering
+allocations, allocator bookkeeping and process RSS remain outside it.
+
+Seven new regressions exercise both cache layers below the old count threshold,
+combined entry pressure, eviction and full-body reconstruction, oversized bypass,
+theme/detail churn, saturated generation invalidation, and spare vector/string/link
+capacity accounting. Weak references assert that obsolete allocations are released.
+Two actual `MailScreen::view` frames assert one Markdown render per oversized request
+and a visible final-body canary after scrolling. An existing small-hit test now checks
+Arc reuse in both layers. All fixtures are synthetic and in memory; these are authored
+regressions, not executed runtime proof.
+
+**Validation remains OPEN.** Pinned nightly formatting and the scoped formatter check
+passed, as did `git diff --check`; independent production and test source review found
+no further concrete blocker. Six strict `RCH_REQUIRE_REMOTE=1 rch exec -- ...` attempts
+for both compiler graphs, Clippy, workspace formatting, the search-screen nextest
+selection and full workspace nextest all stopped with exit 127 because `rch` is absent.
+UBS and Beads import were also unavailable. No compilation or runtime test ran. The
+six-hour paired TUI-on/off soak, incumbent comparison and heap attribution required by
+`.44` remain necessary before closing that bead.
+
+#### Sidecarless migration ownership review (`br-hb3mk`, October 27)
+
+The same source review confirms that format detection probes activity/ownership locks
+and returns `()` before the canonical/raw open and format read. Retaining the existing
+CLI mutation locks would exclude cooperating Agent Mail callers, but bare engine opens
+do not consult them. Pinned `fsqlite-vfs 0.4.11` explicitly makes an absent-namespace
+`ReadOnlyUnadmitted` lease hold no locks; `ExistingCompanion` refuses absent authority,
+while `Shared`/`ReservedExclusive` create namespace files. Its generation-transition
+guard requires existing authority and writes a prepare record. The packaged source is
+[namespace.rs at 3bb28e73168991913974c1a7b4bb0414b48765fa](https://github.com/Dicklesworthstone/frankensqlite/blob/3bb28e73168991913974c1a7b4bb0414b48765fa/crates/fsqlite-vfs/src/namespace.rs).
+
+Migration source remains unchanged and the bead remains open. A complete repair needs
+an offline reservation honored by engine admission, or an explicit change to the
+contract permitting coordination artifacts for sidecarless `--check`. A second probe
+or retained CLI-only lock does not prove the required mixed-engine exclusion. No live
+mailbox or migration family was opened during this review.
+
+#### Restored forward-tail catch-up (`br-kp1in.35`, October 27)
+
+Source review at `629d9acfe7458fd281b349a2cbe40a75f0a61cdc` found a remaining
+scheduling gap alongside the existing retry/checkpoint/startup-history machinery.
+A saved descending history cursor can finish its round while the saved forward cursor
+is still far behind newer eligible mail. A full healthy forward page then reported no
+backlog, returning the worker to minute-long polling before it reached unseen orphans.
+This is a source-supported interleaving, not attribution of the historical swarm IDs.
+
+Forward selection now reads at most 17 eligible IDs and admits the original 16. The
+extra ID is only a lookahead; it authorizes no payload read or archive publication.
+When the tail watermark actually advances but that successor remains ahead, the
+existing catch-up hint stays set independently of history completion. Exactly-full
+terminal pages, initial newest-page selection, cancellation and blocked admission
+do not invent forward backlog. Cooling duplicate IDs can advance the cursor without
+another repair attempt. The 32-attempt, four-repair, 16 MiB batch bounds, retry backoff,
+normal grace, server turn limits, publication checks and checkpoint schema remain.
+
+Four new tests cover this change. The server test uses real mailbox and Git operations
+to publish a checkpoint at tail 9009/history 9000, builds a healthy higher-ID backlog
+without altering that checkpoint, adds DB-only orphan 9042, and reconstructs the cursor.
+The first two healthy forward pages must continue before the orphan is repaired, and
+the finite backlog must return to idle. It compares every message/recipient column,
+including read/ack state, and all 74 canonical/outbox/inbox copies against raw Git HEAD
+blobs. Three storage controls cover initial/exact-end pages, cooling cursor progress,
+and cancelled, saturated-retry and grace-only passes. This is an authored cursor-restart
+regression; it does not claim an executed process-crash or release-smoke result.
+
+**Validation remains OPEN.** Pinned nightly formatting and scoped `--check` passed for
+both changed Rust files, along with `git diff --check` and independent source review.
+Strict RCH attempts for both compiler graphs, Clippy, workspace formatting, storage
+reconciler tests, server catch-up tests and full workspace nextest all stopped with
+exit 127 (`rch` absent). UBS and Beads import were also unavailable. No Rust compilation
+or runtime test ran. The named release-build swarm/SIGKILL/300-second convergence
+acceptance remains unrun, and `.35` and its broader convergence owners remain open.
+
+#### Recovery promotion follow-up (`br-8asz3`, October 27)
+
+At `629d9acfe7458fd281b349a2cbe40a75f0a61cdc`, the retained-parent recovery helper
+still handled an unsupported atomic no-replace rename by checking absence again and
+using an ordinary replacing rename. A competing destination could appear after that
+second check. This remaining source defect is separate from the already implemented
+directory anchoring and hard-link-alias rejection recorded on the bead.
+
+The commit containing this note removes that fallback for primary quarantine and
+candidate activation. The anchored atomic operation now either succeeds or propagates
+its original error and context. Existing rollback, receipt and admission rules retain
+control after refusal; no replacing rename is substituted when the primitive fails.
+
+Three public `promote_recovery_candidate` tests cover seven disposable fixture cases:
+`NOSYS` and `INVAL` selectively injected at quarantine and activation, real-kernel
+regular-file and dangling-symlink collisions after the last destination inspection,
+and successful real-kernel promotion. They retain source/candidate inode witnesses,
+the exact candidate bytes after receipt preparation, and the pending intent bytes.
+Safe refusal/rollback must preserve that intent as aborted; successful promotion must
+retain the original generation in quarantine and commit a verifiable receipt. Fixtures
+are retained. Selective syscall injection is not native unsupported-platform proof.
+
+**Validation remains OPEN.** The pinned nightly formatter parsed/formatted `pool.rs`
+and its scoped `--check` passed, as did `git diff --check`. Source review found no further
+concrete blocker. Strict RCH attempts for both compiler graphs, Clippy, workspace
+formatting, focused promotion tests and full workspace nextest all stopped with exit
+127 because `rch` is absent. UBS and `br sync --import-only` likewise could not run.
+No compilation, runtime test or native-platform qualification is claimed; the bead
+remains open. No live mailbox or recovery family was modified during implementation.
+
+#### Crypto publication implementation follow-up (`br-kp1in.49`, October 27)
+
+The implementation in the commit containing this note replaces crypto output
+preflight-plus-rename/write with one retained publication boundary. Encryption,
+identity decryption, in-process passphrase decryption and signature creation retain
+the output parent and private staging handles. External age receives held input and
+output files through stdin/stdout. New outputs publish through an atomic no-replace
+hard link; a concurrently created regular file or symlink remains untouched. Private
+stages use mode 0700 with 0600 files on Unix and are retained on success and refusal.
+No temporary destructor follows an old pathname to remove artifacts after a parent
+substitution. A late namespace change or failed post-publication confirmation returns
+an explicit unconfirmed result and retains the original-directory artifacts.
+
+Authorized signature overwrite remains supported. Linux/macOS exchange and native
+Windows replacement retain the displaced object and compare its identity, streamed
+content hash, size, mode, modification time and link topology with the captured target.
+A separate candidate link survives replacement. Recovery detaches and inspects the
+current final object before restoring a retained object with no-replace semantics;
+it does not blindly overwrite a third writer. Unsupported replacement platforms fail
+closed. Windows replacement releases staged-file handles before the exclusive native
+open and reopens the retained candidate afterward; directory ancestors remain pinned.
+These platform implementations still require native execution evidence.
+
+Six new test functions exercise the public APIs across raced regular destinations,
+dangling/outside symlinks, bounded concurrent winner/loser ordering, early/late parent
+substitution with a recreated staging-path trap, changed authorized overwrite targets
+and Windows directory pinning. Existing child-failure and authenticated-stream negatives
+now assert retained private partial evidence. The ordinary overwrite positive independently
+verifies the new Ed25519 signature and retention of both candidate and displaced object.
+Unix child shims establish causal interleavings only; real-age positives remain required.
+The existing `e2e_share.sh --crypto-only` lane adds five real CLI/age publication cases,
+including two different completed ciphertexts, structured process completion receipts,
+no-follow inode/hash/link witnesses and bounded retained-artifact inventories.
+
+**Validation status: OPEN.** The pinned `nightly-2026-08-31` formatter parsed/formatted
+`crypto.rs`, and its subsequent scoped `--check` passed. `bash -n`, the crypto matrix
+and generated-wrapper Python AST checks, Cargo manifest/lock TOML dependency checks,
+and `git diff --check` passed. Seven strict `RCH_REQUIRE_REMOTE=1 rch exec -- ...`
+attempts stopped with exit 127 (`rch` absent): production and all-target compiler graphs,
+Clippy, workspace formatting, required real-age crypto tests, full workspace nextest,
+and the separate `.52` snapshot reproduction. UBS and `br sync --import-only` also
+stopped with exit 127. No Rust compilation, runtime tests, real CLI matrix or native
+Windows validation ran; no passing safety verdict or bead closure is claimed. The
+snapshot implementation is unchanged because its required current-candidate reproduction
+could not execute. Suite guidance at `/data/projects/AGENTS.md` is absent here.
+
+#### ATC persistence implementation follow-up (`br-kp1in.50`, October 27)
+
+Commit `2a31869504f045cd03e04997bf4782d7188eba30` adds the shared bounded content
+validator at direct append, outcome resolution/replacement and context/reason/state
+amendment boundaries in both storage implementations. Nested outcome evidence and
+decoded JSON keys/values are checked before serialization. Validation bounds dynamic
+content to 64 KiB, 4,096 visited fields/values, 16 JSON levels and 4,096 bytes per string
+(the existing 256-byte summary limit remains). Merged context and replacement outcomes
+are checked against the complete row inside the write transaction. Atomic execution
+capture and observed-outcome resolution prevent rejected content leaving an intermediate
+Dispatched or Open state. Valid first-insert-wins behavior and rollup APIs are retained.
+
+The server integration in the commit containing this note uses those atomic APIs and
+removes rejected input from diagnostics. Across the implementation there are 25 new
+test functions: 11 core validator tests, 12 file/memory public-entrypoint tests, a real
+server sidecar seam test and an opt-in HTTP test on disposable mailbox/storage fixtures.
+The persistence tests independently reopen the sidecar and compare all experience and
+rollup columns after rejection; positive metrics, outcomes and idempotent replays remain
+covered. The HTTP fixture also inspects the operator inventory. Default shadow/write-off
+configuration is unchanged. These are authored regressions, not executed runtime proof.
+
+**Validation status: OPEN, not closure evidence.** The pinned `nightly-2026-08-31`
+formatter (`rustfmt 1.10.0-nightly`, runtime `9085017724`) parsed/formatted all five
+changed Rust files; a subsequent direct `rustfmt --check` and `git diff --check` passed.
+Strict `RCH_REQUIRE_REMOTE=1 rch exec -- ...` attempts for the production compiler graph,
+all-target compiler graph, Clippy, workspace formatting, focused core tests, DB lifecycle
+and rollup tests, server seam test and HTTP test all stopped with exit 127 because `rch`
+is unavailable. UBS likewise stopped with exit 127 (`ubs` unavailable). No Rust compilation
+or runtime tests ran, and local formatting is not a substitute for the strict remote
+gates. Suite guidance at `/data/projects/AGENTS.md` was absent in this environment.
+Keep `.50` open until the named gates and real fixture tests pass on the exact candidate.
+No live mailbox or existing sidecar was modified during this implementation session.
+
+##### Atomic message-feedback follow-up (`br-kp1in.50`)
+
+Source review of `a03883ffff666cb4ff43c5c681c8f671c9e0139a` found a remaining
+lifecycle race: an acknowledgement could fetch an Executed/Open row, lose to a read or
+overdue resolution, then receive a successful no-op from the generic resolver. The
+server's separate resolved-row branch never ran, so its documented acknowledgement
+precedence could be lost. This is a source-confirmed interleaving, not an executed
+current-binary reproduction.
+
+The follow-up in the commit containing this note adds `resolve_atc_message_outcome`.
+Both storage implementations select, validate and decide precedence in the same write
+transaction. Acknowledgements upgrade read/overdue outcomes; duplicate acknowledgements
+preserve the first accepted timestamp/evidence; late reads and overdue observations
+cannot downgrade them. Unrelated resolved outcomes retain their existing semantics.
+The generic resolution APIs remain first-resolution-wins. The shared bounded validator
+also checks the complete replacement candidate before replay/no-op decisions.
+
+The server feedback and overdue sweep consume the committed effect receipt. Only an
+initial resolution updates the resolved/open counters; upgrades and no-ops do not count
+another lifecycle completion. Incoming feedback content is checked before shadow,
+lookup-retry, missing-row or terminal diagnostics, and failure logs retain static
+categories instead of supplied metadata or opaque errors. Tests force competing writes
+between the server fetch and mutation, exercise both database implementations directly,
+and reopen the private sidecar to compare stored outcomes, timestamps and rollups.
+
+There are six additional authored regressions: four paired file/memory database tests
+and two server tests. The server interleaving matrix uses separate mailbox directories
+for all eight cases because ATC uses a fixed sidecar basename within each directory.
+The diagnostic regression captures tracing fields for synthetic agent/project canaries
+against missing/resolved rows in live/shadow mode. These tests have not executed here.
+
+**Validation remains OPEN.** `git diff --check` passed, and the pinned nightly
+formatter parsed/formatted the three changed Rust files. Ten fresh strict
+`RCH_REQUIRE_REMOTE=1 rch exec -- ...`
+attempts stopped with exit 127 (`rch: command not found`): production and all-target
+compiler graphs, Clippy, workspace formatting, core validator tests, DB lifecycle/rollup
+tests, server feedback tests, the prior server content-boundary test, opt-in HTTP test,
+and full workspace nextest. UBS also stopped with exit 127. No compilation or runtime
+test result is claimed. Suite guidance at `/data/projects/AGENTS.md` and the `br`
+executable are absent here. This follow-up does not close `.50` or change ATC defaults. Only
+disposable fixtures are used by the regressions; no live mailbox was accessed.
+
+**Would finishing all pre-existing open/in-progress beads close the gap? No.** It would
+leave `.48/.49/.50/.52/.53` and the current guidance errors uncovered; literal execution of stale
+release tasks would also keep targeting the wrong publication path. After these additions
+and refinements, the graph covers the known bounded product goals. It cannot promise no
+undiscovered defect or universal zero latency/corruption across all future workloads.
+
+Execute the bridge in this order, with independent repairs proceeding concurrently:
+
+1. **Restore the current test build** (`.53`, S). Correct the SQL/JSON value qualification,
+   retaining the original populated pagination test. Run the all-target, production,
+   Clippy and existing focused/full test gates; a compiler fix alone is not a runtime result.
+2. **Finish accepted-message archive convergence** (`.35`, `br-8j6cb`, M). Prove every
+   accepted message's canonical/content/recipient witnesses after SIGKILL and bounded
+   idle drain, without client reads/resends. Retain useful existing retry/checkpoint
+   code; diagnose the never-visited IDs rather than reimplementing it. Pass the named
+   release-smoke swarm probe; queue progress or equal aggregate counts alone is insufficient.
+3. **Qualify the actual dependency candidate** (`.46`, `br-bx73n`, M–L). Confirm which
+   published engine contains the observed BusySnapshot/hydration repairs, then compare
+   real candidate/control on the same host/invocation. Keep p99, errors, offered/admitted
+   load, completion throughput and resource slopes together. Current ordinary checks,
+   full nextest and mandatory production graph must have terminal receipts at that cut.
+4. **Repair the concrete write/copy boundaries** (`.48/.49/.50/.52`, M each). Use existing crypto,
+   snapshot and DB seams; preserve safe positives, no-clobber, header/schema authority and idempotent state. Direct entrypoint
+   and post-insert-update negatives prevent a preferred wrapper from becoming an illusory
+   invariant. No new framework, runtime, unsafe exception or default ATC promotion.
+5. **Enforce DSR acceptance before publication** (`br-kp1in.22`, `.3/.4/.45`,
+   `br-nq2kb`, `br-bx73n`, existing artifact owners, M). DSR with strict RCH is already
+   the documented policy. Wire the actual publisher to complete candidate-bound gates,
+   installed parity, exact tag/version, platform packages, signatures, container inputs
+   and ACFS installer checksum. An Actions-only static check cannot certify DSR.
+6. **Complete selected surface/quality lanes** (existing owners, S–L). Run real TUI
+   input/resize/traversal/flash/soak, owner-safe doctor undo, legacy import/reopen,
+   optional model/provider quality, and public-replay privacy/WASM gates on their actual
+   selected artifacts. Keep optional unselected features separate from lexical acceptance.
+7. **Correct the active docs** (`.51`, S). Explain explicit setup and interactive attach
+   choice; TOON-at-TTY/JSON-when-piped; FastMCP 0.13; local lexical/optional hybrid; and
+   configured versus absent HTTP authentication. Do not change behavior to fit prose.
+
+### Ambition rounds and Bead regeneration
+
+Applied the frozen Phase 3a generation instruction retained verbatim in the September 4
+workflow below. Regeneration uses `br` exclusively and revises existing owners instead of
+creating another assessment epic.
+
+1. **Make capacity and waiting distinguishable.** Faster leases can move a fixed client
+   population into the send queue. Extend existing `.5/.6` with fixed offered/admitted-load
+   controls and measured queue/service time alongside closed-loop runs. Preserve the
+   original release p99 and errors; a capacity gain cannot erase a failed latency gate.
+   This was incorporated into the existing measurement/test beads, without another bench.
+2. **Put safety at the actual durable boundary.** The crypto and ATC defects share a
+   pattern: a preflight or preferred wrapper cannot constrain a later mutation that bypasses
+   it. New tasks require atomic publication or shared validation at every actual mutation,
+   followed by independently reopened byte/state witnesses. This improves the existing
+   implementation plan without inventing a general privacy or filesystem framework.
+3. **Bind delivery to what will execute.** Keep exact source/lock/features/executable and
+   publisher consumer as one candidate. Update `.22` from an obsolete venue choice to
+   enforcement of accepted DSR policy. Keep historical Windows/retained release evidence
+   useful within scope. A clean short smoke cannot retire the long-running incidents.
+
+The regenerated graph adds `.49 -> .48` for the complete passphrase positive;
+`.2 -> .50` for effect-enabled mixed-workflow certification; and
+`br-bx73n -> .35/.45/.48/.49/.52/.53/br-nq2kb` for supported archive/crypto, strict-build
+and actual publisher acceptance. Arrows mean
+left depends on right. ATC default-off lexical acceptance is not silently forced to
+claim live learning. Historical privacy tasks are related provenance, not reopened.
+`.22` remains policy/retarget work upstream of `br-nq2kb`; requiring it to execute its
+own downstream publication gate would be a semantic cycle. Release acceptance depends
+on the actual enforcement task, so policy-only closure cannot qualify publication.
+
+### Refinement passes and terminal validation
+
+The frozen Phase 5 instruction retained verbatim below was applied to each pass:
+
+1. **Current truth and ownership:** checked all 25 goal rows against source and active
+   JSONL. Retained the closed reservation improvement, corrected stale macOS/Windows/CDN
+   descriptions, and preserved every peer status/assignee. No duplicate implementation
+   owner or replacement feature family was introduced.
+2. **Behavior and decisive dependencies:** new tasks carry real crypto/sidecar positives,
+   causal no-clobber and update-boundary negatives, nonempty test counts and sanitized
+   structured logs. Tests and code are one unit; optional absence cannot masquerade as
+   a required-path pass. `.5/.6` now distinguish load migration from service-time effects.
+3. **Graph and execution order:** added the causal edges above and historical privacy
+   provenance; retained independent authoring of tests and existing owner tasks. `br dep
+   cycles --json` reported zero active cycles after each structural batch.
+4. **Coverage and scope:** the additional security review found conflicting auth-default
+   prose, incorporated in `.51`. Current trusted-local behavior remains unchanged.
+   Full adaptive-state restart replay remains an existing `.2` acceptance question,
+   not a new feature mandated by a checked historical TODO.
+5. **Independent challenge:** found and corrected an advisory-only strict-build link,
+   added the actual publisher prerequisite, and kept `.22` from waiting on its downstream
+   gate. Made the auth discrepancy explicit in `.51`'s standalone description. The
+   retained full-copy header failure had no active owner, so `.52` now owns its existing
+   populated probe, preserving the distinction between old execution and current source.
+   The fresh compiler result supplied `.53`, with the original real tests preserved.
+   No existing test expectation, product behavior or release threshold was relaxed.
+6. **Final convergence check:** readback, dependency/duplicate review and `bv` validation
+   found no further substantive change. Independent read-only review confirmed the
+   coherent `.22 -> publisher -> final acceptance` ordering and no active blocking
+   cycles. No unexecuted runtime claim was promoted by this review.
+
+### Terminal validation and handoff
+
+| Check | Actual terminal result | Meaning |
+|---|---|---|
+| `cargo check --locked --workspace --lib --bins` | **PASS**, strict remote hz4, exit 0, 18m31s | Current default-feature production graph compiles. This does not compile its test targets or qualify a packaged release. |
+| `cargo check --locked --workspace --all-targets` | **FAIL**, strict remote hz4, Cargo exit **101**, four CLI lib-test E0599 errors | SQL bind expressions `Value::BigInt`/`Value::Text` resolve to JSON Value in the existing real pagination fixture; `.53` owns the repair. |
+| `cargo fmt --all --check` | **PASS**, exit 0 | No formatting drift at the assessed source. |
+| Full workspace nextest attempt | **CANCELED**, strict remote vmi1153651, exit **143**, **zero tests executed** | Stopped the owned cold compilation after the independent all-target failure proved the required test graph cannot pass. No selected/full runtime verdict is inferred. |
+| All-target Clippy attempt | **CANCELED BEFORE ADMISSION**, exit **130** | No Clippy execution or green result. The known test-compile blocker must be fixed before the required complete gate. |
+| Installed 0.3.38 bounded real-binary workflow | **46/46 PASS** | 37 HTTP/CLI/archive/shutdown and nine stdio checks on private fixtures. |
+| Signature-verified published 0.3.39 bounded real-binary workflow | **46/46 PASS** | The actual public musl executable, not merely a version-matching local build. |
+| Rust AST and text placeholder scans | no `todo!()` / `unimplemented!()` matches | Inventory evidence only; substantive data-flow review and actual runs establish behavior. |
+| Scoped UBS for changed Markdown/JSONL | **exit 3: nothing scanned** | Unsupported file types; not a scanner pass. No no-scan override or suppression used. |
+| Graph and change review | **zero active cycles**, no duplicate suggestion on new beads, whitespace clean | `br` mutations, `bv --robot-triage`/`--robot-suggest`, semantic JSONL comparison. |
+
+The all-target wrapper initially reported unconfirmed completion while releasing its
+source-authority lock. Exact-job recovery subsequently acknowledged **the underlying
+Cargo exit 101**. Recovery's own exit 0 is successful result retrieval, not a passing
+compiler check. The canceled nextest job was separately recovered with exit 143 and
+terminal acknowledgment. No automatic replay or local fallback was used; no owned
+runtime probe server remains running. Source/lock and critical inspected files matched
+the worker; the local product source stayed at aed1b90b throughout.
+
+The final durable graph has **2,810 records: 64 open, 22 in progress, 2 blocked,
+2,514 closed and 208 tombstones**. That is **88 unfinished**, versus the initial 82,
+because six previously uncovered defects/drift items now have explicit owners. There
+is no implementation-completion claim in that increase. Existing status, assignee and
+priority values match the initial committed JSONL; no original ID or comment text was
+lost. The nine materialization reconciliations preserve earlier closure evidence.
+
+All requested assessment phases are complete: full governing-document reading,
+vision-to-code/runtime map, coverage audit, in-place bridge, initial Beads, three ambition
+rounds, regenerated Beads, five refinement rounds and a final no-change convergence
+check, then `br`/`bv` validation. The next implementation is the small `.53` test-build
+repair, followed by the actual named gates and archive/crypto/ATC/release work above.
+The current project remains unfinished; this assessment does not implement those fixes,
+close their beads, change a gate/default, publish a release or repair the shared mailbox.
+
 ## October 22, 2026 assessment (shipped v0.3.39; origin/main 127defb6)
 
 **For a small or medium team, Agent Mail still does what the README says, and v0.3.39 is

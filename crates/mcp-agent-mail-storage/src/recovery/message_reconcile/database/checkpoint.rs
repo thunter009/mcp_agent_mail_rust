@@ -45,14 +45,19 @@ struct Binding {
 }
 
 impl Binding {
-    fn capture(cx: &Cx, pool: &DbPool, config: &Config) -> Result<Self, String> {
-        let generation = source_generation(cx, pool)?;
+    fn capture(cx: &Cx, pool: &DbPool, config: &Config) -> io::Result<Self> {
+        let generation = source_generation(cx, pool).map_err(|error| {
+            io_context(
+                "read database generation",
+                Path::new(pool.sqlite_path()),
+                io::Error::other(error),
+            )
+        })?;
         Self::at(
             Path::new(pool.sqlite_path()),
             &config.storage_root,
             &generation,
         )
-        .map_err(|error| error.to_string())
     }
 
     fn at(database: &Path, archive: &Path, database_generation: &str) -> io::Result<Self> {
@@ -64,29 +69,76 @@ impl Binding {
         {
             return Err(invalid("checkpoint database generation is invalid"));
         }
-        let database = std::fs::canonicalize(database)?;
-        let archive = std::fs::canonicalize(archive)?;
-        let metadata = std::fs::metadata(&database)?;
-        if !metadata.is_file() || !archive.is_dir() {
-            return Err(invalid(
-                "checkpoint source or archive has an invalid file type",
+        let database = std::fs::canonicalize(database)
+            .map_err(|error| io_context("canonicalize database", database, error))?;
+        let archive = std::fs::canonicalize(archive)
+            .map_err(|error| io_context("canonicalize archive", archive, error))?;
+        #[cfg(windows)]
+        let database_file = mcp_agent_mail_core::disk::open_regular_file_no_follow(&database)
+            .map_err(|error| io_context("open database identity", &database, error))?;
+        #[cfg(windows)]
+        let metadata = database_file
+            .metadata()
+            .map_err(|error| io_context("read database metadata", &database, error))?;
+        #[cfg(not(windows))]
+        let metadata = std::fs::metadata(&database)
+            .map_err(|error| io_context("read database metadata", &database, error))?;
+        let archive_metadata = std::fs::metadata(&archive)
+            .map_err(|error| io_context("read archive metadata", &archive, error))?;
+        if !metadata.is_file() {
+            return Err(io_context(
+                "validate database",
+                &database,
+                invalid("checkpoint source is not a regular file"),
             ));
         }
-        let created = metadata
-            .created()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|time| (time.as_secs(), time.subsec_nanos()));
+        if !archive_metadata.is_dir() {
+            return Err(io_context(
+                "validate archive",
+                &archive,
+                invalid("checkpoint archive is not a directory"),
+            ));
+        }
         #[cfg(unix)]
         let generation = {
             use std::os::unix::fs::MetadataExt;
+            let created = metadata
+                .created()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|time| (time.as_secs(), time.subsec_nanos()));
             format!("{}:{}:{created:?}", metadata.dev(), metadata.ino())
         };
         #[cfg(not(unix))]
-        let generation = format!(
-            "{:?}",
-            created.ok_or_else(|| invalid("checkpoint source has no stable file identity"))?
-        );
+        let generation = {
+            let created = metadata
+                .created()
+                .map_err(|error| io_context("read database creation time", &database, error))?
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| {
+                    io_context(
+                        "capture database identity",
+                        &database,
+                        io::Error::new(io::ErrorKind::InvalidData, error),
+                    )
+                })?;
+            #[cfg(windows)]
+            {
+                // NTFS can tunnel the creation time from a renamed file to a
+                // replacement at the same path. Retain the timestamp, but bind
+                // it to the volume and file index from this opened authority.
+                let (volume, index) = mcp_agent_mail_core::disk::windows_file_identity(
+                    &database_file,
+                )
+                .map_err(|error| io_context("read database file identity", &database, error))?;
+                format!(
+                    "{volume}:{index}:{:?}",
+                    (created.as_secs(), created.subsec_nanos())
+                )
+            }
+            #[cfg(not(windows))]
+            format!("{:?}", (created.as_secs(), created.subsec_nanos()))
+        };
         Ok(Self {
             database,
             archive,
@@ -122,24 +174,16 @@ fn checkpoint_path(database: &Path, archive: &Path) -> io::Result<PathBuf> {
 /// A successful probe releases its descriptor before source work: the original
 /// Store::open still acquires and validates the authoritative lock afterwards.
 fn probe_existing_checkpoint_lock(database: &Path, archive: &Path) -> io::Result<()> {
-    let database = std::fs::canonicalize(database)?;
-    let archive = std::fs::canonicalize(archive)?;
+    let database = std::fs::canonicalize(database)
+        .map_err(|error| io_context("canonicalize database", database, error))?;
+    let archive = std::fs::canonicalize(archive)
+        .map_err(|error| io_context("canonicalize archive", archive, error))?;
     let path = checkpoint_path(&database, &archive)?;
     check_sidecar(&path)?;
     let lock_path = path.with_extension("json.lock");
     check_sidecar(&lock_path)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(false).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
-    }
-    let lock = options.open(&lock_path)?;
-    if !lock.metadata()?.is_file() {
-        return Err(invalid("checkpoint lock is not a regular file"));
-    }
-    FileExt::try_lock_exclusive(&lock)
+    let lock = open_lock(&lock_path, false)?;
+    try_lock_checkpoint(&lock, &lock_path)
 }
 
 /// GH#354: refuse known checkpoint contention BEFORE pool acquisition and the
@@ -356,6 +400,158 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+#[derive(Debug)]
+struct CheckpointIoError {
+    operation: &'static str,
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl std::fmt::Display for CheckpointIoError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "checkpoint {} ({}): {}",
+            self.operation,
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for CheckpointIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn io_context(operation: &'static str, path: &Path, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        CheckpointIoError {
+            operation,
+            path: path.to_path_buf(),
+            source,
+        },
+    )
+}
+
+fn checkpoint_os_error(error: &io::Error) -> Option<i32> {
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(error) = cause.downcast_ref::<io::Error>()
+            && let Some(code) = error.raw_os_error()
+        {
+            return Some(code);
+        }
+        cause = cause.source()?;
+    }
+}
+
+fn try_lock_checkpoint(lock: &File, path: &Path) -> io::Result<()> {
+    FileExt::try_lock_exclusive(lock).map_err(|source| {
+        // fs2 returns ERROR_LOCK_VIOLATION on Windows, which std does not map
+        // to WouldBlock. A live owner must defer the pass, never select the
+        // unavailable-checkpoint fallback that runs without durable progress.
+        let contended = source
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error());
+        let kind = if contended {
+            io::ErrorKind::WouldBlock
+        } else {
+            source.kind()
+        };
+        io::Error::new(
+            kind,
+            CheckpointIoError {
+                operation: "acquire exclusive lock",
+                path: path.to_path_buf(),
+                source,
+            },
+        )
+    })
+}
+
+fn check_lock_file(lock: &File, path: &Path) -> io::Result<std::fs::Metadata> {
+    let metadata = lock
+        .metadata()
+        .map_err(|error| io_context("read opened lock metadata", path, error))?;
+    if !metadata.is_file() {
+        return Err(io_context(
+            "validate opened lock",
+            path,
+            invalid("checkpoint lock is not a regular file"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(io_context(
+                "validate opened lock",
+                path,
+                invalid("checkpoint lock has multiple hard links"),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io_context(
+                "validate opened lock",
+                path,
+                invalid("checkpoint lock is a reparse point"),
+            ));
+        }
+        let links = mcp_agent_mail_core::disk::windows_file_link_count(lock)
+            .map_err(|error| io_context("read opened lock link count", path, error))?;
+        if links != 1 {
+            return Err(io_context(
+                "validate opened lock",
+                path,
+                invalid("checkpoint lock has multiple hard links"),
+            ));
+        }
+    }
+    Ok(metadata)
+}
+
+fn open_lock(path: &Path, create: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let operation = if create {
+        "open or create lock"
+    } else {
+        "open existing lock"
+    };
+    let lock = options
+        .open(path)
+        .map_err(|error| io_context(operation, path, error))?;
+    // Inspect the opened handle before locking. A leaf swapped after the
+    // pathname check must not redirect even the lock probe to another file.
+    check_lock_file(&lock, path)?;
+    Ok(lock)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreState {
     Absent,
@@ -458,25 +654,62 @@ fn merge_unsaved_debt(
 }
 
 fn check_sidecar(path: &Path) -> io::Result<()> {
-    if crate::path_existing_prefix_has_symlink(path).map_err(|error| invalid(&error.to_string()))? {
-        return Err(invalid("checkpoint path has a symlinked component"));
+    if crate::path_existing_prefix_has_symlink(path)
+        .map_err(|error| io_context("validate path components", path, error))?
+    {
+        return Err(io_context(
+            "validate sidecar path",
+            path,
+            invalid("checkpoint path has a symlinked component"),
+        ));
     }
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() {
-                return Err(invalid("checkpoint path is not a regular file"));
+                return Err(io_context(
+                    "validate sidecar path",
+                    path,
+                    invalid("checkpoint path is not a regular file"),
+                ));
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 if metadata.nlink() != 1 {
-                    return Err(invalid("checkpoint path has multiple hard links"));
+                    return Err(io_context(
+                        "validate sidecar path",
+                        path,
+                        invalid("checkpoint path has multiple hard links"),
+                    ));
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io_context(
+                        "validate sidecar path",
+                        path,
+                        invalid("checkpoint path is a reparse point"),
+                    ));
+                }
+                let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)
+                    .map_err(|error| io_context("open sidecar for link inspection", path, error))?;
+                let links = mcp_agent_mail_core::disk::windows_file_link_count(&file)
+                    .map_err(|error| io_context("read sidecar link count", path, error))?;
+                if links != 1 {
+                    return Err(io_context(
+                        "validate sidecar path",
+                        path,
+                        invalid("checkpoint path has multiple hard links"),
+                    ));
                 }
             }
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(error) => Err(io_context("read sidecar metadata", path, error)),
     }
 }
 
@@ -495,17 +728,8 @@ impl Store {
         check_sidecar(&path)?;
         let lock_path = path.with_extension("json.lock");
         check_sidecar(&lock_path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
-        }
-        let lock = options.open(&lock_path)?;
-        FileExt::try_lock_exclusive(&lock)?;
+        let lock = open_lock(&lock_path, true)?;
+        try_lock_checkpoint(&lock, &lock_path)?;
         let store = Self {
             binding,
             path,
@@ -518,21 +742,59 @@ impl Store {
 
     fn check_lock(&self) -> io::Result<()> {
         check_sidecar(&self.lock_path)?;
-        let opened = self.lock.metadata()?;
-        let named = std::fs::symlink_metadata(&self.lock_path)?;
-        if !opened.is_file() || !named.is_file() {
-            return Err(invalid("checkpoint lock is not a regular file"));
+        let opened = check_lock_file(&self.lock, &self.lock_path)?;
+        let named = std::fs::symlink_metadata(&self.lock_path)
+            .map_err(|error| io_context("read named lock metadata", &self.lock_path, error))?;
+        if !named.is_file() {
+            return Err(io_context(
+                "validate named lock",
+                &self.lock_path,
+                invalid("checkpoint lock is not a regular file"),
+            ));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if opened.nlink() != 1 || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
-                return Err(invalid("checkpoint lock identity changed"));
+                return Err(io_context(
+                    "validate lock identity",
+                    &self.lock_path,
+                    invalid("checkpoint lock identity changed"),
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Creation times alone do not establish ownership: Windows can
+            // preserve them when a lock pathname is renamed and recreated.
+            // Compare both real handles, after the named handle has passed
+            // the same no-follow, regular-file and hard-link checks.
+            let named_lock = open_lock(&self.lock_path, false)?;
+            let opened_identity = mcp_agent_mail_core::disk::windows_file_identity(&self.lock)
+                .map_err(|error| io_context("read opened lock identity", &self.lock_path, error))?;
+            let named_identity = mcp_agent_mail_core::disk::windows_file_identity(&named_lock)
+                .map_err(|error| io_context("read named lock identity", &self.lock_path, error))?;
+            if opened_identity != named_identity {
+                return Err(io_context(
+                    "validate lock identity",
+                    &self.lock_path,
+                    invalid("checkpoint lock identity changed"),
+                ));
             }
         }
         #[cfg(not(unix))]
-        if opened.created()? != named.created()? {
-            return Err(invalid("checkpoint lock identity changed"));
+        if opened
+            .created()
+            .map_err(|error| io_context("read opened lock creation time", &self.lock_path, error))?
+            != named.created().map_err(|error| {
+                io_context("read named lock creation time", &self.lock_path, error)
+            })?
+        {
+            return Err(io_context(
+                "validate lock identity",
+                &self.lock_path,
+                invalid("checkpoint lock identity changed"),
+            ));
         }
         Ok(())
     }
@@ -546,13 +808,20 @@ impl Store {
         ) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return Err(io_context("read snapshot", &self.path, error)),
         };
-        let snapshot: Snapshot = serde_json::from_slice(&bytes)
-            .map_err(|error| invalid(&format!("checkpoint cannot be decoded: {error}")))?;
+        let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|error| {
+            io_context(
+                "decode snapshot",
+                &self.path,
+                io::Error::new(io::ErrorKind::InvalidData, error),
+            )
+        })?;
         self.check_lock()?;
         check_sidecar(&self.path)?;
-        snapshot.validate(&snapshot.binding)?;
+        snapshot
+            .validate(&snapshot.binding)
+            .map_err(|error| io_context("validate snapshot", &self.path, error))?;
         Ok(Some(snapshot))
     }
 
@@ -561,7 +830,9 @@ impl Store {
         let Some(snapshot) = self.read_snapshot()? else {
             return Ok(None);
         };
-        snapshot.validate(&self.binding)?;
+        snapshot
+            .validate(&self.binding)
+            .map_err(|error| io_context("validate snapshot binding", &self.path, error))?;
         Ok(Some(snapshot))
     }
 
@@ -578,8 +849,12 @@ impl Store {
             cursor.backfill_ceiling = None;
             cursor.next_lane_is_history = false;
             cursor.startup_backfill_complete = false;
-            return Err(invalid(
-                "checkpoint source/archive generation does not match",
+            cursor.startup_tail = None;
+            cursor.startup_tail_initialized = false;
+            return Err(io_context(
+                "restore snapshot binding",
+                &self.path,
+                invalid("checkpoint source/archive generation does not match"),
             ));
         }
         if cursor.checkpoint_dirty {
@@ -620,7 +895,11 @@ impl Store {
             &self.binding.database_generation,
         )?;
         if current != self.binding {
-            return Err(invalid("checkpoint source changed during reconciliation"));
+            return Err(io_context(
+                "validate publication source",
+                &self.binding.database,
+                invalid("checkpoint source changed during reconciliation"),
+            ));
         }
         check_sidecar(&self.path)?;
         let snapshot = Snapshot::capture(
@@ -629,9 +908,16 @@ impl Store {
             Instant::now(),
             mcp_agent_mail_db::now_micros(),
         );
-        snapshot.validate(&self.binding)?;
-        let bytes = serde_json::to_vec(&snapshot)
-            .map_err(|error| invalid(&format!("checkpoint cannot be encoded: {error}")))?;
+        snapshot
+            .validate(&self.binding)
+            .map_err(|error| io_context("validate staged snapshot", &self.path, error))?;
+        let bytes = serde_json::to_vec(&snapshot).map_err(|error| {
+            io_context(
+                "encode snapshot",
+                &self.path,
+                io::Error::new(io::ErrorKind::InvalidData, error),
+            )
+        })?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CHECKPOINT_BYTES {
             return Err(invalid("checkpoint byte budget exceeded"));
         }
@@ -641,24 +927,38 @@ impl Store {
             .ok_or_else(|| invalid("checkpoint has no parent directory"))?;
         let mut candidate = tempfile::Builder::new()
             .prefix(".am-message-reconcile-")
-            .tempfile_in(parent)?;
-        candidate.write_all(&bytes)?;
-        candidate.as_file().sync_all()?;
-        before_publish()?;
+            .tempfile_in(parent)
+            .map_err(|error| io_context("create staged snapshot", parent, error))?;
+        candidate
+            .write_all(&bytes)
+            .map_err(|error| io_context("write staged snapshot", candidate.path(), error))?;
+        candidate
+            .as_file()
+            .sync_all()
+            .map_err(|error| io_context("sync staged snapshot", candidate.path(), error))?;
+        before_publish().map_err(|error| io_context("prepare publication", &self.path, error))?;
         // A flock on an old inode grants no ownership of a replacement path.
         // Recheck after slow staging I/O, before replacing the paired hints.
         self.check_lock()?;
         check_sidecar(&self.path)?;
-        candidate.persist(&self.path).map_err(|error| error.error)?;
+        candidate
+            .persist(&self.path)
+            .map_err(|error| io_context("publish staged snapshot", &self.path, error.error))?;
         #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        File::open(parent)
+            .map_err(|error| io_context("open snapshot directory", parent, error))?
+            .sync_all()
+            .map_err(|error| io_context("sync snapshot directory", parent, error))?;
         Ok(())
     }
 }
 
-fn warn_unavailable(error: &io::Error) {
+fn warn_unavailable(phase: &'static str, error: &io::Error) {
     tracing::warn!(
         target: "maintenance", event = "message_archive_checkpoint_unavailable",
+        phase,
+        error_kind = ?error.kind(),
+        raw_os_error = checkpoint_os_error(error),
         reason = %error,
         "archive reconciliation continues in memory; restart progress is not durable"
     );
@@ -674,17 +974,31 @@ fn save_current(
     cursor: &mut ReconcileCursor,
     stop: &AtomicBool,
     store: &Store,
-) -> Result<(), String> {
+) -> io::Result<()> {
     if stop.load(Ordering::Acquire)
         || cx.checkpoint().is_err()
         || corruption_circuit_breaker().is_tripped()
     {
-        return Err("message checkpoint publication interrupted".into());
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "message checkpoint publication interrupted",
+        ));
     }
     {
-        let _admission = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
-            .ok_or("message checkpoint publication deferred by recovery admission")?;
-        validate_pool_binding(pool, config)?;
+        let _admission =
+            mcp_agent_mail_db::write_barrier::try_begin_write_activity().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "message checkpoint publication deferred by recovery admission",
+                )
+            })?;
+        validate_pool_binding(pool, config).map_err(|error| {
+            io_context(
+                "validate publication source",
+                Path::new(pool.sqlite_path()),
+                io::Error::other(error),
+            )
+        })?;
         if pool.sqlite_identity_key() != cursor.source_identity
             || Binding::capture(cx, pool, config)? != store.binding
         {
@@ -692,10 +1006,14 @@ fn save_current(
             // watermarks either. Its ordinary source reset clears old hints;
             // no current-generation row or archive artifact is changed here.
             cursor.source_identity.clear();
-            return Err("checkpoint source changed during reconciliation".into());
+            return Err(io_context(
+                "validate publication source",
+                Path::new(pool.sqlite_path()),
+                invalid("checkpoint source changed during reconciliation"),
+            ));
         }
     }
-    store.save(cursor).map_err(|error| error.to_string())
+    store.save(cursor)
 }
 
 pub(super) fn run(
@@ -743,7 +1061,7 @@ pub(super) fn run(
                 );
             }
             Err(error) => {
-                warn_unavailable(&error);
+                warn_unavailable("initialization", &error);
                 None
             }
         }
@@ -759,9 +1077,12 @@ pub(super) fn run(
                 // enough capacity to merge next time. Neither cursor may
                 // overwrite obligations that the union could not retain.
                 save_permitted = false;
-                warn_unavailable(&invalid("combined checkpoint retry debt exceeds its bound"));
+                warn_unavailable(
+                    "restore",
+                    &invalid("combined checkpoint retry debt exceeds its bound"),
+                );
             }
-            Err(error) => warn_unavailable(&error),
+            Err(error) => warn_unavailable("restore", &error),
         }
     }
     let mut result = reconcile_message_batch_inner(cx, pool, config, cursor, stop);
@@ -774,14 +1095,15 @@ pub(super) fn run(
                     true
                 }
                 Err(error) => {
-                    warn_unavailable(&invalid(&error));
+                    warn_unavailable("publication", &error);
                     false
                 }
             }
         } else {
-            warn_unavailable(&invalid(
-                "checkpoint pool generation changed during reconciliation",
-            ));
+            warn_unavailable(
+                "publication",
+                &invalid("checkpoint pool generation changed during reconciliation"),
+            );
             false
         }
     } else {
@@ -1120,10 +1442,13 @@ mod tests {
     #[test]
     fn gh354_occupied_checkpoint_skips_source_probes_and_preserves_bytes() {
         let (_temp, database, archive) = fixture();
-        let owner = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+        let lock_path = binding.path().unwrap().with_extension("json.lock");
+        let lock_bytes = b"lock bytes must never be truncated by a probe";
+        std::fs::write(&lock_path, lock_bytes).unwrap();
+        let owner = Store::open(binding).unwrap();
         owner.save(&debt(Instant::now())).unwrap();
         let checkpoint = std::fs::read(&owner.path).unwrap();
-        let lock_bytes = std::fs::read(&owner.lock_path).unwrap();
         let mut probes = 0;
         for _ in 0..60 {
             let result = with_available_checkpoint(&database, &archive, || {
@@ -1137,8 +1462,10 @@ mod tests {
             "a refused checkpoint must not acquire/query the pool"
         );
         assert_eq!(std::fs::read(&owner.path).unwrap(), checkpoint);
-        assert_eq!(std::fs::read(&owner.lock_path).unwrap(), lock_bytes);
         drop(owner);
+        // Windows byte-range locks also deny reads through other handles.
+        // Check byte preservation after release rather than bypassing the lock.
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_bytes);
         with_available_checkpoint(&database, &archive, || {
             probes += 1;
             Ok(())
@@ -1363,11 +1690,18 @@ mod tests {
         cursor.tail_after = Some(100_000);
         cursor.backfill_ceiling = Some(100);
         cursor.startup_backfill_complete = true;
+        cursor.startup_tail = Some(super::super::StartupTail {
+            after: 100_000,
+            ceiling: 110_000,
+        });
+        cursor.startup_tail_initialized = true;
         cursor.checkpoint_dirty = true;
         cursor.defer_transient(77, now);
         assert!(current.restore(&mut cursor).is_err());
         assert_eq!((cursor.tail_after, cursor.backfill_ceiling), (None, None));
         assert!(!cursor.startup_backfill_complete);
+        assert!(cursor.startup_tail.is_none());
+        assert!(!cursor.startup_tail_initialized);
         assert_eq!(cursor.retries.len(), 1);
         assert_eq!(cursor.retries[0].id, 77);
         assert_eq!(cursor.retries[0].ready_at, now);
@@ -1381,7 +1715,7 @@ mod tests {
         assert_eq!(saved.retries[0].id, 77);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn replaced_lock_refuses_old_owner_reads_and_writes() {
         let (_temp, database, archive) = fixture();
@@ -1394,16 +1728,24 @@ mod tests {
         )
         .unwrap();
         let current = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        #[cfg(windows)]
+        match_creation_time(&old.lock, &current.lock);
+        let read_error = old.load().unwrap_err();
         assert!(
-            old.load().is_err(),
-            "old flock is not ownership of the new path"
+            read_error.to_string().contains("validate lock identity"),
+            "the displaced owner must fail identity validation: {read_error}"
         );
-        assert!(old.save(&ReconcileCursor::default()).is_err());
+        let save_error = old.save(&ReconcileCursor::default()).unwrap_err();
+        assert!(
+            save_error.to_string().contains("validate lock identity"),
+            "the displaced owner must not publish: {save_error}"
+        );
         assert_eq!(std::fs::read(&old.path).unwrap(), before);
         assert_eq!(current.load().unwrap().unwrap().tail_after, Some(90_000));
+        current.save(&debt(Instant::now())).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn lock_replacement_during_real_staging_prevents_stale_checkpoint_publication() {
         let (_temp, database, archive) = fixture();
@@ -1416,12 +1758,16 @@ mod tests {
                 &store.lock_path,
                 store.lock_path.with_extension("retained-lock"),
             )?;
-            replacement = Some(Store::open(Binding::at(&database, &archive, GENERATION)?)?);
+            let current = Store::open(Binding::at(&database, &archive, GENERATION)?)?;
+            #[cfg(windows)]
+            match_creation_time(&store.lock, &current.lock);
+            replacement = Some(current);
             Ok(())
         });
+        let error = result.unwrap_err();
         assert!(
-            result.is_err(),
-            "publication must recheck ownership after fsync"
+            error.to_string().contains("validate lock identity"),
+            "publication must recheck ownership after fsync: {error}"
         );
         assert_eq!(std::fs::read(&store.path).unwrap(), before);
         assert_eq!(
@@ -1601,7 +1947,7 @@ mod tests {
             change_logical_generation(cx, pool, &store.binding.database_generation);
             let stop = AtomicBool::new(false);
             let error = save_current(cx, pool, config, &mut cursor, &stop, &store).unwrap_err();
-            assert!(error.contains("source changed"), "{error}");
+            assert!(error.to_string().contains("source changed"), "{error}");
             assert_eq!(std::fs::read(&store.path).unwrap(), before);
             assert!(cursor.source_identity.is_empty(), "next pass must rescan");
             drop(store);
@@ -1648,6 +1994,25 @@ mod tests {
         (temp, database, archive)
     }
 
+    #[cfg(windows)]
+    fn match_creation_time(source: &File, replacement: &File) {
+        use std::os::windows::fs::FileTimesExt as _;
+
+        // Make the NTFS tunneling case deterministic even when the runner has
+        // disabled its tunnel cache. Equal timestamps must never alias two
+        // distinct files or grant a displaced checkpoint owner authority.
+        let created = source.metadata().unwrap().created().unwrap();
+        replacement
+            .set_times(std::fs::FileTimes::new().set_created(created))
+            .unwrap();
+        assert_eq!(replacement.metadata().unwrap().created().unwrap(), created);
+        assert_ne!(
+            mcp_agent_mail_core::disk::windows_file_identity(source).unwrap(),
+            mcp_agent_mail_core::disk::windows_file_identity(replacement).unwrap(),
+            "the regression must retain two distinct file authorities",
+        );
+    }
+
     fn debt(now: Instant) -> ReconcileCursor {
         ReconcileCursor {
             tail_after: Some(90_000),
@@ -1669,6 +2034,324 @@ mod tests {
             conflict_backoff: VecDeque::from([(19, now + Duration::from_secs(60))]),
             ..ReconcileCursor::settled_before(123)
         }
+    }
+
+    #[test]
+    fn checkpoint_io_errors_identify_the_operation_without_erasing_the_cause() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.sqlite3");
+        let error = Binding::at(&missing, temp.path(), GENERATION).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("canonicalize database"));
+        let cause = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<CheckpointIoError>()
+            .unwrap();
+        assert_eq!(cause.path, missing);
+        assert!(cause.source.raw_os_error().is_some());
+        assert_eq!(checkpoint_os_error(&error), cause.source.raw_os_error());
+
+        let database = temp.path().join("mail.sqlite3");
+        std::fs::write(&database, b"source generation").unwrap();
+        let error = Binding::at(&database, &missing, GENERATION).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(checkpoint_os_error(&error).is_some());
+        assert!(error.to_string().contains("canonicalize archive"));
+        assert!(error.to_string().contains(&*missing.to_string_lossy()));
+
+        let invalid_lock = temp.path().join("missing-parent").join("checkpoint.lock");
+        let error = open_lock(&invalid_lock, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(checkpoint_os_error(&error).is_some());
+        assert!(error.to_string().contains("open or create lock"));
+        assert!(error.to_string().contains(&*invalid_lock.to_string_lossy()));
+
+        let invalid_path = std::fs::canonicalize(temp.path())
+            .unwrap()
+            .join("invalid\0checkpoint");
+        let error = check_sidecar(&invalid_path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("validate path components"));
+        let source = crate::path_existing_prefix_has_symlink(&invalid_path).unwrap_err();
+        assert_eq!(checkpoint_os_error(&error), checkpoint_os_error(&source));
+        assert!(error.to_string().contains(&*invalid_path.to_string_lossy()));
+    }
+
+    // This helper is executed in fresh test processes by the lifecycle test
+    // below. Command::env avoids changing the parent test runner's environment.
+    #[test]
+    fn checkpoint_restart_child() {
+        let Some(root) = std::env::var_os("AM_TEST_CHECKPOINT_RESTART_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let database = root.join("mail.sqlite3");
+        let archive = root.join("archive");
+        let mode = std::env::var("AM_TEST_CHECKPOINT_RESTART_MODE").unwrap();
+        if mode == "contend" {
+            let refused = with_available_checkpoint(&database, &archive, || {
+                panic!("a competing process must not enter source authorization")
+            });
+            let refused: Result<(), String> = refused;
+            assert_eq!(refused.unwrap_err(), CHECKPOINT_OWNED);
+            let error = Store::open(Binding::at(&database, &archive, GENERATION).unwrap())
+                .err()
+                .expect("the authoritative lock must also refuse the contender");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(error.to_string().contains("acquire exclusive lock"));
+            std::fs::write(root.join("contender-refused"), b"owned").unwrap();
+            return;
+        }
+
+        let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        #[cfg(windows)]
+        assert!(matches!(
+            store.path.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+        ));
+        match mode.as_str() {
+            "publish" => {
+                assert!(store.load().unwrap().is_none());
+                let mut cursor = debt(Instant::now());
+                store.save(&cursor).unwrap();
+                cursor.tail_after = Some(90_001);
+                // Exercise replacing an existing checkpoint, then exit without
+                // running Store's destructor. Kernel ownership must be released.
+                store.save(&cursor).unwrap();
+                std::process::exit(0);
+            }
+            "crash-after-stage" => {
+                let mut cursor = debt(Instant::now());
+                cursor.tail_after = Some(100_000);
+                cursor.retries.clear();
+                store.save_with(&cursor, || std::process::exit(77)).unwrap();
+                panic!("the child must exit after fsync and before publication");
+            }
+            "restore" => {
+                let mut cursor = ReconcileCursor::settled_before(999);
+                cursor.source_identity = "fresh process".into();
+                assert_eq!(store.restore(&mut cursor).unwrap(), RestoreState::Restored);
+                assert_eq!(cursor.tail_after, Some(90_001));
+                assert_eq!(cursor.backfill_ceiling, Some(200));
+                assert!(cursor.next_lane_is_history && cursor.next_lane_is_retry);
+                assert_eq!(
+                    cursor
+                        .retries
+                        .iter()
+                        .map(|retry| retry.id)
+                        .collect::<Vec<_>>(),
+                    [7, 80_000]
+                );
+                assert_eq!(cursor.retries[1].attempts, 6);
+                assert_eq!(cursor.settled_before_us, 999);
+                assert_eq!(cursor.source_identity, "fresh process");
+                store.save(&cursor).unwrap();
+                std::fs::write(root.join("restart-restored"), b"90001:7,80000").unwrap();
+            }
+            _ => panic!("unexpected checkpoint child mode: {mode}"),
+        }
+    }
+
+    #[test]
+    fn checkpoint_recovers_after_process_exit_during_staged_publication() {
+        struct ReapChild(std::process::Child);
+
+        impl Drop for ReapChild {
+            fn drop(&mut self) {
+                if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
+        let (temp, database, archive) = fixture();
+        let path = Binding::at(&database, &archive, GENERATION)
+            .unwrap()
+            .path()
+            .unwrap();
+        let run_child = |mode: &str, expected_code: i32| {
+            let module = module_path!().split_once("::").unwrap().1;
+            // File-backed output cannot fill a pipe while the parent polls.
+            // The guard also kills and reaps a stuck child on assertion panic.
+            let log_path = temp.path().join(format!("checkpoint-{mode}.log"));
+            let log = File::create(&log_path).unwrap();
+            let mut child = ReapChild(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        &format!("{module}::checkpoint_restart_child"),
+                        "--nocapture",
+                    ])
+                    .env("AM_TEST_CHECKPOINT_RESTART_ROOT", temp.path())
+                    .env("AM_TEST_CHECKPOINT_RESTART_MODE", mode)
+                    .stdout(log.try_clone().unwrap())
+                    .stderr(log)
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode}: child timed out; output={}",
+                    std::fs::read_to_string(&log_path).unwrap_or_default(),
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(
+                status.code(),
+                Some(expected_code),
+                "{mode}: output={}",
+                std::fs::read_to_string(&log_path).unwrap_or_default(),
+            );
+        };
+        assert!(!path.exists());
+        assert!(!path.with_extension("json.lock").exists());
+        run_child("publish", 0);
+        assert!(path.is_file());
+        assert!(path.with_extension("json.lock").is_file());
+        let published = std::fs::read(&path).unwrap();
+        let owner = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        run_child("contend", 0);
+        assert_eq!(
+            std::fs::read(temp.path().join("contender-refused")).unwrap(),
+            b"owned"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), published);
+        drop(owner);
+        run_child("crash-after-stage", 77);
+        assert_eq!(std::fs::read(&path).unwrap(), published);
+        let abandoned = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".am-message-reconcile-")
+                    && entry.path() != path
+                    && entry.path() != path.with_extension("json.lock")
+            })
+            .expect("process exit must leave the actual staged checkpoint behind");
+        let staged: Snapshot =
+            serde_json::from_slice(&std::fs::read(abandoned.path()).unwrap()).unwrap();
+        assert_eq!(staged.tail_after, Some(100_000));
+        assert!(staged.retries.is_empty());
+        run_child("restore", 0);
+        assert_eq!(
+            std::fs::read(temp.path().join("restart-restored")).unwrap(),
+            b"90001:7,80000"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_failed_atomic_replacement_preserves_the_last_checkpoint() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (_temp, database, archive) = fixture();
+        let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        let mut cursor = debt(Instant::now());
+        store.save(&cursor).unwrap();
+        let published = std::fs::read(&store.path).unwrap();
+        // Permit metadata and reads but deny deletion/rename of this exact
+        // destination. This must exercise the real failed persist operation.
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001 | 0x0000_0002) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&store.path)
+            .unwrap();
+        cursor.tail_after = Some(90_001);
+        let error = store.save(&cursor).unwrap_err();
+        assert!(
+            error.to_string().contains("publish staged snapshot"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&store.path).unwrap(), published);
+        assert_eq!(store.load().unwrap().unwrap().tail_after, Some(90_000));
+        assert_eq!(cursor.retries.len(), 2);
+        drop(blocker);
+        store.save(&cursor).unwrap();
+        drop(store);
+        let reopened = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        assert_eq!(reopened.load().unwrap().unwrap().tail_after, Some(90_001));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_checkpoint_rejects_linked_sidecars_and_lock_paths() {
+        for lock_link in [false, true] {
+            let (_temp, database, archive) = fixture();
+            let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+            let path = binding.path().unwrap();
+            let linked = if lock_link {
+                path.with_extension("json.lock")
+            } else {
+                path.clone()
+            };
+            let evidence = archive.join("preserved-evidence");
+            std::fs::write(&evidence, b"do not modify").unwrap();
+            std::os::windows::fs::symlink_file(&evidence, &linked).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&linked)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the native symlink fixture must exist"
+            );
+            assert!(Store::open(binding).is_err());
+            assert_eq!(std::fs::read(&evidence).unwrap(), b"do not modify");
+            assert!(
+                std::fs::symlink_metadata(&linked)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_link_installed_after_staging_is_not_followed_or_replaced() {
+        let (_temp, database, archive) = fixture();
+        let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        store.save(&debt(Instant::now())).unwrap();
+        let original = std::fs::read(&store.path).unwrap();
+        let retained = store.path.with_extension("retained-checkpoint");
+        let evidence = archive.join("foreign-evidence");
+        std::fs::write(&evidence, b"preserve foreign evidence").unwrap();
+        let error = store
+            .save_with(&ReconcileCursor::default(), || {
+                std::fs::rename(&store.path, &retained)?;
+                std::os::windows::fs::symlink_file(&evidence, &store.path)?;
+                assert!(
+                    std::fs::symlink_metadata(&store.path)?
+                        .file_type()
+                        .is_symlink(),
+                    "the native symlink fixture must exist"
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("symlinked component"), "{error}");
+        assert_eq!(std::fs::read(&retained).unwrap(), original);
+        assert_eq!(
+            std::fs::read(&evidence).unwrap(),
+            b"preserve foreign evidence"
+        );
+        assert!(
+            std::fs::symlink_metadata(&store.path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(store.load().is_err(), "the substituted link is never read");
     }
 
     #[test]
@@ -1812,6 +2495,118 @@ mod tests {
         assert_eq!(std::fs::read(&reopened.path).unwrap(), bytes);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_same_creation_time_cannot_alias_a_replacement_database() {
+        let (_temp, database, archive) = fixture();
+        let source = mcp_agent_mail_core::disk::open_regular_file_no_follow(&database).unwrap();
+        let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        store.save(&debt(Instant::now())).unwrap();
+        let published = std::fs::read(&store.path).unwrap();
+
+        std::fs::rename(&database, database.with_extension("retained-database")).unwrap();
+        let mut replacement = File::create(&database).unwrap();
+        replacement.write_all(b"replacement database").unwrap();
+        match_creation_time(&source, &replacement);
+        // Keep the logical mailbox generation equal as it would be for a
+        // copied database; only the actual file authority distinguishes it.
+        let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+        assert_eq!(
+            binding.database_generation,
+            store.binding.database_generation
+        );
+        assert_ne!(binding.generation, store.binding.generation);
+        assert_eq!(binding.path().unwrap(), store.path);
+        let error = store.save(&ReconcileCursor::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("validate publication source"),
+            "a replacement with the same creation time must refuse stale progress: {error}",
+        );
+        assert_eq!(std::fs::read(&store.path).unwrap(), published);
+        drop(store);
+
+        let current = Store::open(binding).unwrap();
+        let mut cursor = ReconcileCursor::settled_before(999);
+        let error = current.restore(&mut cursor).unwrap_err();
+        assert!(
+            error.to_string().contains("restore snapshot binding"),
+            "{error}"
+        );
+        assert_eq!(cursor.tail_after, None);
+        assert!(cursor.retries.is_empty());
+        assert_eq!(std::fs::read(&current.path).unwrap(), published);
+        current.save(&cursor).unwrap();
+        assert_eq!(current.load().unwrap().unwrap().tail_after, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_canonical_checkpoint_creates_replaces_and_restores_retry_debt() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::path::{Component, Prefix};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut root = std::fs::canonicalize(temp.path()).unwrap();
+        assert!(matches!(
+            root.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        ));
+        for index in 0..6 {
+            root.push(format!("checkpoint-restart-{index}-{}", "x".repeat(32)));
+            std::fs::create_dir(&root).unwrap();
+        }
+        assert!(root.as_os_str().encode_wide().count() > 260);
+        let database = root.join("mail.sqlite3");
+        let archive = root.join("archive");
+        std::fs::write(&database, b"source generation").unwrap();
+        std::fs::create_dir(&archive).unwrap();
+        let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+        let path = binding.path().unwrap();
+        let lock_path = path.with_extension("json.lock");
+        assert!(!path.exists() && !lock_path.exists());
+
+        let store = Store::open(binding).unwrap();
+        assert!(lock_path.is_file());
+        assert!(store.load().unwrap().is_none());
+        let mut cursor = debt(Instant::now());
+        store.save(&cursor).unwrap();
+        assert!(path.is_file());
+        let first = std::fs::read(&path).unwrap();
+        cursor.tail_after = Some(100_000);
+        cursor.defer_transient(123_456, Instant::now());
+        store.save(&cursor).unwrap();
+        let published = std::fs::read(&path).unwrap();
+        assert_ne!(
+            first, published,
+            "the second publication must replace the first"
+        );
+        drop(store);
+
+        let restarted = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        let mut restored = ReconcileCursor::settled_before(999);
+        assert_eq!(
+            restarted.restore(&mut restored).unwrap(),
+            RestoreState::Restored
+        );
+        assert_eq!(restored.tail_after, Some(100_000));
+        assert_eq!(restored.backfill_ceiling, Some(200));
+        assert!(restored.next_lane_is_history && restored.next_lane_is_retry);
+        assert_eq!(
+            restored
+                .retries
+                .iter()
+                .map(|retry| retry.id)
+                .collect::<Vec<_>>(),
+            [7, 80_000, 123_456],
+        );
+        assert_eq!(restored.retries[1].attempts, 6);
+        assert_eq!(
+            restored.settled_before_us, 999,
+            "restart retains its live source horizon"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), published);
+    }
+
     #[test]
     fn checkpoint_lock_contention_is_nonblocking_and_preserves_progress() {
         let (_temp, database, archive) = fixture();
@@ -1822,6 +2617,23 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            checkpoint_os_error(&error),
+            fs2::lock_contended_error().raw_os_error(),
+            "normalizing contention must preserve its native OS cause",
+        );
+        assert!(error.to_string().contains("acquire exclusive lock"));
+        assert!(
+            error
+                .to_string()
+                .contains(&*first.lock_path.to_string_lossy())
+        );
+        let probe_error = probe_existing_checkpoint_lock(&database, &archive).unwrap_err();
+        assert_eq!(probe_error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            checkpoint_os_error(&probe_error),
+            fs2::lock_contended_error().raw_os_error(),
+        );
         assert_eq!(std::fs::read(&first.path).unwrap(), bytes);
         drop(first);
         assert!(Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).is_ok());
@@ -1831,13 +2643,69 @@ mod tests {
     fn checkpoint_reads_reject_malformed_and_oversized_records() {
         let (_temp, database, archive) = fixture();
         let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
-        for bytes in [
-            b"{partial".to_vec(),
-            vec![b' '; MAX_CHECKPOINT_BYTES as usize + 1],
+        for (bytes, operation) in [
+            (b"{partial".to_vec(), "decode snapshot"),
+            (
+                vec![b' '; MAX_CHECKPOINT_BYTES as usize + 1],
+                "read snapshot",
+            ),
         ] {
             std::fs::write(&store.path, bytes).unwrap();
-            assert!(store.load().is_err());
+            let error = store.load().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(operation), "{error}");
+            assert!(error.to_string().contains(&*store.path.to_string_lossy()));
         }
+    }
+
+    #[test]
+    fn checkpoint_failed_rename_reports_publication_and_restarts_from_previous_progress() {
+        let (_temp, database, archive) = fixture();
+        let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        let mut cursor = debt(Instant::now());
+        store.save(&cursor).unwrap();
+        let before = std::fs::read(&store.path).unwrap();
+        cursor.tail_after = Some(100_000);
+        cursor.retries.clear();
+        let error = store
+            .save_with(&cursor, || {
+                // Move the real, synced staging file before its publication.
+                // The ensuing persist must fail without replacing the prior
+                // checkpoint or discarding the last durable retry obligations.
+                let staged = std::fs::read_dir(store.path.parent().unwrap())?
+                    .map(Result::unwrap)
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".am-message-reconcile-")
+                            && entry.path() != store.path
+                            && entry.path() != store.lock_path
+                    })
+                    .expect("a real staged checkpoint must exist");
+                std::fs::rename(staged.path(), archive.join("interrupted-stage"))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(checkpoint_os_error(&error).is_some());
+        assert!(
+            error.to_string().contains("publish staged snapshot"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&*store.path.to_string_lossy()));
+        assert_eq!(std::fs::read(&store.path).unwrap(), before);
+        drop(store);
+        let reopened = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+        let restored = reopened.load().unwrap().unwrap();
+        assert_eq!(restored.tail_after, Some(90_000));
+        assert_eq!(
+            restored
+                .retries
+                .iter()
+                .map(|retry| retry.id)
+                .collect::<Vec<_>>(),
+            [7, 80_000],
+        );
     }
 
     #[test]
@@ -1920,6 +2788,66 @@ mod tests {
                 assert_eq!(row.get_named::<i64>("read_ts").unwrap(), 2_000_000);
                 assert_eq!(row.get_named::<i64>("ack_ts").unwrap(), 2_500_000);
             }
+        });
+    }
+
+    #[test]
+    fn restarted_worker_prioritizes_new_crash_orphans_without_discarding_old_progress() {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            // A slow pre-crash worker checkpointed far below the newest rows.
+            // Nearly all intervening mail reached Git through ordinary writes;
+            // the newest two accepted messages died with that process's WBQ.
+            for id in 902..939 {
+                if id != 903 {
+                    let prepared = super::super::prepare_message(cx, pool, id).unwrap();
+                    super::super::reconcile_prepared(config, &prepared).unwrap();
+                }
+            }
+            let mut previous = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+            previous.source_identity = pool.sqlite_identity_key();
+            previous.tail_after = Some(905);
+            previous.backfill_ceiling = Some(904);
+            previous.next_lane_is_retry = true;
+            previous.defer_transient(901, Instant::now());
+            previous.retries.push_back(DeferredRetry {
+                id: 902,
+                attempts: 3,
+                ready_at: Instant::now() + MAX_RETRY_BACKOFF,
+            });
+            let store = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+            store.save(&previous).unwrap();
+            drop(store);
+
+            let mut restarted = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+            let report = super::super::reconcile_message_batch(
+                cx,
+                pool,
+                config,
+                &mut restarted,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert!(report.checkpoint_restored);
+            assert_eq!(report.checkpoint_saved, Some(true));
+            assert_eq!(report.repaired, 4);
+            assert_eq!(report.deferred, 0);
+            assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
+            assert!(report.payload_bytes <= super::super::MAX_BATCH_PAYLOAD_BYTES);
+            for id in [901, 903, 939, 940] {
+                assert_message_committed(cx, pool, config, id, 40);
+            }
+            // Recent coverage must not falsely certify the intervening range
+            // or restart history at its newest ID. The old cooldown survives.
+            assert!(restarted.tail_after.is_some_and(|id| id > 905 && id < 939));
+            assert!(restarted.backfill_ceiling.is_some_and(|id| id < 904));
+            let store = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+            let saved = store.load().unwrap().unwrap();
+            assert_eq!(saved.tail_after, restarted.tail_after);
+            assert_eq!(saved.backfill_ceiling, restarted.backfill_ceiling);
+            assert_eq!(saved.retries.len(), 1);
+            assert_eq!(saved.retries[0].id, 902);
+            assert_eq!(saved.retries[0].attempts, 3);
+            assert!(saved.retries[0].wait_us > 0);
         });
     }
 
@@ -2058,20 +2986,86 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn checkpoint_never_follows_symlinked_or_hardlinked_sidecars() {
+        for is_lock in [false, true] {
+            for hardlink in [false, true] {
+                let (_temp, database, archive) = fixture();
+                let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+                let path = binding.path().unwrap();
+                let lock_path = path.with_extension("json.lock");
+                let unsafe_path = if is_lock { &lock_path } else { &path };
+                let evidence = archive.join("preserved-evidence");
+                std::fs::write(&evidence, b"do not replace").unwrap();
+                if hardlink {
+                    std::fs::hard_link(&evidence, unsafe_path).unwrap();
+                } else {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&evidence, unsafe_path).unwrap();
+                    #[cfg(windows)]
+                    std::os::windows::fs::symlink_file(&evidence, unsafe_path).unwrap();
+                }
+                let error = Store::open(binding)
+                    .err()
+                    .expect("unsafe sidecar must be refused");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+                assert!(
+                    error.to_string().contains("validate sidecar path"),
+                    "{error}"
+                );
+                if is_lock {
+                    // Exercise the handle check independently of the earlier
+                    // pathname validation, as if a leaf changed before open.
+                    assert!(open_lock(unsafe_path, false).is_err());
+                    assert!(open_lock(unsafe_path, true).is_err());
+                    assert!(!path.exists());
+                } else {
+                    assert!(
+                        !lock_path.exists(),
+                        "unsafe checkpoints must fail before lock creation"
+                    );
+                }
+                assert_eq!(std::fs::read(&evidence).unwrap(), b"do not replace");
+                assert_eq!(std::fs::read(unsafe_path).unwrap(), b"do not replace");
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn checkpoint_refuses_dangling_links_and_linked_parents_without_creating_targets() {
         let (_temp, database, archive) = fixture();
-        let binding = Binding::at(&database, &archive, GENERATION).unwrap();
-        let path = binding.path().unwrap();
-        let evidence = archive.join("preserved-evidence");
-        std::fs::write(&evidence, b"do not replace").unwrap();
-        std::os::unix::fs::symlink(&evidence, &path).unwrap();
-        assert!(Store::open(binding).is_err());
-        assert_eq!(std::fs::read(&evidence).unwrap(), b"do not replace");
-        std::fs::rename(&path, path.with_extension("held-symlink")).unwrap();
-        std::fs::hard_link(&evidence, &path).unwrap();
-        assert!(Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).is_err());
-        assert_eq!(std::fs::read(&evidence).unwrap(), b"do not replace");
+        let root = std::fs::canonicalize(database.parent().unwrap()).unwrap();
+        let parent_link = root.join("linked-archive");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&archive, &parent_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&archive, &parent_link).unwrap();
+        let redirected = parent_link.join("missing-checkpoint.json");
+        assert!(check_sidecar(&redirected).is_err());
+        assert!(!archive.join("missing-checkpoint.json").exists());
+
+        for is_lock in [false, true] {
+            let (_temp, database, archive) = fixture();
+            let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+            let path = binding.path().unwrap();
+            let lock_path = path.with_extension("json.lock");
+            let unsafe_path = if is_lock { &lock_path } else { &path };
+            let missing = archive.join("missing-target");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&missing, unsafe_path).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(&missing, unsafe_path).unwrap();
+            assert!(Store::open(binding).is_err());
+            assert!(!missing.exists());
+            assert!(
+                std::fs::symlink_metadata(unsafe_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!if is_lock { &path } else { &lock_path }.exists());
+        }
     }
 }

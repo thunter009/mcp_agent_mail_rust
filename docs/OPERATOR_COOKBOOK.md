@@ -180,6 +180,52 @@ metadata for that exact agent name.
 or omit `--name` and let the CLI generate one. If the project key is wrong, the
 agent will be registered in the wrong archive namespace.
 
+### Change an existing identity's reaper exemption
+
+Preview the metadata change before applying it:
+
+```bash
+PROJECT=/abs/path/project
+AGENT=BlueLake
+
+am agents set-reaper-exempt \
+  --project "$PROJECT" --agent "$AGENT" --exempt false --dry-run --json
+```
+
+The preview reports `before.reaper_exempt`, `after.reaper_exempt`, and
+`would_change`; `changed` and `archive_written` remain false. It reads an existing
+mailbox and does not register a project or identity. Missing or ambiguous
+project/agent names are refused.
+
+For the stateful operation, gracefully stop the mailbox owner through its usual
+supervisor, then inspect `am doctor locks --json` and `am doctor drain --json`.
+Confirm `safe_to_mutate` before applying:
+
+```bash
+am agents set-reaper-exempt \
+  --project "$PROJECT" --agent "$AGENT" --exempt false --json
+```
+
+The command holds the existing mailbox ownership locks through the database and
+archive updates, and refuses an unsupported live-owner write. It changes only
+the exemption flag and its archived profile field. Registration credentials,
+agent ID, program/model/task, pane binding, retirement/deregistration state, and
+last-active time are preserved. Credentials are never included in the receipt.
+Use `--exempt true` to explicitly protect an identity from the inactivity reaper;
+existing exemptions remain sticky until explicitly changed.
+
+A repeated request reports `changed: false`. It still checks the archive, so the
+same command can repair a missing or stale profile after an earlier partial
+failure. A missing profile is recreated from non-secret identity metadata;
+malformed, mismatched, or symlinked profiles are refused. If the database flag
+committed but archive publication failed, the command exits with an error
+containing `db_committed=true`; resolve the reported archive problem and retry
+the same command. Restart the mailbox service after the maintenance window.
+
+The reaper itself rechecks eligibility in its write transaction. An identity
+that becomes active or exempt after a sweep selects it is preserved, and the
+sweep reports it in `skipped_changed_count` rather than `reaped_count`.
+
 ## 4. Triage urgent inbox items and ack backlog [read-only]
 
 **Goal:** See what needs attention first for one operator.
@@ -283,6 +329,86 @@ for the named paths, and a broader list of active reservations in the project.
 **Troubleshooting:** If you see a conflict, wait for the TTL to expire or
 coordinate in-thread with the holder before editing. Do not work around the
 reservation by touching the file anyway.
+
+### Read reservations through an already running server
+
+A healthy server can keep serving its admitted database connections while a
+new CLI read-only connection is refused with `database is busy (recovery in
+progress)` (GH#368). Select the existing server's authoritative MCP resource
+with `--server`; this read mode never opens, migrates, repairs, or reconstructs
+the local mailbox and does not require restarting the owner.
+
+```bash
+PROJECT=/abs/path/project
+export AGENT_MAIL_URL=http://127.0.0.1:8765/mcp/
+# Supply the existing server credential through AGENT_MAIL_TOKEN or
+# HTTP_BEARER_TOKEN when authentication is enabled; do not disable server auth.
+
+am reservations --project "$PROJECT" --all --json --server
+am file_reservations active "$PROJECT" --server
+am robot navigate "resource://file_reservations?project=$PROJECT&active_only=true" \
+  --project "$PROJECT" --json --server
+```
+
+`--server` is also supported by `am robot reservations` and by
+`am file_reservations list`, `soon`, and `conflicts`. JSON fields, table columns,
+agent filtering, expiry warnings, conflict detection, and navigation ordering
+remain the same. Reservation attestation identifies `source: "mcp_server"`;
+the database/archive comparison fields are null because no local database was
+read. Without `--server`, the commands retain their direct-read behavior.
+
+The endpoint follows the existing client configuration (`AGENT_MAIL_URL`, or
+the configured `HTTP_HOST`, `HTTP_PORT`, and `HTTP_PATH` with existing local
+owner discovery). `AGENT_MAIL_TOKEN` takes precedence over the existing
+configured/service bearer token. Select the intended endpoint explicitly when
+more than one mailbox is available. The CLI verifies the stored project ID,
+slug, human key, creation timestamp, and agent roster before and after reading;
+an absolute project path must match the stored path, including canonical path
+aliases. Navigation rejects a URI project that disagrees with `--project` or
+`AGENT_MAIL_PROJECT`. It does not infer a different project from a colliding
+slug or create a missing project. An explicit `--agent` must be present in the
+verified roster. Complete snapshots include retired reservation holders; on
+older servers, explicit agent selection uses the available-agent directory.
+
+For project-wide automation, use `am reservations --all --json --server`:
+`--all` includes every agent's active reservations, not released history.
+`am file_reservations active` remains a text view with a default display limit
+of 50 rows.
+
+Authentication failure, an unavailable server, changed/mismatched identity,
+redirects, malformed responses, and incomplete lists exit nonzero without
+printing a reservation result or falling back to local/archive data. Automation
+must check the exit status before using stdout or deciding that no leases exist.
+
+**Server protocol and completeness:** A snapshot-capable server returns the
+project, holder identities, and complete reservation set from one database
+read scope. The client validates the snapshot's version, completeness marker,
+row count, project and holder IDs, timestamps, and requested active/history
+scope. A snapshot is bounded to 10,000 reservations and holder identities and
+4 MiB of JSON; exceeding a bound is an error, never a truncated success.
+
+An already-running v0.3.39 server supports only ordinary resource pages and
+ignores the newer `snapshot` parameter. A newer client recognizes only a
+successful, well-formed array response as that older protocol. It discards
+this initial response, which may contain only the default 20 rows, then reads
+the same resource from the same authenticated endpoint with explicit
+`limit=250&offset=0`. Only a short page (at most 249 matching reservations) is
+accepted as complete. A full 250-row page is refused even when a smaller CLI
+display or navigation limit was requested. The project and available-agent
+roster are still verified before and after the read. This path needs a client
+containing the server-read implementation, but no server restart or mailbox
+change. The released v0.3.39 CLI itself does not have `--server`.
+
+An authentication/transport/RPC error, an invalid envelope, or a malformed
+snapshot object never causes negotiation to the older protocol. The client
+does not combine independent OFFSET pages, change endpoints, or read local
+storage after a refusal. Keep automation blocked if it cannot establish a
+complete result. For larger sets on an older server, a successful direct read
+or snapshot-capable server is needed for a complete safety decision.
+
+Navigation sorts the verified complete result into its existing newest-first
+order before applying `limit`/`offset`. These reads observe reservation state;
+they do not prevent later lease changes or make subsequent cleanup atomic.
 
 ## 9. Release a crashed agent's reservations [stateful]
 

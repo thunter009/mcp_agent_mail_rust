@@ -25,9 +25,11 @@ pub mod e2e_runner;
 pub mod flags;
 pub mod golden;
 pub mod legacy;
+mod message_read;
 pub mod output;
 mod release_signing;
 pub mod reliability_coverage;
+mod reservation_read;
 pub mod robot;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -491,6 +493,9 @@ pub enum Commands {
         /// Warn about reservations expiring within N minutes.
         #[arg(long)]
         expiring: Option<u32>,
+        /// Read the configured MCP server without opening the local database.
+        #[arg(long)]
+        server: bool,
     },
     /// Direct alias for `am robot health`.
     #[command(name = "health")]
@@ -555,6 +560,9 @@ pub enum Commands {
         /// Show messages after this timestamp.
         #[arg(long)]
         since: Option<String>,
+        /// Read through the configured MCP server without local database access.
+        #[arg(long)]
+        server: bool,
     },
     /// Check agent inbox for unread messages (for git hooks and editor integrations).
     #[command(name = "check-inbox")]
@@ -1869,18 +1877,27 @@ pub enum FileReservationsCommand {
         active_only: bool,
         #[arg(long = "all", default_value_t = false)]
         all: bool,
+        /// Read the configured MCP server without opening the local database.
+        #[arg(long)]
+        server: bool,
     },
     /// Show active reservations with lock type.
     Active {
         project: String,
         #[arg(long)]
         limit: Option<i64>,
+        /// Read the configured MCP server without opening the local database.
+        #[arg(long)]
+        server: bool,
     },
     /// Show reservations expiring soon.
     Soon {
         project: String,
         #[arg(long)]
         minutes: Option<i64>,
+        /// Read the configured MCP server without opening the local database.
+        #[arg(long)]
+        server: bool,
     },
     /// Create file reservations for an agent.
     Reserve {
@@ -1934,6 +1951,9 @@ pub enum FileReservationsCommand {
         /// Path patterns to check for conflicts.
         #[arg(required = true)]
         paths: Vec<String>,
+        /// Read the configured MCP server without opening the local database.
+        #[arg(long)]
+        server: bool,
     },
 }
 
@@ -3246,6 +3266,31 @@ pub enum AgentsCommand {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
+    /// Change only an existing agent's idle-reaper exemption (GH#367).
+    ///
+    /// Applying the change requires exclusive local mailbox ownership.
+    /// Use --dry-run to inspect the proposed change while a server is running.
+    #[command(name = "set-reaper-exempt")]
+    SetReaperExempt {
+        /// Existing project key (slug or human_key / absolute path).
+        #[arg(long = "project", short = 'p')]
+        project_key: String,
+        /// Existing agent name (case-insensitive; ambiguous names are refused).
+        #[arg(long)]
+        agent: String,
+        /// Whether this agent is exempt from idle reaping.
+        #[arg(long, action = clap::ArgAction::Set, required = true, value_name = "BOOL")]
+        exempt: bool,
+        /// Preview the change without modifying the mailbox or archive.
+        #[arg(long)]
+        dry_run: bool,
+        /// Output format: table, json, or toon (default: table).
+        #[arg(long, value_parser)]
+        format: Option<output::CliOutputFormat>,
+        /// Output JSON (shorthand for --format json).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Soft-retire agents idle past a threshold (operator/cron path; GH#275).
     ///
     /// No live agent identity or registration token is required: this is a
@@ -3801,6 +3846,7 @@ fn agents_command_is_read_only(action: &AgentsCommand) -> bool {
             | AgentsCommand::ResolvePane { .. }
             // A dry-run reap is a SELECT-only candidate listing (GH#275).
             | AgentsCommand::Reap { dry_run: true, .. }
+            | AgentsCommand::SetReaperExempt { dry_run: true, .. }
     )
 }
 
@@ -4037,6 +4083,7 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
             all,
             conflicts,
             expiring,
+            server,
         } => robot::handle_robot(robot_alias_args(
             format,
             json,
@@ -4047,6 +4094,7 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
                 all,
                 conflicts,
                 expiring,
+                server,
             },
         )),
         Commands::Health {
@@ -4082,12 +4130,18 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
             agent,
             limit,
             since,
+            server,
         } => robot::handle_robot(robot_alias_args(
             format,
             json,
             project,
             agent,
-            robot::RobotSubcommand::Thread { id, limit, since },
+            robot::RobotSubcommand::Thread {
+                id,
+                limit,
+                since,
+                server,
+            },
         )),
         Commands::CheckInbox {
             agent,
@@ -6891,11 +6945,7 @@ fn handle_share(action: ShareCommand) -> CliResult<()> {
                 .unwrap_or_else(|| share::default_decrypt_output(&args.encrypted_path));
             let passphrase_str = if args.passphrase {
                 ftui_runtime::ftui_eprintln!("Enter passphrase:");
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_line(&mut buf)
-                    .map_err(|e| CliError::Other(format!("failed to read passphrase: {e}")))?;
-                Some(buf.trim_end().to_string())
+                Some(read_share_passphrase()?)
             } else {
                 None
             };
@@ -6903,7 +6953,7 @@ fn handle_share(action: ShareCommand) -> CliResult<()> {
                 &args.encrypted_path,
                 &output,
                 args.identity.as_deref(),
-                passphrase_str.as_deref(),
+                passphrase_str.as_ref().map(|secret| secret.as_str()),
             )?;
             ftui_runtime::ftui_println!("Decrypted to: {}", output.display());
             Ok(())
@@ -6932,6 +6982,48 @@ fn handle_share(action: ShareCommand) -> CliResult<()> {
         }
         ShareCommand::Deploy { action } => handle_deploy(action),
     }
+}
+
+fn read_share_passphrase() -> CliResult<zeroize::Zeroizing<String>> {
+    use std::io::IsTerminal;
+
+    // Never fall back to an echoing terminal read if the no-echo reader fails.
+    // A non-terminal stdin remains available for secret pipes without putting
+    // the passphrase in argv, the environment, or a plaintext secret file.
+    let passphrase = if std::io::stdin().is_terminal() {
+        rpassword::read_password().map(zeroize::Zeroizing::new)
+    } else {
+        read_share_passphrase_line(&mut std::io::stdin().lock())
+    }
+    .map_err(|_| CliError::Other("failed to read passphrase".to_string()))?;
+
+    if passphrase.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "passphrase must not be empty".to_string(),
+        ));
+    }
+    Ok(passphrase)
+}
+
+fn read_share_passphrase_line(
+    reader: &mut impl std::io::BufRead,
+) -> std::io::Result<zeroize::Zeroizing<String>> {
+    let mut passphrase = zeroize::Zeroizing::new(String::new());
+    if reader.read_line(&mut passphrase)? == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "passphrase input ended before a value was read",
+        ));
+    }
+    // Only the line terminator is framing. Spaces, tabs, and other trailing
+    // whitespace are part of the secret and must survive unchanged.
+    if passphrase.ends_with('\n') {
+        passphrase.pop();
+        if passphrase.ends_with('\r') {
+            passphrase.pop();
+        }
+    }
+    Ok(passphrase)
 }
 
 fn handle_deploy(action: DeployCommand) -> CliResult<()> {
@@ -8506,8 +8598,15 @@ fn doctor_legacy_fts_reads_ok_franken(conn: &mcp_agent_mail_db::DbConn) -> bool 
     .into_iter()
     .all(|table| {
         let quoted = table.replace('"', "\"\"");
-        conn.query_sync(&format!("SELECT count(*) FROM \"{quoted}\""), &[])
-            .is_ok()
+        let ok = conn
+            .query_sync(&format!("SELECT count(*) FROM \"{quoted}\""), &[])
+            .is_ok();
+        if !ok {
+            mcp_agent_mail_core::global_metrics()
+                .corruption
+                .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::FtsCheck);
+        }
+        ok
     })
 }
 
@@ -8544,8 +8643,15 @@ fn doctor_index_repair_offline_canonical_is_healthy(db_path: &Path) -> bool {
             .into_iter()
             .all(|table| {
                 let quoted = table.replace('"', "\"\"");
-                conn.query_sync(&format!("SELECT count(*) FROM \"{quoted}\""), &[])
-                    .is_ok()
+                let ok = conn
+                    .query_sync(&format!("SELECT count(*) FROM \"{quoted}\""), &[])
+                    .is_ok();
+                if !ok {
+                    mcp_agent_mail_core::global_metrics()
+                        .corruption
+                        .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::FtsCheck);
+                }
+                ok
             })
 }
 
@@ -9385,7 +9491,9 @@ fn setup_self_heal_cache_path(config: &Config, project_dir: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// Environment variable carrying a `mail send` sender token (non-echoing path).
+// ubs:ignore rust.security.hardcoded-secrets -- environment key name; the credential is read from the environment.
 const AGENT_MAIL_SENDER_TOKEN_ENV: &str = "AGENT_MAIL_SENDER_TOKEN";
+// ubs:ignore rust.security.hardcoded-secrets -- boolean policy environment key, not a credential value.
 const AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN_ENV: &str =
     "AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN";
 
@@ -16398,28 +16506,33 @@ impl CanonicalSnapshotSource {
         project_filters: &[String],
         scrub_preset: share::ScrubPreset,
         purpose: share::SnapshotPurpose,
+        namespace_retention_root: &Path,
         progress: &mut dyn FnMut(share::SnapshotProgress) -> Result<(), share::ShareError>,
     ) -> Result<share::SnapshotContext, share::ShareError> {
+        let options = share::snapshot::SnapshotOptions {
+            purpose,
+            namespace_retention_root: Some(namespace_retention_root),
+        };
         match self.kind {
             CanonicalSnapshotSourceKind::LiveSqlite => {
-                share::create_snapshot_context_with_progress(
+                share::snapshot::create_snapshot_context_with_options(
                     &self.actual_path,
                     snapshot_path,
                     project_filters,
                     scrub_preset,
-                    purpose,
+                    options,
                     progress,
                 )
             }
             CanonicalSnapshotSourceKind::LiveSnapshot
             | CanonicalSnapshotSourceKind::ArchiveSnapshot
             | CanonicalSnapshotSourceKind::StagedFamilyCopy => {
-                share::create_private_canonical_snapshot_context_with_progress(
+                share::snapshot::create_private_canonical_snapshot_context_with_options(
                     &self.actual_path,
                     snapshot_path,
                     project_filters,
                     scrub_preset,
-                    purpose,
+                    options,
                     progress,
                 )
             }
@@ -19993,6 +20106,50 @@ fn flake_triage_missing_artifact_hint(path: &Path) -> String {
 }
 
 fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
+    let server_read = match &action {
+        FileReservationsCommand::List {
+            project,
+            active_only,
+            all,
+            server,
+        } => Some((project.as_str(), *active_only || !all, *server)),
+        FileReservationsCommand::Active {
+            project, server, ..
+        }
+        | FileReservationsCommand::Soon {
+            project, server, ..
+        }
+        | FileReservationsCommand::Conflicts {
+            project, server, ..
+        } => Some((project.as_str(), true, *server)),
+        _ => None,
+    };
+    if let Some((project, active_only, explicit_server)) = server_read {
+        let config = Config::from_env();
+        let read = if explicit_server {
+            Some(reservation_read::read_server(
+                &config,
+                project,
+                active_only,
+            )?)
+        } else {
+            reservation_read::try_read_local_mailbox(
+                &config,
+                &message_read::ProjectSelection::Exact(project.to_string()),
+                active_only,
+            )?
+        };
+        if let Some(read) = read {
+            render_server_file_reservations(&action, read.reservations)?;
+            let attestation = if explicit_server {
+                robot::server_reservation_read_attestation()
+            } else {
+                robot::local_server_reservation_read_attestation()
+            };
+            emit_cli_reservation_read_attestation(&attestation);
+            return Ok(());
+        }
+    }
     if matches!(
         &action,
         FileReservationsCommand::Reserve { .. }
@@ -20039,12 +20196,129 @@ fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
         &config.database_url,
         Some(&config.storage_root),
         "file reservations",
-    )?;
+    )
+    .map_err(reservation_server_read_error)?;
     let result = handle_file_reservations_with_conn(opened.conn(), action);
     if result.is_ok() {
         emit_cli_reservation_read_attestation(&read_attestation);
     }
     result
+}
+
+/// Keep failed direct admission fail-closed while naming the supported read
+/// path. This hint never probes an endpoint or opens a different database.
+fn reservation_server_read_error(error: CliError) -> CliError {
+    CliError::Other(format!(
+        "{error}\nFor a reservation read from an already running MCP server, retry this command \
+         with --server (AGENT_MAIL_URL selects the endpoint). Server mode verifies the project \
+         and never opens or repairs the local mailbox."
+    ))
+}
+
+fn render_server_file_reservations(
+    action: &FileReservationsCommand,
+    mut rows: Vec<reservation_read::ServerReservation>,
+) -> CliResult<()> {
+    let now_us = mcp_agent_mail_db::now_micros();
+    if !matches!(
+        action,
+        FileReservationsCommand::List {
+            active_only: false,
+            all: true,
+            ..
+        }
+    ) {
+        // The server selected active leases using its own clock. Preserve that
+        // authoritative set even if this client's clock considers them expired.
+        rows.retain(|row| row.released_ts.is_none_or(|ts| ts <= 0));
+    }
+    match action {
+        FileReservationsCommand::List { .. } => {
+            rows.sort_by_key(|row| row.id);
+            if rows.is_empty() {
+                output::empty_result(false, "No file reservations found.");
+                return Ok(());
+            }
+            let mut table =
+                output::CliTable::new(vec!["ID", "PATTERN", "AGENT", "EXPIRES", "REASON"]);
+            for row in rows {
+                let expires = mcp_agent_mail_db::micros_to_iso(row.expires_ts);
+                table.add_row(vec![
+                    row.id.to_string(),
+                    row.path_pattern,
+                    row.agent,
+                    expires.get(..20).unwrap_or(&expires).to_string(),
+                    row.reason,
+                ]);
+            }
+            table.render();
+        }
+        FileReservationsCommand::Active { limit, .. } => {
+            rows.sort_by_key(|row| (row.expires_ts, row.id));
+            rows.truncate(usize::try_from(limit.unwrap_or(50)).unwrap_or(usize::MAX));
+            if rows.is_empty() {
+                ftui_runtime::ftui_println!("No active reservations.");
+                return Ok(());
+            }
+            for row in rows {
+                let lock_type = if row.exclusive { "excl" } else { "shared" };
+                ftui_runtime::ftui_println!(
+                    "  {} [{}] by {}",
+                    row.path_pattern,
+                    lock_type,
+                    row.agent
+                );
+            }
+        }
+        FileReservationsCommand::Soon { minutes, .. } => {
+            let minutes = minutes.unwrap_or(30);
+            let threshold = now_us.saturating_add(saturating_minutes_to_micros(minutes));
+            rows.retain(|row| row.expires_ts <= threshold);
+            rows.sort_by_key(|row| (row.expires_ts, row.id));
+            if rows.is_empty() {
+                ftui_runtime::ftui_println!("No reservations expiring within {} minutes.", minutes);
+                return Ok(());
+            }
+            output::section(&format!("Reservations expiring within {minutes} minutes:"));
+            let mut table = output::CliTable::new(vec!["PATTERN", "AGENT", "REMAINING"]);
+            for row in rows {
+                let remaining = row.expires_ts.saturating_sub(now_us) / 60_000_000;
+                table.add_row(vec![row.path_pattern, row.agent, format!("{remaining}min")]);
+            }
+            table.render();
+        }
+        FileReservationsCommand::Conflicts { paths, .. } => {
+            rows.sort_by_key(|row| row.id);
+            let mut table = output::CliTable::new(vec!["PATH", "HOLDER", "PATTERN", "EXPIRES"]);
+            let mut count = 0;
+            for path in paths {
+                for row in &rows {
+                    if row.exclusive && reservation_patterns_overlap(path, &row.path_pattern) {
+                        count += 1;
+                        let expires = mcp_agent_mail_db::micros_to_iso(row.expires_ts);
+                        table.add_row(vec![
+                            path.clone(),
+                            row.agent.clone(),
+                            row.path_pattern.clone(),
+                            expires.get(..20).unwrap_or(&expires).to_string(),
+                        ]);
+                    }
+                }
+            }
+            if count == 0 {
+                output::success("No conflicts detected.");
+            } else {
+                output::warn(&format!("{count} conflict(s) found:"));
+                table.render();
+            }
+        }
+        _ => {
+            return Err(CliError::InvalidArgument(
+                "--server is only supported for reservation reads".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Run one mutating reservation verb through a live daemon when one owns the
@@ -20633,6 +20907,7 @@ fn handle_file_reservations_with_conn(
             project,
             active_only,
             all,
+            ..
         } => {
             let Some(project) = resolve_project_for_cli_best_effort(conn, &project)? else {
                 warn_unregistered_reservation_project(&project);
@@ -20726,7 +21001,7 @@ fn handle_file_reservations_with_conn(
             table.render();
             Ok(())
         }
-        FileReservationsCommand::Active { project, limit } => {
+        FileReservationsCommand::Active { project, limit, .. } => {
             let Some(project) = resolve_project_for_cli_best_effort(conn, &project)? else {
                 warn_unregistered_reservation_project(&project);
                 ftui_runtime::ftui_println!("No active reservations.");
@@ -20780,7 +21055,9 @@ fn handle_file_reservations_with_conn(
             }
             Ok(())
         }
-        FileReservationsCommand::Soon { project, minutes } => {
+        FileReservationsCommand::Soon {
+            project, minutes, ..
+        } => {
             let Some(project) = resolve_project_for_cli_best_effort(conn, &project)? else {
                 warn_unregistered_reservation_project(&project);
                 ftui_runtime::ftui_println!(
@@ -20848,7 +21125,7 @@ fn handle_file_reservations_with_conn(
         | FileReservationsCommand::Release { .. } => Err(CliError::InvalidArgument(
             "reservation mutations require the archive-aware command path".into(),
         )),
-        FileReservationsCommand::Conflicts { project, paths } => {
+        FileReservationsCommand::Conflicts { project, paths, .. } => {
             let Some(project) = resolve_project_for_cli_best_effort(conn, &project)? else {
                 warn_unregistered_reservation_project(&project);
                 output::success("No conflicts detected.");
@@ -27806,8 +28083,16 @@ fn parse_schema_version_detail(detail: String) -> String {
 }
 
 fn query_database_schema_version(database_url: &str) -> Option<String> {
-    let conn = open_db_for_doctor_check(database_url).ok()?;
-    let rows = conn.query_sync("PRAGMA user_version", &[]).ok()?;
+    if let Ok(conn) = open_db_sync_read_only_with_database_url(database_url)
+        && let Ok(rows) = conn.query_sync("PRAGMA user_version", &[])
+        && let Some(version) = rows
+            .first()
+            .and_then(|row| row.get_named::<i64>("user_version").ok())
+    {
+        return Some(version.to_string());
+    }
+    let opened = open_db_for_doctor_check_read_only_with_context(database_url).ok()?;
+    let rows = opened.conn.query_sync("PRAGMA user_version", &[]).ok()?;
     rows.first()
         .and_then(|row| row.get_named::<i64>("user_version").ok())
         .map(|version| version.to_string())
@@ -28928,6 +29213,11 @@ fn doctor_foreign_key_violations_from_rows(
     let mut violations = Vec::with_capacity(rows.len());
     for row in rows {
         violations.push(doctor_foreign_key_violation_from_row(&row)?);
+    }
+    if !violations.is_empty() {
+        mcp_agent_mail_core::global_metrics()
+            .corruption
+            .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::FkCheck);
     }
     Ok(violations)
 }
@@ -30393,10 +30683,15 @@ fn doctor_default_project_search_roots() -> std::collections::BTreeSet<PathBuf> 
 fn doctor_collect_normalization_db_project_identities()
 -> std::collections::BTreeSet<DoctorProjectIdentity> {
     let config = Config::from_env();
-    let Ok(opened) = open_db_for_doctor_check_with_context(&config.database_url) else {
+    if let Ok(conn) = open_db_sync_read_only_with_database_url(&config.database_url)
+        && let Ok(inventory) = collect_doctor_db_inventory(&conn)
+    {
+        return inventory.project_identities;
+    }
+    let Ok(opened) = open_db_for_doctor_check_read_only_with_context(&config.database_url) else {
         return std::collections::BTreeSet::new();
     };
-    collect_doctor_db_inventory(&opened.conn)
+    collect_doctor_db_inventory_canonical(&opened.conn)
         .map(|inventory| inventory.project_identities)
         .unwrap_or_default()
 }
@@ -31996,10 +32291,30 @@ fn server_write_mode_probe(health: Option<&serde_json::Value>) -> (&'static str,
             "live server health reported no write mode".to_string(),
         );
     };
+    let retry_suffix = health
+        .and_then(|h| h.get("mvcc_retries"))
+        .map(|retries| {
+            let retries_last_min = retries
+                .get("retries_last_minute")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let retries_total = retries
+                .get("retries_total")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let exhausted_total = retries
+                .get("exhausted_total")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            format!(
+                " (mvcc_retries_last_minute={retries_last_min}, mvcc_retries_total={retries_total}, exhausted_total={exhausted_total})"
+            )
+        })
+        .unwrap_or_default();
     match mode {
         "mvcc_concurrent" => (
             "ok",
-            "autocommit writes pinned to MVCC concurrent".to_string(),
+            format!("autocommit writes pinned to MVCC concurrent{retry_suffix}"),
         ),
         "" | "not_observed" => (
             "skip",
@@ -32007,7 +32322,9 @@ fn server_write_mode_probe(health: Option<&serde_json::Value>) -> (&'static str,
         ),
         other => (
             "degraded",
-            format!("autocommit write mode is {other}; the runtime pins mvcc_concurrent"),
+            format!(
+                "autocommit write mode is {other}; the runtime pins mvcc_concurrent{retry_suffix}"
+            ),
         ),
     }
 }
@@ -32156,6 +32473,49 @@ fn probe_local_jsonrpc_health(
     }
 }
 
+pub(crate) fn probe_local_jsonrpc_health_with_latency(
+    config: &Config,
+) -> Option<(serde_json::Value, f64)> {
+    let urls = check_inbox_server_urls(&config.http_host, config.http_port, &config.http_path);
+    if urls.is_empty() {
+        return None;
+    }
+    let bearer = local_server_bearer_token(config);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "doctor-health-check",
+        "method": "tools/call",
+        "params": {
+            "name": "health_check",
+            "arguments": {},
+        }
+    });
+
+    context::run_async(async {
+        for url in &urls {
+            let start = std::time::Instant::now();
+            let response = post_jsonrpc_request(
+                url,
+                bearer.as_deref(),
+                &request,
+                DOCTOR_RUNTIME_JSONRPC_TIMEOUT_SECS,
+            )
+            .await;
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if let Ok(payload) = response
+                && parse_jsonrpc_error(&payload).is_none()
+                && let Some(result_payload) = payload.get("result").cloned()
+                && let Some(parsed) = coerce_tool_result_json(result_payload)
+            {
+                return Ok(Some((parsed, elapsed_ms)));
+            }
+        }
+        Ok(None)
+    })
+    .ok()
+    .flatten()
+}
+
 fn sample_agent_mail_process_cpu(pids: &[u32]) -> (Vec<DoctorProcessSample>, Option<String>) {
     #[cfg(unix)]
     {
@@ -32231,17 +32591,28 @@ where
     let required = ["projects", "agents", "messages", "message_recipients"];
     let rows =
         query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-            .map_err(|e| CliError::Other(format!("failed to inspect sqlite schema: {e}")))?;
+            .map_err(|e| {
+                mcp_agent_mail_core::global_metrics()
+                    .corruption
+                    .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::SchemaSmoke);
+                CliError::Other(format!("failed to inspect sqlite schema: {e}"))
+            })?;
     let present = rows
         .into_iter()
         .filter_map(|row| row.get_named::<String>("name").ok())
         .collect::<std::collections::BTreeSet<_>>();
 
-    Ok(required
+    let missing: Vec<String> = required
         .into_iter()
         .filter(|name| !present.contains(*name))
         .map(str::to_string)
-        .collect())
+        .collect();
+    if !missing.is_empty() {
+        mcp_agent_mail_core::global_metrics()
+            .corruption
+            .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::SchemaSmoke);
+    }
+    Ok(missing)
 }
 
 fn doctor_required_tables(
@@ -33489,6 +33860,11 @@ fn doctor_canonical_double_probe(resolved: &Path) -> DoctorCanonicalCrossCheck {
                 // Only an independently classified corruption error from the
                 // explicitly offline canonical authority may confirm damage.
                 if let Some(detail) = error.offline_corruption_detail() {
+                    mcp_agent_mail_core::global_metrics()
+                        .corruption
+                        .record_detection(
+                            mcp_agent_mail_core::CorruptionDetectionSource::OpenFailure,
+                        );
                     return DoctorCanonicalCrossCheck::ConfirmsCorruption(format!(
                         "guarded offline canonical open reported corruption: {detail}"
                     ));
@@ -33572,6 +33948,9 @@ fn doctor_canonical_double_probe(resolved: &Path) -> DoctorCanonicalCrossCheck {
     if let Some(fts_table) = doctor_legacy_fts_tables_canonical(conn).first() {
         let quoted = fts_table.replace('"', "\"\"");
         if let Err(error) = conn.query_sync(&format!("SELECT count(*) FROM \"{quoted}\""), &[]) {
+            mcp_agent_mail_core::global_metrics()
+                .corruption
+                .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::FtsCheck);
             let fts_authority = doctor_demote_logical_export_corruption(
                 logical_export,
                 doctor_classify_canonical_probe_error(
@@ -34908,92 +35287,35 @@ fn mcp_config_url_matches_any_expected(actual_url: &str, expected_urls: &[String
 /// forever on a malicious or deadlocked git binary — the bug we're
 /// actively trying to detect should not itself become a DoS vector.
 fn git_binary_doctor_entry(path_or_name: &str, source: &str) -> serde_json::Value {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
+    use std::time::Duration;
 
-    let mut child = match Command::new(path_or_name)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
+    // ubs:ignore rust.security.command-executable -- explicit local AM_GIT_BINARY/PATH version probe, no request-derived executable.
+    let mut command = Command::new(path_or_name);
+    command.arg("--version");
+    let out = match mcp_agent_mail_core::run_command_bounded(
+        command,
+        Duration::from_secs(5),
+        1024 * 1024,
+        true,
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            let timed_out = error.kind() == std::io::ErrorKind::TimedOut;
+            let oversized = error.kind() == std::io::ErrorKind::FileTooLarge;
+            let detail = if timed_out {
+                format!("git --version timed out after 5s: {path_or_name}")
+            } else {
+                format!("git --version probe failed for {path_or_name}: {error}")
+            };
             return serde_json::json!({
                 "check": format!("git_binary_{source}"),
-                "status": if source == "env" { "fail" } else { "warn" },
-                "detail": format!("cannot spawn {path_or_name}: {e}"),
+                "status": if source == "env" || timed_out || oversized { "fail" } else { "warn" },
+                "detail": detail,
                 "source": source,
                 "path": path_or_name,
             });
         }
-    };
-
-    // Concurrent drain so the pipe can never back-pressure the child.
-    let stdout_h = child.stdout.take().map(|mut o| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = o.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_h = child.stderr.take().map(|mut e| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = e.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // We intentionally drop the reader thread handles without joining them.
-                    // If `kill()` failed and the child is still running (e.g. a grandchild
-                    // inherited the pipe), `join()` would hang forever.
-                    return serde_json::json!({
-                        "check": format!("git_binary_{source}"),
-                        "status": "fail",
-                        "detail": format!("git --version timed out after 5s: {path_or_name}"),
-                        "source": source,
-                        "path": path_or_name,
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                // Best-effort reap. try_wait failure (EINTR, ECHILD)
-                // leaves the child unreaped otherwise, same shape as
-                // the git_cmd::wait_with_timeout fix (bfc2d913).
-                let _ = child.kill();
-                let _ = child.wait();
-                // We intentionally drop the reader thread handles without joining them.
-                // If `kill()` failed and the child is still running (e.g. a grandchild
-                // inherited the pipe), `join()` would hang forever.
-                return serde_json::json!({
-                    "check": format!("git_binary_{source}"),
-                    "status": "warn",
-                    "detail": format!("git --version wait failed: {e}"),
-                    "source": source,
-                    "path": path_or_name,
-                });
-            }
-        }
-    };
-    let stdout_bytes = stdout_h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_bytes = stderr_h.and_then(|h| h.join().ok()).unwrap_or_default();
-
-    let out = std::process::Output {
-        status,
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
     };
     if !out.status.success() {
         return serde_json::json!({
@@ -35168,66 +35490,32 @@ fn doctor_run_version_line_with_timeout(path: &Path, timeout_secs: u64) -> Resul
 }
 
 fn doctor_run_version_line_once(path: &Path, timeout_secs: u64) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
+    use std::time::Duration;
 
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot spawn {} --version: {error}", path.display()))?;
-
-    let stdout_h = child.stdout.take().map(|mut stdout| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_h = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "{} --version timed out after {timeout_secs}s",
-                        path.display()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{} --version wait failed: {error}", path.display()));
-            }
+    // ubs:ignore rust.security.command-executable -- local PATH/install candidate for the fixed am binary names; --version only.
+    let mut command = Command::new(path);
+    command.arg("--version");
+    let output = mcp_agent_mail_core::run_command_bounded(
+        command,
+        Duration::from_secs(timeout_secs),
+        1024 * 1024,
+        true,
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            format!(
+                "{} --version timed out after {timeout_secs}s",
+                path.display()
+            )
+        } else {
+            format!("{} --version probe failed: {error}", path.display())
         }
-    };
-
-    let stdout = stdout_h
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_h
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    })?;
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     let line = combined
         .lines()
@@ -35235,13 +35523,13 @@ fn doctor_run_version_line_once(path: &Path, timeout_secs: u64) -> Result<String
         .map(str::trim)
         .unwrap_or("unknown")
         .to_string();
-    if status.success() {
+    if output.status.success() {
         Ok(line)
     } else {
         Err(format!(
             "{} --version exited {}: {line}",
             path.display(),
-            status.code().unwrap_or(-1)
+            output.status.code().unwrap_or(-1)
         ))
     }
 }
@@ -36323,6 +36611,7 @@ fn handle_doctor_check_with_target(
             }
 
             // Check for alias
+            // ubs:ignore rust.security.command-executable -- shell is from the fixed zsh/bash tuple; diagnostic script is constant.
             let alias_out = std::process::Command::new(shell_bin)
                 .arg(flag)
                 .arg("alias am 2>/dev/null; true")
@@ -36342,6 +36631,7 @@ fn handle_doctor_check_with_target(
             }
 
             // Check binary path
+            // ubs:ignore rust.security.command-executable -- fixed zsh/bash tuple and constant which-am diagnostic script.
             let which_out = std::process::Command::new(shell_bin)
                 .arg(flag)
                 .arg("which am 2>/dev/null || echo NOT_FOUND")
@@ -37613,6 +37903,7 @@ fn rewrite_omp_mcp_config_to_native_http(
     {
         headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
         if let Some(token) = desired_bearer_token.filter(|token| !token.trim().is_empty()) {
+            // ubs:ignore rust.security.response-header -- serde_json config map, serialized to a local file; no HTTP response.
             headers.insert(
                 "Authorization".to_string(),
                 serde_json::Value::String(format!("Bearer {token}")),
@@ -37781,6 +38072,7 @@ fn rewrite_json_mcp_entry_to_http_url(
         .cloned()
         .unwrap_or_default();
     if let Some(token) = desired_bearer_token.filter(|token| !token.trim().is_empty()) {
+        // ubs:ignore rust.security.response-header -- local MCP config JSON data, not an outgoing HTTP header.
         headers.insert(
             "Authorization".to_string(),
             serde_json::Value::String(format!("Bearer {token}")),
@@ -37792,6 +38084,7 @@ fn rewrite_json_mcp_entry_to_http_url(
         .and_then(serde_json::Value::as_str)
         .filter(|token| !token.trim().is_empty())
     {
+        // ubs:ignore rust.security.response-header -- migrates local config env data into JSON; no HTTP response.
         headers.insert(
             "Authorization".to_string(),
             serde_json::Value::String(format!("Bearer {token}")),
@@ -41471,6 +41764,18 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             }
         }
 
+        AgentsCommand::SetReaperExempt {
+            project_key,
+            agent,
+            exempt,
+            dry_run,
+            format,
+            json,
+        } => {
+            handle_agents_set_reaper_exempt(&project_key, &agent, exempt, dry_run, format, json)
+                .await
+        }
+
         AgentsCommand::Reap {
             stale_days,
             project_key,
@@ -41481,16 +41786,210 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
     }
 }
 
+/// Change one operator-owned metadata flag without refreshing agent activity,
+/// replacing a credential, or touching pane identity files (GH#367).
+async fn handle_agents_set_reaper_exempt(
+    project_key: &str,
+    agent_name: &str,
+    exempt: bool,
+    dry_run: bool,
+    format: Option<output::CliOutputFormat>,
+    json: bool,
+) -> CliResult<()> {
+    if project_key.trim().is_empty() || agent_name.trim().is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--project and --agent cannot be empty".into(),
+        ));
+    }
+    let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
+    let require_initialized_mailbox = || {
+        if read_verb_mailbox_is_initialized(&database_url) {
+            Ok(())
+        } else {
+            Err(CliError::InvalidArgument(
+                "agents set-reaper-exempt requires an existing, initialized mailbox".into(),
+            ))
+        }
+    };
+    require_initialized_mailbox()?;
+    let config = Config::from_env();
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let payload = if dry_run {
+        // Unlike open_for_read, this path has no missing-mailbox fallback
+        // that could create a database if the source disappears after the check.
+        let snapshot = open_db_async_canonical_read_with_database_url(
+            &database_url,
+            Some(&config.storage_root),
+            "agents set-reaper-exempt --dry-run",
+        )?;
+        agents_reaper_exemption_payload(
+            &cx,
+            snapshot.pool(),
+            &config,
+            project_key,
+            agent_name,
+            exempt,
+            true,
+        )
+        .await?
+    } else {
+        // Keep both ownership locks until the database and archive agree.
+        // There is no credential-preserving server endpoint to delegate to.
+        let _mailbox_mutation_locks =
+            acquire_cli_mailbox_mutation_locks(&database_url, Some(&config.storage_root))?;
+        require_initialized_mailbox()?;
+        let ctx = context::AsyncCliContext::open()?;
+        agents_reaper_exemption_payload(
+            &cx,
+            &ctx.pool,
+            &ctx.config,
+            project_key,
+            agent_name,
+            exempt,
+            false,
+        )
+        .await?
+    };
+
+    let fmt = output::CliOutputFormat::resolve(format, json);
+    output::emit_output(&payload, fmt, || {
+        output::section(if dry_run {
+            "Agent Reaper Exemption (dry run)"
+        } else {
+            "Agent Reaper Exemption"
+        });
+        output::kv(
+            "Project",
+            payload["project_slug"].as_str().unwrap_or(project_key),
+        );
+        output::kv(
+            "Agent",
+            payload["agent_name"].as_str().unwrap_or(agent_name),
+        );
+        output::kv("Before", &payload["before"]["reaper_exempt"].to_string());
+        output::kv("After", &payload["after"]["reaper_exempt"].to_string());
+        let result = if dry_run {
+            if payload["would_change"].as_bool().unwrap_or(false) {
+                "would change"
+            } else {
+                "no change needed"
+            }
+        } else if payload["changed"].as_bool().unwrap_or(false) {
+            "changed"
+        } else {
+            "already set; archive synchronized"
+        };
+        output::kv("Result", result);
+    });
+    Ok(())
+}
+
+/// Operator-only metadata update. Project resolution must not fabricate orphan
+/// placeholders or register an identity as a side effect of a miss.
+async fn agents_reaper_exemption_payload(
+    cx: &asupersync::Cx,
+    pool: &mcp_agent_mail_db::DbPool,
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    exempt: bool,
+    dry_run: bool,
+) -> CliResult<serde_json::Value> {
+    if project_key.trim().is_empty() || agent_name.trim().is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--project and --agent cannot be empty".into(),
+        ));
+    }
+
+    let projects =
+        outcome_to_result(mcp_agent_mail_db::queries::list_project_rows(cx, pool).await)?;
+    let mut matches = projects.into_iter().filter(|project| {
+        project.slug.eq_ignore_ascii_case(project_key) || project.human_key == project_key
+    });
+    let project = matches
+        .next()
+        .ok_or_else(|| CliError::InvalidArgument(format!("project not found: {project_key}")))?;
+    if matches.next().is_some() {
+        return Err(CliError::InvalidArgument(format!(
+            "project key is ambiguous: {project_key}; use an exact, unique project key"
+        )));
+    }
+    let project_id = project
+        .id
+        .ok_or_else(|| CliError::Other("existing project has no database id".into()))?;
+
+    let (agent, previous_exempt, changed, deregistered_at) = if dry_run {
+        let (agent, deregistered_at) = outcome_to_result(
+            mcp_agent_mail_db::queries::get_agent_for_operator(cx, pool, project_id, agent_name)
+                .await,
+        )?;
+        let previous_exempt = agent.reaper_exempt != 0;
+        (agent, previous_exempt, false, deregistered_at)
+    } else {
+        let update = outcome_to_result(
+            mcp_agent_mail_db::queries::set_agent_reaper_exempt(
+                cx, pool, project_id, agent_name, exempt,
+            )
+            .await,
+        )?;
+        (
+            update.agent,
+            update.previous_exempt,
+            update.changed,
+            update.deregistered_at,
+        )
+    };
+
+    if !dry_run {
+        // Retry the archive on a database no-op as well: a previous attempt may
+        // have committed the flag and then failed to publish its profile.
+        let profile =
+            mcp_agent_mail_tools::identity::agent_archive_profile_json(&agent, deregistered_at);
+        let archive_error = match mcp_agent_mail_storage::write_agent_reaper_exemption_sync_direct(
+            config,
+            &project.slug,
+            &profile,
+        ) {
+            mcp_agent_mail_storage::DirectArchiveWrite::Written => None,
+            mcp_agent_mail_storage::DirectArchiveWrite::SkippedDiskCritical => {
+                Some("archive publication skipped because disk pressure is critical".to_string())
+            }
+            mcp_agent_mail_storage::DirectArchiveWrite::Failed(error) => Some(error.to_string()),
+        };
+        if let Some(error) = archive_error {
+            return Err(CliError::Other(format!(
+                "reaper exemption database update committed (db_committed=true), but the archive \
+                 was not confirmed: {error}. Retry the same command to synchronize the profile."
+            )));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "schema_version": "am.agents.set-reaper-exempt.v1",
+        "project_key": project_key,
+        "project_slug": project.slug,
+        "agent_id": agent.id,
+        "agent_name": agent.name,
+        "dry_run": dry_run,
+        "before": { "reaper_exempt": previous_exempt },
+        "after": { "reaper_exempt": exempt },
+        "changed": changed,
+        "would_change": previous_exempt != exempt,
+        "archive_written": !dry_run,
+    }))
+}
+
 /// `am agents reap --stale-days N` (GH#275): soft-retire long-idle agent
 /// registrations from an operator/cron path, with no live agent identity or
 /// registration token required.
 ///
 /// Selection matches the issue's contract exactly: `last_active_ts < cutoff
 /// AND retired_at IS NULL AND reaper_exempt = 0`. The mutation is the same
-/// soft retire the `retire_agent` MCP tool performs
-/// (`queries::set_agent_retired_at(.., Some(now))`), so `unretire_agent`
-/// remains a path back and re-running the sweep is a no-op for already
-/// retired rows. This deliberately skips the server-tool path: the whole
+/// soft retirement the `retire_agent` MCP tool performs, with eligibility
+/// rechecked atomically by `queries::retire_agent_if_stale`. An agent that
+/// becomes active or exempt during the sweep is preserved. `unretire_agent`
+/// remains a path back, and already retired rows are a no-op. This deliberately
+/// skips the server-tool path: the whole
 /// point is retiring agents from projects whose sessions are all dead.
 async fn handle_agents_reap(
     stale_days: u32,
@@ -41607,26 +42106,19 @@ async fn agents_reap_payload(
     }
 
     let mut reaped = 0usize;
+    let mut skipped_changed = 0usize;
     if !dry_run {
         for agent_id in &candidate_ids {
-            match mcp_agent_mail_db::queries::set_agent_retired_at(
-                cx,
-                pool,
-                *agent_id,
-                Some(now_us),
-            )
-            .await
-            {
-                // The agent was deregistered between the listing above and
-                // this write. Same outcome as the listing-time skip.
-                asupersync::Outcome::Err(mcp_agent_mail_db::DbError::InvalidArgument {
-                    field: "agent_deregistered",
-                    ..
-                }) => skipped_deregistered += 1,
-                other => {
-                    outcome_to_result(other)?;
-                    reaped += 1;
-                }
+            match outcome_to_result(
+                mcp_agent_mail_db::queries::retire_agent_if_stale(
+                    cx, pool, *agent_id, cutoff_us, now_us,
+                )
+                .await,
+            )? {
+                Some(_) => reaped += 1,
+                // Activity, exemption, retirement or deregistration changed
+                // after selection. Only count transitions this sweep made.
+                None => skipped_changed += 1,
             }
         }
     }
@@ -41640,6 +42132,7 @@ async fn agents_reap_payload(
         "candidate_count": candidates.len(),
         "reaped_count": reaped,
         "skipped_deregistered_count": skipped_deregistered,
+        "skipped_changed_count": skipped_changed,
         "candidates": candidates,
     }))
 }
@@ -41663,10 +42156,19 @@ fn render_agents_reap_payload(
         .get("skipped_deregistered_count")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let skipped_changed = payload
+        .get("skipped_changed_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let note_skipped = || {
         if skipped_deregistered > 0 {
             output::info(&format!(
                 "Skipped {skipped_deregistered} deregistered agent(s): their retirement state cannot change."
+            ));
+        }
+        if skipped_changed > 0 {
+            output::info(&format!(
+                "Skipped {skipped_changed} candidate(s) whose eligibility changed during the sweep."
             ));
         }
     };
@@ -45652,6 +46154,7 @@ fn service_restart_launchd() -> CliResult<()> {
 
 /// Run an external command, returning an error on non-zero exit.
 fn run_cmd(program: &str, args: &[&str]) -> CliResult<()> {
+    // ubs:ignore rust.security.command-executable -- all private callers use literal launchctl/systemctl; service values are separate argv.
     let output = std::process::Command::new(program)
         .args(args)
         .output()
@@ -45754,6 +46257,7 @@ fn run_systemctl_user(args: &[&str]) -> CliResult<()> {
 /// process via `Command::env` (never `std::env::set_var`, keeping this
 /// compatible with `forbid(unsafe_code)` on edition 2024).
 fn run_cmd_with_env(program: &str, args: &[&str], env: &[(&str, String)]) -> CliResult<()> {
+    // ubs:ignore rust.security.command-executable -- production fixes systemctl; other callers are literal-sh environment tests.
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     for (key, value) in env {
@@ -46427,6 +46931,7 @@ mod tests {
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
+                // ubs:ignore rust.security.response-header -- test client parses RECEIVED headers into a HashMap; emits no response.
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
@@ -48345,7 +48850,7 @@ http_headers = { Authorization = "Bearer secret" }
     fn doctor_bearer_check_exempts_the_configs_setup_writes_header_free() {
         let home = PathBuf::from("/home/tester");
         let params = mcp_agent_mail_core::setup::SetupParams {
-            token: "live-secret-token".to_string(),
+            token: "live-secret-token".to_string(), // ubs:ignore rust.security.hardcoded-secrets -- synthetic cfg(test) path-classification token.
             project_dir: PathBuf::from("/tmp/project"),
             home_dir_override: Some(home.clone()),
             agents: Some(vec![mcp_agent_mail_core::setup::AgentPlatform::Cursor]),
@@ -49188,6 +49693,320 @@ http_headers = { Authorization = "Bearer secret" }
         });
     }
 
+    #[test]
+    fn agents_set_reaper_exempt_requires_explicit_bool_and_classifies_dry_run() {
+        let base = [
+            "am",
+            "agents",
+            "set-reaper-exempt",
+            "--project",
+            "existing-project",
+            "--agent",
+            "BlueLake",
+        ];
+        for suffix in [&[][..], &["--exempt"][..], &["--exempt", "maybe"][..]] {
+            assert!(
+                Cli::try_parse_from(base.iter().copied().chain(suffix.iter().copied())).is_err(),
+                "the exemption must be an explicit true or false value"
+            );
+        }
+        for (value, expected) in [("true", true), ("false", false)] {
+            for dry_run in [false, true] {
+                let mut arguments = base.to_vec();
+                arguments.extend(["--exempt", value, "--json"]);
+                if dry_run {
+                    arguments.push("--dry-run");
+                }
+                let command = Cli::try_parse_from(arguments)
+                    .expect("explicit boolean must parse")
+                    .command
+                    .expect("command");
+                assert_eq!(command_is_read_only(&command), dry_run);
+                match command {
+                    Commands::Agents {
+                        action:
+                            AgentsCommand::SetReaperExempt {
+                                project_key,
+                                agent,
+                                exempt,
+                                dry_run: parsed_dry_run,
+                                json,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(project_key, "existing-project");
+                        assert_eq!(agent, "BlueLake");
+                        assert_eq!(exempt, expected);
+                        assert_eq!(parsed_dry_run, dry_run);
+                        assert!(json);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// GH#367: preview and apply the operator command against a real pool and
+    /// archive, including a retry after the DB committed but publication failed.
+    #[test]
+    fn agents_reaper_exemption_preserves_identity_and_repairs_archive_on_noop_retry() {
+        use asupersync::runtime::RuntimeBuilder;
+        use mcp_agent_mail_db::sqlmodel_core::Value;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("agent-exemption.sqlite3");
+        let db_path_string = db_path.display().to_string();
+        init_schema_sqlite_canonical(&db_path_string).expect("init canonical schema");
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(&db_path_string).expect("open db");
+        for (id, slug, human_key) in [
+            (1i64, "exemption-project", "/tmp/exemption-project"),
+            (2, "ambiguous-key", "/tmp/second-project"),
+            (3, "third-project", "ambiguous-key"),
+        ] {
+            conn.execute_sync(
+                "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, 1)",
+                &[
+                    Value::BigInt(id),
+                    Value::Text(slug.into()),
+                    Value::Text(human_key.into()),
+                ],
+            )
+            .expect("seed project");
+        }
+        conn.execute_sync(
+            "INSERT INTO agents (\
+            id, project_id, name, program, model, task_description, \
+            inception_ts, last_active_ts, attachments_policy, contact_policy, \
+            reaper_exempt, registration_token, retired_at\
+        ) VALUES (1, 1, 'PersistentAgent', 'original-program', 'original-model', \
+            'unchanged task', 1000000, 2000000, 'file', 'contacts_only', 0, \
+            'registration-token-must-not-leak', 3000000)",
+            &[],
+        )
+        .expect("seed existing retired identity");
+        conn.execute_sync(
+            "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (1, 4000000)",
+            &[],
+        )
+        .expect("seed preserved deregistration");
+        drop(conn);
+
+        let config = Config {
+            storage_root: dir.path().join("archive"),
+            ..Default::default()
+        };
+        let pool_config = mcp_agent_mail_db::DbPoolConfig {
+            database_url: format!("sqlite:///{db_path_string}"),
+            storage_root: Some(config.storage_root.clone()),
+            ..Default::default()
+        };
+        let pool = mcp_agent_mail_db::get_or_create_pool(&pool_config).expect("pool");
+        let profile_path = config
+            .storage_root
+            .join("projects/exemption-project/agents/PersistentAgent/profile.json");
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = asupersync::Cx::for_testing();
+
+        runtime.block_on(async {
+            let (initial, initial_deregistered_at) = outcome_to_result(
+                mcp_agent_mail_db::queries::get_agent_for_operator(
+                    &cx,
+                    &pool,
+                    1,
+                    "PersistentAgent",
+                )
+                .await,
+            )
+            .expect("initial identity");
+            let before = serde_json::to_value(&initial).expect("identity snapshot");
+            assert_eq!(initial_deregistered_at, Some(4_000_000));
+            assert!(!profile_path.exists());
+
+            let preview = agents_reaper_exemption_payload(
+                &cx,
+                &pool,
+                &config,
+                "EXEMPTION-PROJECT",
+                "persistentagent",
+                true,
+                true,
+            )
+            .await
+            .expect("preview");
+            assert_eq!(preview["before"]["reaper_exempt"], false);
+            assert_eq!(preview["after"]["reaper_exempt"], true);
+            assert_eq!(preview["changed"], false);
+            assert_eq!(preview["would_change"], true);
+            assert_eq!(preview["archive_written"], false);
+            assert_eq!(preview["agent_name"], "PersistentAgent");
+            assert!(
+                !profile_path.exists(),
+                "preview must not create an archive profile"
+            );
+
+            for (project_key, agent_name) in [
+                ("missing-project", "PersistentAgent"),
+                ("ambiguous-key", "PersistentAgent"),
+                ("exemption-project", "MissingAgent"),
+                ("", "PersistentAgent"),
+                ("exemption-project", ""),
+            ] {
+                assert!(
+                    agents_reaper_exemption_payload(
+                        &cx,
+                        &pool,
+                        &config,
+                        project_key,
+                        agent_name,
+                        true,
+                        false,
+                    )
+                    .await
+                    .is_err(),
+                    "missing or ambiguous identities must not be created"
+                );
+            }
+            assert_eq!(
+                outcome_to_result(mcp_agent_mail_db::queries::list_project_rows(&cx, &pool).await)
+                    .expect("project inventory")
+                    .len(),
+                3,
+            );
+            let (unchanged, _) = outcome_to_result(
+                mcp_agent_mail_db::queries::get_agent_for_operator(
+                    &cx,
+                    &pool,
+                    1,
+                    "PersistentAgent",
+                )
+                .await,
+            )
+            .expect("identity after preview/refusals");
+            assert_eq!(serde_json::to_value(unchanged).unwrap(), before);
+            assert!(!profile_path.exists());
+
+            let applied = agents_reaper_exemption_payload(
+                &cx,
+                &pool,
+                &config,
+                "/tmp/exemption-project",
+                "persistentagent",
+                true,
+                false,
+            )
+            .await
+            .expect("set exemption without registration");
+            assert_eq!(applied["changed"], true);
+            assert_eq!(applied["archive_written"], true);
+            assert!(!applied.to_string().contains("registration_token"));
+            assert!(
+                !applied
+                    .to_string()
+                    .contains("registration-token-must-not-leak")
+            );
+
+            let mut profile: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&profile_path).expect("read archive"))
+                    .expect("profile JSON");
+            assert_eq!(profile["reaper_exempt"], true);
+            assert_eq!(
+                profile["retired_at"],
+                mcp_agent_mail_db::micros_to_iso(3_000_000)
+            );
+            assert_eq!(
+                profile["deregistered_at"],
+                mcp_agent_mail_db::micros_to_iso(4_000_000)
+            );
+            assert!(profile.get("registration_token").is_none());
+
+            // An existing archive may contain extra metadata and intentionally
+            // different timestamps. This setter owns only its one exemption field.
+            profile["operator_note"] = serde_json::json!({"preserve": ["unknown", "fields"]});
+            profile["last_active_ts"] =
+                serde_json::json!(mcp_agent_mail_db::micros_to_iso(1_500_000));
+            std::fs::write(&profile_path, serde_json::to_vec(&profile).unwrap())
+                .expect("seed additional archived metadata");
+            let cleared = agents_reaper_exemption_payload(
+                &cx,
+                &pool,
+                &config,
+                "exemption-project",
+                "PersistentAgent",
+                false,
+                false,
+            )
+            .await
+            .expect("clear exemption");
+            assert_eq!(cleared["before"]["reaper_exempt"], true);
+            assert_eq!(cleared["after"]["reaper_exempt"], false);
+            assert_eq!(cleared["changed"], true);
+            profile["reaper_exempt"] = serde_json::json!(false);
+            let archived: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+            assert_eq!(archived, profile, "only the archived exemption may change");
+
+            std::fs::write(&profile_path, b"{not valid JSON").expect("plant archive failure");
+            let failure = agents_reaper_exemption_payload(
+                &cx,
+                &pool,
+                &config,
+                "exemption-project",
+                "PersistentAgent",
+                true,
+                false,
+            )
+            .await
+            .expect_err("malformed existing profile must not be overwritten");
+            assert!(failure.to_string().contains("db_committed=true"));
+            assert!(failure.to_string().contains("Retry the same command"));
+            assert_eq!(std::fs::read(&profile_path).unwrap(), b"{not valid JSON");
+
+            // Repair the obstacle and repeat exactly the requested value. The
+            // database is already correct, but the archive still needs publication.
+            std::fs::write(&profile_path, serde_json::to_vec(&profile).unwrap())
+                .expect("repair archive input");
+            let retried = agents_reaper_exemption_payload(
+                &cx,
+                &pool,
+                &config,
+                "exemption-project",
+                "PersistentAgent",
+                true,
+                false,
+            )
+            .await
+            .expect("retry must synchronize the archive on a DB no-op");
+            assert_eq!(retried["before"]["reaper_exempt"], true);
+            assert_eq!(retried["after"]["reaper_exempt"], true);
+            assert_eq!(retried["changed"], false);
+            assert_eq!(retried["would_change"], false);
+            assert_eq!(retried["archive_written"], true);
+            profile["reaper_exempt"] = serde_json::json!(true);
+            let archived: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+            assert_eq!(archived, profile);
+
+            let (final_agent, final_deregistered_at) = outcome_to_result(
+                mcp_agent_mail_db::queries::get_agent_for_operator(
+                    &cx,
+                    &pool,
+                    1,
+                    "PersistentAgent",
+                )
+                .await,
+            )
+            .expect("final identity");
+            let mut expected = before;
+            expected["reaper_exempt"] = serde_json::json!(1);
+            assert_eq!(
+                serde_json::to_value(final_agent).unwrap(),
+                expected,
+                "credential, retirement, activity and all other metadata must survive"
+            );
+            assert_eq!(final_deregistered_at, initial_deregistered_at);
+        });
+    }
+
     /// GH#275 acceptance check: `am agents reap --stale-days 30 --dry-run`
     /// lists only agents idle > 30d without mutating anything;
     /// `am agents reap --stale-days 30` retires exactly that set and a
@@ -49257,6 +50076,7 @@ http_headers = { Authorization = "Bearer secret" }
             assert_eq!(dry["candidate_count"], 1);
             assert_eq!(dry["reaped_count"], 0);
             assert_eq!(dry["candidates"][0]["agent_name"], "StaleAgent");
+            assert_eq!(dry["skipped_changed_count"], 0);
             assert_eq!(dry["candidates"][0]["project_slug"], "reap-proj");
 
             // Leg 2: the real run retires exactly that set.
@@ -49266,6 +50086,7 @@ http_headers = { Authorization = "Bearer secret" }
             assert_eq!(real["candidate_count"], 1);
             assert_eq!(real["reaped_count"], 1);
             assert_eq!(real["candidates"][0]["agent_name"], "StaleAgent");
+            assert_eq!(real["skipped_changed_count"], 0);
 
             // Leg 3: a re-run is a no-op.
             let rerun = agents_reap_payload(&cx, &pool, 30, None, false)
@@ -50336,6 +51157,170 @@ http_headers = { Authorization = "Bearer secret" }
             statuses
         })
         .expect_err("an OMP settings ABA snapshot must not be cached");
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to cache an unstable snapshot")
+        );
+    }
+
+    #[test]
+    fn setup_self_heal_fingerprints_omp_configured_extension_changes() {
+        use mcp_agent_mail_core::setup::{AgentPlatform, ConfigDriftReason, SetupParams};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project_dir = temp.path().join("project");
+        let home_dir = temp.path().join("home");
+        let project_mcp = project_dir.join(".omp/mcp.json");
+        let settings = project_dir.join(".omp/config.yml");
+        let extension = project_dir.join("mail-extension");
+        let extension_mcp = extension.join(".mcp.json");
+        let native = r#"{"mcpServers":{"mcp-agent-mail":{"type":"http","url":"http://127.0.0.1:8765/mcp/","headers":{"Authorization":"Bearer tok"},"enabled":true}}}"#;
+        std::fs::create_dir_all(project_mcp.parent().expect("project MCP parent"))
+            .expect("create project MCP parent");
+        std::fs::create_dir_all(&home_dir).expect("create home fixture");
+        std::fs::create_dir(&extension).expect("create extension fixture");
+        std::fs::write(&project_mcp, native).expect("write healthy project config");
+        std::fs::write(&settings, "extensions: [./mail-extension]\n")
+            .expect("write extension settings");
+        let mut params = SetupParams {
+            token: "tok".to_string(),
+            project_dir,
+            home_dir_override: Some(home_dir),
+            agents: Some(vec![AgentPlatform::Omp]),
+            skip_user_config: true,
+            skip_hooks: true,
+            ..SetupParams::default()
+        };
+
+        let (drift, absent) = verify_setup_status_snapshot(&params, &[AgentPlatform::Omp])
+            .expect("stable status with an extension awaiting installation");
+        assert!(drift.is_empty());
+        let missing = absent
+            .iter()
+            .find(|file| file.path == extension_mcp.display().to_string())
+            .expect("absent extension MCP remains a cache authority");
+        assert!(!missing.exists);
+
+        let equivalent = native.replace("mcp-agent-mail", "mcp_agent_mail");
+        std::fs::write(&extension_mcp, &equivalent).expect("install equivalent extension provider");
+        let (drift, installed) = verify_setup_status_snapshot(&params, &[AgentPlatform::Omp])
+            .expect("stable status with equivalent extension provider");
+        assert!(drift.is_empty());
+        assert_ne!(
+            absent, installed,
+            "installing an extension invalidates the cache"
+        );
+
+        let modified = std::fs::metadata(&extension_mcp)
+            .expect("extension metadata")
+            .modified()
+            .expect("extension modification time");
+        let stale = equivalent.replace("127.0.0.1", "127.0.0.2");
+        assert_eq!(equivalent.len(), stale.len());
+        std::fs::write(&extension_mcp, &stale).expect("replace extension endpoint");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&extension_mcp)
+            .expect("open extension to restore timestamp")
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("restore original timestamp");
+        let replaced = collect_setup_self_heal_file_fingerprints(&params, &[AgentPlatform::Omp]);
+        let previous = installed
+            .iter()
+            .find(|file| file.path == extension_mcp.display().to_string())
+            .expect("installed extension fingerprint");
+        let current = replaced
+            .iter()
+            .find(|file| file.path == extension_mcp.display().to_string())
+            .expect("replaced extension fingerprint");
+        assert_eq!(previous.len, current.len);
+        assert_eq!(previous.modified_micros, current.modified_micros);
+        assert_ne!(previous.content_sha256, current.content_sha256);
+        assert_ne!(installed, replaced);
+        let statuses = mcp_agent_mail_core::setup::check_status(&params);
+        assert!(
+            statuses[0].config_files[0]
+                .drift_reasons
+                .contains(&ConfigDriftReason::DuplicateServerEntries)
+        );
+
+        params.skip_user_config = false;
+        let all_scopes = collect_setup_self_heal_file_fingerprints(&params, &[AgentPlatform::Omp]);
+        for path in [&settings, &extension_mcp, &extension.join("plugin.json")] {
+            assert!(
+                all_scopes
+                    .iter()
+                    .any(|file| file.path == path.display().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn setup_self_heal_rejects_omp_extension_manifest_aba_snapshot() {
+        use mcp_agent_mail_core::setup::{AgentPlatform, SetupParams};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project_dir = temp.path().join("project");
+        let home_dir = temp.path().join("home");
+        let project_mcp = project_dir.join(".omp/mcp.json");
+        let extension = project_dir.join("mail-extension");
+        let manifest = extension.join("plugin.json");
+        std::fs::create_dir_all(project_mcp.parent().expect("project MCP parent"))
+            .expect("create project MCP parent");
+        std::fs::create_dir_all(&home_dir).expect("create home fixture");
+        std::fs::create_dir(&extension).expect("create extension fixture");
+        std::fs::write(
+            &project_mcp,
+            r#"{"mcpServers":{"mcp-agent-mail":{"type":"http","url":"http://127.0.0.1:8765/mcp/","enabled":true}}}"#,
+        )
+        .expect("write healthy project config");
+        std::fs::write(
+            project_dir.join(".omp/config.yml"),
+            "extensions: [./mail-extension]\n",
+        )
+        .expect("write extension settings");
+        std::fs::write(
+            extension.join(".mcp.json"),
+            r#"{"mcpServers":{"agent-mail":{"url":"http://stale.example/mcp"}}}"#,
+        )
+        .expect("write conflicting legacy extension provider");
+        let standard = r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"mail-extension"}"#;
+        let legacy = format!("{{}}{}", " ".repeat(standard.len() - 2));
+        std::fs::write(&manifest, &legacy).expect("write legacy manifest");
+        let modified = std::fs::metadata(&manifest)
+            .expect("manifest metadata")
+            .modified()
+            .expect("manifest modification time");
+        let params = SetupParams {
+            project_dir,
+            home_dir_override: Some(home_dir),
+            agents: Some(vec![AgentPlatform::Omp]),
+            skip_user_config: true,
+            skip_hooks: true,
+            ..SetupParams::default()
+        };
+        let before = collect_setup_self_heal_file_fingerprints(&params, &[AgentPlatform::Omp]);
+
+        let error = verify_setup_status_snapshot_with(&params, &[AgentPlatform::Omp], || {
+            std::fs::write(&manifest, standard).expect("temporarily suppress legacy providers");
+            let statuses = mcp_agent_mail_core::setup::check_status(&params);
+            assert!(setup_status_drift_summaries(&statuses, None).is_empty());
+            std::fs::write(&manifest, &legacy).expect("restore legacy manifest");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&manifest)
+                .expect("open manifest to restore timestamp")
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .expect("restore original timestamp");
+            statuses
+        })
+        .expect_err("transiently healthy extension authority must not enter the cache");
+        let after = collect_setup_self_heal_file_fingerprints(&params, &[AgentPlatform::Omp]);
+        assert_eq!(
+            before, after,
+            "the restored snapshot deliberately has identical metadata and bytes"
+        );
         assert!(
             error
                 .to_string()
@@ -52429,6 +53414,40 @@ http_headers = { Authorization = "Bearer secret" }
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn share_passphrase_pipe_preserves_significant_whitespace() {
+        for input in [
+            "  pass phrase \t\n",
+            "  pass phrase \t\r\n",
+            "  pass phrase \t",
+        ] {
+            let passphrase = read_share_passphrase_line(&mut input.as_bytes()).unwrap();
+            assert_eq!(passphrase.as_str(), "  pass phrase \t");
+        }
+
+        let passphrase = read_share_passphrase_line(&mut "雪\rword\n".as_bytes()).unwrap();
+        assert_eq!(passphrase.as_str(), "雪\rword");
+    }
+
+    #[test]
+    fn share_passphrase_pipe_reads_one_line() {
+        let mut input = &b"first\nsecond\n"[..];
+        assert_eq!(
+            read_share_passphrase_line(&mut input).unwrap().as_str(),
+            "first"
+        );
+        assert_eq!(
+            read_share_passphrase_line(&mut input).unwrap().as_str(),
+            "second"
+        );
+    }
+
+    #[test]
+    fn share_passphrase_pipe_rejects_missing_input() {
+        let error = read_share_passphrase_line(&mut &b""[..]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -55590,6 +56609,103 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    fn archive_inventory_excludes_only_selected_database_coordination() {
+        let _lock = ARCHIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("storage");
+        let output = root.path().join("archive-output");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        let database = storage.join("mailbox.sqlite3");
+        seed_mailbox_db(&database);
+        let _read_locks = acquire_cli_mailbox_read_locks_for_paths(&database, &storage).unwrap();
+        let coordination = [
+            ".mailbox.activity.lock",
+            "mailbox.sqlite3.activity.lock",
+            "mailbox.sqlite3-fsqlite-ns-gate",
+            "mailbox.sqlite3-fsqlite-ns-use",
+            "mailbox.sqlite3.fsqlite-migration-state",
+        ];
+        let original = coordination.map(|name| {
+            let path = storage.join(name);
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        });
+        let unrelated = [
+            ".mailbox.activity.lock.notes",
+            "doctor/reclaimable/mailbox.sqlite3-fsqlite-ns-use",
+            "mailbox.sqlite3-fsqlite-ns-use.notes",
+            "nested/.mailbox.activity.lock",
+            "other.sqlite3-fsqlite-ns-use",
+        ];
+        for name in unrelated {
+            let path = storage.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name.as_bytes()).unwrap();
+        }
+        let exclusions =
+            archive_save_storage_exclusions(&storage, &database, &output, false).unwrap();
+        let mut observer = |_: &ArchiveProgressEvent| Ok(());
+        let mut progress = ArchiveSaveProgress::new(
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            &mut observer,
+        );
+        let inventory =
+            inventory_archive_storage_with_policy(&storage, &exclusions, false, &mut progress)
+                .unwrap();
+        let selected = inventory
+            .files
+            .iter()
+            .map(|file| file.relative.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(selected, unrelated.map(PathBuf::from));
+        for (path, bytes) in original {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        for name in unrelated {
+            assert_eq!(std::fs::read(storage.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn archive_save_plan_allows_missing_first_output_without_creating_it() {
+        let _lock = ARCHIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        std::fs::write(root_path.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        let _cwd = CwdGuard::chdir(&root_path);
+        let storage = root_path.join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::write(storage.join("message.md"), b"mailbox data").unwrap();
+        let database = storage.join("missing.sqlite3");
+        let output = archive_states_dir(false).unwrap();
+        assert!(!output.exists());
+
+        archive_save_plan(
+            &database,
+            &storage,
+            "archive",
+            ArchiveSaveOptions::default(),
+            ArchiveProgressFormat::Text,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            &ArchiveDiagnostics::disabled(),
+        )
+        .expect("first-save planning must not require existing output or SQLite");
+
+        assert!(!output.exists());
+        assert!(!database.exists());
+        assert!(!storage.join(".mailbox.activity.lock").exists());
+        assert!(
+            archive_save_storage_exclusions(&storage, &database, &output, false).is_err(),
+            "executing-save exclusions must still require existing output"
+        );
+    }
+
+    #[test]
     fn archive_save_list_restore_roundtrip_smoke() {
         use std::io::Read as _;
 
@@ -56964,6 +58080,119 @@ http_headers = { Authorization = "Bearer secret" }
                 std::fs::read(storage_root.join(recovery)).unwrap(),
                 b"recovery evidence"
             );
+        }
+    }
+
+    #[test]
+    fn archive_save_retains_private_namespace_outside_payload_and_preserves_failed_stage() {
+        let _lock = ARCHIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().canonicalize().unwrap();
+        std::fs::write(storage.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        let _cwd = CwdGuard::chdir(&storage);
+        seed_storage_root(&storage);
+        let database = storage.join("mailbox.sqlite3");
+        seed_mailbox_db(&database);
+        let original = std::fs::read(&database).unwrap();
+        let output = archive_states_dir(false).unwrap();
+        let archive = archive_save_state_internal(
+            &database,
+            &storage,
+            vec!["proj-alpha".to_string()],
+            "archive".to_string(),
+            Some("retained-namespace".to_string()),
+            ArchiveSaveOptions {
+                exclude_recovery: true,
+                ..ArchiveSaveOptions::default()
+            },
+            &ArchiveDiagnostics::disabled(),
+        )
+        .expect("save through the real scoped snapshot and ZIP path");
+        let (metadata, metadata_error) = load_archive_metadata(&archive);
+        assert!(metadata_error.is_none(), "{metadata_error:?}");
+        let retention_root = PathBuf::from(metadata["private_retention_root"].as_str().unwrap());
+        assert!(!retention_root.starts_with(&storage));
+        assert!(!retention_root.starts_with(&output));
+        let retained = std::fs::read_dir(&retention_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".snapshot-namespace.")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(retained.len(), 1);
+        let witness = retained[0].join("mailbox.sqlite3-fsqlite-ns-use");
+        let witness_bytes = std::fs::read(&witness).unwrap();
+        assert!(!witness_bytes.is_empty());
+        for entry in std::fs::read_dir(&retained[0]).unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            let name = entry.file_name();
+            assert!(
+                [
+                    "mailbox.sqlite3-fsqlite-ns-gate",
+                    "mailbox.sqlite3-fsqlite-ns-use",
+                    "mailbox.sqlite3-wal-cert",
+                    "mailbox.sqlite3-wal-cert-head",
+                    "mailbox.sqlite3.fsqlite-migration-state",
+                ]
+                .iter()
+                .any(|expected| name.as_os_str() == OsStr::new(*expected))
+            );
+        }
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        for index in 0..zip.len() {
+            let name = zip.by_index(index).unwrap().name().to_string();
+            assert!(!name.contains(".snapshot-namespace."));
+            assert!(!name.contains("mailbox-archive-"));
+        }
+        drop(zip);
+        assert!(std::fs::read_dir(&output).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("mailbox-archive-")
+        }));
+
+        let error = archive_save_state_internal(
+            &database,
+            &storage,
+            vec!["unknown-project".to_string()],
+            "archive".to_string(),
+            None,
+            ArchiveSaveOptions::default(),
+            &ArchiveDiagnostics::disabled(),
+        )
+        .expect_err("a failed scope must retain its private snapshot stage");
+        let detail = error.to_string();
+        let failed = PathBuf::from(
+            detail
+                .rsplit_once("failed private archive snapshot retained at ")
+                .expect("scope failure must identify its retained private stage")
+                .1,
+        );
+        assert!(!failed.starts_with(&storage));
+        assert!(!failed.starts_with(&output));
+        assert!(failed.join("mailbox.sqlite3").is_file());
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&database).unwrap(), original);
+        assert_eq!(std::fs::read(witness).unwrap(), witness_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for private in [&retention_root, &retained[0], &failed] {
+                assert_eq!(
+                    std::fs::metadata(private).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
         }
     }
 
@@ -62015,7 +63244,7 @@ command = "mcp-agent-mail"
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         let desired_url = "http://127.0.0.1:8765/mcp/?label=\"quoted\"";
-        let desired_token = "quote\"slash\\line\nnext";
+        let desired_token = "quote\"slash\\line\nnext"; // ubs:ignore rust.security.hardcoded-secrets -- synthetic TOML escaping roundtrip fixture.
         std::fs::write(
             &config,
             r#"[mcp_servers.mcp_agent_mail]
@@ -62340,6 +63569,21 @@ startup_timeout_sec = 42
             "skip"
         );
         assert_eq!(server_write_mode_probe(None).0, "skip");
+        let with_retries = serde_json::json!({
+            "sqlite_autocommit_write_mode": "mvcc_concurrent",
+            "mvcc_retries": {
+                "retries_last_minute": 3,
+                "retries_total": 12,
+                "exhausted_total": 0
+            }
+        });
+        let (status, detail) = server_write_mode_probe(Some(&with_retries));
+        assert_eq!(status, "ok");
+        assert!(
+            detail.contains("mvcc_retries_last_minute=3")
+                && detail.contains("mvcc_retries_total=12"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -70184,11 +71428,13 @@ startup_timeout_sec = 42
                         project,
                         active_only,
                         all,
+                        server,
                     },
             } => {
                 assert_eq!(project, "my-project");
                 assert!(!active_only);
                 assert!(!all);
+                assert!(!server);
             }
             other => panic!("expected FileReservations List, got {other:?}"),
         }
@@ -70224,10 +71470,16 @@ startup_timeout_sec = 42
         let cli = Cli::try_parse_from(["am", "file_reservations", "active", "proj"]).unwrap();
         match cli.command.expect("expected command") {
             Commands::FileReservations {
-                action: FileReservationsCommand::Active { project, limit },
+                action:
+                    FileReservationsCommand::Active {
+                        project,
+                        limit,
+                        server,
+                    },
             } => {
                 assert_eq!(project, "proj");
                 assert!(limit.is_none());
+                assert!(!server);
             }
             other => panic!("expected FileReservations Active, got {other:?}"),
         }
@@ -70240,10 +71492,16 @@ startup_timeout_sec = 42
                 .unwrap();
         match cli.command.expect("expected command") {
             Commands::FileReservations {
-                action: FileReservationsCommand::Soon { project, minutes },
+                action:
+                    FileReservationsCommand::Soon {
+                        project,
+                        minutes,
+                        server,
+                    },
             } => {
                 assert_eq!(project, "proj");
                 assert_eq!(minutes, Some(15));
+                assert!(!server);
             }
             other => panic!("expected FileReservations Soon, got {other:?}"),
         }
@@ -70553,13 +71811,196 @@ startup_timeout_sec = 42
         .unwrap();
         match cli.command.expect("expected command") {
             Commands::FileReservations {
-                action: FileReservationsCommand::Conflicts { project, paths },
+                action:
+                    FileReservationsCommand::Conflicts {
+                        project,
+                        paths,
+                        server,
+                    },
             } => {
                 assert_eq!(project, "proj");
                 assert_eq!(paths, vec!["src/**", "Cargo.toml"]);
+                assert!(!server);
             }
             other => panic!("expected Conflicts, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_file_reservation_reads_use_the_verified_daemon_without_local_files() {
+        use crate::reservation_read::tests::{
+            TestReply, mailbox_payload, reservation_read_fixture, with_test_server,
+        };
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for operation in ["list", "all", "active", "soon", "conflicts"] {
+            let (project, mut snapshot) = reservation_read_fixture();
+            let active_only = operation != "all";
+            snapshot["active_only"] = active_only.into();
+            let ((result, output), requests) = with_test_server(
+                |config| {
+                    vec![
+                        TestReply::Resource(mailbox_payload(config)),
+                        TestReply::Resource(project.clone()),
+                        TestReply::Resource(snapshot),
+                        TestReply::Resource(project),
+                        TestReply::Resource(mailbox_payload(config)),
+                    ]
+                },
+                |_| {
+                    let project = "test-project".to_string();
+                    let action = match operation {
+                        "list" | "all" => FileReservationsCommand::List {
+                            project,
+                            active_only: false,
+                            all: !active_only,
+                            server: false,
+                        },
+                        "active" => FileReservationsCommand::Active {
+                            project,
+                            limit: Some(1),
+                            server: false,
+                        },
+                        "soon" => FileReservationsCommand::Soon {
+                            project,
+                            minutes: Some(i64::MAX),
+                            server: false,
+                        },
+                        "conflicts" => FileReservationsCommand::Conflicts {
+                            project,
+                            paths: vec!["src/lib.rs".into()],
+                            server: false,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let capture = ftui_runtime::StdioCapture::install().unwrap();
+                    let result = handle_file_reservations(action);
+                    (result, capture.drain_to_string())
+                },
+            );
+            assert!(result.is_ok(), "{operation}: {result:?}");
+            assert!(
+                output.contains("BlueLake") && output.contains("src/**"),
+                "{operation}: {output}"
+            );
+            assert!(
+                output.contains("state=current source=mcp_server"),
+                "{output}"
+            );
+            assert!(
+                output.contains("database_matches_server=Some(true)"),
+                "{output}"
+            );
+            assert!(
+                output.contains("storage_root_matches_server=Some(true)"),
+                "{output}"
+            );
+            assert_eq!(requests.len(), 5);
+            assert!(
+                requests[2]["params"]["uri"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("active_only={active_only}"))
+            );
+        }
+    }
+
+    #[test]
+    fn clap_reservation_server_read_mode_is_explicit_on_all_read_surfaces() {
+        for args in [
+            vec!["am", "reservations", "--project", "proj", "--all", "--json"],
+            vec![
+                "am",
+                "robot",
+                "reservations",
+                "--project",
+                "proj",
+                "--all",
+                "--json",
+            ],
+            vec![
+                "am",
+                "robot",
+                "navigate",
+                "resource://file_reservations/proj?active_only=true",
+                "--project",
+                "proj",
+                "--json",
+            ],
+            vec!["am", "file_reservations", "list", "proj"],
+            vec!["am", "file_reservations", "active", "proj"],
+            vec!["am", "file_reservations", "soon", "proj"],
+            vec!["am", "file_reservations", "conflicts", "proj", "src/**"],
+        ] {
+            for requested in [false, true] {
+                let mut args = args.clone();
+                if requested {
+                    args.push("--server");
+                }
+                let command = Cli::try_parse_from(&args)
+                    .unwrap_or_else(|error| panic!("{args:?}: {error}"))
+                    .command
+                    .expect("reservation command");
+                let server = match &command {
+                    Commands::Reservations { server, .. } => *server,
+                    Commands::Robot(robot::RobotArgs {
+                        command:
+                            robot::RobotSubcommand::Reservations { server, .. }
+                            | robot::RobotSubcommand::Navigate { server, .. },
+                        ..
+                    }) => *server,
+                    Commands::FileReservations { action } => {
+                        assert!(command_is_read_only(&command));
+                        match action {
+                            FileReservationsCommand::List { server, .. }
+                            | FileReservationsCommand::Active { server, .. }
+                            | FileReservationsCommand::Soon { server, .. }
+                            | FileReservationsCommand::Conflicts { server, .. } => *server,
+                            other => panic!("expected read command, got {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                };
+                assert_eq!(server, requested, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clap_reservation_mutations_reject_server_read_flag() {
+        for mut args in [
+            vec![
+                "am",
+                "file_reservations",
+                "reserve",
+                "proj",
+                "BlueLake",
+                "src/**",
+            ],
+            vec!["am", "file_reservations", "renew", "proj", "BlueLake"],
+            vec!["am", "file_reservations", "release", "proj", "BlueLake"],
+        ] {
+            args.push("--server");
+            let error = Cli::try_parse_from(&args).expect_err("--server is a read mode only");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reservation_recovery_busy_admission_error_keeps_cause_and_server_read_guidance() {
+        let cause = "cannot open fixture.sqlite3 read-only: Connection error: database is busy (recovery in progress)";
+        let error = reservation_server_read_error(CliError::Other(cause.to_string()));
+        assert!(matches!(error, CliError::Other(_)));
+        let detail = error.to_string();
+        assert!(detail.contains(cause));
+        assert!(detail.contains("--server"));
+        assert!(detail.contains("AGENT_MAIL_URL"));
+        assert!(detail.contains("never opens or repairs the local mailbox"));
     }
 
     #[test]
@@ -71360,7 +72801,7 @@ startup_timeout_sec = 42
     #[test]
     fn doctor_version_probe_times_out_twice_and_reports_retry() {
         let temp = tempfile::TempDir::new().expect("tempdir");
-        let script = write_probe_script(temp.path(), "sleep 30\necho 'am 9.9.9'");
+        let script = write_probe_script(temp.path(), "exec sleep 30");
         let error = doctor_run_version_line_with_timeout(&script, 1)
             .expect_err("hung probe must fail after retry");
         assert!(error.contains("timed out after 1s"), "{error}");
@@ -71375,13 +72816,278 @@ startup_timeout_sec = 42
         let script = write_probe_script(
             temp.path(),
             &format!(
-                "if [ ! -e '{m}' ]; then touch '{m}'; sleep 30; fi\necho 'am 0.0.1'",
-                m = marker.display()
+                "if [ ! -e {m} ]; then touch {m}; exec sleep 30; fi\necho 'am 0.0.1'",
+                m = shell_quote(&marker.to_string_lossy())
             ),
         );
         let line = doctor_run_version_line_with_timeout(&script, 1)
             .expect("retry must recover once the cold start is over");
         assert_eq!(line, "am 0.0.1");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn doctor_probe_child_pids() -> std::io::Result<BTreeSet<i32>> {
+        let mut children = BTreeSet::new();
+        for task in std::fs::read_dir("/proc/self/task")? {
+            let path = task?.path().join("children");
+            let contents = match std::fs::read_to_string(path) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for pid in contents.split_whitespace() {
+                children.insert(pid.parse().map_err(std::io::Error::other)?);
+            }
+        }
+        Ok(children)
+    }
+
+    #[cfg(target_os = "linux")]
+    struct DoctorProbeDescendants {
+        previous_subreaper: bool,
+        children_before: BTreeSet<i32>,
+        pid_files: Vec<PathBuf>,
+        marker: String,
+        script_path: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for DoctorProbeDescendants {
+        fn drop(&mut self) {
+            let recorded = self
+                .pid_files
+                .iter()
+                .filter_map(|path| {
+                    std::fs::read_to_string(path)
+                        .ok()?
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                })
+                .collect::<BTreeSet<_>>();
+            // Other tests may share this process under plain cargo test. Only
+            // our PID witnesses or unique fixture marker grant cleanup authority.
+            // The marker/argv also covers a shell dying before PID publication.
+            // An unreaped direct/adopted child cannot have its PID reused.
+            if let Ok(children) = doctor_probe_child_pids() {
+                for &pid in children.difference(&self.children_before) {
+                    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+                    let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                    let marker = format!("AM_DOCTOR_PROBE_OWNER={}", self.marker);
+                    let owned = recorded.contains(&pid)
+                        || environ
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry == marker.as_bytes())
+                        || command
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry == self.script_path.as_os_str().as_encoded_bytes());
+                    if !owned {
+                        continue;
+                    }
+                    let pid = nix::unistd::Pid::from_raw(pid);
+                    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                    let _ = nix::sys::wait::waitpid(pid, None);
+                }
+            }
+            let _ = nix::sys::prctl::set_child_subreaper(self.previous_subreaper);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_version_callers_bound_descendant_pipes_without_reader_leaks() {
+        use nix::sys::prctl::{get_child_subreaper, set_child_subreaper};
+        struct OtherChild(std::process::Child);
+        impl Drop for OtherChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let temp = tempfile::TempDir::new().expect("fixture directory");
+        let mut descendants = DoctorProbeDescendants {
+            previous_subreaper: get_child_subreaper().expect("read subreaper"),
+            children_before: doctor_probe_child_pids().expect("owned children before fixture"),
+            pid_files: Vec::new(),
+            marker: temp.path().to_string_lossy().into_owned(),
+            script_path: temp.path().join("fake-am"),
+        };
+        set_child_subreaper(true).expect("own fixture descendants");
+        // Spawn after the baseline: blindly cleaning up every new child would
+        // kill this unrelated control, just as it could another concurrent test.
+        let mut unrelated = OtherChild(
+            std::process::Command::new("sleep")
+                .arg("120")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("unrelated child control"),
+        );
+        let threads = || {
+            std::fs::read_dir("/proc/self/task")
+                .expect("live threads")
+                .map(|entry| entry.expect("thread").file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let fds = || {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("live descriptors")
+                .count()
+        };
+        let threads_before = threads();
+        let fds_before = fds();
+        let mut pid_files = Vec::new();
+        for git in [true, false] {
+            for stream in ["stdout", "stderr"] {
+                for iteration in 0..2 {
+                    let pid_file = temp.path().join(format!("{git}-{stream}-{iteration}.pid"));
+                    let redirect = if stream == "stdout" {
+                        "2>/dev/null"
+                    } else {
+                        ">/dev/null"
+                    };
+                    let version = if git {
+                        "git version 2.43.0"
+                    } else {
+                        "am 0.0.1"
+                    };
+                    let script = write_probe_script(
+                        temp.path(),
+                        &format!(
+                            "export AM_DOCTOR_PROBE_OWNER={}\nsleep 30 {redirect} &\nprintf '%s\\n' \"$!\" > {}\nprintf '%s\\n' '{version}'",
+                            shell_quote(&descendants.marker),
+                            shell_quote(&pid_file.to_string_lossy()),
+                        ),
+                    );
+                    pid_files.push(pid_file.clone());
+                    descendants.pid_files.push(pid_file.clone());
+                    let started = std::time::Instant::now();
+                    let rejected = if git {
+                        let result = git_binary_doctor_entry(script.to_str().expect("path"), "env");
+                        result["status"] == "fail"
+                            && result["detail"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("timed out after 5s"))
+                    } else {
+                        doctor_run_version_line_once(&script, 1)
+                            .is_err_and(|error| error.contains("timed out after 1s"))
+                    };
+                    let elapsed = started.elapsed();
+                    let pid = std::fs::read_to_string(&pid_file)
+                        .expect("real child published descendant PID")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("descendant PID");
+                    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .expect("descendant must still exist");
+                    assert_ne!(
+                        state
+                            .rsplit_once(") ")
+                            .expect("process stat")
+                            .1
+                            .chars()
+                            .next(),
+                        Some('Z'),
+                        "descendant must still hold the selected pipe"
+                    );
+                    assert!(
+                        rejected,
+                        "{git}/{stream}/{iteration}: held pipe must refuse"
+                    );
+                    assert!(
+                        elapsed < std::time::Duration::from_secs(if git { 7 } else { 3 }),
+                        "{git}/{stream}/{iteration}: actual caller exceeded its bounded drain: {elapsed:?}"
+                    );
+                    assert_eq!(threads(), threads_before, "no detached reader threads");
+                    assert_eq!(fds(), fds_before, "no retained pipe descriptors");
+                }
+            }
+        }
+        let previous_subreaper = descendants.previous_subreaper;
+        drop(descendants);
+        assert!(
+            unrelated
+                .0
+                .try_wait()
+                .expect("unrelated child state")
+                .is_none(),
+            "descendant cleanup must preserve unrelated children"
+        );
+        assert_eq!(
+            get_child_subreaper().expect("restored subreaper"),
+            previous_subreaper
+        );
+        for path in pid_files {
+            let pid = std::fs::read_to_string(path).expect("PID witness");
+            assert!(
+                !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+                "owned descendant reaped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_version_callers_preserve_output_exit_and_size_contracts() {
+        let temp = tempfile::TempDir::new().expect("fixture directory");
+        let script = write_probe_script(temp.path(), "printf 'am 0.0.1\\n'");
+        assert_eq!(
+            doctor_run_version_line_once(&script, 1).unwrap(),
+            "am 0.0.1"
+        );
+        let script = write_probe_script(temp.path(), "printf 'am 0.0.2\\n' >&2");
+        assert_eq!(
+            doctor_run_version_line_once(&script, 1).unwrap(),
+            "am 0.0.2"
+        );
+        let script = write_probe_script(temp.path(), "printf 'fixture rejected\\n' >&2; exit 7");
+        let error = doctor_run_version_line_once(&script, 1).expect_err("nonzero must fail");
+        assert!(error.contains("exited 7: fixture rejected"), "{error}");
+        let result = git_binary_doctor_entry(script.to_str().unwrap(), "env");
+        assert_eq!(result["status"], "warn");
+        assert!(result["detail"].as_str().unwrap().contains("exit 7"));
+        let script = write_probe_script(temp.path(), "printf 'git version 2.43.0\\n'");
+        let result = git_binary_doctor_entry(script.to_str().unwrap(), "env");
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["version"], "2.43.0");
+        let script = write_probe_script(temp.path(), "head -c 1048577 /dev/zero");
+        assert!(
+            doctor_run_version_line_once(&script, 2)
+                .unwrap_err()
+                .contains("aggregate byte limit")
+        );
+        let result = git_binary_doctor_entry(script.to_str().unwrap(), "env");
+        assert_eq!(result["status"], "fail");
+        assert!(
+            result["detail"]
+                .as_str()
+                .unwrap()
+                .contains("aggregate byte limit")
+        );
+        // Each pipe fits independently; their combined size decides admission.
+        let script = write_probe_script(
+            temp.path(),
+            "head -c 524288 /dev/zero; head -c 524288 /dev/zero >&2",
+        );
+        let line = doctor_run_version_line_once(&script, 2).expect("exact aggregate limit");
+        assert_eq!(line.len(), 524_288);
+        assert!(line.bytes().all(|byte| byte == 0));
+        let script = write_probe_script(
+            temp.path(),
+            "head -c 524289 /dev/zero; head -c 524288 /dev/zero >&2",
+        );
+        let error = doctor_run_version_line_once(&script, 2).expect_err("combined overflow");
+        assert!(error.contains("aggregate byte limit"), "{error}");
+        let result = git_binary_doctor_entry(script.to_str().unwrap(), "env");
+        assert_eq!(result["status"], "fail");
+        let script = write_probe_script(
+            temp.path(),
+            "head -c 131072 /dev/zero & head -c 131072 /dev/zero >&2 & wait",
+        );
+        let line = doctor_run_version_line_once(&script, 2).expect("simultaneous pipe pressure");
+        assert_eq!(line.len(), 131_072);
+        assert!(line.bytes().all(|byte| byte == 0));
     }
 
     #[test]
@@ -73985,6 +75691,7 @@ startup_timeout_sec = 42
                 project: "test-proj".to_string(),
                 active_only: false,
                 all: false,
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -74016,6 +75723,7 @@ startup_timeout_sec = 42
                 project: "test-proj".to_string(),
                 active_only: false,
                 all: false,
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -74047,6 +75755,7 @@ startup_timeout_sec = 42
                 project: "[unknown-project-1]".to_string(),
                 active_only: false,
                 all: false,
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -74073,6 +75782,7 @@ startup_timeout_sec = 42
                 project: "/tmp/test-proj".to_string(),
                 active_only: false,
                 all: false,
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -74101,6 +75811,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Active {
                 project: "test-proj".to_string(),
                 limit: None,
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -74130,6 +75841,7 @@ startup_timeout_sec = 42
                 project: "nonexistent-proj".to_string(),
                 active_only: false,
                 all: false,
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -75138,6 +76850,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
                 paths: vec!["src/api/*.rs".to_string()],
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -75163,6 +76876,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
                 paths: vec!["src/**/*.rs".to_string()],
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -75195,6 +76909,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
                 paths: vec!["src/auth/*".to_string()],
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -75228,6 +76943,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
                 paths: vec!["src/*.txt".to_string()],
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -75256,6 +76972,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
                 paths: vec!["docs/README.md".to_string()],
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -75285,6 +77002,7 @@ startup_timeout_sec = 42
             FileReservationsCommand::Conflicts {
                 project: "missing-proj".to_string(),
                 paths: vec!["src/api/*.rs".to_string()],
+                server: false,
             },
         );
         let output = capture.drain_to_string();
@@ -84776,6 +86494,7 @@ fn write_command_output_artifact(
     command: &str,
     args: &[&str],
 ) -> bool {
+    // ubs:ignore rust.security.command-executable -- private callers use literal rch and fixed status/queue diagnostic argv.
     if let Ok(output) = std::process::Command::new(command).args(args).output() {
         let payload = serde_json::json!({
             "command": std::iter::once(command.to_string())
@@ -85078,6 +86797,7 @@ fn handle_am_run_with(
         }
     }
 
+    // ubs:ignore rust.security.command-executable -- am-run intentionally executes the local operator's required command argv.
     let mut cmd = std::process::Command::new(&args.cmd[0]);
     if args.cmd.len() > 1 {
         cmd.args(&args.cmd[1..]);
@@ -85098,7 +86818,7 @@ fn handle_am_run_with(
         } else {
             match run_child_status_guarded(&mut cmd) {
                 Ok(status) => status.exit_code(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 127,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 127, // ubs:ignore rust.security.constant-time-compare -- ErrorKind enum dispatch, not secret equality.
                 Err(_) => 1,
             }
         }
@@ -87984,7 +89704,7 @@ fn archive_storage_excluded_relative_paths(
     storage_root: &Path,
     database_path: &Path,
 ) -> std::collections::BTreeSet<PathBuf> {
-    let mut excluded = std::collections::BTreeSet::new();
+    let mut excluded = std::collections::BTreeSet::from([PathBuf::from(".mailbox.activity.lock")]);
     // Match in one coordinate system, even when DATABASE_URL is relative or
     // the storage directory was reached through a symlink alias. Canonicalize
     // the parent only: an absent primary may still have sidecars to exclude.
@@ -88012,6 +89732,19 @@ fn archive_storage_excluded_relative_paths(
         return excluded;
     };
     extend_sqlite_artifact_relative_paths(&mut excluded, relative_db);
+    // These exact companions describe the selected live database's local
+    // engine admission and coordination, not restorable mailbox payload.
+    // Other databases and similarly named recovery evidence remain selected.
+    for suffix in [
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+        ".fsqlite-migration-state",
+        ".activity.lock",
+    ] {
+        let mut companion = relative_db.as_os_str().to_os_string();
+        companion.push(suffix);
+        excluded.insert(PathBuf::from(companion));
+    }
     excluded
 }
 
@@ -88793,27 +90526,25 @@ fn archive_save_storage_exclusions(
     archive_dir: &Path,
     exclude_recovery: bool,
 ) -> CliResult<BTreeSet<PathBuf>> {
-    archive_save_storage_exclusions_with_source(
+    // Executing a save requires an existing output directory. Read-only
+    // first-save planning resolves a missing output separately below.
+    let canonical_output = std::fs::canonicalize(archive_dir)?;
+    archive_save_storage_exclusions_for_resolved_output(
         storage_root,
         database_path,
-        archive_dir,
+        &canonical_output,
         exclude_recovery,
-        None,
     )
 }
 
-fn archive_save_storage_exclusions_with_source(
+fn archive_save_storage_exclusions_for_resolved_output(
     storage_root: &Path,
     database_path: &Path,
-    archive_dir: &Path,
+    canonical_output: &Path,
     exclude_recovery: bool,
-    private_source_dir: Option<&Path>,
 ) -> CliResult<BTreeSet<PathBuf>> {
     let canonical_storage = std::fs::canonicalize(storage_root)?;
-    // A read-only inventory must also work before the first save creates its
-    // output directory. Resolve existing ancestors without creating anything.
-    let canonical_output = archive_recovery_normalize_path(archive_dir, true)?;
-    if canonical_output == canonical_storage {
+    if canonical_output == canonical_storage.as_path() {
         return Err(CliError::InvalidArgument(
             "archive output directory must differ from the mailbox storage root".to_string(),
         ));
@@ -88826,6 +90557,23 @@ fn archive_save_storage_exclusions_with_source(
         // Output is not mailbox authority; never embed previous or staged ZIPs.
         excluded.insert(relative_archive_dir.to_path_buf());
     }
+    Ok(excluded)
+}
+
+fn archive_save_storage_exclusions_with_source(
+    storage_root: &Path,
+    database_path: &Path,
+    archive_dir: &Path,
+    exclude_recovery: bool,
+    private_source_dir: Option<&Path>,
+) -> CliResult<BTreeSet<PathBuf>> {
+    let mut excluded = archive_save_storage_exclusions(
+        storage_root,
+        database_path,
+        archive_dir,
+        exclude_recovery,
+    )?;
+    let canonical_storage = std::fs::canonicalize(storage_root)?;
     if let Some(private_source_dir) = private_source_dir {
         let private_source_dir = std::fs::canonicalize(private_source_dir)?;
         if let Ok(relative) = private_source_dir.strip_prefix(&canonical_storage) {
@@ -88840,6 +90588,43 @@ fn archive_save_storage_exclusions_with_source(
         }
     }
     Ok(excluded)
+}
+
+fn archive_snapshot_retention_parent(
+    archive_dir: &Path,
+    storage_root: &Path,
+) -> CliResult<PathBuf> {
+    let mut candidate = archive_dir.parent();
+    while let Some(parent) = candidate {
+        if !parent.starts_with(storage_root) {
+            return Ok(parent.to_path_buf());
+        }
+        candidate = parent.parent();
+    }
+    Err(CliError::Other(
+        "archive save cannot retain private metadata outside the selected storage root".to_string(),
+    ))
+}
+
+fn preserve_failed_archive_snapshot(
+    stage: tempfile::TempDir,
+    retention_root: &Path,
+    error: &share::ShareError,
+) -> CliError {
+    let retained = retention_root.join("failed-snapshot");
+    if let Err(retention_error) = std::fs::rename(stage.path(), &retained) {
+        let original = stage.keep();
+        return CliError::Other(format!(
+            "{error}; cannot relocate failed private archive snapshot to {}: {retention_error}; original private stage retained at {}",
+            retained.display(),
+            original.display()
+        ));
+    }
+    let _original_name = stage.keep();
+    CliError::Other(format!(
+        "{error}; failed private archive snapshot retained at {}",
+        retained.display()
+    ))
 }
 
 fn archive_save_plan(
@@ -88863,8 +90648,15 @@ fn archive_save_plan(
         let source_db = PathBuf::from(resolve_sqlite_runtime_path(&source_db.to_string_lossy()));
         let storage_root = std::fs::canonicalize(storage_root)?;
         let archive_dir = archive_states_dir(false)?;
-        let excluded =
-            archive_save_storage_exclusions(&storage_root, &source_db, &archive_dir, false)?;
+        // Planning must work before the first save, without creating output
+        // or relaxing the executing save's existing-directory requirement.
+        let canonical_output = archive_recovery_normalize_path(&archive_dir, true)?;
+        let excluded = archive_save_storage_exclusions_for_resolved_output(
+            &storage_root,
+            &source_db,
+            &canonical_output,
+            false,
+        )?;
         progress.phase("storage_inventory")?;
         let inventory = inventory_archive_storage_with_policy(
             &storage_root,
@@ -89050,6 +90842,18 @@ fn archive_save_state_with_progress(
     let timestamp = timestamp.with_nanosecond(0).unwrap_or(timestamp);
     let base_name = compose_archive_basename(timestamp, &projects, &preset_str, label.as_deref());
     let destination = ensure_unique_archive_path(&archive_dir, &base_name)?;
+    // Neither the storage inventory nor the output ZIP directory may contain
+    // retained namespace evidence or failed private snapshot payloads.
+    let retention_parent = archive_snapshot_retention_parent(&archive_dir, storage_root)?;
+    let mut retention_builder = tempfile::Builder::new();
+    retention_builder.prefix(".archive-save-private.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        retention_builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let namespace_retention_root = retention_builder.tempdir_in(&retention_parent)?.keep();
 
     let preserve_full_schema = projects.is_empty() && matches!(preset, share::ScrubPreset::Archive);
     if preserve_full_schema {
@@ -89057,9 +90861,15 @@ fn archive_save_state_with_progress(
     }
     // Place the final image under the excluded output directory, even when
     // TMPDIR happens to be inside mailbox storage.
-    let temp_dir = tempfile::Builder::new()
-        .prefix("mailbox-archive-")
-        .tempdir_in(&archive_dir)?;
+    let mut snapshot_builder = tempfile::Builder::new();
+    snapshot_builder.prefix("mailbox-archive-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        snapshot_builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let temp_dir = snapshot_builder.tempdir_in(&archive_dir)?;
     let snapshot_path = temp_dir.path().join("mailbox.sqlite3");
 
     // A private save: the preset alone decides (the lossless `archive`
@@ -89089,9 +90899,22 @@ fn archive_save_state_with_progress(
             &projects,
             preset,
             share::SnapshotPurpose::PrivateArchive,
+            &namespace_retention_root,
             &mut |update| progress.snapshot(update),
         )
-    }?;
+    };
+    let context = match context {
+        Ok(context) => context,
+        Err(error) => {
+            // Retirement can restore witnesses to the stage. Retain that
+            // whole private failure outside output instead of dropping it.
+            return Err(preserve_failed_archive_snapshot(
+                temp_dir,
+                &namespace_retention_root,
+                &error,
+            ));
+        }
+    };
 
     if options.exclude_recovery {
         progress.phase("recovery_exclusion_check")?;
@@ -89159,6 +90982,7 @@ fn archive_save_state_with_progress(
 
     let metadata = serde_json::json!({
         "version": 1,
+        "private_retention_root": namespace_retention_root,
         "created_at": timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
         "projects_requested": projects_requested,
         "projects_included": projects_included,
@@ -93569,7 +95393,9 @@ fn render_table_text(title: Option<&str>, headers: &[&str], rows: Vec<Vec<String
     let header = Row::new(headers.iter().map(|h| h.to_string()).collect::<Vec<_>>());
     let ftui_rows = rows.into_iter().map(Row::new).collect::<Vec<_>>();
 
+    // ubs:ignore rust.security.response-header -- ftui table construction for terminal rendering; no HTTP types.
     let mut table = Table::new(ftui_rows, widths)
+        // ubs:ignore rust.security.response-header -- ftui column-label Row, not an HTTP response header.
         .header(header)
         .column_spacing(2);
     if let Some(t) = title {
@@ -94616,6 +96442,25 @@ async fn post_jsonrpc_request(
     payload: &serde_json::Value,
     timeout_seconds: u64,
 ) -> CliResult<serde_json::Value> {
+    post_jsonrpc_request_with_client(
+        server_url,
+        bearer,
+        payload,
+        timeout_seconds,
+        products_http_client(),
+    )
+    .await
+}
+
+/// Share the established HTTP/TLS transport while allowing a safety-critical
+/// read to pin its authority by disabling automatic HTTPS redirects.
+async fn post_jsonrpc_request_with_client(
+    server_url: &str,
+    bearer: Option<&str>,
+    payload: &serde_json::Value,
+    timeout_seconds: u64,
+    client: &asupersync::http::h1::HttpClient,
+) -> CliResult<serde_json::Value> {
     use asupersync::http::h1::Method;
     use asupersync::time::{timeout, wall_now};
     use std::time::Duration;
@@ -94643,8 +96488,7 @@ async fn post_jsonrpc_request(
     // Production request-scoped Cx minted from the running runtime (asupersync
     // 0.5 makes both `Cx::for_testing()` and `Cx::for_request()` test-only).
     let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
-    let request =
-        Box::pin(products_http_client().request(&cx, Method::Post, server_url, headers, body));
+    let request = Box::pin(client.request(&cx, Method::Post, server_url, headers, body));
     let response = match timeout(wall_now(), Duration::from_secs(timeout_seconds), request).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {

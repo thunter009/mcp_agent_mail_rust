@@ -2836,7 +2836,7 @@ pub(crate) fn sync_activated_recovery_database(db_path: &Path) -> Result<(), Sql
 
 /// Refuse startup/recovery if a prior promotion was not durably receipted, or
 /// if any finalized receipt's self-hash/chain link is invalid.
-pub(crate) fn verify_recovery_receipt_state(
+pub fn verify_recovery_receipt_state(
     storage_root: &Path,
     db_path: &Path,
 ) -> Result<(), SqlError> {

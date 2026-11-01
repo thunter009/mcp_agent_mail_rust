@@ -2,6 +2,11 @@
 //!
 //! Uses `sqlmodel_pool` for efficient connection management.
 
+#[path = "pool/sqlite_init_gate.rs"]
+mod sqlite_init_gate;
+
+use sqlite_init_gate::{SqliteInitGate, SqliteInitGateClaim, SqliteInitGateCompletion};
+
 use crate::DbConn;
 use crate::error::{DbError, DbResult, is_lock_error};
 use crate::integrity;
@@ -32,7 +37,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone)]
@@ -1337,7 +1342,7 @@ fn lock_neutral_sqlite_generation_fingerprint_with_observer(
     let Ok(parent_after) = std::fs::symlink_metadata(parent_path) else {
         return "unreadable".to_string();
     };
-    if !parent_after.file_type().is_dir() {
+    if parent_before.file_type() != parent_after.file_type() {
         return "unreadable".to_string();
     }
     #[cfg(unix)]
@@ -1559,12 +1564,19 @@ where
     primary_anchor.verify_unchanged(action).map_err(|error| {
         AutomaticRecoveryRunError::admission(AutomaticRecoveryAdmissionFailureKind::Other, error)
     })?;
-    let _breaker_file_lock = crate::recovery_breaker::try_acquire_file_lock(primary_path)
-        .map_err(|error| {
+    let _breaker_file_lock =
+        crate::recovery_breaker::try_acquire_file_lock(primary_path).map_err(|error| {
+            let reason = if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            {
+                "another process owns the durable recovery-breaker election lock"
+            } else {
+                "the durable recovery-breaker election lock could not be acquired"
+            };
             AutomaticRecoveryRunError::admission(
                 AutomaticRecoveryAdmissionFailureKind::Other,
                 SqlError::Custom(format!(
-                    "{action} for {} was deferred because another process owns the durable recovery-breaker election lock: {error}",
+                    "{action} for {} was deferred because {reason}: {error}",
                     primary_path.display()
                 )),
             )
@@ -3202,7 +3214,7 @@ pub struct DbPool {
     /// (mcp_agent_mail#176). File-backed pools resolve by normalized SQLite
     /// identity; `:memory:` pools resolve by their underlying pool `Arc`. See
     /// [`shared_message_id_allocator`].
-    message_id_allocator: Arc<crate::id_floor::MessageIdAllocator>,
+    message_id_state: Arc<PoolMessageIdState>,
     /// Canonical mailbox path this wrapper stands in for when `sqlite_path`
     /// is a private read-only materialization (a CLI snapshot of the live
     /// mailbox). Search V3 keys its process-global bridge state and the
@@ -3252,9 +3264,44 @@ enum DbPoolOpenMode {
 /// that pool's message-id allocator, and its process-unique cache generation.
 struct MessageIdAllocatorEntry {
     pool: Weak<Pool<DbConn>>,
-    allocator: Arc<crate::id_floor::MessageIdAllocator>,
+    state: Arc<PoolMessageIdState>,
     cache_generation: u64,
     storage_root_identity: PathBuf,
+}
+
+struct PoolMessageIdState {
+    allocator: Mutex<Arc<crate::id_floor::MessageIdAllocator>>,
+    opened_connection: AtomicBool,
+    /// A full pool checkout, including initialization, validation, and any
+    /// connection retuning, completed successfully for this engine pool.
+    /// Opening a handle alone does not establish this readiness.
+    successful_checkout: AtomicBool,
+}
+
+/// A capability held by the exact pool that claimed its first init gate.
+/// It travels explicitly through reconstruction, including across awaits.
+/// Only a durable promotion may exchange its old allocator for a fresh one;
+/// every other pre-promotion pool remains terminally retired.
+struct InitializingPoolOwner {
+    pool: Arc<Pool<DbConn>>,
+    state: Arc<PoolMessageIdState>,
+    /// Immutable registry generation, copied from `DbPool::engine_generation`.
+    cache_generation: u64,
+    sqlite_identity: PathBuf,
+    storage_root_identity: PathBuf,
+    gate: Arc<SqliteInitGate>,
+    adopted: AtomicBool,
+    completed: bool,
+}
+
+impl Drop for InitializingPoolOwner {
+    fn drop(&mut self) {
+        if self.adopted.load(Ordering::Acquire) && !self.completed {
+            // Cancellation, an error, an unwind, or a dropped future may not
+            // leave an exempted pool available after incomplete initialization.
+            self.pool.close();
+        }
+    }
 }
 
 struct FileMessageIdAllocatorEntry {
@@ -3285,7 +3332,7 @@ fn shared_message_id_allocator(
     pool: &Arc<Pool<DbConn>>,
     sqlite_identity: Option<&Path>,
     storage_root_identity: &Path,
-) -> DbResult<(Arc<crate::id_floor::MessageIdAllocator>, u64)> {
+) -> DbResult<(Arc<PoolMessageIdState>, u64)> {
     let per_pool_registry = MESSAGE_ID_ALLOCATORS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut per_pool_entries = per_pool_registry
         .lock()
@@ -3302,7 +3349,7 @@ fn shared_message_id_allocator(
                 storage_root_identity,
             ));
         }
-        return Ok((entry.allocator.clone(), entry.cache_generation));
+        return Ok((entry.state.clone(), entry.cache_generation));
     }
     let allocator = match sqlite_identity {
         None => Arc::new(crate::id_floor::MessageIdAllocator::new()),
@@ -3350,18 +3397,23 @@ fn shared_message_id_allocator(
             }
         }
     };
+    let state = Arc::new(PoolMessageIdState {
+        allocator: Mutex::new(allocator),
+        opened_connection: AtomicBool::new(false),
+        successful_checkout: AtomicBool::new(false),
+    });
     let generation = NEXT_POOL_CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
     per_pool_entries.insert(
         key,
         MessageIdAllocatorEntry {
             pool: Arc::downgrade(pool),
-            allocator: allocator.clone(),
+            state: state.clone(),
             cache_generation: generation,
             storage_root_identity: storage_root_identity.to_path_buf(),
         },
     );
     drop(per_pool_entries);
-    Ok((allocator, generation))
+    Ok((state, generation))
 }
 
 fn message_id_storage_root_conflict(
@@ -3384,6 +3436,7 @@ fn message_id_storage_root_conflict(
     }
 }
 
+#[cfg(test)]
 fn invalidate_file_message_id_allocator(normalized_identity: &Path) -> bool {
     let registry = FILE_MESSAGE_ID_ALLOCATORS.get_or_init(|| Mutex::new(HashMap::new()));
     let entry = registry
@@ -3603,7 +3656,7 @@ impl DbPool {
             checked_journal_size_limit(journal_size_limit)?,
         );
         let stats_sampler = Arc::new(DbPoolStatsSampler::new());
-        let (message_id_allocator, cache_generation) = shared_message_id_allocator(
+        let (message_id_state, cache_generation) = shared_message_id_allocator(
             &pool,
             authority.sqlite_identity.as_deref(),
             &authority.storage_root,
@@ -3626,7 +3679,7 @@ impl DbPool {
             skip_startup_init,
             open_mode: DbPoolOpenMode::Recovering,
             stats_sampler,
-            message_id_allocator,
+            message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
         })
@@ -3664,7 +3717,7 @@ impl DbPool {
         let journal_size_limit_state =
             shared_journal_size_limit(&pool, core_config.db_journal_size_limit_bytes);
         let init_sql = Self::connection_init_sql(config, query_only, configured_journal_size_limit);
-        let (message_id_allocator, cache_generation) = shared_message_id_allocator(
+        let (message_id_state, cache_generation) = shared_message_id_allocator(
             &pool,
             authority.sqlite_identity.as_deref(),
             &authority.storage_root,
@@ -3691,7 +3744,7 @@ impl DbPool {
                 DbPoolOpenMode::Recovering
             },
             stats_sampler,
-            message_id_allocator,
+            message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
         })
@@ -3974,7 +4027,7 @@ impl DbPool {
         let storage_root_identity = self.storage_root.clone();
         let storage_root_alias = self.storage_root_alias.clone();
         let storage_root_authority = Arc::clone(&self.storage_root_authority);
-        self.message_id_allocator
+        self.message_id_allocator()
             .archive_seed_with(cx, || async move {
                 if let Err(error) = verify_frozen_storage_root_with_descriptor(
                     &storage_root_identity,
@@ -4031,6 +4084,22 @@ impl DbPool {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.pool.is_closed()
+    }
+
+    /// Whether this live engine pool has completed at least one successful
+    /// checkout. Cache publication only constructs a lazy pool; it does not
+    /// imply that startup initialization or recovery has finished.
+    ///
+    /// This is shared across wrappers of the same engine and is not a health
+    /// probe. Recovery retirement closes the engine, making it unready even
+    /// if an earlier generation completed a checkout.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        !self.pool.is_closed()
+            && self
+                .message_id_state
+                .successful_checkout
+                .load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -4139,6 +4208,9 @@ impl DbPool {
         let skip_startup_init = self.skip_startup_init;
         let open_mode = self.open_mode;
         let cx2 = cx.clone();
+        let initializing_pool = Arc::clone(&self.pool);
+        let message_id_state = Arc::clone(&self.message_id_state);
+        let engine_generation = self.engine_generation;
 
         let out = self
             .pool
@@ -4156,7 +4228,10 @@ impl DbPool {
                 let storage_root_authority = Arc::clone(&storage_root_authority);
                 let init_sql = init_sql.clone();
                 let cx2 = cx2.clone();
+                let initializing_pool = Arc::clone(&initializing_pool);
+                let message_id_state = Arc::clone(&message_id_state);
                 async move {
+                    let mut initializing_owner = None;
                     if let Err(error) = validate_frozen_sqlite_open_authority_with_descriptor(
                         &sqlite_path,
                         sqlite_identity.as_deref(),
@@ -4191,10 +4266,21 @@ impl DbPool {
                         // every other acquire bounds its wait so a wedged or
                         // slow initialization surfaces as an attributed,
                         // retryable error instead of parking this dispatch
-                        // thread forever.
-                        match init_gate.claim_or_wait(SQLITE_INIT_GATE_WAIT_BUDGET) {
-                            SqliteInitGateClaim::Ready => {}
-                            SqliteInitGateClaim::TimedOut => {
+                        // thread forever. A cancelled waiter must also return
+                        // its reserved pool slot while the initializer remains
+                        // active, without resetting that owner's gate.
+                        match init_gate.claim_or_wait_with(SQLITE_INIT_GATE_WAIT_BUDGET, || {
+                            cx2.checkpoint().map_err(|_| {
+                                cx2.cancel_reason().unwrap_or_else(|| {
+                                    asupersync::CancelReason::user(
+                                        "pooled connection initialization wait cancelled",
+                                    )
+                                })
+                            })
+                        }) {
+                            Err(reason) => return Outcome::Cancelled(reason),
+                            Ok(SqliteInitGateClaim::Ready) => {}
+                            Ok(SqliteInitGateClaim::TimedOut) => {
                                 return Outcome::Err(SqlError::Custom(format!(
                                     "database initialization still in progress after {}s; \
                                      the mailbox is warming up or its archive reconcile is \
@@ -4202,11 +4288,25 @@ impl DbPool {
                                     SQLITE_INIT_GATE_WAIT_BUDGET.as_secs()
                                 )));
                             }
-                            SqliteInitGateClaim::Initialize => {
+                            Ok(SqliteInitGateClaim::Initialize) => {
                                 let mut completion = SqliteInitGateCompletion {
                                     gate: &init_gate,
                                     success: false,
                                 };
+                                if let Some(identity) = &sqlite_identity
+                                    && !message_id_state.opened_connection.load(Ordering::Acquire)
+                                {
+                                    initializing_owner = Some(InitializingPoolOwner {
+                                        pool: initializing_pool,
+                                        state: Arc::clone(&message_id_state),
+                                        cache_generation: engine_generation,
+                                        sqlite_identity: identity.clone(),
+                                        storage_root_identity: storage_root.clone(),
+                                        gate: Arc::clone(&init_gate),
+                                        adopted: AtomicBool::new(false),
+                                        completed: false,
+                                    });
+                                }
                                 let init_out = initialize_sqlite_file_once_with_authorities(
                                     &cx2,
                                     &sqlite_path,
@@ -4214,6 +4314,7 @@ impl DbPool {
                                     &storage_root_alias,
                                     sqlite_authority.as_deref(),
                                     Some(&storage_root_authority),
+                                    initializing_owner.as_ref(),
                                 )
                                 .await;
                                 match init_out {
@@ -4273,6 +4374,7 @@ impl DbPool {
                             Err(e) => return Outcome::Err(e),
                         }
                     };
+                    message_id_state.opened_connection.store(true, Ordering::Release);
 
                     if sqlite_path == ":memory:" && !skip_startup_init {
                         match initialize_in_memory_connection(&cx2, &conn, run_migrations).await {
@@ -4379,6 +4481,9 @@ impl DbPool {
                         return Outcome::Err(pin_err);
                     }
 
+                    if let Some(owner) = &mut initializing_owner {
+                        owner.completed = true;
+                    }
                     Outcome::Ok(conn)
                 }
             })
@@ -4409,7 +4514,11 @@ impl DbPool {
         let metrics = mcp_agent_mail_core::global_metrics();
         metrics.db.pool_acquires_total.inc();
         metrics.db.pool_acquire_latency_us.record(dur_us);
-        if !matches!(out, Outcome::Ok(_)) {
+        if matches!(out, Outcome::Ok(_)) {
+            self.message_id_state
+                .successful_checkout
+                .store(true, Ordering::Release);
+        } else {
             metrics.db.pool_acquire_errors_total.inc();
         }
 
@@ -4756,11 +4865,16 @@ impl DbPool {
     /// This guarantees consecutive message creations cannot receive the same
     /// id when durable `AUTOINCREMENT` state fails to advance. Each fresh
     /// `:memory:` pool remains isolated by underlying pool `Arc`. Resolution
-    /// happens once at construction (see [`shared_message_id_allocator`]); this
-    /// accessor is a cheap clone with no locking on the message hot path.
+    /// happens at construction (see [`shared_message_id_allocator`]). A brief
+    /// lock also permits the exact unopened initializer to adopt a fresh
+    /// allocator after its own durable recovery promotion.
     #[must_use]
     pub fn message_id_allocator(&self) -> Arc<crate::id_floor::MessageIdAllocator> {
-        self.message_id_allocator.clone()
+        self.message_id_state
+            .allocator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Run `integrity::quick_check` on `conn` and, on `IntegrityCorruption`,
@@ -5365,9 +5479,13 @@ impl DbPool {
             )));
         }
         let rotated_backup = if let Some(expected) = &existing_backup {
-            match rotate_existing_proactive_backup(
+            let rotation_time = staged_authority
+                .modified
+                .map_or_else(SystemTime::now, |modified| SystemTime::now().min(modified));
+            match rotate_existing_proactive_backup_at(
                 &bak_path,
                 expected,
+                rotation_time,
                 rename_noreplace_preserving_source,
             ) {
                 Ok(rotated) => Some(rotated),
@@ -5916,7 +6034,15 @@ const LIVE_QUERY_ONLY_POOL_CACHE_CAPACITY: usize = 4;
 /// sized pools may point at the same file, and any surviving file descriptor
 /// could keep serving pre-recovery numeric ids.
 fn retire_cached_runtime_state_after_recovery(identity: &Path, trigger: &str) {
-    let mut retired_pools = {
+    retire_cached_runtime_state_after_recovery_with_owner(identity, trigger, None);
+}
+
+fn retire_cached_runtime_state_after_recovery_with_owner(
+    identity: &Path,
+    trigger: &str,
+    initializing_owner: Option<&InitializingPoolOwner>,
+) {
+    let (mut retired_pools, initializing_cache_keys) = {
         let cache =
             POOL_CACHE.get_or_init(|| OrderedRwLock::new(LockLevel::DbPoolCache, HashMap::new()));
         let mut guard = cache.write();
@@ -5926,13 +6052,18 @@ fn retire_cached_runtime_state_after_recovery(identity: &Path, trigger: &str) {
             .cloned()
             .collect::<Vec<_>>();
         let mut pools = Vec::new();
+        let mut initializing_cache_keys = Vec::new();
         for key in &matching_keys {
-            if let Some(pool) = guard.remove(key).and_then(|weak| weak.upgrade())
-                && !pools
+            if let Some(pool) = guard.remove(key).and_then(|weak| weak.upgrade()) {
+                if initializing_owner.is_some_and(|owner| Arc::ptr_eq(&owner.pool, &pool)) {
+                    initializing_cache_keys.push(key.clone());
+                }
+                if !pools
                     .iter()
                     .any(|existing: &Arc<Pool<DbConn>>| Arc::ptr_eq(existing, &pool))
-            {
-                pools.push(pool);
+                {
+                    pools.push(pool);
+                }
             }
         }
         drop(guard);
@@ -5953,15 +6084,34 @@ fn retire_cached_runtime_state_after_recovery(identity: &Path, trigger: &str) {
                 false
             });
         }
-        pools
+        (pools, initializing_cache_keys)
     };
 
-    let message_id_allocator_invalidated = invalidate_file_message_id_allocator(identity);
-    let retired_generations = {
+    let (message_id_allocator_invalidated, retired_generations, adopted_initializing_owner) = {
         let registry = MESSAGE_ID_ALLOCATORS.get_or_init(|| Mutex::new(HashMap::new()));
         let guard = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        // Match constructor lock order. Retirement and the one permitted
+        // allocator exchange are atomic with respect to pool registration.
+        let logical_registry =
+            FILE_MESSAGE_ID_ALLOCATORS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut logical = logical_registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = logical.remove(identity);
+        let previous_allocator = previous
+            .as_ref()
+            .and_then(|entry| entry.allocator.upgrade());
+        let mut adopted_initializing_owner = false;
+        if let Some(allocator) = &previous_allocator {
+            allocator.retire();
+        }
         for entry in guard.values() {
-            if entry.allocator.is_retired()
+            if entry
+                .state
+                .allocator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_retired()
                 && let Some(pool) = entry.pool.upgrade()
                 && !retired_pools
                     .iter()
@@ -5977,8 +6127,45 @@ fn retire_cached_runtime_state_after_recovery(identity: &Path, trigger: &str) {
                 guard.get(&key).map(|entry| entry.cache_generation)
             })
             .collect::<Vec<_>>();
+        if let Some(owner) = initializing_owner
+            && owner.sqlite_identity == identity
+            && !owner.pool.is_closed()
+            && !owner.state.opened_connection.load(Ordering::Acquire)
+            && let Some(entry) = guard.get(&(Arc::as_ptr(&owner.pool) as usize))
+            && entry.cache_generation == owner.cache_generation
+            && entry.storage_root_identity == owner.storage_root_identity
+            && Arc::ptr_eq(&entry.state, &owner.state)
+        {
+            let mut allocator = owner
+                .state
+                .allocator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if previous_allocator
+                .as_ref()
+                .is_some_and(|previous| Arc::ptr_eq(previous, &allocator))
+                && owner
+                    .adopted
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let replacement = Arc::new(crate::id_floor::MessageIdAllocator::new());
+                logical.insert(
+                    identity.to_path_buf(),
+                    FileMessageIdAllocatorEntry {
+                        allocator: Arc::downgrade(&replacement),
+                        storage_root_identity: owner.storage_root_identity.clone(),
+                    },
+                );
+                *allocator = replacement;
+                drop(allocator);
+                retired_pools.retain(|pool| !Arc::ptr_eq(pool, &owner.pool));
+                adopted_initializing_owner = true;
+            }
+        }
+        drop(logical);
         drop(guard);
-        generations
+        (previous.is_some(), generations, adopted_initializing_owner)
     };
 
     for pool in &retired_pools {
@@ -5994,9 +6181,33 @@ fn retire_cached_runtime_state_after_recovery(identity: &Path, trigger: &str) {
             .get_or_init(|| OrderedRwLock::new(LockLevel::DbSqliteInitGates, HashMap::new()));
         let mut guard = gates.write();
         let before = guard.len();
-        guard.retain(|key, _| key.sqlite_identity.as_deref() != Some(identity));
+        guard.retain(|key, gate| {
+            key.sqlite_identity.as_deref() != Some(identity)
+                || initializing_owner.is_some_and(|owner| {
+                    owner.adopted.load(Ordering::Acquire) && Arc::ptr_eq(gate, &owner.gate)
+                })
+        });
         before.saturating_sub(guard.len())
     };
+
+    // Retirement removed the lazy initializer's cache publication along with
+    // old generations. Only the exact owner adopted by this retirement may
+    // regain its former weak entries. A later failed/cancelled initializer
+    // closes that engine; lookup then rejects it. Never replace a cache entry
+    // another caller published after the retirement.
+    if adopted_initializing_owner
+        && let Some(owner) = initializing_owner
+        && !owner.pool.is_closed()
+    {
+        let cache =
+            POOL_CACHE.get_or_init(|| OrderedRwLock::new(LockLevel::DbPoolCache, HashMap::new()));
+        let mut guard = cache.write();
+        for key in initializing_cache_keys {
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::downgrade(&owner.pool));
+        }
+    }
 
     if let Some(cache) = RECENT_RECONSTRUCT_CACHE.get() {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6254,6 +6465,7 @@ impl DbPoolAuthority {
 struct FrozenDirectoryAuthority {
     target_path: PathBuf,
     authority_name: &'static str,
+    #[cfg(unix)]
     expect_directory_leaf: bool,
     #[cfg(unix)]
     anchor_dir: std::fs::File,
@@ -6554,11 +6766,10 @@ impl FrozenDirectoryAuthority {
 
         #[cfg(not(unix))]
         {
-            let _ = field;
+            let _ = (field, expect_directory_leaf);
             Ok(Self {
                 target_path: target_path.to_path_buf(),
                 authority_name,
-                expect_directory_leaf,
             })
         }
     }
@@ -7239,7 +7450,13 @@ impl FrozenDirectoryAuthority {
             match std::fs::read(&path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(DbError::Io(error)),
+                Err(error) => Err(DbError::InvalidArgument {
+                    field: "storage_root",
+                    message: format!(
+                        "{context}: cannot read search_index/{file_name} under {}: {error}; refusing to cross archive authority",
+                        self.target_path.display()
+                    ),
+                }),
             }
         }
     }
@@ -7511,117 +7728,6 @@ fn sqlite_init_gate_key(
 /// [`DbError::ResourceBusy`]. Tied to [`DEFAULT_POOL_TIMEOUT_MS`] so the
 /// bound matches the pool's own acquire budget.
 const SQLITE_INIT_GATE_WAIT_BUDGET: Duration = Duration::from_millis(DEFAULT_POOL_TIMEOUT_MS);
-
-/// Outcome of [`SqliteInitGate::claim_or_wait`].
-enum SqliteInitGateClaim {
-    /// The caller won the initializer role and MUST run initialization, then
-    /// call [`SqliteInitGate::complete`] (or rely on
-    /// [`SqliteInitGateCompletion`]'s drop guard).
-    Initialize,
-    /// Initialization already completed successfully.
-    Ready,
-    /// Another task is still initializing and the wait budget elapsed.
-    TimedOut,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SqliteInitGateState {
-    NotStarted,
-    Running,
-    Done,
-}
-
-/// One-time DB init gate with BOUNDED waiting (GH#245 stall hunt, finding F1).
-///
-/// The previous shape was an `asupersync` `OnceCell<()>`: cancellation-correct,
-/// but every non-initializing caller awaited it with no deadline. When the
-/// initializer wedged (archive reconcile behind the storage publication fence,
-/// a slow migration, a filesystem stall), every DB-needing tool call parked
-/// forever in that await — dispatch threads in `futex_do_wait`, process idle,
-/// every request reported as an unattributed 30s timeout: the GH#245 outage
-/// shape. Now only the initializer runs unboundedly; waiters bound their wait
-/// with [`SQLITE_INIT_GATE_WAIT_BUDGET`] and surface a retryable, ATTRIBUTED
-/// error instead. std sync primitives on purpose: this path runs under
-/// `block_on` on dedicated dispatch threads and must not depend on async
-/// timers (GH#203).
-struct SqliteInitGate {
-    state: Mutex<SqliteInitGateState>,
-    cv: Condvar,
-}
-
-impl SqliteInitGate {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(SqliteInitGateState::NotStarted),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Claim the initializer role, or wait (bounded) for the current one.
-    ///
-    /// Failure semantics mirror the old `OnceCell::get_or_try_init`: a failed
-    /// or cancelled initialization resets to `NotStarted` (via
-    /// [`Self::complete`]) so a later caller retries it.
-    fn claim_or_wait(&self, budget: Duration) -> SqliteInitGateClaim {
-        let deadline = Instant::now() + budget;
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            match *state {
-                SqliteInitGateState::Done => return SqliteInitGateClaim::Ready,
-                SqliteInitGateState::NotStarted => {
-                    *state = SqliteInitGateState::Running;
-                    return SqliteInitGateClaim::Initialize;
-                }
-                SqliteInitGateState::Running => {
-                    let now = Instant::now();
-                    let Some(remaining) = deadline.checked_duration_since(now) else {
-                        return SqliteInitGateClaim::TimedOut;
-                    };
-                    if remaining.is_zero() {
-                        return SqliteInitGateClaim::TimedOut;
-                    }
-                    let (guard, _) = self
-                        .cv
-                        .wait_timeout(state, remaining)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state = guard;
-                }
-            }
-        }
-    }
-
-    /// Publish the initializer's outcome and wake every bounded waiter.
-    fn complete(&self, success: bool) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *state = if success {
-            SqliteInitGateState::Done
-        } else {
-            SqliteInitGateState::NotStarted
-        };
-        drop(state);
-        self.cv.notify_all();
-    }
-}
-
-/// Drop guard so the gate can never be stranded in `Running` — an initializer
-/// that unwinds (or forgets to report) resets the gate to retryable instead of
-/// condemning every future waiter to bounded timeouts with no retry.
-struct SqliteInitGateCompletion<'a> {
-    gate: &'a SqliteInitGate,
-    success: bool,
-}
-
-impl Drop for SqliteInitGateCompletion<'_> {
-    fn drop(&mut self) {
-        self.gate.complete(self.success);
-    }
-}
 
 fn sqlite_init_gate(
     sqlite_identity: Option<&Path>,
@@ -8453,6 +8559,15 @@ fn reconcile_archive_state_before_init(
     primary_path: &Path,
     storage_root: &Path,
 ) -> Result<bool, SqlError> {
+    reconcile_archive_state_before_init_with_owner(primary_path, storage_root, None)
+}
+
+#[allow(clippy::result_large_err)]
+fn reconcile_archive_state_before_init_with_owner(
+    primary_path: &Path,
+    storage_root: &Path,
+    initializing_owner: Option<&InitializingPoolOwner>,
+) -> Result<bool, SqlError> {
     if !archive_storage_root_is_authoritative_for_sqlite_path(storage_root, primary_path) {
         return Ok(false);
     }
@@ -8474,7 +8589,12 @@ fn reconcile_archive_state_before_init(
     refuse_mutating_mailbox_when_owned(primary_path, storage_root)?;
 
     if !primary_path.exists() {
-        let stats = reconstruct_sqlite_file_with_archive_salvage(primary_path, storage_root)?;
+        let stats = reconstruct_sqlite_file_with_archive_salvage_with_policy(
+            primary_path,
+            storage_root,
+            RecoveryAdmissionOutcomePolicy::RecordRecoveryOutcome,
+            initializing_owner,
+        )?;
         clear_pending_archive_drift(primary_path);
         tracing::warn!(
             path = %primary_path.display(),
@@ -8653,7 +8773,12 @@ fn reconcile_archive_state_before_init(
             )));
         }
     }
-    let stats = match reconstruct_archive_drift_of_healthy_primary(primary_path, storage_root) {
+    let stats = match reconstruct_sqlite_file_with_archive_salvage_with_policy(
+        primary_path,
+        storage_root,
+        RecoveryAdmissionOutcomePolicy::GuardMutationOnly,
+        initializing_owner,
+    ) {
         Ok(stats) => stats,
         Err(error) => {
             return archive_drift_reconstruction_failed_on_healthy_primary(
@@ -8868,7 +8993,32 @@ fn ensure_primary_not_multiply_linked(primary_path: &Path, context: &str) -> Res
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    match mcp_agent_mail_core::disk::open_regular_file_no_follow(primary_path) {
+        Ok(file) => {
+            let links =
+                mcp_agent_mail_core::disk::windows_file_link_count(&file).map_err(|error| {
+                    SqlError::Custom(format!(
+                        "{context}: failed to inspect recovery primary {}: {error}",
+                        primary_path.display()
+                    ))
+                })?;
+            if links != 1 {
+                return Err(SqlError::Custom(format!(
+                    "{context}: live database {} has {links} hard links and aliases the live database across multiple pathnames; recovery requires an exclusively owned file generation",
+                    primary_path.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SqlError::Custom(format!(
+                "{context}: failed to inspect recovery primary {}: {error}",
+                primary_path.display()
+            )));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = context;
     Ok(())
 }
@@ -8939,6 +9089,48 @@ fn with_recovery_promotion_after_validation_hook<R>(
         *slot.borrow_mut() = Some(Box::new(hook));
     });
     let _guard = ResetGuard;
+    body()
+}
+
+#[cfg(all(test, unix))]
+type AnchoredRecoveryRenameHook =
+    Box<dyn FnMut(&str, &std::ffi::OsStr, &std::ffi::OsStr) -> Option<rustix::io::Errno>>;
+
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static ANCHORED_RECOVERY_RENAME_HOOK: std::cell::RefCell<Option<AnchoredRecoveryRenameHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn run_anchored_recovery_rename_hook(
+    context: &str,
+    from_name: &std::ffi::OsStr,
+    to_name: &std::ffi::OsStr,
+) -> Option<rustix::io::Errno> {
+    ANCHORED_RECOVERY_RENAME_HOOK.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .and_then(|hook| hook(context, from_name, to_name))
+    })
+}
+
+#[cfg(all(test, unix))]
+fn with_anchored_recovery_rename_hook<R>(
+    hook: impl FnMut(&str, &std::ffi::OsStr, &std::ffi::OsStr) -> Option<rustix::io::Errno> + 'static,
+    body: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard(Option<AnchoredRecoveryRenameHook>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ANCHORED_RECOVERY_RENAME_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        ANCHORED_RECOVERY_RENAME_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _guard = ResetGuard(previous);
     body()
 }
 
@@ -9288,7 +9480,7 @@ impl AnchoredRecoveryParent {
         to_name: &std::ffi::OsStr,
         context: &str,
     ) -> Result<(), SqlError> {
-        use rustix::fs::{AtFlags, RenameFlags, renameat, renameat_with, statat};
+        use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
 
         match statat(to_parent, to_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {
@@ -9305,46 +9497,33 @@ impl AnchoredRecoveryParent {
                 )));
             }
         }
-        match renameat_with(
-            from_parent,
-            from_name,
-            to_parent,
-            to_name,
-            RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => Ok(()),
-            Err(error)
-                if error == rustix::io::Errno::NOSYS || error == rustix::io::Errno::INVAL =>
-            {
-                match statat(to_parent, to_name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => {
-                        return Err(SqlError::Custom(format!(
-                            "{context}: refusing no-replace rename because destination leaf {} became occupied",
-                            Path::new(to_name).display()
-                        )));
-                    }
-                    Err(err) if err == rustix::io::Errno::NOENT => {}
-                    Err(err) => {
-                        return Err(SqlError::Custom(format!(
-                            "{context}: failed to recheck destination leaf {}: {err}",
-                            Path::new(to_name).display()
-                        )));
-                    }
-                }
-                renameat(from_parent, from_name, to_parent, to_name).map_err(|rename_error| {
-                    SqlError::Custom(format!(
-                        "{context}: failed to rename anchored leaf {} -> {}: {rename_error}",
-                        Path::new(from_name).display(),
-                        Path::new(to_name).display()
-                    ))
-                })
-            }
-            Err(error) => Err(SqlError::Custom(format!(
-                "{context}: failed to rename anchored leaf {} -> {}: {error}",
+        // The inspection above is diagnostic only: a destination can appear
+        // immediately afterwards. Even with retained parent descriptors, an
+        // ordinary rename would replace that evidence. If the kernel or
+        // filesystem rejects NOREPLACE, preserve the original error and fail
+        // closed instead of substituting a check-then-replace operation.
+        #[cfg(test)]
+        let injected_error = run_anchored_recovery_rename_hook(context, from_name, to_name);
+        #[cfg(not(test))]
+        let injected_error: Option<rustix::io::Errno> = None;
+        injected_error
+            .map_or_else(
+                || {
+                    renameat_with(
+                        from_parent,
+                        from_name,
+                        to_parent,
+                        to_name,
+                        RenameFlags::NOREPLACE,
+                    )
+                },
+                Err,
+            )
+            .map_err(|error| SqlError::Custom(format!(
+                "{context}: atomic no-replace rename of anchored leaf {} -> {} failed: {error}; refusing a replacing rename",
                 Path::new(from_name).display(),
                 Path::new(to_name).display()
-            ))),
-        }
+            )))
     }
 
     #[allow(clippy::result_large_err)]
@@ -10191,6 +10370,10 @@ fn open_sqlite_file_with_recovery_and_authorities(
                 return Err(primary_err);
             }
 
+            mcp_agent_mail_core::global_metrics()
+                .corruption
+                .record_detection(mcp_agent_mail_core::CorruptionDetectionSource::OpenFailure);
+
             recover_sqlite_file_with_storage_root_and_authorities(
                 Path::new(sqlite_path),
                 storage_root,
@@ -10236,6 +10419,7 @@ async fn initialize_sqlite_file_once(
         storage_root,
         None,
         None,
+        None,
     )
     .await
 }
@@ -10248,6 +10432,7 @@ async fn initialize_sqlite_file_once_with_authorities(
     storage_root: &Path,
     sqlite_authority: Option<&FrozenDirectoryAuthority>,
     storage_root_authority: Option<&FrozenDirectoryAuthority>,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Outcome<(), SqlError> {
     let path = Path::new(sqlite_path);
     if sqlite_path != ":memory:" {
@@ -10298,7 +10483,9 @@ async fn initialize_sqlite_file_once_with_authorities(
         {
             return Outcome::Err(error);
         }
-        if let Err(err) = reconcile_archive_state_before_init(path, storage_root) {
+        if let Err(err) =
+            reconcile_archive_state_before_init_with_owner(path, storage_root, initializing_owner)
+        {
             return Outcome::Err(err);
         }
         if let Some(authority) = sqlite_authority
@@ -12027,7 +12214,7 @@ fn sqlite_sidecar_cleanup_nonce() -> String {
     let millis = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
-    format!("{}-{millis}", std::process::id())
+    format!("{}-{millis}", std::process::id()) // ubs:ignore — quarantine filename collision suffix, not an authority token; rename_noreplace_preserving_source refuses collisions
 }
 
 fn sqlite_cleanup_quarantine_path(sidecar_path: &Path, nonce: &str, collision: u32) -> PathBuf {
@@ -17495,9 +17682,19 @@ fn quarantine_stale_proactive_backup_companions(
     Ok(None)
 }
 
+#[cfg(test)]
 fn rotate_existing_proactive_backup(
     backup_path: &Path,
     expected: &SqliteFileWitness,
+    move_backup: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> DbResult<PathBuf> {
+    rotate_existing_proactive_backup_at(backup_path, expected, SystemTime::now(), move_backup)
+}
+
+fn rotate_existing_proactive_backup_at(
+    backup_path: &Path,
+    expected: &SqliteFileWitness,
+    rotation_time: SystemTime,
     mut move_backup: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> DbResult<PathBuf> {
     if !is_real_file(backup_path) || !sqlite_recovery_candidate_is_standalone(backup_path) {
@@ -17506,7 +17703,9 @@ fn rotate_existing_proactive_backup(
             backup_path.display()
         )));
     }
-    let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
+    let timestamp = chrono::DateTime::<chrono::Utc>::from(rotation_time)
+        .format("%Y%m%d_%H%M%S")
+        .to_string();
     for collision in 0..=9_999 {
         let rotated = proactive_backup_rotation_path(backup_path, &timestamp, collision);
         if sqlite_candidate_artifact_conflicts(&rotated) {
@@ -18217,7 +18416,10 @@ fn rollback_recovery_candidate_promotion(
             ))
         })?;
     }
-    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
+    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+        .iter()
+        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
+    {
         restore_quarantined_sidecar(primary_path, suffix, "corrupt", timestamp)?;
     }
     sync_recovery_parent(primary_path)
@@ -18384,6 +18586,32 @@ fn promote_recovery_candidate_with_finalizer_and_timeout<F>(
     timestamp: &str,
     drain_timeout: std::time::Duration,
     finalize_receipt: F,
+) -> Result<(), ReconstructionCandidateFailure>
+where
+    F: Fn(
+        &crate::forensics::PreparedRecoveryReceipt,
+    ) -> Result<(), crate::forensics::RecoveryReceiptFinalizeError>,
+{
+    promote_recovery_candidate_for_initializing_owner(
+        primary_path,
+        candidate_path,
+        storage_root,
+        timestamp,
+        drain_timeout,
+        finalize_receipt,
+        None,
+    )
+}
+
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+fn promote_recovery_candidate_for_initializing_owner<F>(
+    primary_path: &Path,
+    candidate_path: &Path,
+    storage_root: &Path,
+    timestamp: &str,
+    drain_timeout: std::time::Duration,
+    finalize_receipt: F,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Result<(), ReconstructionCandidateFailure>
 where
     F: Fn(
@@ -18733,7 +18961,11 @@ where
         });
     }
 
-    retire_cached_runtime_state_after_recovery(primary_path, "durable recovery promotion");
+    retire_cached_runtime_state_after_recovery_with_owner(
+        primary_path,
+        "durable recovery promotion",
+        initializing_owner,
+    );
     if let Err(error) = crate::reconstruct::recreate_atc_sidecar_schema(primary_path) {
         return Err(ReconstructionCandidateFailure {
             error: SqlError::Custom(format!(
@@ -18759,13 +18991,15 @@ fn reconstruct_archive_into_candidate(
     storage_root: &Path,
     live_salvage_db_path: Option<&Path>,
     timestamp: &str,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Result<crate::reconstruct::ReconstructStats, ReconstructionCandidateFailure> {
-    reconstruct_archive_into_candidate_with_finalizer(
+    reconstruct_archive_into_candidate_for_initializing_owner(
         primary_path,
         storage_root,
         live_salvage_db_path,
         timestamp,
         crate::forensics::finalize_recovery_receipt,
+        initializing_owner,
     )
 }
 
@@ -18795,6 +19029,7 @@ fn preserve_failed_reconstruction_candidate(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::result_large_err)]
 fn reconstruct_archive_into_candidate_with_finalizer<F>(
     primary_path: &Path,
@@ -18802,6 +19037,30 @@ fn reconstruct_archive_into_candidate_with_finalizer<F>(
     live_salvage_db_path: Option<&Path>,
     timestamp: &str,
     finalize_receipt: F,
+) -> Result<crate::reconstruct::ReconstructStats, ReconstructionCandidateFailure>
+where
+    F: Fn(
+        &crate::forensics::PreparedRecoveryReceipt,
+    ) -> Result<(), crate::forensics::RecoveryReceiptFinalizeError>,
+{
+    reconstruct_archive_into_candidate_for_initializing_owner(
+        primary_path,
+        storage_root,
+        live_salvage_db_path,
+        timestamp,
+        finalize_receipt,
+        None,
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn reconstruct_archive_into_candidate_for_initializing_owner<F>(
+    primary_path: &Path,
+    storage_root: &Path,
+    live_salvage_db_path: Option<&Path>,
+    timestamp: &str,
+    finalize_receipt: F,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Result<crate::reconstruct::ReconstructStats, ReconstructionCandidateFailure>
 where
     F: Fn(
@@ -18822,12 +19081,14 @@ where
 
     match reconstruct_result {
         Ok(stats) => match sqlite_recovery_candidate_passes_full_integrity_check(&candidate_path) {
-            Ok(true) => match promote_recovery_candidate_with_finalizer(
+            Ok(true) => match promote_recovery_candidate_for_initializing_owner(
                 primary_path,
                 &candidate_path,
                 storage_root,
                 timestamp,
+                crate::write_barrier::writer_drain_timeout(),
                 finalize_receipt,
+                initializing_owner,
             ) {
                 Ok(()) => Ok(stats),
                 Err(failure) => {
@@ -18971,6 +19232,20 @@ fn restore_quarantined_primary_with_sidecar_label_at(
     timestamp: &str,
     restore_timestamp: &str,
 ) -> Result<(), SqlError> {
+    for suffix in FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES {
+        if path_is_occupied(&quarantined_sidecar_path(
+            primary_path,
+            suffix,
+            sidecar_label,
+            timestamp,
+        )) && path_is_occupied(&sqlite_sidecar_path(primary_path, suffix))
+        {
+            return Err(SqlError::Custom(format!(
+                "cannot restore {} while its FrankenSQLite namespace destination {suffix} is occupied; preserving both generations",
+                primary_path.display()
+            )));
+        }
+    }
     if path_is_occupied(primary_path) {
         quarantine_reconstructed_candidate(
             primary_path,
@@ -18995,7 +19270,13 @@ fn restore_quarantined_primary_with_sidecar_label_at(
         })?;
     }
 
-    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
+    // Restore the same complete family that promotion quarantined. Leaving
+    // namespace records behind would strand an otherwise-live old owner after
+    // a pre-commit activation/receipt failure.
+    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+        .iter()
+        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
+    {
         restore_quarantined_sidecar(primary_path, suffix, sidecar_label, timestamp)?;
     }
     if path_is_occupied(primary_path) {
@@ -19067,6 +19348,12 @@ fn quarantine_reconstructed_candidate(
     if !path_is_occupied(primary_path) {
         return Ok(None);
     }
+    if sqlite_family_carries_franken_namespace(primary_path) {
+        return Err(SqlError::Custom(format!(
+            "refusing to quarantine occupied replacement {} with FrankenSQLite namespace authority during rollback; preserving both generations",
+            primary_path.display()
+        )));
+    }
 
     let quarantined = sqlite_path_with_file_name_suffix(
         primary_path,
@@ -19135,6 +19422,12 @@ fn restore_quarantined_sidecar(
     live_os.push(suffix);
     let live_path = PathBuf::from(live_os);
     if path_is_occupied(&live_path) {
+        if FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.contains(&suffix) {
+            return Err(SqlError::Custom(format!(
+                "newly appeared FrankenSQLite namespace destination {} may have a live owner; preserving it and the quarantined original",
+                live_path.display()
+            )));
+        }
         let live_metadata = std::fs::symlink_metadata(&live_path).map_err(|error| {
             SqlError::Custom(format!(
                 "failed to inspect newly appeared sidecar {} before restoring the original: {error}",
@@ -19213,6 +19506,7 @@ fn reconstruct_sqlite_file_with_archive_salvage_inner(
     storage_root: &Path,
     capture_forensics: bool,
     salvage_existing: bool,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Result<crate::reconstruct::ReconstructStats, SqlError> {
     // #219: block new in-process writers and give in-flight ones a bounded
     // window to drain before touching the live file. Reentrant: the
@@ -19257,8 +19551,14 @@ fn reconstruct_sqlite_file_with_archive_salvage_inner(
             )));
         }
         let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
-        return reconstruct_archive_into_candidate(primary_path, storage_root, None, &timestamp)
-            .map_err(|failure| failure.error);
+        return reconstruct_archive_into_candidate(
+            primary_path,
+            storage_root,
+            None,
+            &timestamp,
+            initializing_owner,
+        )
+        .map_err(|failure| failure.error);
     }
 
     if let Err(err) = wal_checkpoint_truncate_path(primary_path) {
@@ -19279,8 +19579,14 @@ fn reconstruct_sqlite_file_with_archive_salvage_inner(
     // canonical probe; probing the live inode here would reintroduce the
     // process-wide fcntl lock-erasure hazard this recovery path is avoiding.
     let live_salvage_db_path = salvage_existing.then_some(primary_path);
-    reconstruct_archive_into_candidate(primary_path, storage_root, live_salvage_db_path, &timestamp)
-        .map_err(|failure| failure.error)
+    reconstruct_archive_into_candidate(
+        primary_path,
+        storage_root,
+        live_salvage_db_path,
+        &timestamp,
+        initializing_owner,
+    )
+    .map_err(|failure| failure.error)
 }
 
 /// Coalescing window for back-to-back archive-salvage reconstructions.
@@ -19473,9 +19779,16 @@ fn reconstruct_sqlite_file_with_archive_salvage_uncached(
     primary_path: &Path,
     storage_root: &Path,
     outcome_policy: RecoveryAdmissionOutcomePolicy,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Result<crate::reconstruct::ReconstructStats, SqlError> {
     let operation = || {
-        reconstruct_sqlite_file_with_archive_salvage_inner(primary_path, storage_root, true, true)
+        reconstruct_sqlite_file_with_archive_salvage_inner(
+            primary_path,
+            storage_root,
+            true,
+            true,
+            initializing_owner,
+        )
     };
     // A reconstruct of a MISSING or unhealthy primary is a recovery: its
     // outcome feeds the durable breaker so repeated failures back off. A
@@ -19522,6 +19835,7 @@ pub fn reconstruct_sqlite_file_with_archive_salvage(
         primary_path,
         storage_root,
         RecoveryAdmissionOutcomePolicy::RecordRecoveryOutcome,
+        None,
     )
 }
 
@@ -19533,6 +19847,7 @@ pub fn reconstruct_sqlite_file_with_archive_salvage(
 /// candidate that fails its integrity check) is reported to the caller and
 /// never recorded as a recovery failure, because the live database stays
 /// authoritative and keeps serving (br-plksu, br-bgwj1).
+#[cfg(test)]
 #[allow(clippy::result_large_err)]
 fn reconstruct_archive_drift_of_healthy_primary(
     primary_path: &Path,
@@ -19542,6 +19857,7 @@ fn reconstruct_archive_drift_of_healthy_primary(
         primary_path,
         storage_root,
         RecoveryAdmissionOutcomePolicy::GuardMutationOnly,
+        None,
     )
 }
 
@@ -19550,6 +19866,7 @@ fn reconstruct_sqlite_file_with_archive_salvage_with_policy(
     primary_path: &Path,
     storage_root: &Path,
     outcome_policy: RecoveryAdmissionOutcomePolicy,
+    initializing_owner: Option<&InitializingPoolOwner>,
 ) -> Result<crate::reconstruct::ReconstructStats, SqlError> {
     validate_sqlite_target_path(primary_path, "archive salvage reconstruction target")?;
     validate_archive_salvage_storage_root(primary_path, storage_root)?;
@@ -19570,6 +19887,7 @@ fn reconstruct_sqlite_file_with_archive_salvage_with_policy(
                     primary_path,
                     storage_root,
                     outcome_policy,
+                    initializing_owner,
                 );
             }
             Err(error) => {
@@ -19582,6 +19900,7 @@ fn reconstruct_sqlite_file_with_archive_salvage_with_policy(
                     primary_path,
                     storage_root,
                     outcome_policy,
+                    initializing_owner,
                 );
             }
         }
@@ -19602,6 +19921,7 @@ fn reconstruct_sqlite_file_with_archive_salvage_with_policy(
         primary_path,
         storage_root,
         outcome_policy,
+        initializing_owner,
     )
 }
 
@@ -20020,6 +20340,7 @@ fn ensure_sqlite_file_healthy_with_archive_inner(
         storage_root,
         false,
         true,
+        None,
     ) {
         Ok(stats) => {
             if had_primary && stats.projects == 0 && stats.agents == 0 && stats.messages == 0 {
@@ -23764,6 +24085,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkout_readiness_requires_success_and_is_shared_until_retirement() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: "sqlite:///:memory:".into(),
+            storage_root: Some(scratch.path().to_path_buf()),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let mut pool = get_or_create_pool(&config).unwrap();
+        let cached = get_cached_pool(&config).expect("published lazy pool");
+        assert!(!pool.is_initialized());
+        assert!(!cached.is_initialized());
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+
+        // Fail after the real engine has opened and initialized its schema.
+        // The owner-adoption opened_connection bit must not make this pool
+        // eligible for request admission after failed connection setup.
+        pool.init_sql = Arc::new("THIS IS NOT VALID SQL".into());
+        assert!(matches!(
+            runtime.block_on(pool.acquire(&cx)),
+            Outcome::Err(_)
+        ));
+        assert!(
+            pool.message_id_state
+                .opened_connection
+                .load(Ordering::Acquire)
+        );
+        assert!(!pool.is_initialized());
+        assert!(!cached.is_initialized());
+        assert_eq!(pool.pool.stats().active_connections, 0);
+
+        // A separately rehydrated wrapper has the valid connection setup and
+        // may retry the same engine. Readiness is then visible to both.
+        let conn = runtime
+            .block_on(cached.acquire(&cx))
+            .into_result()
+            .expect("retry lazy pool after failed first checkout");
+        conn.query_sync("SELECT 1 FROM projects LIMIT 0", &[])
+            .expect("real schema initialized");
+        drop(conn);
+        assert!(pool.is_initialized());
+        assert!(cached.is_initialized());
+
+        pool.pool.close();
+        assert!(!pool.is_initialized());
+        assert!(!cached.is_initialized());
+        assert!(get_cached_pool(&config).is_none());
+    }
+
+    #[test]
+    fn cancelled_first_checkout_leaves_lazy_pool_retriable_and_unready() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: "sqlite:///:memory:".into(),
+            storage_root: Some(scratch.path().to_path_buf()),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let pool = get_or_create_pool(&config).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(
+            runtime.block_on(pool.acquire(&cancelled)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(!pool.is_initialized());
+        assert!(
+            !pool
+                .message_id_state
+                .opened_connection
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(pool.pool.stats().active_connections, 0);
+        assert_eq!(pool.pool.stats().pending_requests, 0);
+
+        let cached = get_cached_pool(&config).expect("cancelled lazy wrapper can be retried");
+        assert!(!cached.is_initialized());
+        let live = Cx::for_testing();
+        drop(
+            runtime
+                .block_on(cached.acquire(&live))
+                .into_result()
+                .expect("fresh caller initializes the same engine"),
+        );
+        assert!(pool.is_initialized());
+        assert!(cached.is_initialized());
+    }
+
     // ── DbPoolConfig coverage ─────────────────────────────────────────
 
     #[test]
@@ -23819,81 +24239,8 @@ mod tests {
         );
     }
 
-    /// GH#245 / F1: waiters on one-time DB init are BOUNDED; only the
-    /// initializer runs unboundedly, and failure/unwind resets the gate so
-    /// initialization is retryable.
     #[test]
-    fn sqlite_init_gate_bounds_waiters_and_resets_on_failure() {
-        let gate = SqliteInitGate::new();
-        assert!(matches!(
-            gate.claim_or_wait(Duration::from_millis(10)),
-            SqliteInitGateClaim::Initialize
-        ));
-
-        // While Running, another caller times out instead of parking forever.
-        let start = Instant::now();
-        assert!(matches!(
-            gate.claim_or_wait(Duration::from_millis(50)),
-            SqliteInitGateClaim::TimedOut
-        ));
-        assert!(start.elapsed() >= Duration::from_millis(45));
-
-        // Failure resets to NotStarted: the next caller retries init.
-        gate.complete(false);
-        assert!(matches!(
-            gate.claim_or_wait(Duration::from_millis(10)),
-            SqliteInitGateClaim::Initialize
-        ));
-
-        // Success publishes Done: everyone proceeds instantly.
-        gate.complete(true);
-        assert!(matches!(
-            gate.claim_or_wait(Duration::ZERO),
-            SqliteInitGateClaim::Ready
-        ));
-    }
-
-    #[test]
-    fn sqlite_init_gate_completion_guard_resets_on_unwind_path() {
-        let gate = SqliteInitGate::new();
-        assert!(matches!(
-            gate.claim_or_wait(Duration::ZERO),
-            SqliteInitGateClaim::Initialize
-        ));
-        // Dropping the guard without marking success (what an unwinding
-        // initializer does) must reset the gate to retryable.
-        drop(SqliteInitGateCompletion {
-            gate: &gate,
-            success: false,
-        });
-        assert!(matches!(
-            gate.claim_or_wait(Duration::ZERO),
-            SqliteInitGateClaim::Initialize
-        ));
-    }
-
-    #[test]
-    fn sqlite_init_gate_wakes_waiters_when_initializer_completes() {
-        let gate = Arc::new(SqliteInitGate::new());
-        assert!(matches!(
-            gate.claim_or_wait(Duration::ZERO),
-            SqliteInitGateClaim::Initialize
-        ));
-        let signaller = Arc::clone(&gate);
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            signaller.complete(true);
-        });
-        let start = Instant::now();
-        assert!(matches!(
-            gate.claim_or_wait(Duration::from_secs(5)),
-            SqliteInitGateClaim::Ready
-        ));
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "waiter must wake on completion, not run out its full budget"
-        );
-        handle.join().expect("signaller thread");
+    fn pool_recycle_and_capacity_defaults() {
         assert_eq!(
             DEFAULT_POOL_RECYCLE_MS,
             30 * 60 * 1000,
@@ -23904,6 +24251,92 @@ mod tests {
         assert_eq!(cfg.min_connections, 25);
         assert_eq!(cfg.max_connections, 100); // 25 + 75
         assert_eq!(cfg.max_lifetime_ms, 1_800_000); // 30 min in ms
+    }
+
+    #[test]
+    fn cancelled_lazy_initializer_wait_returns_its_pool_slot_before_owner_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("cancelled-init.sqlite3");
+        let storage = temp.path().join("archive");
+        std::fs::create_dir_all(&storage).unwrap();
+        let config = DbPoolConfig {
+            database_url: sqlite_url_from_path(&database),
+            storage_root: Some(storage),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let pool = DbPool::new(&config).unwrap();
+        let gate = sqlite_init_gate(pool.sqlite_identity.as_deref(), &pool.storage_root);
+        assert!(matches!(
+            gate.claim_or_wait(Duration::ZERO),
+            SqliteInitGateClaim::Initialize
+        ));
+        let owner = SqliteInitGateCompletion {
+            gate: &gate,
+            success: false,
+        };
+        let cx = Cx::for_testing();
+        let waiter_cx = cx.clone();
+        let waiter_pool = pool.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(waiter_pool.acquire(&waiter_cx)).map(drop);
+            done_tx.send(result).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.waiter_count() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let parked = gate.waiter_count() != 0;
+        let reserved = pool.pool.stats();
+        cx.set_cancel_requested(true);
+        let completed = done_rx.recv_timeout(Duration::from_secs(2));
+        let released = pool.pool.stats();
+        let owner_retained = matches!(
+            gate.claim_or_wait(Duration::ZERO),
+            SqliteInitGateClaim::TimedOut
+        );
+        let database_unopened = !database.exists();
+        // Even an uncancellable implementation is released and reaped before
+        // a timeout assertion, so this regression never leaves a parked worker.
+        drop(owner);
+        waiter.join().expect("initialization waiter");
+        assert!(parked, "checkout did not reach the actual initializer gate");
+        assert_eq!(reserved.total_connections, 1);
+        assert_eq!(reserved.active_connections, 1);
+        assert!(matches!(
+            completed.expect("cancelled waiter retained its pool slot"),
+            Outcome::Cancelled(_)
+        ));
+        assert_eq!(released.total_connections, 0);
+        assert_eq!(released.active_connections, 0);
+        assert_eq!(released.pending_requests, 0);
+        assert!(
+            owner_retained,
+            "the waiter released the foreign initializer"
+        );
+        assert!(
+            database_unopened,
+            "the cancelled waiter opened the database"
+        );
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let conn = pool
+                .acquire(&Cx::for_testing())
+                .await
+                .into_result()
+                .expect("a fresh caller can initialize and use the returned slot");
+            let rows = conn.query_sync("SELECT 1 AS value", &[]).unwrap();
+            assert_eq!(rows[0].get_named::<i64>("value").unwrap(), 1);
+        });
     }
 
     /// GH#245 regression guard: the default pool acquire timeout must stay
@@ -25396,6 +25829,258 @@ mod tests {
     }
 
     #[test]
+    fn pooled_connections_enforce_cache_budget_residency_and_journal_size_limit_wal_cap() {
+        fn read_cache_stats(conn: &DbConn) -> std::collections::BTreeMap<String, i64> {
+            conn.query_sync("PRAGMA fsqlite.cache_stats;", &[])
+                .expect("query fsqlite.cache_stats")
+                .into_iter()
+                .filter_map(|row| {
+                    let name = row.get_as::<String>(0).ok()?;
+                    let value = row.get_as::<i64>(1).ok()?;
+                    Some((name, value))
+                })
+                .collect()
+        }
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let db_path = directory.path().join("cache-and-journal-live.sqlite3");
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let database_url = format!("sqlite:///{}", db_path.display());
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let cx = asupersync::Cx::for_testing();
+
+        // 1. Seed ~6.4 MiB of payload (~1,600 4-KiB pages) and checkpoint into main DB.
+        {
+            let seed_pool = DbPool::new(&DbPoolConfig {
+                database_url: database_url.clone(),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                cache_budget_kb: 16_384,
+                ..Default::default()
+            })
+            .expect("create seed pool");
+            runtime.block_on(async {
+                let conn = seed_pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("acquire seed conn");
+                conn.execute_raw(
+                    "CREATE TABLE IF NOT EXISTS bulk_pages (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+                )
+                .expect("create bulk_pages table");
+                let payload = "x".repeat(8_000);
+                conn.execute_raw("BEGIN IMMEDIATE;")
+                    .expect("begin seed txn");
+                for id in 0..800_i64 {
+                    conn.execute_sync(
+                        "INSERT INTO bulk_pages (id, payload) VALUES (?1, ?2)",
+                        &[
+                            sqlmodel_core::Value::BigInt(id),
+                            sqlmodel_core::Value::Text(payload.clone()),
+                        ],
+                    )
+                    .expect("insert bulk row");
+                }
+                conn.execute_raw("COMMIT;").expect("commit seed txn");
+                conn.execute_raw("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .expect("truncate checkpoint after seed");
+            });
+        }
+
+        // 2. Tight pool: max_connections=2, cache_budget_kb=4096 => PRAGMA cache_size = -2048 (512 4-KiB pages).
+        {
+            let tight_pool = DbPool::new(&DbPoolConfig {
+                database_url: database_url.clone(),
+                min_connections: 1,
+                max_connections: 2,
+                warmup_connections: 0,
+                cache_budget_kb: 4_096,
+                ..Default::default()
+            })
+            .expect("create tight pool");
+            runtime.block_on(async {
+                let conn = tight_pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("acquire tight conn");
+                assert_eq!(
+                    read_pragma_i64(&conn, "PRAGMA cache_size;", "cache_size")
+                        .expect("read tight cache_size"),
+                    -2_048
+                );
+                let rows = conn
+                    .query_sync("SELECT SUM(LENGTH(payload)) FROM bulk_pages", &[])
+                    .expect("scan bulk_pages on tight conn");
+                assert_eq!(rows[0].get_as::<i64>(0).expect("sum length"), 6_400_000);
+
+                let stats = read_cache_stats(&conn);
+                let cached_pages = *stats.get("cached_pages").expect("cached_pages metric");
+                let eviction_count = *stats.get("eviction_count").expect("eviction_count metric");
+                let admit_count = *stats.get("admit_count").expect("admit_count metric");
+                assert!(
+                    admit_count > 512,
+                    "full scan must admit >512 pages: stats={stats:?}"
+                );
+                assert!(
+                    cached_pages <= 512,
+                    "tight cache_budget_kb (512-page per-conn cap) must bound resident pages <= 512, got {cached_pages} (stats={stats:?})"
+                );
+                assert!(
+                    eviction_count > 0,
+                    "tight cache_budget_kb must evict pages during >512-page scan: stats={stats:?}"
+                );
+            });
+        }
+
+        // 3. Generous pool: max_connections=1, cache_budget_kb=16384 => PRAGMA cache_size = -16384 (4,096 pages).
+        //    Verify that lowering PRAGMA cache_size on a warm connection immediately trims resident pages,
+        //    and run the negative control for journal_size_limit (-1 leaves WAL > 1 MiB after passive autocheckpoint).
+        let wal_unbounded_bytes = {
+            let generous_pool = DbPool::new(&DbPoolConfig {
+                database_url: database_url.clone(),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                cache_budget_kb: 16_384,
+                ..Default::default()
+            })
+            .expect("create generous pool");
+            generous_pool
+                .set_journal_size_limit(524_288)
+                .expect("set 512 KiB journal_size_limit");
+            runtime.block_on(async {
+                let conn = generous_pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("acquire generous conn");
+                assert_eq!(
+                    read_pragma_i64(&conn, "PRAGMA cache_size;", "cache_size")
+                        .expect("read generous cache_size"),
+                    -16_384
+                );
+                assert_eq!(
+                    read_pragma_i64(&conn, "PRAGMA journal_size_limit;", "journal_size_limit")
+                        .expect("read journal_size_limit"),
+                    524_288
+                );
+                let rows = conn
+                    .query_sync("SELECT SUM(LENGTH(payload)) FROM bulk_pages", &[])
+                    .expect("scan bulk_pages on generous conn");
+                assert_eq!(rows[0].get_as::<i64>(0).expect("sum length"), 6_400_000);
+
+                let stats_before = read_cache_stats(&conn);
+                let cached_before = *stats_before
+                    .get("cached_pages")
+                    .expect("cached_pages before trim");
+                assert!(
+                    cached_before > 512,
+                    "generous cache_budget_kb must retain >512 pages after full scan, got {cached_before} (stats={stats_before:?})"
+                );
+
+                // Dynamically shrink cache_size to -1024 KiB (256 pages) and verify immediate trim.
+                conn.execute_raw("PRAGMA cache_size = -1024;")
+                    .expect("shrink cache_size to -1024 KiB");
+                let stats_after = read_cache_stats(&conn);
+                let cached_after = *stats_after
+                    .get("cached_pages")
+                    .expect("cached_pages after trim");
+                assert!(
+                    cached_after <= 256,
+                    "shrinking PRAGMA cache_size to -1024 KiB must immediately trim resident pages <= 256, got {cached_after} (stats={stats_after:?})"
+                );
+
+                // Negative control for journal_size_limit: with journal_size_limit = -1 (unbounded)
+                // and wal_autocheckpoint = 32 pages, committing ~400 pages (~1.6 MiB) runs a
+                // passive autocheckpoint that leaves the on-disk -wal file > 1 MiB.
+                conn.execute_raw("PRAGMA journal_size_limit = -1; PRAGMA wal_autocheckpoint = 32;")
+                    .expect("configure unbounded journal_size_limit with wal_autocheckpoint=32");
+                let update_payload = "y".repeat(8_000);
+                conn.execute_raw("BEGIN IMMEDIATE;")
+                    .expect("begin unbounded wal txn");
+                for id in 0..200_i64 {
+                    conn.execute_sync(
+                        "UPDATE bulk_pages SET payload = ?1 WHERE id = ?2",
+                        &[
+                            sqlmodel_core::Value::Text(update_payload.clone()),
+                            sqlmodel_core::Value::BigInt(id),
+                        ],
+                    )
+                    .expect("update bulk row (unbounded)");
+                }
+                conn.execute_raw("COMMIT;")
+                    .expect("commit unbounded wal txn");
+                let wal_unbounded_bytes = std::fs::metadata(&wal_path)
+                    .expect("wal metadata after unbounded commit")
+                    .len();
+                assert!(
+                    wal_unbounded_bytes > 1_000_000,
+                    "unbounded journal_size_limit (-1) should leave WAL > 1 MiB after passive autocheckpoint, got {wal_unbounded_bytes}"
+                );
+                wal_unbounded_bytes
+            })
+        };
+
+        // 4. Positive control for journal_size_limit: a pool configured with a 64 KiB
+        //    journal_size_limit (set_journal_size_limit(65_536)) promotes autocheckpoint to
+        //    Truncate when the WAL exceeds the byte cap, reclaiming the on-disk -wal file.
+        {
+            let bounded_pool = DbPool::new(&DbPoolConfig {
+                database_url,
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                cache_budget_kb: 16_384,
+                ..Default::default()
+            })
+            .expect("create bounded journal_size_limit pool");
+            bounded_pool
+                .set_journal_size_limit(65_536)
+                .expect("set pool journal_size_limit to 64 KiB");
+            runtime.block_on(async {
+                let conn = bounded_pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("acquire bounded conn");
+                assert_eq!(
+                    read_pragma_i64(&conn, "PRAGMA journal_size_limit;", "journal_size_limit")
+                        .expect("read bounded journal_size_limit"),
+                    65_536
+                );
+                conn.execute_raw("PRAGMA wal_autocheckpoint = 32;")
+                    .expect("set wal_autocheckpoint = 32");
+                let update_payload_z = "z".repeat(8_000);
+                conn.execute_raw("BEGIN IMMEDIATE;")
+                    .expect("begin bounded wal txn");
+                for id in 200..400_i64 {
+                    conn.execute_sync(
+                        "UPDATE bulk_pages SET payload = ?1 WHERE id = ?2",
+                        &[
+                            sqlmodel_core::Value::Text(update_payload_z.clone()),
+                            sqlmodel_core::Value::BigInt(id),
+                        ],
+                    )
+                    .expect("update bulk row (bounded)");
+                }
+                conn.execute_raw("COMMIT;").expect("commit bounded wal txn");
+                let wal_bounded_bytes =
+                    std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+                assert!(
+                    wal_bounded_bytes <= 65_536,
+                    "PRAGMA journal_size_limit (65536) must promote autocheckpoint to Truncate and bound on-disk WAL <= 64 KiB, got {wal_bounded_bytes} bytes (was {wal_unbounded_bytes})"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn per_connection_pragmas_omit_db_wide_journal_mode() {
         assert!(
             !schema::PRAGMA_CONN_SETTINGS_SQL.contains("journal_mode"),
@@ -26438,6 +27123,333 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn recovery_promotion_receipt_artifacts(directory: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let receipts_root = directory.join(".mcp-agent-mail-recovery-receipts");
+        for authority in std::fs::read_dir(receipts_root).expect("read receipt authorities") {
+            let authority = authority.expect("read receipt authority").path();
+            for entry in std::fs::read_dir(authority).expect("read receipt artifacts") {
+                let path = entry.expect("read receipt artifact").path();
+                if matches!(
+                    path.extension().and_then(OsStr::to_str),
+                    Some("pending" | "aborted" | "json")
+                ) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    #[cfg(unix)]
+    struct RecoveryPromotionRenameWitness {
+        candidate_bytes: Vec<u8>,
+        intent_bytes: Vec<u8>,
+    }
+
+    #[cfg(unix)]
+    fn capture_recovery_promotion_rename_witness(
+        directory: &Path,
+        candidate: &Path,
+    ) -> RecoveryPromotionRenameWitness {
+        let receipts = recovery_promotion_receipt_artifacts(directory);
+        assert_eq!(receipts.len(), 1, "one prepared intent: {receipts:?}");
+        assert_eq!(receipts[0].extension(), Some(OsStr::new("pending")));
+        // Preparation legitimately writes the receipt marker into the
+        // candidate. Preserve those exact bytes at the rename boundary.
+        RecoveryPromotionRenameWitness {
+            candidate_bytes: std::fs::read(candidate).expect("read prepared candidate witness"),
+            intent_bytes: std::fs::read(&receipts[0]).expect("read prepared intent witness"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_recovery_promotion_aborted(
+        directory: &Path,
+        primary: &Path,
+        candidate: &Path,
+        witness: &RecoveryPromotionRenameWitness,
+    ) {
+        assert_eq!(
+            std::fs::read(candidate).expect("read retained candidate"),
+            witness.candidate_bytes,
+            "a refused rename must retain the complete prepared candidate"
+        );
+        let receipts = recovery_promotion_receipt_artifacts(directory);
+        assert_eq!(receipts.len(), 1, "one terminal intent: {receipts:?}");
+        assert_eq!(
+            receipts[0].extension(),
+            Some(OsStr::new("aborted")),
+            "safe refusal or rollback must leave neither a pending nor a committed receipt"
+        );
+        assert!(
+            std::fs::symlink_metadata(&receipts[0])
+                .expect("inspect aborted intent")
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read(&receipts[0]).expect("read aborted intent"),
+            witness.intent_bytes,
+            "abort must retain the exact durable intent evidence"
+        );
+        crate::forensics::verify_recovery_receipt_state(directory, primary)
+            .expect("safe rollback and durable abort must leave receipt admission clear");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_refuses_unsupported_anchored_noreplace_without_losing_generations() {
+        use std::rc::Rc;
+
+        for failed_phase in [
+            "quarantine live database",
+            "activate reconstructed candidate",
+        ] {
+            for errno in [rustix::io::Errno::NOSYS, rustix::io::Errno::INVAL] {
+                let directory = tempfile::tempdir()
+                    .expect("retained recovery fixture")
+                    .keep();
+                let primary = directory.join("storage.sqlite3");
+                let candidate = directory.join("storage.sqlite3.candidate");
+                write_marker_db(&primary, "original-generation");
+                write_marker_db(&candidate, "candidate-generation");
+                let primary_bytes = std::fs::read(&primary).expect("read original generation");
+                let primary_inode = primary_identity(&primary);
+                let candidate_inode = primary_identity(&candidate);
+                let witness = Rc::new(RefCell::new(None));
+                let quarantine = Rc::new(RefCell::new(None));
+                let calls = Rc::new(Cell::new(0_usize));
+                let hook_witness = Rc::clone(&witness);
+                let hook_quarantine = Rc::clone(&quarantine);
+                let hook_calls = Rc::clone(&calls);
+                let hook_directory = directory.clone();
+                let hook_candidate = candidate.clone();
+                let error = with_anchored_recovery_rename_hook(
+                    move |context, _from_name, to_name| {
+                        hook_calls.set(hook_calls.get() + 1);
+                        let destination = hook_directory.join(to_name);
+                        assert!(
+                            std::fs::symlink_metadata(&destination)
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                            "the injected unsupported call must have an absent destination"
+                        );
+                        if context == "quarantine live database" {
+                            *hook_quarantine.borrow_mut() = Some(destination);
+                        }
+                        if context == failed_phase {
+                            *hook_witness.borrow_mut() =
+                                Some(capture_recovery_promotion_rename_witness(
+                                    &hook_directory,
+                                    &hook_candidate,
+                                ));
+                            Some(errno)
+                        } else {
+                            None
+                        }
+                    },
+                    || promote_recovery_candidate(&primary, &candidate, &directory),
+                )
+                .expect_err("unsupported no-replace must refuse instead of replacing");
+                let error_text = error.to_string();
+                assert!(
+                    error_text.contains(failed_phase)
+                        && error_text.contains("atomic no-replace")
+                        && error_text.contains(&errno.to_string()),
+                    "the original phase and errno must survive rollback: {error_text}"
+                );
+                assert_eq!(
+                    calls.get(),
+                    if failed_phase == "quarantine live database" {
+                        1
+                    } else {
+                        2
+                    },
+                    "activation refusal must follow a successful real source quarantine"
+                );
+                assert_eq!(std::fs::read(&primary).unwrap(), primary_bytes);
+                assert_eq!(primary_identity(&primary), primary_inode);
+                assert_eq!(primary_identity(&candidate), candidate_inode);
+                assert_eq!(
+                    sqlite_marker_value(&primary).as_deref(),
+                    Some("original-generation")
+                );
+                assert_eq!(
+                    sqlite_marker_value(&candidate).as_deref(),
+                    Some("candidate-generation")
+                );
+                let quarantine = quarantine.borrow_mut().take().expect("quarantine path");
+                assert!(
+                    std::fs::symlink_metadata(&quarantine)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                    "the source must be restored from quarantine before aborting the intent"
+                );
+                let witness = witness
+                    .borrow_mut()
+                    .take()
+                    .expect("rename boundary reached");
+                assert_recovery_promotion_aborted(&directory, &primary, &candidate, &witness);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_anchored_noreplace_preserves_raced_quarantine_destinations() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+        use std::rc::Rc;
+
+        for dangling_symlink in [false, true] {
+            let directory = tempfile::tempdir()
+                .expect("retained quarantine collision fixture")
+                .keep();
+            let primary = directory.join("storage.sqlite3");
+            let candidate = directory.join("storage.sqlite3.candidate");
+            let missing_target = directory.join("absent-symlink-target");
+            write_marker_db(&primary, "original-generation");
+            write_marker_db(&candidate, "candidate-generation");
+            let primary_bytes = std::fs::read(&primary).expect("read original generation");
+            let primary_inode = primary_identity(&primary);
+            let candidate_inode = primary_identity(&candidate);
+            let witness = Rc::new(RefCell::new(None));
+            let collision = Rc::new(RefCell::new(None));
+            let hook_witness = Rc::clone(&witness);
+            let hook_collision = Rc::clone(&collision);
+            let hook_directory = directory.clone();
+            let hook_candidate = candidate.clone();
+            let hook_missing_target = missing_target.clone();
+            let error = with_anchored_recovery_rename_hook(
+                move |context, _from_name, to_name| {
+                    assert_eq!(context, "quarantine live database");
+                    *hook_witness.borrow_mut() = Some(capture_recovery_promotion_rename_witness(
+                        &hook_directory,
+                        &hook_candidate,
+                    ));
+                    let destination = hook_directory.join(to_name);
+                    assert!(!path_is_occupied(&destination));
+                    // This runs after the helper's last statat. Return None
+                    // so the actual kernel NOREPLACE operation decides the race.
+                    let retained_file = if dangling_symlink {
+                        std::os::unix::fs::symlink(&hook_missing_target, &destination)
+                            .expect("race a dangling destination symlink");
+                        None
+                    } else {
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&destination)
+                            .expect("race a regular destination");
+                        file.write_all(b"independent-quarantine-collision-witness")
+                            .expect("write raced destination bytes");
+                        file.sync_all().expect("sync raced destination");
+                        Some(same_file::Handle::from_file(file).expect("retain collided inode"))
+                    };
+                    let metadata = std::fs::symlink_metadata(&destination)
+                        .expect("capture collided leaf identity");
+                    *hook_collision.borrow_mut() = Some((destination, metadata, retained_file));
+                    None
+                },
+                || promote_recovery_candidate(&primary, &candidate, &directory),
+            )
+            .expect_err("a destination created after inspection must not be replaced");
+            assert!(
+                error.to_string().contains("atomic no-replace"),
+                "the real syscall must reject the collision: {error}"
+            );
+            assert_eq!(std::fs::read(&primary).unwrap(), primary_bytes);
+            assert_eq!(primary_identity(&primary), primary_inode);
+            assert_eq!(primary_identity(&candidate), candidate_inode);
+            let (destination, before, retained_file) = collision
+                .borrow_mut()
+                .take()
+                .expect("destination collision injected");
+            let after = std::fs::symlink_metadata(&destination).expect("raced leaf survives");
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            if dangling_symlink {
+                assert!(after.file_type().is_symlink());
+                assert_eq!(std::fs::read_link(&destination).unwrap(), missing_target);
+                assert!(!path_is_occupied(&missing_target));
+            } else {
+                assert_eq!(
+                    primary_identity(&destination),
+                    retained_file.expect("retained regular collision witness")
+                );
+                assert_eq!(
+                    std::fs::read(&destination).unwrap(),
+                    b"independent-quarantine-collision-witness"
+                );
+            }
+            let witness = witness
+                .borrow_mut()
+                .take()
+                .expect("rename boundary reached");
+            assert_recovery_promotion_aborted(&directory, &primary, &candidate, &witness);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_real_anchored_noreplace_preserves_quarantine_and_receipt() {
+        use std::rc::Rc;
+
+        let directory = tempfile::tempdir()
+            .expect("retained successful promotion fixture")
+            .keep();
+        let primary = directory.join("storage.sqlite3");
+        let candidate = directory.join("storage.sqlite3.candidate");
+        write_marker_db(&primary, "original-generation");
+        write_marker_db(&candidate, "candidate-generation");
+        let primary_bytes = std::fs::read(&primary).expect("read original generation");
+        let primary_inode = primary_identity(&primary);
+        let candidate_inode = primary_identity(&candidate);
+        let quarantine = Rc::new(RefCell::new(None));
+        let witness = Rc::new(RefCell::new(None));
+        let hook_quarantine = Rc::clone(&quarantine);
+        let hook_witness = Rc::clone(&witness);
+        let hook_directory = directory.clone();
+        let hook_candidate = candidate.clone();
+        with_anchored_recovery_rename_hook(
+            move |context, _from_name, to_name| {
+                if context == "quarantine live database" {
+                    *hook_quarantine.borrow_mut() = Some(hook_directory.join(to_name));
+                    *hook_witness.borrow_mut() = Some(capture_recovery_promotion_rename_witness(
+                        &hook_directory,
+                        &hook_candidate,
+                    ));
+                }
+                None
+            },
+            || promote_recovery_candidate(&primary, &candidate, &directory),
+        )
+        .expect("real no-replace promotion succeeds on an unoccupied destination");
+        let quarantine = quarantine.borrow_mut().take().expect("quarantined source");
+        let witness = witness
+            .borrow_mut()
+            .take()
+            .expect("rename boundary reached");
+        assert_eq!(std::fs::read(&quarantine).unwrap(), primary_bytes);
+        assert_eq!(primary_identity(&quarantine), primary_inode);
+        assert_eq!(primary_identity(&primary), candidate_inode);
+        assert_eq!(std::fs::read(&primary).unwrap(), witness.candidate_bytes);
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert_eq!(
+            sqlite_marker_value(&primary).as_deref(),
+            Some("candidate-generation")
+        );
+        let receipts = recovery_promotion_receipt_artifacts(&directory);
+        assert_eq!(receipts.len(), 1, "one committed receipt: {receipts:?}");
+        assert_eq!(receipts[0].extension(), Some(OsStr::new("json")));
+        assert_eq!(std::fs::read(&receipts[0]).unwrap(), witness.intent_bytes);
+        crate::forensics::verify_recovery_receipt_state(&directory, &primary)
+            .expect("the committed receipt must attest the activated generation");
+    }
+
     /// Regression for the GH#364 non-converging heal loop (2026-08-18):
     /// FrankenSQLite's `-wal-cert` / `-wal-cert-head` sidecars carry
     /// frame/db_size state for the SPECIFIC database file they were written
@@ -26599,48 +27611,77 @@ mod tests {
             .expect("rejection before receipt admission must not degrade readiness");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn recovery_admission_and_promotion_reject_hard_linked_primary_aliases() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let primary_a = dir.path().join("storage-a.sqlite3");
-        let primary_b = dir.path().join("storage-b.sqlite3");
-        let candidate = dir.path().join("storage-a.sqlite3.candidate");
+        let dir = tempfile::Builder::new()
+            .prefix("recovery-primary-alias-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        eprintln!("retained recovery alias fixture: {}", dir.display());
+        let primary_a = dir.join("storage-a.sqlite3");
+        let primary_b = dir.join("storage-b.sqlite3");
+        let candidate = dir.join("storage-a.sqlite3.candidate");
         write_marker_db(&primary_a, "shared-live-generation");
         write_marker_db(&candidate, "fresh-candidate-generation");
+        let primary_before = std::fs::read(&primary_a).unwrap();
+        let candidate_before = std::fs::read(&candidate).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o400))
             .expect("plant read-only candidate mode");
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(&candidate).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&candidate, permissions)
+                .expect("plant read-only candidate attribute");
+        }
         std::fs::hard_link(&primary_a, &primary_b).expect("hard-link primary_b to primary_a");
+        let primary_identity_before = primary_identity(&primary_a);
+        let candidate_identity_before = primary_identity(&candidate);
+        assert_eq!(primary_identity(&primary_b), primary_identity_before);
 
         recovery_admission().reset();
-        let op_called = std::cell::Cell::new(false);
-        let admission_err = with_recovery_admission(&primary_a, "test recovery", || {
-            op_called.set(true);
-            Ok(())
-        })
-        .expect_err("admission must reject a multiply-linked primary database");
-        assert!(
-            admission_err.to_string().contains("has 2 hard links"),
-            "unexpected admission error: {admission_err}"
-        );
-        assert!(
-            !op_called.get(),
-            "operation body must not run for an aliased primary"
-        );
-        assert!(
-            std::fs::symlink_metadata(crate::recovery_breaker::breaker_sidecar_path(&primary_a))
-                .is_err(),
-            "rejecting an aliased primary must not create breaker authority"
-        );
+        for primary in [&primary_a, &primary_b] {
+            let op_called = std::cell::Cell::new(false);
+            let admission_err = with_recovery_admission(primary, "test recovery", || {
+                op_called.set(true);
+                Ok(())
+            })
+            .expect_err("admission must reject a multiply-linked primary database");
+            assert!(
+                admission_err.to_string().contains("has 2 hard links"),
+                "unexpected admission error: {admission_err}"
+            );
+            assert!(
+                !op_called.get(),
+                "operation body must not run for either aliased primary"
+            );
+            let absent =
+                std::fs::symlink_metadata(crate::recovery_breaker::breaker_sidecar_path(primary))
+                    .expect_err("rejecting an aliased primary must not create breaker authority");
+            assert_eq!(absent.kind(), std::io::ErrorKind::NotFound);
+        }
 
-        let promo_err = promote_recovery_candidate(&primary_a, &candidate, dir.path())
-            .expect_err("promotion must reject a multiply-linked primary database");
-        assert!(
-            promo_err.to_string().contains("has 2 hard links"),
-            "unexpected promotion error: {promo_err}"
-        );
+        for primary in [&primary_a, &primary_b] {
+            let promo_err = promote_recovery_candidate(primary, &candidate, &dir)
+                .expect_err("promotion must reject a multiply-linked primary database");
+            assert!(
+                promo_err.to_string().contains("has 2 hard links"),
+                "unexpected promotion error: {promo_err}"
+            );
+            assert_eq!(primary_identity(primary), primary_identity_before);
+            crate::forensics::verify_recovery_receipt_state(&dir, primary)
+                .expect("aliased primary rejection must not create a recovery receipt");
+        }
+        assert_eq!(primary_identity(&candidate), candidate_identity_before);
+        assert_eq!(std::fs::read(&primary_a).unwrap(), primary_before);
+        assert_eq!(std::fs::read(&primary_b).unwrap(), primary_before);
+        assert_eq!(std::fs::read(&candidate).unwrap(), candidate_before);
         assert_eq!(
             sqlite_marker_value(&primary_a).as_deref(),
             Some("shared-live-generation")
@@ -26653,6 +27694,7 @@ mod tests {
             sqlite_marker_value(&candidate).as_deref(),
             Some("fresh-candidate-generation")
         );
+        #[cfg(unix)]
         assert_eq!(
             std::fs::symlink_metadata(&candidate)
                 .expect("candidate metadata")
@@ -26662,8 +27704,14 @@ mod tests {
             0o400,
             "rejection must happen before candidate permission normalization"
         );
-        crate::forensics::verify_recovery_receipt_state(dir.path(), &primary_a)
-            .expect("aliased primary rejection must not create a recovery receipt");
+        #[cfg(windows)]
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .expect("candidate metadata")
+                .permissions()
+                .readonly(),
+            "rejection must happen before candidate attribute normalization"
+        );
     }
 
     #[cfg(unix)]
@@ -29303,6 +30351,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pool_acquire_uses_explicit_storage_root_for_archive_reconcile() {
         use asupersync::runtime::RuntimeBuilder;
 
@@ -29343,12 +30392,68 @@ mod tests {
                     storage_root: Some(configured_storage_root.clone()),
                     ..Default::default()
                 };
-                let pool = DbPool::new(&config).unwrap();
+                let pool = get_or_create_pool(&config).unwrap();
+                let competing = DbPool::new(&config).expect("competing unopened pool");
+                let old_allocator = pool.message_id_allocator();
+                assert!(Arc::ptr_eq(
+                    &old_allocator,
+                    &competing.message_id_allocator()
+                ));
+                assert!(
+                    !db_path.exists(),
+                    "first acquire must perform recovery itself"
+                );
                 let rt = RuntimeBuilder::current_thread().build().unwrap();
                 let cx = Cx::for_testing();
                 rt.block_on(async {
-                    let _conn = pool.acquire(&cx).await.into_result().expect("acquire");
+                    let conn = pool.acquire(&cx).await.into_result().expect("acquire");
+                    let rows = conn
+                        .query_sync("SELECT id, subject, body_md FROM messages", &[])
+                        .unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 1);
+                    assert_eq!(rows[0].get_named::<String>("subject").unwrap(), "First");
+                    assert!(
+                        rows[0]
+                            .get_named::<String>("body_md")
+                            .unwrap()
+                            .contains("first body")
+                    );
+                    drop(conn);
+                    let generation = crate::queries::db_generation_id(&cx, &pool)
+                        .await
+                        .into_result()
+                        .unwrap()
+                        .expect("published generation");
+                    assert_ne!(generation, "");
+                    assert!(
+                        !pool.is_closed(),
+                        "the actual initializer survives its promotion"
+                    );
+                    assert!(pool.is_initialized());
+                    let cached = get_cached_pool(&config)
+                        .expect("successful initializer keeps its cache publication");
+                    assert!(cached.is_initialized());
+                    assert_eq!(cached.engine_identity_key(), pool.engine_identity_key());
+                    assert!(
+                        competing.is_closed(),
+                        "an unopened competitor gets no exemption"
+                    );
+                    assert!(matches!(competing.acquire(&cx).await, Outcome::Err(_)));
+                    assert!(old_allocator.is_retired());
+                    assert!(!Arc::ptr_eq(&old_allocator, &pool.message_id_allocator()));
+                    assert_eq!(
+                        pool.message_id_allocator()
+                            .archive_seed(&cx, &configured_storage_root)
+                            .await
+                            .into_result()
+                            .unwrap(),
+                        1
+                    );
                 });
+                crate::forensics::verify_recovery_receipt_state(&configured_storage_root, &db_path)
+                    .expect("real archive reconstruction has a consistent durable receipt");
+                assert!(!wrong_storage_root.join("projects").exists());
 
                 let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).unwrap();
                 let rows = conn
@@ -29362,6 +30467,211 @@ mod tests {
                 assert_eq!(row.get_named::<i64>("max_id").unwrap_or(0), 1);
             },
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn initializing_recovery_owner_is_exact_and_abandoned_adoption_closes() {
+        for case in [
+            "completed",
+            "dropped_future",
+            "activation_failure",
+            "opened_owner",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = dir.path().join("handoff.sqlite3");
+            let candidate = dir.path().join("candidate.sqlite3");
+            let storage = dir.path().join("archive");
+            std::fs::create_dir_all(&storage).unwrap();
+            let config = DbPoolConfig {
+                database_url: sqlite_url_from_path(&primary),
+                storage_root: Some(storage.clone()),
+                min_connections: 0,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let cx = Cx::for_testing();
+            let old = DbPool::new(&config).unwrap();
+            runtime.block_on(async {
+                let conn = old.acquire(&cx).await.into_result().unwrap();
+                conn.execute_raw("CREATE TABLE marker(value TEXT NOT NULL); INSERT INTO marker VALUES('old-live');").unwrap();
+            });
+            let unopened = get_or_create_pool(&config).unwrap();
+            let competing = DbPool::new(&config).unwrap();
+            let selected = if case == "opened_owner" {
+                &old
+            } else {
+                &unopened
+            };
+            let previous = selected.message_id_allocator();
+            let gate = Arc::new(SqliteInitGate::new());
+            assert!(matches!(
+                gate.claim_or_wait(Duration::ZERO),
+                SqliteInitGateClaim::Initialize
+            ));
+            let mut owner = InitializingPoolOwner {
+                pool: Arc::clone(&selected.pool),
+                state: Arc::clone(&selected.message_id_state),
+                cache_generation: selected.engine_generation,
+                sqlite_identity: selected.sqlite_identity.clone().unwrap(),
+                storage_root_identity: selected.storage_root.clone(),
+                gate: Arc::clone(&gate),
+                adopted: AtomicBool::new(false),
+                completed: false,
+            };
+            write_marker_db(&candidate, "new-published");
+            let before = std::fs::read(&primary).unwrap();
+            #[cfg(unix)]
+            let namespace_before = {
+                use std::os::unix::fs::MetadataExt;
+                FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.map(|suffix| {
+                    let metadata =
+                        std::fs::metadata(sqlite_sidecar_path(&primary, suffix)).unwrap();
+                    (suffix, metadata.dev(), metadata.ino(), metadata.len())
+                })
+            };
+            let finalize: fn(
+                &crate::forensics::PreparedRecoveryReceipt,
+            )
+                -> Result<(), crate::forensics::RecoveryReceiptFinalizeError> =
+                if case == "activation_failure" {
+                    crate::forensics::finalize_recovery_receipt_with_injected_pre_rename_failure
+                } else {
+                    crate::forensics::finalize_recovery_receipt
+                };
+            let result = promote_recovery_candidate_for_initializing_owner(
+                &primary,
+                &candidate,
+                &storage,
+                "20261028_000000_000",
+                crate::write_barrier::writer_drain_timeout(),
+                finalize,
+                Some(&owner),
+            );
+            if case == "activation_failure" {
+                let failure = result.expect_err("real receipt publication failure must propagate");
+                assert!(!failure.finalized_receipt_committed);
+                assert!(!owner.adopted.load(Ordering::Acquire));
+                assert!(!previous.is_retired());
+                assert!(!old.is_closed());
+                assert!(!unopened.is_closed());
+                assert!(!competing.is_closed());
+                assert_eq!(std::fs::read(&primary).unwrap(), before);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    for (suffix, device, inode, length) in namespace_before {
+                        let metadata =
+                            std::fs::metadata(sqlite_sidecar_path(&primary, suffix)).unwrap();
+                        assert_eq!(
+                            (metadata.dev(), metadata.ino(), metadata.len()),
+                            (device, inode, length)
+                        );
+                    }
+                }
+                // The retained live owner can still have committed frames in
+                // WAL. An immutable main-file diagnostic deliberately ignores
+                // them; use the actual runtime connection for this assertion.
+                runtime.block_on(async {
+                    let conn = old.acquire(&cx).await.into_result().unwrap();
+                    let rows = conn.query_sync("SELECT value FROM marker", &[]).unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_named::<String>("value").unwrap(), "old-live");
+                });
+                assert_eq!(
+                    sqlite_marker_value(&candidate).as_deref(),
+                    Some("new-published")
+                );
+                drop(owner);
+                assert!(
+                    !unopened.is_closed(),
+                    "failed promotion grants no exemption to clean up"
+                );
+                assert!(!unopened.is_initialized());
+                assert_eq!(
+                    get_cached_pool(&config).unwrap().engine_identity_key(),
+                    unopened.engine_identity_key()
+                );
+                continue;
+            }
+            result.expect("real candidate promotion");
+            assert_eq!(
+                sqlite_marker_value(&primary).as_deref(),
+                Some("new-published")
+            );
+            crate::forensics::verify_recovery_receipt_state(&storage, &primary).unwrap();
+            assert!(old.is_closed(), "older live owners always retire");
+            assert!(competing.is_closed(), "other unopened owners also retire");
+            assert!(!old.is_initialized());
+            assert!(!competing.is_initialized());
+            assert!(previous.is_retired());
+            if case == "opened_owner" {
+                assert!(!owner.adopted.load(Ordering::Acquire));
+                assert!(unopened.is_closed());
+                assert!(get_cached_pool(&config).is_none());
+                continue;
+            }
+            assert!(owner.adopted.load(Ordering::Acquire));
+            assert!(!unopened.is_closed());
+            assert!(!Arc::ptr_eq(&previous, &unopened.message_id_allocator()));
+            assert!(!unopened.message_id_allocator().is_retired());
+            let cached = get_cached_pool(&config).expect("adopted owner's former weak entry");
+            assert_eq!(cached.engine_identity_key(), unopened.engine_identity_key());
+            assert!(
+                !cached.is_initialized(),
+                "promotion alone is not a checkout"
+            );
+            if case == "dropped_future" {
+                // Poll a real owning future to its suspension point, then
+                // cancel it by dropping it. Neither completion guard may leak.
+                let future_gate = Arc::clone(&gate);
+                let mut future = Box::pin(async move {
+                    let _owner = owner;
+                    let _completion = SqliteInitGateCompletion {
+                        gate: &future_gate,
+                        success: false,
+                    };
+                    std::future::pending::<()>().await;
+                });
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(future.as_mut(), &mut context).is_pending());
+                drop(future);
+                assert!(
+                    unopened.is_closed(),
+                    "cancelled initialization retires its adopted pool"
+                );
+                assert!(!cached.is_initialized());
+                assert!(get_cached_pool(&config).is_none());
+                assert!(matches!(
+                    gate.claim_or_wait(Duration::ZERO),
+                    SqliteInitGateClaim::Initialize
+                ));
+                assert_eq!(
+                    sqlite_marker_value(&primary).as_deref(),
+                    Some("new-published")
+                );
+                crate::forensics::verify_recovery_receipt_state(&storage, &primary).unwrap();
+            } else {
+                owner.completed = true;
+                drop(owner);
+                assert!(
+                    !unopened.is_closed(),
+                    "successful initialization retains its new generation"
+                );
+            }
+            assert!(matches!(
+                runtime.block_on(old.acquire(&cx)),
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                runtime.block_on(competing.acquire(&cx)),
+                Outcome::Err(_)
+            ));
+        }
     }
 
     /// Verify corruption detection recognizes known error messages.
@@ -31019,6 +32329,17 @@ mod tests {
         std::fs::write(&wal, b"wal").expect("write wal");
         std::fs::write(&shm, b"shm").expect("write shm");
 
+        let remaining = [
+            "-wal-cert",
+            "-wal-cert-head",
+            "-fsqlite-ns-gate",
+            "-fsqlite-ns-use",
+        ];
+        for suffix in remaining {
+            std::fs::write(sqlite_sidecar_path(&primary, suffix), suffix.as_bytes()).unwrap();
+            quarantine_sidecar(&primary, suffix, "20260218_120000_000").unwrap();
+        }
+
         std::fs::rename(&primary, &quarantined).expect("quarantine primary");
         quarantine_sidecar(&primary, "-journal", "20260218_120000_000")
             .expect("quarantine journal");
@@ -31032,6 +32353,48 @@ mod tests {
         assert_eq!(std::fs::read(&journal).unwrap(), b"journal");
         assert_eq!(std::fs::read(&wal).unwrap(), b"wal");
         assert_eq!(std::fs::read(&shm).unwrap(), b"shm");
+        for suffix in remaining {
+            assert_eq!(
+                std::fs::read(sqlite_sidecar_path(&primary, suffix)).unwrap(),
+                suffix.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_preserves_newly_occupied_namespace_authority() {
+        for suffix in FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = dir.path().join("mail.sqlite3");
+            let live = sqlite_sidecar_path(&primary, suffix);
+            let retained =
+                quarantined_sidecar_path(&primary, suffix, "corrupt", "20261028_000000_000");
+            std::fs::write(&live, b"possibly-live-owner").unwrap();
+            std::fs::write(&retained, b"original-owner").unwrap();
+            let error =
+                restore_quarantined_sidecar(&primary, suffix, "corrupt", "20261028_000000_000")
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("may have a live owner"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), b"possibly-live-owner");
+            assert_eq!(std::fs::read(&retained).unwrap(), b"original-owner");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+            std::fs::write(&primary, b"replacement-generation").unwrap();
+            let error = quarantine_reconstructed_candidate(
+                &primary,
+                "20261028_000000_000",
+                "rollback-check",
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("namespace authority"), "{error}");
+            assert_eq!(std::fs::read(&primary).unwrap(), b"replacement-generation");
+            assert_eq!(std::fs::read(&live).unwrap(), b"possibly-live-owner");
+            assert_eq!(std::fs::read(&retained).unwrap(), b"original-owner");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        }
     }
 
     #[test]
@@ -34254,6 +35617,13 @@ mod tests {
 
         ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
             .expect("a healthy primary must keep serving when the archive-drift reconcile fails");
+        let direct_err = reconcile_archive_state_before_init(&primary, &storage_root)
+            .expect_err("direct reconcile must report the uncreatable election lock")
+            .to_string();
+        assert!(
+            direct_err.contains("the durable recovery-breaker election lock could not be acquired"),
+            "EACCES on the election lock directory must not claim another process owns the lock: {direct_err}"
+        );
         assert!(
             has_pending_archive_drift(&primary),
             "the failed reconcile must leave the drift pending for the periodic retry"
@@ -34271,6 +35641,44 @@ mod tests {
         drop(restore);
         retry_archive_drift_reconcile(&primary, &storage_root)
             .expect("once the environment is writable again the pending drift reconciles");
+        assert_eq!(count_messages(&primary), 2);
+        assert!(!has_pending_archive_drift(&primary));
+    }
+
+    #[test]
+    fn archive_drift_reconcile_keeps_healthy_primary_serving_when_election_lock_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("storage");
+        let msg_dir = seed_reconstructed_primary_from_archive(&primary, &storage_root);
+        assert_eq!(count_messages(&primary), 1);
+        push_archive_ahead(&msg_dir);
+        clear_pending_archive_drift(&primary);
+
+        let held_election_lock = crate::recovery_breaker::try_acquire_file_lock(&primary)
+            .expect("hold durable recovery-breaker election lock");
+
+        let direct_err = reconcile_archive_state_before_init(&primary, &storage_root)
+            .expect_err("direct reconcile must defer while the election lock is held")
+            .to_string();
+        assert!(
+            direct_err.contains("another process owns the durable recovery-breaker election lock"),
+            "contended election lock must report lock ownership: {direct_err}"
+        );
+
+        ensure_sqlite_file_healthy_with_archive(&primary, &storage_root).expect(
+            "a healthy primary must keep serving when another owner holds the election lock",
+        );
+        assert!(
+            has_pending_archive_drift(&primary),
+            "held election lock must leave archive drift pending for periodic retry"
+        );
+        assert_eq!(count_messages(&primary), 1);
+        assert!(matches!(sqlite_file_is_healthy(&primary), Ok(true)));
+
+        drop(held_election_lock);
+        retry_archive_drift_reconcile(&primary, &storage_root)
+            .expect("once the election lock is released the pending drift reconciles");
         assert_eq!(count_messages(&primary), 2);
         assert!(!has_pending_archive_drift(&primary));
     }

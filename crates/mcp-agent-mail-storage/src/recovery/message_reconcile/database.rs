@@ -56,9 +56,23 @@ struct DeferredRetry {
 }
 
 #[derive(Debug)]
+struct StartupTail {
+    after: i64,
+    ceiling: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanLane {
+    Tail,
+    History,
+    StartupTail,
+}
+
+#[derive(Debug)]
 struct ReconcileFailure {
     detail: String,
     transient: bool,
+    optimistic_observation_changed: bool,
 }
 
 impl ReconcileFailure {
@@ -68,6 +82,19 @@ impl ReconcileFailure {
         Self {
             detail: source_error(error),
             transient: true,
+            optimistic_observation_changed: false,
+        }
+    }
+
+    fn optimistic_observation_changed() -> Self {
+        Self {
+            detail: crate::StorageError::LockContention {
+                message: "archive changed during read-only message verification; retry required"
+                    .into(),
+            }
+            .to_string(),
+            transient: true,
+            optimistic_observation_changed: true,
         }
     }
 }
@@ -77,6 +104,7 @@ impl From<String> for ReconcileFailure {
         Self {
             detail,
             transient: false,
+            optimistic_observation_changed: false,
         }
     }
 }
@@ -101,6 +129,7 @@ impl From<crate::StorageError> for ReconcileFailure {
         Self {
             detail: error.to_string(),
             transient,
+            optimistic_observation_changed: false,
         }
     }
 }
@@ -130,6 +159,13 @@ pub struct ReconcileCursor {
     // process-local: checkpoint restore keeps its scan position and retry debt,
     // but cannot claim that this worker has already completed that round.
     startup_backfill_complete: bool,
+    // A restored forward cursor may lag far below the crash window while its
+    // history cursor is already below it. Give that process's newest settled
+    // rows a finite descending lane without throwing away either checkpoint.
+    // These are process-local hints; every restart captures its own upper bound.
+    startup_tail: Option<StartupTail>,
+    startup_tail_initialized: bool,
+    next_lane_is_startup: bool,
     // Only IDs are retained. Every retry rereads the current live source and
     // repeats the ordinary authority/no-clobber checks before publication.
     retries: VecDeque<DeferredRetry>,
@@ -167,6 +203,22 @@ impl ReconcileCursor {
             self.backfill_ceiling = Some(id.saturating_sub(1));
         }
         self.next_lane_is_history = tail;
+    }
+
+    fn advance_scan(&mut self, id: i64, lane: ScanLane) {
+        match lane {
+            ScanLane::Tail => self.advance(id, true),
+            ScanLane::History => self.advance(id, false),
+            ScanLane::StartupTail => {
+                if let Some(range) = &mut self.startup_tail {
+                    range.ceiling = id.saturating_sub(1);
+                    if range.ceiling <= range.after {
+                        self.startup_tail = None;
+                    }
+                }
+            }
+        }
+        self.next_lane_is_startup = lane != ScanLane::StartupTail;
     }
 
     fn forget_retry(&mut self, id: i64) {
@@ -223,7 +275,8 @@ pub struct ReconcileReport {
     pub interrupted: bool,
     /// More bounded work should follow at catch-up cadence: an execution limit
     /// was reached, or a consumed startup history page has not yet proved the
-    /// end of its round. This is not a count of missing archive messages.
+    /// end of its round, or a consumed forward page has an eligible successor.
+    /// This is not a count of missing archive messages.
     pub budget_exhausted: bool,
     /// Scheduling hints were restored, not archive authority or read/ack state.
     pub checkpoint_restored: bool,
@@ -370,6 +423,33 @@ fn interleave_ids(tail: &[i64], history: &[i64], history_first: bool) -> Vec<(i6
     selected
 }
 
+fn interleave_startup_ids(
+    normal: &[(i64, bool)],
+    startup: &[i64],
+    startup_first: bool,
+) -> Vec<(i64, ScanLane)> {
+    let mut selected = Vec::with_capacity(normal.len() + startup.len());
+    for index in 0..normal.len().max(startup.len()) {
+        let ordinary = normal.get(index).map(|&(id, tail)| {
+            (
+                id,
+                if tail {
+                    ScanLane::Tail
+                } else {
+                    ScanLane::History
+                },
+            )
+        });
+        let recent = startup.get(index).map(|&id| (id, ScanLane::StartupTail));
+        selected.extend(if startup_first {
+            [recent, ordinary].into_iter().flatten()
+        } else {
+            [ordinary, recent].into_iter().flatten()
+        });
+    }
+    selected
+}
+
 fn normal_archive_cutoff(now_us: i64, settled_before_us: i64, archive_lag_us: u64) -> i64 {
     // A fixed grace mistakes still-queued mail for lost mail when WBQ falls
     // behind. Its repair then competes for the publication fence with the
@@ -387,12 +467,20 @@ fn normal_archive_cutoff(now_us: i64, settled_before_us: i64, archive_lag_us: u6
         .max(settled_before_us)
 }
 
+struct SelectedIds {
+    ids: Vec<(i64, ScanLane)>,
+    tail_started_after: Option<i64>,
+    // This one-ID lookahead is never admitted to payload or publication work.
+    // It witnesses remaining eligible forward work after a consumed page.
+    tail_next_id: Option<i64>,
+}
+
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
     cursor: &mut ReconcileCursor,
     cutoff: i64,
-) -> Result<Vec<(i64, bool)>, String> {
+) -> Result<SelectedIds, String> {
     let identity = pool.sqlite_identity_key();
     if identity != cursor.source_identity {
         *cursor = ReconcileCursor {
@@ -427,22 +515,91 @@ fn select_ids(
         cursor.backfill_ceiling = None;
         cursor.next_lane_is_history = false;
         cursor.startup_backfill_complete = false;
+        cursor.startup_tail = None;
+        cursor.startup_tail_initialized = false;
     }
-    let mut tail = if let Some(after) = cursor.tail_after {
-        conn.query_sync(
-            "SELECT id FROM messages WHERE id > ? AND created_ts <= ? ORDER BY id ASC LIMIT ?",
-            &[after.into(), cutoff.into(), IDS_PER_LANE.into()],
-        )
+    if !cursor.startup_tail_initialized {
+        if cursor.persist_progress
+            && cursor.settled_before_us > 0
+            && let Some(after) = cursor.tail_after
+        {
+            let rows = conn
+                .query_sync(
+                    "SELECT id FROM messages WHERE id > ? AND created_ts <= ? ORDER BY id DESC LIMIT 1",
+                    &[after.into(), cursor.settled_before_us.into()],
+                )
+                .map_err(source_error)?;
+            cursor.startup_tail = rows
+                .first()
+                .map(|row| row.get_named::<i64>("id").map_err(source_error))
+                .transpose()?
+                .map(|ceiling| StartupTail { after, ceiling });
+        }
+        cursor.startup_tail_initialized = true;
+        cursor.next_lane_is_startup = cursor.startup_tail.is_some();
+    }
+    let tail_started_after = cursor.tail_after;
+    let (mut tail, tail_next_id) = if let Some(after) = tail_started_after {
+        // Creation timestamps precede insertion and are not ordered by ID:
+        // an older send can commit after a younger one. Filtering SQL by age
+        // would let the watermark jump over the younger row, losing it from
+        // this lane even after its grace expires. Read one bounded ID page
+        // and stop at the first unsettled row instead. History and due retries
+        // still make independent progress beyond that scheduling barrier.
+        let rows = conn
+            .query_sync(
+                "SELECT id, created_ts FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+                &[after.into(), (IDS_PER_LANE + 1).into()],
+            )
+            .map_err(source_error)?;
+        let mut tail = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.get_named::<i64>("created_ts").map_err(source_error)? > cutoff {
+                break;
+            }
+            tail.push(row.get_named::<i64>("id").map_err(source_error)?);
+        }
+        let next = if i64::try_from(tail.len()).is_ok_and(|len| len > IDS_PER_LANE) {
+            tail.pop()
+        } else {
+            None
+        };
+        (tail, next)
     } else {
-        conn.query_sync(
-            "SELECT id FROM messages WHERE created_ts <= ? ORDER BY id DESC LIMIT ?",
-            &[cutoff.into(), IDS_PER_LANE.into()],
-        )
-    }
-    .map_err(source_error)?
-    .into_iter()
-    .map(|row| row.get_named::<i64>("id").map_err(source_error))
-    .collect::<Result<Vec<_>, _>>()?;
+        // The initial newest-page shortcut must retain the same barrier. If
+        // its eligible page lies entirely above an unsettled lower ID, seed
+        // the forward hint immediately before that row, not above it. This
+        // records no archive proof and does not put young mail in the retry
+        // lane (which deliberately bypasses the write-behind grace). Bound
+        // both reads to the already observed maximum: an older request that
+        // commits after the barrier read must remain future forward work, not
+        // let this newest page jump over an intervening younger commit.
+        let first_unsettled = conn
+            .query_sync(
+                "SELECT id FROM messages WHERE id > 0 AND id <= ? AND created_ts > ? ORDER BY id ASC LIMIT 1",
+                &[max_id.into(), cutoff.into()],
+            )
+            .map_err(source_error)?
+            .first()
+            .map(|row| row.get_named::<i64>("id").map_err(source_error))
+            .transpose()?;
+        let mut tail = conn
+            .query_sync(
+                "SELECT id FROM messages WHERE id > 0 AND id <= ? AND created_ts <= ? ORDER BY id DESC LIMIT ?",
+                &[max_id.into(), cutoff.into(), IDS_PER_LANE.into()],
+            )
+            .map_err(source_error)?
+            .into_iter()
+            .map(|row| row.get_named::<i64>("id").map_err(source_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(barrier) = first_unsettled {
+            tail.retain(|id| *id < barrier);
+            if tail.is_empty() {
+                cursor.tail_after = Some(barrier.saturating_sub(1));
+            }
+        }
+        (tail, None)
+    };
     tail.sort_unstable();
     let history = conn
         .query_sync(
@@ -463,9 +620,39 @@ fn select_ids(
         // Keep its next ordinary wrap, but stop startup-only acceleration.
         cursor.startup_backfill_complete = true;
     }
+    let startup = if let Some(range) = &cursor.startup_tail {
+        conn.query_sync(
+            "SELECT id FROM messages WHERE id > ? AND id <= ? AND created_ts <= ? ORDER BY id DESC LIMIT ?",
+            &[
+                range.after.into(),
+                range.ceiling.into(),
+                cursor.settled_before_us.into(),
+                IDS_PER_LANE.into(),
+            ],
+        )
+        .map_err(source_error)?
+        .into_iter()
+        .map(|row| row.get_named::<i64>("id").map_err(source_error))
+        .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    if startup.is_empty() {
+        cursor.startup_tail = None;
+    }
     // Interleave within a pass AND retain lane priority across budget-limited
     // passes. Fixed tail-first ordering starves history at one payload per pass.
-    Ok(interleave_ids(&tail, &history, cursor.next_lane_is_history))
+    // Startup inspection never advances tail_after: skipped young timestamps
+    // and intervening old work still belong to the ordinary durable scan.
+    Ok(SelectedIds {
+        ids: interleave_startup_ids(
+            &interleave_ids(&tail, &history, cursor.next_lane_is_history),
+            &startup,
+            cursor.next_lane_is_startup,
+        ),
+        tail_started_after,
+        tail_next_id,
+    })
 }
 
 struct PreparedMessage {
@@ -610,19 +797,40 @@ fn reconcile_prepared_inner(
     control: Option<RepairControl<'_>>,
     require_guarded_proof: bool,
 ) -> Result<ReconcileResult, ReconcileFailure> {
-    if !require_guarded_proof && verify_prepared_without_mutation(config, prepared, control)? {
-        return Ok(ReconcileResult::default());
+    if !require_guarded_proof {
+        match verify_prepared_without_mutation(config, prepared, control) {
+            Ok(true) => return Ok(ReconcileResult::default()),
+            Ok(false) => {}
+            // An optimistic observation invalidated by another writer proves
+            // neither completion nor a conflict. Recheck through the existing
+            // guarded path instead of pinning healthy retry debt indefinitely.
+            // All other failures retain their classification and refusal.
+            Err(error) if error.optimistic_observation_changed => {}
+            Err(error) => return Err(error),
+        }
     }
-    // Admit before ensure_archive: even creating a missing archive must not
-    // wait behind an unrelated publisher while retaining the DB source lease.
-    // Keep mutable metadata collection in one native mutation window. Bundle
-    // repair revalidates the captured bytes before publishing, so release this
-    // window before its immutable Git-history proof: scanning old messages must
-    // not exclude unrelated live archive writers.
-    let metadata_mutation = control
-        .map(|control| control.begin_at(&config.storage_root))
-        .transpose()?;
-    let archive = crate::ensure_archive(config, &prepared.project_slug)?;
+    // A warm archive needs only read-only metadata selection here. Its
+    // surviving files, pinned Git objects and private index snapshot carry no
+    // publication authority: the bundle path revalidates all destinations and
+    // identities under the final native fence and project lock. Do not make
+    // every repair win a separate fence window just to read that metadata.
+    // A cold archive still needs guarded creation/configuration. Reuse the
+    // existing initialization predicate, including per-process migrations,
+    // and preserve the test-harness refusal on the warm path as well.
+    let archive = match crate::open_archive(config, &prepared.project_slug)? {
+        Some(archive) if crate::repo_cache_contains(&archive.repo_root) => {
+            crate::refuse_default_storage_root_under_test_harness(&archive.repo_root)?;
+            archive
+        }
+        _ => {
+            // Never wait for creation behind an unrelated publisher while
+            // retaining the database source lease.
+            let _initialization = control
+                .map(|control| control.begin_at(&config.storage_root))
+                .transpose()?;
+            crate::ensure_archive(config, &prepared.project_slug)?
+        }
+    };
     let paths = crate::message_paths_for_bundle(
         &archive,
         &prepared.message,
@@ -732,7 +940,6 @@ fn reconcile_prepared_inner(
         recipients: &prepared.recipients,
         extra_paths: &[],
     };
-    drop(metadata_mutation);
     match control {
         Some(control) => super::reconcile_message_bundle_cancellable(
             control.cx,
@@ -767,12 +974,10 @@ fn verify_prepared_without_mutation(
     let Some(before) = crate::archive_epoch_read_stamp(&archive.repo_root)? else {
         return Ok(false);
     };
-    let changed = || crate::StorageError::LockContention {
-        message: "archive changed during read-only message verification; retry required".into(),
-    };
+    let changed = ReconcileFailure::optimistic_observation_changed;
     let committed = CommittedMessages::open(&archive)?;
     if before.generation.head != committed.head_id {
-        return Err(changed().into());
+        return Err(changed());
     }
     if !matches!(
         verify_retention_archive_at(&archive, prepared, &mut 0, &committed, control),
@@ -786,7 +991,7 @@ fn verify_prepared_without_mutation(
     // gate as publication, bracketed by the pinned HEAD checks because its
     // own preflight opens HEAD independently.
     if !committed.same_head(&archive)? {
-        return Err(changed().into());
+        return Err(changed());
     }
     let paths = crate::message_paths_for_bundle(
         &archive,
@@ -819,7 +1024,7 @@ fn verify_prepared_without_mutation(
     if !committed.same_head(&archive)?
         || crate::archive_epoch_read_stamp(&archive.repo_root)?.as_ref() != Some(&before)
     {
-        return Err(changed().into());
+        return Err(changed());
     }
     Ok(true)
 }
@@ -956,7 +1161,9 @@ impl CommittedMessages {
 
 /// Reconcile a bounded pass against the server's live mailbox pool.
 ///
-/// Recent catch-up and rotating history each select at most 16 IDs. At most
+/// Recent catch-up and rotating history each admit at most 16 IDs. Forward
+/// catch-up reads one additional ID to distinguish a full page from its end;
+/// this lookahead performs no payload or archive work in the pass. At most
 /// four successful repairs and 16 MiB of serialized payload are admitted to
 /// archive work per pass. SQL projections are separately bounded before JSON
 /// serialization; an expanded payload that cannot fit any batch is deferred
@@ -980,6 +1187,12 @@ impl CommittedMessages {
 /// page, including already-archived pages. It resumes the checkpoint's position
 /// rather than restarting at the newest ID. Once that round reaches its end,
 /// subsequent healthy history rounds return to the ordinary polling cadence.
+/// A restored, lagging tail also receives a finite newest-first startup lane,
+/// restricted to rows predating this process. It interleaves with the original
+/// scans without advancing their durable watermarks or enlarging pass budgets.
+/// Independently, a consumed forward page with a witnessed eligible successor
+/// requests catch-up until that backlog is reached, including after a restored
+/// history round finishes. Exactly-full tail pages without a successor stay idle.
 ///
 /// # Errors
 ///
@@ -1006,6 +1219,24 @@ fn reconcile_message_batch_inner(
     cursor: &mut ReconcileCursor,
     stop: &AtomicBool,
 ) -> Result<ReconcileReport, String> {
+    reconcile_message_batch_at(
+        cx,
+        pool,
+        config,
+        cursor,
+        stop,
+        mcp_agent_mail_db::now_micros(),
+    )
+}
+
+fn reconcile_message_batch_at(
+    cx: &Cx,
+    pool: &DbPool,
+    config: &Config,
+    cursor: &mut ReconcileCursor,
+    stop: &AtomicBool,
+    now_us: i64,
+) -> Result<ReconcileReport, String> {
     let mut report = ReconcileReport::default();
     if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
         report.interrupted = true;
@@ -1017,7 +1248,7 @@ fn reconcile_message_batch_inner(
         );
     }
     let cutoff = normal_archive_cutoff(
-        mcp_agent_mail_db::now_micros(),
+        now_us,
         cursor.settled_before_us,
         crate::archive_lag_snapshot().oldest_unmaterialized_us,
     );
@@ -1035,6 +1266,8 @@ fn reconcile_message_batch_inner(
         selected
     };
     let selected_identity = cursor.source_identity.clone();
+    let tail_started_after = selected.tail_started_after;
+    let tail_next_id = selected.tail_next_id;
     let now = Instant::now();
     let mut retries = cursor
         .retries
@@ -1044,7 +1277,7 @@ fn reconcile_message_batch_inner(
         .map(|retry| (retry.id, None))
         .collect::<Vec<_>>()
         .into_iter();
-    let mut selected = selected.into_iter().map(|(id, tail)| (id, Some(tail)));
+    let mut selected = selected.ids.into_iter().map(|(id, lane)| (id, Some(lane)));
     let mut seen = HashSet::new();
     loop {
         // At saturation only a retained item can free capacity. Do not let
@@ -1054,7 +1287,7 @@ fn reconcile_message_batch_inner(
         } else {
             selected.next().or_else(|| retries.next())
         };
-        let Some((id, tail)) = next else {
+        let Some((id, lane)) = next else {
             break;
         };
         if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
@@ -1080,10 +1313,10 @@ fn reconcile_message_batch_inner(
                 .any(|(known, until)| *known == id && *until > now);
         // A retained ID belongs to the retry lane. Consuming its scan-lane
         // duplicate must not steal the normal lane's turn or byte allowance.
-        let retained_scan = tail.is_some() && cursor.retries.iter().any(|retry| retry.id == id);
+        let retained_scan = lane.is_some() && cursor.retries.iter().any(|retry| retry.id == id);
         if seen.contains(&id) || cooling_down || retained_scan {
-            if let Some(tail) = tail {
-                cursor.advance(id, tail);
+            if let Some(lane) = lane {
+                cursor.advance_scan(id, lane);
             }
             continue;
         }
@@ -1163,7 +1396,7 @@ fn reconcile_message_batch_inner(
             break;
         }
         report.scanned += 1;
-        cursor.next_lane_is_retry = tail.is_some();
+        cursor.next_lane_is_retry = lane.is_some();
         match result {
             Ok(result) if result.files_created > 0 || result.git_commit_needed => {
                 report.repaired += 1;
@@ -1176,8 +1409,8 @@ fn reconcile_message_batch_inner(
             }
             Err(error) => record_failure(id, error, cursor, &mut report, now),
         }
-        if let Some(tail) = tail {
-            cursor.advance(id, tail);
+        if let Some(lane) = lane {
+            cursor.advance_scan(id, lane);
         }
     }
     // Finding no missing files on the newest page does not establish that a
@@ -1186,9 +1419,25 @@ fn reconcile_message_batch_inner(
     // repair count, payload bound, retry cooldown, or publication guard changes.
     // A cancelled or wholly blocked pass does not request extra polling here.
     if cursor.persist_progress
-        && !cursor.startup_backfill_complete
+        && (!cursor.startup_backfill_complete || cursor.startup_tail.is_some())
         && report.scanned > 0
         && !report.interrupted
+    {
+        report.budget_exhausted = true;
+    }
+    // A restored history round can finish long before its forward cursor has
+    // reached crash-lost mail. Keep the existing bounded catch-up schedule while
+    // a consumed tail page still has an observed eligible successor. Cursor-only
+    // progress through cooling duplicates also counts; a wholly blocked or
+    // cancelled pass must not manufacture progress or consume the lookahead.
+    if !report.interrupted
+        && tail_started_after
+            .zip(tail_next_id)
+            .is_some_and(|(before, next)| {
+                cursor
+                    .tail_after
+                    .is_some_and(|after| after > before && after < next)
+            })
     {
         report.budget_exhausted = true;
     }
@@ -1763,6 +2012,61 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_project_directory_cannot_bypass_cold_repository_admission() {
+        if super::super::cancellable_tests::isolated() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config {
+            storage_root: temp.path().to_path_buf(),
+            ..Config::default()
+        };
+        let original = prepared();
+        // The directory alone is not proof that repository initialization and
+        // per-process configuration have completed.
+        let project = temp.path().join("projects").join(&original.project_slug);
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(
+            crate::open_archive(&config, &original.project_slug)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!crate::repo_cache_contains(&config.storage_root));
+        let epoch = crate::archive_mutation_epoch();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            crate::with_archive_snapshot_publication_fence(|| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(20))
+            })
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let cx = Cx::for_testing();
+        let stop = AtomicBool::new(false);
+        let result = reconcile_prepared_inner(
+            &config,
+            &original,
+            Some(RepairControl {
+                cx: &cx,
+                stop: &stop,
+            }),
+            true,
+        );
+        let initialized = temp.path().join(".git").exists();
+        let unchanged_epoch = crate::archive_mutation_epoch() == epoch;
+        let _ = release_tx.send(());
+        assert!(owner.join().unwrap().is_ok());
+        let error = result.unwrap_err();
+        assert!(error.transient, "{error:?}");
+        assert!(error.detail.contains("publication fence busy"), "{error:?}");
+        assert!(!initialized && unchanged_epoch);
+        assert!(!crate::repo_cache_contains(&config.storage_root));
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn prepared_repair_releases_metadata_fence_and_rechecks_surviving_reply() {
         use super::super::cancellable_tests::{ObserveScan, isolated};
@@ -1811,10 +2115,38 @@ mod tests {
             let survivor = paths.inbox[0].clone();
             let visited = std::sync::Arc::new(AtomicBool::new(false));
             let hook_visited = visited.clone();
+            let metadata_read_while_busy = std::sync::Arc::new(AtomicBool::new(false));
+            let hook_metadata_read_while_busy = metadata_read_while_busy.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (released_tx, released_rx) = std::sync::mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                let result = crate::with_archive_snapshot_publication_fence(|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(std::time::Duration::from_secs(30))
+                });
+                let _ = released_tx.send(());
+                result
+            });
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let release_for_hook = release_tx.clone();
             let observer = ObserveScan::new(move |stage| {
                 if stage != "git blob" || hook_visited.swap(true, Ordering::AcqRel) {
                     return;
                 }
+                // This scan follows real surviving-metadata selection. A
+                // preliminary try-fence would have refused before reaching
+                // it; the final publication still needs its own admission.
+                hook_metadata_read_while_busy.store(
+                    crate::archive_publication_fence_holder().is_some(),
+                    Ordering::Release,
+                );
+                release_for_hook.send(()).unwrap();
+                released_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
                 let op = op.clone();
                 let result = std::thread::spawn(move || crate::write_op_sync_direct(&op))
                     .join()
@@ -1840,7 +2172,13 @@ mod tests {
                 true,
             );
             drop(observer);
+            // Release and reap even if an older implementation refused before
+            // the observer, so a causal failure leaves no publisher behind.
+            let _ = release_tx.send(());
+            let owner_released = owner.join().unwrap();
+            assert!(owner_released.is_ok(), "waited for the owner's timeout");
             assert!(visited.load(Ordering::Acquire));
+            assert!(metadata_read_while_busy.load(Ordering::Acquire));
             let reservation: Value = serde_json::from_slice(
                 &fs::read(other.root.join("file_reservations/id-1.json")).unwrap(),
             )
@@ -2160,6 +2498,55 @@ mod tests {
         assert_eq!((tail_count, history_count), (50, 50));
         assert_eq!(cursor.tail_after, Some(1049));
         assert_eq!(cursor.backfill_ceiling, Some(949));
+    }
+
+    #[test]
+    fn startup_priority_preserves_both_normal_lanes_when_one_payload_fills_a_pass() {
+        let mut cursor = ReconcileCursor {
+            tail_after: Some(999),
+            backfill_ceiling: Some(999),
+            startup_tail: Some(StartupTail {
+                after: 2000,
+                ceiling: 9000,
+            }),
+            startup_tail_initialized: true,
+            next_lane_is_startup: true,
+            ..Default::default()
+        };
+        let mut counts = [0; 3];
+        let mut seen = HashSet::new();
+        for _ in 0..100 {
+            let normal = interleave_ids(
+                &[cursor.tail_after.unwrap() + 1],
+                &[cursor.backfill_ceiling.unwrap()],
+                cursor.next_lane_is_history,
+            );
+            let selected = interleave_startup_ids(
+                &normal,
+                &[cursor.startup_tail.as_ref().unwrap().ceiling],
+                cursor.next_lane_is_startup,
+            );
+            let (id, lane) = selected[0];
+            assert!(seen.insert(id));
+            assert_eq!(
+                payload_admission(0, MAX_BATCH_PAYLOAD_BYTES),
+                PayloadAdmission::Fits
+            );
+            assert_eq!(
+                payload_admission(MAX_BATCH_PAYLOAD_BYTES, 1),
+                PayloadAdmission::NextBatch
+            );
+            cursor.advance_scan(id, lane);
+            counts[match lane {
+                ScanLane::Tail => 0,
+                ScanLane::History => 1,
+                ScanLane::StartupTail => 2,
+            }] += 1;
+        }
+        assert_eq!(counts, [25, 25, 50]);
+        assert_eq!(cursor.tail_after, Some(1024));
+        assert_eq!(cursor.backfill_ceiling, Some(974));
+        assert_eq!(cursor.startup_tail.unwrap().ceiling, 8950);
     }
 
     #[test]
@@ -2822,6 +3209,381 @@ mod tests {
             let end = reconcile_message_batch(cx, pool, config, &mut restarted, &stop).unwrap();
             assert!(!end.budget_exhausted);
             assert!(restarted.startup_backfill_complete);
+        });
+    }
+
+    #[test]
+    fn startup_priority_has_a_fixed_bound_and_cannot_advance_over_young_tail_rows() {
+        retention_fixture(40, |cx, pool, _config| {
+            let anchor = 2_000_000;
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE messages SET created_ts = 2000001 WHERE id = 938")
+                .unwrap();
+            drop(conn);
+            let mut cursor = ReconcileCursor::settled_before(anchor);
+            cursor.source_identity = pool.sqlite_identity_key();
+            cursor.tail_after = Some(905);
+            cursor.backfill_ceiling = Some(904);
+            let first = select_ids(cx, pool, &mut cursor, anchor).unwrap();
+            assert_eq!(first.ids[0], (940, ScanLane::StartupTail));
+            let mut recent = HashSet::new();
+            for (id, lane) in first.ids {
+                if lane == ScanLane::StartupTail {
+                    assert!(recent.insert(id));
+                    cursor.advance_scan(id, lane);
+                }
+            }
+            // A late commit may carry a timestamp predating this process. It
+            // must remain normal tail work, not extend the finite priority lane.
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) \
+                 VALUES (941, 101, 101, 'late commit', 'keep later mail', 1000000)",
+            )
+            .unwrap();
+            drop(conn);
+            for _ in 0..4 {
+                for (id, lane) in select_ids(cx, pool, &mut cursor, anchor).unwrap().ids {
+                    if lane == ScanLane::StartupTail {
+                        assert!(recent.insert(id));
+                        cursor.advance_scan(id, lane);
+                    }
+                }
+            }
+            assert!(cursor.startup_tail.is_none());
+            assert_eq!(recent.len(), 34);
+            assert!(!recent.contains(&938));
+            assert!(!recent.contains(&941));
+            assert_eq!(cursor.tail_after, Some(905));
+            assert_eq!(cursor.backfill_ceiling, Some(904));
+
+            let mut forward = HashSet::new();
+            for _ in 0..4 {
+                for (id, lane) in select_ids(cx, pool, &mut cursor, anchor + 1).unwrap().ids {
+                    assert_ne!(lane, ScanLane::StartupTail);
+                    if lane == ScanLane::Tail {
+                        assert!(forward.insert(id));
+                    }
+                    cursor.advance_scan(id, lane);
+                }
+            }
+            assert_eq!(forward, (906..942).collect());
+            assert_eq!(cursor.tail_after, Some(941));
+        });
+    }
+
+    #[test]
+    fn forward_tail_lookahead_distinguishes_more_work_from_newest_and_exact_end_pages() {
+        retention_fixture(32, |cx, pool, config| {
+            archive_fixture_range(cx, pool, config, 901..933);
+            let stop = AtomicBool::new(false);
+            let mut newest = ReconcileCursor::default();
+            let recent = reconcile_message_batch(cx, pool, config, &mut newest, &stop).unwrap();
+            assert_eq!(recent.unchanged, 16);
+            assert!(!recent.budget_exhausted);
+            assert_eq!(newest.tail_after, Some(932));
+
+            // An already-restored forward watermark has different semantics
+            // from the initial newest-page query. History is at its end, so
+            // only witnessed forward work may request the short follow-up.
+            let mut cursor = ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(900),
+                backfill_ceiling: Some(900),
+                ..ReconcileCursor::default()
+            };
+            let first = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(first.unchanged, 16);
+            assert!(first.budget_exhausted);
+            assert!(cursor.startup_backfill_complete);
+            assert_eq!(cursor.tail_after, Some(916), "lookahead is not consumed");
+
+            let exact_end = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(exact_end.unchanged, 16);
+            assert_eq!(exact_end.repaired, 0);
+            assert!(!exact_end.budget_exhausted);
+            assert_eq!(cursor.tail_after, Some(932));
+            assert!(exact_end.scanned <= MAX_IDS_PER_PASS);
+            assert!(exact_end.payload_bytes <= MAX_BATCH_PAYLOAD_BYTES);
+            assert_eq!(
+                retained_message_ids(cx, pool),
+                (901..933).collect::<Vec<_>>()
+            );
+        });
+    }
+
+    #[test]
+    fn forward_tail_keeps_younger_lower_id_until_grace_expires() {
+        retention_fixture(40, |cx, pool, config| {
+            // A newer request obtained the lower ID while an older request
+            // was still waiting to insert. History has already passed both;
+            // this forward cursor must not lose the still-in-flight row.
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE messages SET created_ts = 2000000 WHERE id = 938")
+                .unwrap();
+            drop(conn);
+            archive_fixture_range(cx, pool, config, 901..938);
+            archive_fixture_range(cx, pool, config, 939..941);
+            let before = admission_tests::database_evidence(cx, pool);
+            let orphan = prepare_message(cx, pool, 938).unwrap();
+            let archive = crate::open_archive(config, "project").unwrap().unwrap();
+            let paths = crate::message_paths_for_bundle(
+                &archive,
+                &orphan.message,
+                &orphan.sender,
+                &orphan.recipients,
+            )
+            .unwrap()
+            .0;
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(936),
+                backfill_ceiling: Some(920),
+                startup_backfill_complete: true,
+                ..ReconcileCursor::default()
+            };
+            let shielded = reconcile_message_batch_at(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &stop,
+                NORMAL_ARCHIVE_GRACE_US + 1_500_000,
+            )
+            .unwrap();
+            assert_eq!(shielded.repaired, 0);
+            assert_eq!(shielded.deferred, 0);
+            assert_eq!(shielded.retry_len, 0, "young mail is not failed mail");
+            assert!(!shielded.budget_exhausted, "grace must not busy-poll");
+            assert_eq!(cursor.tail_after, Some(937));
+            assert_eq!(cursor.backfill_ceiling, Some(904));
+            assert!(!paths.canonical.exists());
+
+            // Advance only the observed time: source rows, grace duration,
+            // retry debt and history position remain untouched. The very next
+            // forward pass now repairs the orphan through real DB/Git paths.
+            let repaired = reconcile_message_batch_at(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &stop,
+                NORMAL_ARCHIVE_GRACE_US + 2_000_000,
+            )
+            .unwrap();
+            assert_eq!(repaired.repaired, 1);
+            assert_eq!(repaired.files_created, 4);
+            assert_eq!(repaired.deferred, 0);
+            assert_eq!(cursor.tail_after, Some(940));
+            assert!(repaired.scanned <= MAX_IDS_PER_PASS);
+            assert!(repaired.payload_bytes <= MAX_BATCH_PAYLOAD_BYTES);
+            assert!(
+                verify_retention_archive(&archive, &orphan, &mut 0)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(admission_tests::database_evidence(cx, pool), before);
+        });
+    }
+
+    #[test]
+    fn newest_page_retains_young_lower_id_without_blocking_history_repairs() {
+        retention_fixture(20, |cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE messages SET created_ts = 2000000 WHERE id = 901")
+                .unwrap();
+            drop(conn);
+            let before = admission_tests::database_evidence(cx, pool);
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReconcileCursor::default();
+            let waiting_time = NORMAL_ARCHIVE_GRACE_US + 1_500_000;
+            let first =
+                reconcile_message_batch_at(cx, pool, config, &mut cursor, &stop, waiting_time)
+                    .unwrap();
+            assert_eq!(first.repaired, MAX_REPAIRS_PER_BATCH);
+            assert_eq!(first.deferred, 0);
+            assert_eq!(cursor.tail_after, Some(900));
+            assert_eq!(cursor.backfill_ceiling, Some(916));
+
+            let second =
+                reconcile_message_batch_at(cx, pool, config, &mut cursor, &stop, waiting_time)
+                    .unwrap();
+            assert_eq!(second.repaired, MAX_REPAIRS_PER_BATCH);
+            assert_eq!(cursor.tail_after, Some(900));
+            assert_eq!(cursor.backfill_ceiling, Some(912));
+            assert_eq!(second.retry_len, 0);
+            let orphan = prepare_message(cx, pool, 901).unwrap();
+            let archive = crate::open_archive(config, "project").unwrap().unwrap();
+            let paths = crate::message_paths_for_bundle(
+                &archive,
+                &orphan.message,
+                &orphan.sender,
+                &orphan.recipients,
+            )
+            .unwrap()
+            .0;
+            assert!(!paths.canonical.exists());
+
+            let resumed = reconcile_message_batch_at(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &stop,
+                NORMAL_ARCHIVE_GRACE_US + 2_000_000,
+            )
+            .unwrap();
+            assert_eq!(resumed.deferred, 0);
+            assert!(resumed.repaired > 0 && resumed.repaired <= MAX_REPAIRS_PER_BATCH);
+            assert!(cursor.tail_after.is_some_and(|id| id >= 901));
+            assert!(
+                verify_retention_archive(&archive, &orphan, &mut 0)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(admission_tests::database_evidence(cx, pool), before);
+        });
+    }
+
+    #[test]
+    fn young_lookahead_does_not_report_eligible_forward_backlog() {
+        retention_fixture(18, |cx, pool, _config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE messages SET created_ts = 2000000 WHERE id = 917")
+                .unwrap();
+            drop(conn);
+            let mut cursor = ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(900),
+                backfill_ceiling: Some(900),
+                ..ReconcileCursor::default()
+            };
+            let selected = select_ids(cx, pool, &mut cursor, 1_500_000).unwrap();
+            assert_eq!(selected.tail_next_id, None);
+            assert_eq!(
+                selected.ids,
+                (901..917)
+                    .map(|id| (id, ScanLane::Tail))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(cursor.tail_after, Some(900), "selection consumes no rows");
+            for (id, lane) in selected.ids {
+                cursor.advance_scan(id, lane);
+            }
+            let waiting = select_ids(cx, pool, &mut cursor, 1_500_000).unwrap();
+            assert!(waiting.ids.iter().all(|(_, lane)| *lane != ScanLane::Tail));
+            assert_eq!(waiting.tail_next_id, None);
+            assert_eq!(cursor.tail_after, Some(916));
+        });
+    }
+
+    #[test]
+    fn cooling_tail_page_advances_without_retrying_and_reaches_the_next_orphan() {
+        retention_fixture(17, |cx, pool, config| {
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(900),
+                backfill_ceiling: Some(900),
+                conflict_backoff: (901..917)
+                    .map(|id| (id, Instant::now() + MAX_RETRY_BACKOFF))
+                    .collect(),
+                ..ReconcileCursor::default()
+            };
+            let cooling = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(cooling.scanned, 0);
+            assert_eq!(cooling.repaired, 0);
+            assert_eq!(cooling.deferred, 0);
+            assert_eq!(cooling.retry_len, 0);
+            assert!(cooling.budget_exhausted);
+            assert_eq!(cursor.tail_after, Some(916));
+
+            // The unconsumed sentinel is an actual DB-only message, not proof
+            // of a repair. Its following pass still performs all live-source,
+            // archive and Git checks before publication.
+            let next = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(next.scanned, 1);
+            assert_eq!(next.repaired, 1);
+            assert_eq!(next.files_created, 4);
+            assert_eq!(next.deferred, 0);
+            assert!(!next.budget_exhausted);
+            let original = prepare_message(cx, pool, 917).unwrap();
+            assert!(
+                verify_retention_archive(
+                    &crate::open_archive(config, "project").unwrap().unwrap(),
+                    &original,
+                    &mut 0,
+                )
+                .unwrap()
+                .is_some()
+            );
+            let idle = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(idle.scanned, 0);
+            assert!(!idle.budget_exhausted);
+            assert_eq!(
+                retained_message_ids(cx, pool),
+                (901..918).collect::<Vec<_>>()
+            );
+        });
+    }
+
+    #[test]
+    fn forward_tail_lookahead_does_not_accelerate_cancelled_blocked_or_grace_only_passes() {
+        retention_fixture(17, |cx, pool, config| {
+            let mut cursor = ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(900),
+                backfill_ceiling: Some(900),
+                retries: (0..MAX_RETRY_IDS)
+                    .map(|index| DeferredRetry {
+                        id: 10_000 + i64::try_from(index).unwrap(),
+                        attempts: 1,
+                        ready_at: Instant::now() + MAX_RETRY_BACKOFF,
+                    })
+                    .collect(),
+                ..ReconcileCursor::default()
+            };
+            let cancelled =
+                reconcile_message_batch(cx, pool, config, &mut cursor, &AtomicBool::new(true))
+                    .unwrap();
+            assert!(cancelled.interrupted);
+            assert!(!cancelled.budget_exhausted);
+            assert_eq!(cursor.tail_after, Some(900));
+
+            let stop = AtomicBool::new(false);
+            for _ in 0..2 {
+                let blocked =
+                    reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+                assert_eq!(blocked.scanned, 0);
+                assert_eq!(blocked.repaired, 0);
+                assert_eq!(blocked.retry_len, MAX_RETRY_IDS);
+                assert!(!blocked.budget_exhausted);
+                assert_eq!(cursor.tail_after, Some(900));
+            }
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(&format!("UPDATE messages SET created_ts = {}", i64::MAX,))
+                .unwrap();
+            drop(conn);
+            let mut grace_only = ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(900),
+                backfill_ceiling: Some(900),
+                ..ReconcileCursor::default()
+            };
+            for _ in 0..2 {
+                let shielded =
+                    reconcile_message_batch(cx, pool, config, &mut grace_only, &stop).unwrap();
+                assert_eq!(shielded.scanned, 0);
+                assert_eq!(shielded.repaired, 0);
+                assert!(!shielded.budget_exhausted);
+                assert_eq!(grace_only.tail_after, Some(900));
+            }
+            assert_eq!(
+                retained_message_ids(cx, pool),
+                (901..918).collect::<Vec<_>>()
+            );
         });
     }
 

@@ -16,8 +16,8 @@ use crate::messaging::{
     enqueue_agent_semantic_index, enqueue_message_semantic_index, try_write_message_archive,
 };
 use crate::tool_util::{
-    db_outcome_to_mcp_result, get_coalescer_bypass_read_db_pool, get_db_pool, legacy_tool_error,
-    resolve_agent, resolve_existing_project, resolve_project, tool_error_code,
+    db_outcome_to_mcp_result, get_coalescer_bypass_read_db_pool, get_db_pool_for_request,
+    legacy_tool_error, resolve_agent, resolve_existing_project, resolve_project, tool_error_code,
 };
 
 /// Contact link state (tool-facing).
@@ -90,6 +90,30 @@ pub struct RespondContactResponse {
 
 /// Valid contact policy values.
 pub const VALID_CONTACT_POLICIES: &[&str] = &["open", "auto", "contacts_only", "block_all"];
+
+/// Contact links are authorization state. Retired identities must not create,
+/// approve, block, or refresh that state until they are explicitly unretired.
+fn require_active_contact_participant(
+    agent: &mcp_agent_mail_db::AgentRow,
+    role: &'static str,
+) -> McpResult<()> {
+    if let Some(retired_at) = agent.retired_at {
+        return Err(legacy_tool_error(
+            "AGENT_RETIRED",
+            format!(
+                "{role} agent {} is retired; unretire the identity before changing contact authorization",
+                agent.name
+            ),
+            false,
+            serde_json::json!({
+                "agent": agent.name,
+                "role": role,
+                "retired_at": micros_to_iso(retired_at),
+            }),
+        ));
+    }
+    Ok(())
+}
 
 /// Normalize a contact policy string.
 ///
@@ -382,7 +406,7 @@ pub(crate) async fn request_contact_with_intro(
         Some(resolve_existing_project(ctx, &read_pool, &project_key).await?)
     };
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = if existing_source_project.is_some() {
         resolve_existing_project(ctx, &pool, &project_key).await?
@@ -423,6 +447,8 @@ pub(crate) async fn request_contact_with_intro(
         &target_project_row.human_key,
     )
     .await?;
+    require_active_contact_participant(&from_row, "requester")?;
+    require_active_contact_participant(&to_row, "target")?;
     let from_agent_name = from_row.name.clone();
     let target_agent_name = to_row.name.clone();
 
@@ -599,7 +625,7 @@ pub(crate) async fn send_contact_approved_notice(
     target_project_key: &str,
     target_agent: &str,
 ) -> McpResult<()> {
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let source_project = resolve_project(ctx, &pool, source_project_key).await?;
     let target_project = resolve_project(ctx, &pool, target_project_key).await?;
     let from_row = resolve_agent(
@@ -677,7 +703,7 @@ pub async fn respond_contact(
     let from_agent =
         mcp_agent_mail_core::models::normalize_agent_name(&from_agent).unwrap_or(from_agent);
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
@@ -708,6 +734,12 @@ pub async fn respond_contact(
         &source_project_row.human_key,
     )
     .await?;
+    // Validate both identities before the contact-link mutation. In particular,
+    // a retired requester must not be approved/blocked and a retired recipient
+    // must not mutate authorization merely because an old session still has a
+    // valid binding.
+    require_active_contact_participant(&to_row, "recipient")?;
+    require_active_contact_participant(&from_row, "requester")?;
     // Mirror request_contact: clamp caller-supplied TTL to [60s, 1 year] so the DB's
     // expires_ts = now + ttl*1_000_000 cannot be driven past a reasonable horizon.
     let ttl = match ttl_seconds {
@@ -925,7 +957,7 @@ pub async fn set_contact_policy(
     let agent_name =
         mcp_agent_mail_core::models::normalize_agent_name(&agent_name).unwrap_or(agent_name);
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
 

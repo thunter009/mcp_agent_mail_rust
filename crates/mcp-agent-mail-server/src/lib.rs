@@ -3131,8 +3131,8 @@ impl ArchiveDbDriftSummary {
 }
 
 fn archive_inventory_has_state(storage_root: &Path) -> bool {
-    let archive = mcp_agent_mail_db::scan_archive_message_inventory(storage_root);
-    archive.projects > 0 || archive.agents > 0 || archive.unique_message_ids > 0
+    let archive = mcp_agent_mail_tools::tool_util::read_archive_inventory(storage_root);
+    mcp_agent_mail_tools::tool_util::read_archive_inventory_has_state(&archive)
 }
 
 fn archive_storage_root_is_authoritative_for_sqlite_path(
@@ -3159,8 +3159,8 @@ fn inspect_archive_db_drift(
         return Ok(None);
     }
 
-    let archive = mcp_agent_mail_db::scan_archive_message_inventory(storage_root);
-    if archive.projects == 0 && archive.agents == 0 && archive.unique_message_ids == 0 {
+    let archive = mcp_agent_mail_tools::tool_util::read_archive_inventory(storage_root);
+    if !mcp_agent_mail_tools::tool_util::read_archive_inventory_has_state(&archive) {
         return Ok(None);
     }
 
@@ -3250,7 +3250,7 @@ impl SnapshotDirGuard {
         let base = preferred_snapshot_temp_dir()?;
         let pid = std::process::id();
         for attempt in 0..32_u32 {
-            let nonce = std::time::SystemTime::now()
+            let nonce = std::time::SystemTime::now() // ubs:ignore — directory collision suffix; create_dir atomically refuses existing paths, and this value grants no authority
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
@@ -3582,15 +3582,16 @@ pub(crate) fn open_observability_sync_db_connection(
     }
 
     let resolved_path = PathBuf::from(&sqlite_path);
-    let archive_has_state =
+    let archive_has_state = || {
         archive_storage_root_is_authoritative_for_sqlite_path(storage_root, &resolved_path)
-            && archive_inventory_has_state(storage_root);
+            && archive_inventory_has_state(storage_root)
+    };
 
     // Observability must not initialize a configured fresh-start target merely
     // to render counts. If durable archive state exists, derive a private
     // snapshot from it; otherwise report that no read source is available.
     if !resolved_path.exists() {
-        return if archive_has_state {
+        return if archive_has_state() {
             ObservabilitySyncDb::archive_snapshot(storage_root, None, context).map(Some)
         } else {
             Ok(None)
@@ -3632,7 +3633,7 @@ pub(crate) fn open_observability_sync_db_connection(
                 .map(Some)
             }
             Ok(None) => Ok(Some(ObservabilitySyncDb::live(conn, sqlite_path))),
-            Err(error) if archive_has_state => {
+            Err(error) if archive_has_state() => {
                 // #219: same failure backoff as the drift arm — the probe
                 // failing does not make an O(archive) rebuild per dashboard
                 // tick any cheaper. Serving the (openable) live connection
@@ -3667,7 +3668,7 @@ pub(crate) fn open_observability_sync_db_connection(
             }
             Err(_) => Ok(Some(ObservabilitySyncDb::live(conn, sqlite_path))),
         },
-        Err(error) if archive_has_state => {
+        Err(error) if archive_has_state() => {
             // #219: no live connection exists to fall back on here, but a
             // rebuild that just failed will fail again — surface a fast
             // error instead of replaying the archive every ~1.2 s tick.
@@ -3962,9 +3963,7 @@ fn spawn_tui_readiness_warmup(
 /// the installer (br-5mnkl). Overridable via `STARTUP_READINESS_BIND_TIMEOUT_SECS`.
 fn startup_readiness_bind_deadline() -> Duration {
     Duration::from_secs(parse_startup_readiness_bind_deadline_secs(
-        std::env::var("STARTUP_READINESS_BIND_TIMEOUT_SECS")
-            .ok()
-            .as_deref(),
+        mcp_agent_mail_core::config::env_value("STARTUP_READINESS_BIND_TIMEOUT_SECS").as_deref(),
     ))
 }
 
@@ -6448,6 +6447,9 @@ const BROWSER_TUI_DEFERRED_HTML: &str = concat!(
 
 const ATC_OPERATOR_ACTION_CAPACITY: usize = 64;
 const ATC_OPERATOR_EXECUTION_CAPACITY: usize = 64;
+const ATC_OPERATOR_COOLDOWN_CAPACITY: usize = 4_096;
+const ATC_EXECUTOR_PROJECT_CAPACITY: usize = 1_024;
+const ATC_OPERATOR_CACHE_KEY_BYTES: usize = 8_192;
 const ATC_OPERATOR_STOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const ATC_OPERATOR_MIN_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const ATC_ROLLUP_REFRESH_INTERVAL_MICROS: i64 = 300_000_000;
@@ -6793,10 +6795,130 @@ fn record_atc_operator_execution(
 }
 
 fn atc_status_consumes_cooldown(status: &str) -> bool {
-    !status.starts_with("failed:") && status != "suppressed:missing_project_precondition"
+    !status.starts_with("failed:")
+        && !matches!(
+            status,
+            "suppressed:missing_project_precondition"
+                | "suppressed:agent_capacity"
+                | "suppressed:agent_coverage_unavailable"
+        )
 }
 
 const ATC_QUEUE_BACKPRESSURE_STATUS: &str = "throttled:pending_queue_capacity";
+
+/// Lifetime-bounded execution history. Expiration uses the longest configured
+/// effect interval, not the interval of the last effect: a later effect may use
+/// a longer interval for the same semantic key. The operator is restarted when
+/// its configuration changes, and every current effect family is bounded by
+/// the advisory, probe and summary intervals from that configuration.
+struct AtcOperatorCooldowns {
+    last_action_by_key: HashMap<String, i64>,
+    retention_micros: i64,
+    capacity: usize,
+}
+
+impl AtcOperatorCooldowns {
+    fn new(retention_micros: i64, capacity: usize) -> Self {
+        Self {
+            last_action_by_key: HashMap::new(),
+            retention_micros: retention_micros.max(0),
+            capacity,
+        }
+    }
+
+    /// Called once per operator tick; work is bounded by the retained capacity.
+    fn prune(&mut self, now_micros: i64) {
+        let retention_micros = self.retention_micros;
+        self.last_action_by_key
+            .retain(|_, last| now_micros.saturating_sub(*last) < retention_micros);
+    }
+
+    fn execute(
+        &mut self,
+        key: &str,
+        family: &str,
+        cooldown_micros: i64,
+        now_micros: i64,
+        execute: impl FnOnce() -> String,
+    ) -> String {
+        // Explicitly disabling a family's cooldown needs no retained history.
+        if cooldown_micros <= 0 {
+            return execute();
+        }
+        // Fail closed if a future policy emits an interval our expiration
+        // horizon cannot honor. Never silently shorten a requested cooldown.
+        if cooldown_micros > self.retention_micros {
+            return "throttled:cooldown_policy_horizon".to_string();
+        }
+        if key.len() > ATC_OPERATOR_CACHE_KEY_BYTES {
+            return "throttled:cooldown_key_capacity".to_string();
+        }
+        if let Some(last) = self.last_action_by_key.get(key) {
+            if now_micros.saturating_sub(*last) < cooldown_micros {
+                return format!("throttled:{family}");
+            }
+        } else if self.last_action_by_key.len() >= self.capacity {
+            // Evicting an unexpired key could allow more mail for that target.
+            // Preserve admitted history and suppress new keys until expiration.
+            return "throttled:cooldown_capacity".to_string();
+        }
+
+        let status = execute();
+        if atc_status_consumes_cooldown(&status) {
+            if let Some(last) = self.last_action_by_key.get_mut(key) {
+                *last = now_micros;
+            } else {
+                self.last_action_by_key.insert(key.to_string(), now_micros);
+            }
+        }
+        status
+    }
+}
+
+/// A bounded success cache for idempotent system-agent registration. Eviction
+/// only repeats the durable identity lookup; it does not remove an agent or
+/// authorize an effect. FIFO keeps hot cache hits allocation-free.
+struct AtcExecutorProjectCache {
+    projects: HashSet<String>,
+    insertion_order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl Default for AtcExecutorProjectCache {
+    fn default() -> Self {
+        Self {
+            projects: HashSet::new(),
+            insertion_order: VecDeque::new(),
+            capacity: ATC_EXECUTOR_PROJECT_CAPACITY,
+        }
+    }
+}
+
+impl AtcExecutorProjectCache {
+    fn ensure(
+        &mut self,
+        project_key: &str,
+        register: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.projects.contains(project_key) {
+            return Ok(());
+        }
+        register()?;
+        // Large valid project keys still work, without defeating the cache's
+        // byte bound. A later use simply repeats the idempotent registration.
+        if self.capacity == 0 || project_key.len() > ATC_OPERATOR_CACHE_KEY_BYTES {
+            return Ok(());
+        }
+        if self.projects.len() >= self.capacity
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.projects.remove(&oldest);
+        }
+        self.projects.insert(project_key.to_string());
+        self.insertion_order.push_back(project_key.to_string());
+        Ok(())
+    }
+}
 
 fn atc_effect_subject(effect: &atc::AtcEffectPlan) -> String {
     match effect.semantics.family.as_str() {
@@ -6958,9 +7080,7 @@ fn atc_effect_kind(effect: &atc::AtcEffectPlan) -> Result<EffectKind, String> {
         "routing_suggestion" => Ok(EffectKind::RoutingSuggestion),
         "backpressure" => Ok(EffectKind::Backpressure),
         "no_action" => Ok(EffectKind::NoAction),
-        other => Err(format!(
-            "unsupported ATC effect kind for experience append: {other}"
-        )),
+        _ => Err("unsupported ATC effect kind for experience append".to_string()),
     }
 }
 
@@ -7015,20 +7135,6 @@ fn atc_effect_project_slug(project_key: Option<&str>) -> String {
 
 fn atc_elapsed_micros(started_at: Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
-
-fn atc_effect_sampled_input(effect: &atc::AtcEffectPlan) -> serde_json::Value {
-    serde_json::json!({
-        "decision_id": effect.decision_id,
-        "effect_id": effect.effect_id,
-        "kind": effect.kind,
-        "category": effect.category,
-        "agent": effect.agent,
-        "project_key": effect.project_key,
-        "policy_id": effect.policy_id,
-        "policy_revision": effect.policy_revision,
-        "has_message": effect.message.as_deref().is_some_and(|message| !message.trim().is_empty()),
-    })
 }
 
 fn atc_experience_stratum_key(row: &ExperienceRow) -> String {
@@ -7135,9 +7241,7 @@ fn append_atc_experience_for_effect(
             tracing::warn!(
                 event = "atc.insert_experience",
                 error_kind = "build_experience_row",
-                agent_name = %effect.agent,
-                project_slug = %atc_effect_project_slug(effect.project_key.as_deref()),
-                sampled_input = ?atc_effect_sampled_input(effect),
+                decision_id = effect.decision_id,
                 %error,
                 "failed to build ATC experience row"
             );
@@ -7175,9 +7279,7 @@ fn append_atc_experience_for_effect(
             tracing::warn!(
                 event = "atc.insert_experience",
                 error_kind = "append_experience",
-                agent_name = %effect.agent,
-                project_slug = %atc_effect_project_slug(effect.project_key.as_deref()),
-                sampled_input = ?atc_effect_sampled_input(effect),
+                decision_id = effect.decision_id,
                 %error,
                 "failed to append ATC experience row"
             );
@@ -7397,40 +7499,11 @@ fn capture_atc_execution_result(
 
     let capture = atc_execution_capture(status);
 
-    // Transition: Planned → Dispatched (effect was handed to executor).
-    // If this fails, we still attempt the second transition because an
-    // orphaned experience stuck in Planned is worse than skipping a step.
-    let cx = runtime_request_cx(Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::queries::transition_atc_experience(
-        &cx,
-        pool,
-        exp_id,
-        ExperienceState::Dispatched,
-        ts_micros,
-        None,
-        None,
-    )) {
-        asupersync::Outcome::Ok(()) => {}
-        asupersync::Outcome::Err(mcp_agent_mail_db::DbError::InvalidArgument {
-            field: "state",
-            ..
-        }) => {}
-        asupersync::Outcome::Err(error) => {
-            mcp_agent_mail_core::global_metrics()
-                .atc
-                .record_derivation_error("transition_dispatched");
-            tracing::warn!(experience_id = exp_id, %error, "failed to mark experience dispatched, continuing to final state");
-            // Do NOT return — fall through to the second transition so the
-            // execution result is still captured. An experience in Planned state
-            // with no execution record is worse than a skipped Dispatched step.
-        }
-        _ => {}
-    }
-
-    // Transition: Dispatched → Executed/Failed/Throttled/Suppressed/Skipped.
+    // Validate and persist Planned → Dispatched → execution result atomically.
+    // A rejected context or reason must not leave an intermediate state behind.
     let context_patch = atc_execution_context_patch(&capture, execution_mode, status, ts_micros);
     let cx = runtime_request_cx(Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::queries::transition_atc_experience(
+    match block_on(mcp_agent_mail_db::queries::record_atc_execution_outcome(
         &cx,
         pool,
         exp_id,
@@ -7484,7 +7557,9 @@ fn resolve_reservation_experience(
     since_micros: i64,
     now_micros: i64,
 ) -> Option<ExperienceOutcome> {
-    let event_kind = atc::atc_reservation_outcome_for_agent(&experience.subject, since_micros)?;
+    let project = experience.project_key.as_deref()?;
+    let event_kind =
+        atc::atc_reservation_outcome_for_agent(&experience.subject, project, since_micros)?;
     let (label, correct, actual_loss) = match event_kind {
         atc::ReservationEventKind::Released => ("clean_release", true, 0.0),
         atc::ReservationEventKind::ForceReleased => ("force_released", true, 0.1),
@@ -7501,6 +7576,7 @@ fn resolve_reservation_experience(
         evidence: Some(serde_json::json!({
             "resolution_signal": "reservation_event_log",
             "agent": experience.subject,
+            "project_key": project,
             "event_kind": label,
         })),
     })
@@ -7528,6 +7604,33 @@ fn atc_resolution_outcome_from_activity(
             "latency_micros": agent_active_since - resolution_anchor_micros,
         })),
     })
+}
+
+/// Keep rejected outcome payloads out of request-specific diagnostics. The DB
+/// repeats this check against its current row and atomically promotes/resolves
+/// under the write transaction; this preflight is not the persistence gate.
+fn atc_resolution_content_is_valid(
+    experience: &ExperienceRow,
+    outcome: &ExperienceOutcome,
+    api: &'static str,
+) -> bool {
+    match experience.validate_content_with_outcome(outcome) {
+        Ok(()) => true,
+        Err(category) => {
+            mcp_agent_mail_core::global_metrics()
+                .atc
+                .record_derivation_error("resolution_content_rejected");
+            tracing::warn!(
+                event = "atc.content_rejected",
+                api,
+                experience_id = experience.experience_id,
+                state = %experience.state,
+                category,
+                "ATC outcome rejected before lifecycle mutation"
+            );
+            false
+        }
+    }
 }
 
 fn promote_executed_experience_to_open_for_resolution(
@@ -7608,6 +7711,22 @@ fn sweep_open_experiences_for_resolution(
     now_micros: i64,
     resolution_window_micros: i64,
 ) {
+    sweep_open_experiences_with_before_message_mutation(
+        pool,
+        now_micros,
+        resolution_window_micros,
+        |_| {},
+    );
+}
+
+fn sweep_open_experiences_with_before_message_mutation(
+    pool: &mcp_agent_mail_db::DbPool,
+    now_micros: i64,
+    resolution_window_micros: i64,
+    mut before_message_mutation: impl FnMut(&ExperienceRow),
+) {
+    use mcp_agent_mail_db::queries::AtcMessageOutcomeUpdate;
+
     let config = mcp_agent_mail_core::Config::get();
     if config.atc_write_mode.is_off()
         || atc::atc_kill_switch_active()
@@ -7677,7 +7796,6 @@ fn sweep_open_experiences_for_resolution(
                     event = "atc.sweep.ack_overdue_shadow",
                     experience_id = experience.experience_id,
                     message_id = ack_overdue_candidate.map(|candidate| candidate.message_id),
-                    agent_name = %experience.subject,
                     "shadow: would resolve ack-overdue ATC outcome"
                 );
             }
@@ -7685,92 +7803,52 @@ fn sweep_open_experiences_for_resolution(
         }
 
         if let Some(candidate) = ack_overdue_candidate {
-            let current_row = match block_on(
-                mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(
-                    &cx,
-                    pool,
-                    candidate.message_id,
-                ),
-            ) {
-                asupersync::Outcome::Ok(Some(row)) => row,
-                asupersync::Outcome::Ok(None) => {
+            let outcome = build_ack_overdue_message_resolution(experience, candidate, now_micros);
+            if !atc_resolution_content_is_valid(experience, &outcome, "ack_overdue_sweep") {
+                ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
+                continue;
+            }
+            before_message_mutation(experience);
+            match block_on(mcp_agent_mail_db::queries::resolve_atc_message_outcome(
+                &cx,
+                pool,
+                experience.experience_id,
+                &outcome,
+            )) {
+                asupersync::Outcome::Ok(AtcMessageOutcomeUpdate::Resolved) => {
+                    rows_resolved = rows_resolved.saturating_add(1);
+                    ack_overdue_rows_resolved = ack_overdue_rows_resolved.saturating_add(1);
+                    let stratum_key = atc_experience_stratum_key(experience);
+                    mcp_agent_mail_core::global_metrics()
+                        .atc
+                        .record_experience_resolved("ack_overdue", &stratum_key);
+                    tracing::info!(
+                        event = "atc.sweep.ack_race_detected",
+                        action = "sweep_won",
+                        message_id = candidate.message_id,
+                        experience_id = experience.experience_id,
+                        "ack-overdue sweep resolved before an ack/read race"
+                    );
+                    tracing::info!(
+                        event = "atc.sweep.ack_overdue_resolved",
+                        message_id = candidate.message_id,
+                        experience_id = experience.experience_id,
+                        age_micros = candidate.age_micros,
+                        attribution_window_micros = candidate.window_micros,
+                        "resolved ack-overdue ATC outcome"
+                    );
+                }
+                asupersync::Outcome::Ok(_) => {
                     ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
                     tracing::debug!(
                         event = "atc.sweep.ack_race_detected",
-                        action = "row_missing",
+                        action = "already_resolved",
                         message_id = candidate.message_id,
                         experience_id = experience.experience_id,
-                        "message_sent ATC row missing during ack-overdue sweep"
+                        "message outcome resolved before ack-overdue mutation"
                     );
-                    continue;
                 }
-                asupersync::Outcome::Err(error) => {
-                    ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_derivation_error("ack_overdue_fetch");
-                    tracing::warn!(
-                        event = "atc.sweep.ack_race_detected",
-                        action = "fetch_failed",
-                        message_id = candidate.message_id,
-                        experience_id = experience.experience_id,
-                        %error,
-                        "failed to fetch message_sent ATC row for ack-overdue sweep"
-                    );
-                    continue;
-                }
-                _ => {
-                    ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    continue;
-                }
-            };
-
-            if current_row.state == ExperienceState::Resolved {
-                let existing = current_row
-                    .outcome
-                    .as_ref()
-                    .map(|outcome| outcome.label.as_str())
-                    .unwrap_or("resolved");
-                ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                let action = if matches!(existing, "acknowledged" | "read") {
-                    "ack_won"
-                } else {
-                    "already_resolved"
-                };
-                tracing::debug!(
-                    event = "atc.sweep.ack_race_detected",
-                    action,
-                    message_id = candidate.message_id,
-                    experience_id = current_row.experience_id,
-                    outcome = existing,
-                    "ack-overdue sweep saw message outcome already resolved"
-                );
-                continue;
-            }
-
-            if !promote_executed_experience_to_open_for_resolution(
-                pool,
-                current_row.experience_id,
-                current_row.state,
-                now_micros,
-                "failed to transition ack-overdue experience to open",
-            ) {
-                ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                mcp_agent_mail_core::global_metrics()
-                    .atc
-                    .record_derivation_error("ack_overdue_promote");
-                continue;
-            }
-
-            let outcome = build_ack_overdue_message_resolution(&current_row, candidate, now_micros);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_experience(
-                &cx,
-                pool,
-                current_row.experience_id,
-                &outcome,
-            )) {
-                asupersync::Outcome::Ok(()) => {}
-                asupersync::Outcome::Err(error) => {
+                asupersync::Outcome::Err(_) => {
                     ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
                     mcp_agent_mail_core::global_metrics()
                         .atc
@@ -7779,173 +7857,104 @@ fn sweep_open_experiences_for_resolution(
                         event = "atc.sweep.ack_race_detected",
                         action = "resolve_failed",
                         message_id = candidate.message_id,
-                        experience_id = current_row.experience_id,
-                        %error,
+                        experience_id = experience.experience_id,
                         "failed to resolve ack-overdue ATC outcome"
                     );
-                    continue;
                 }
                 _ => {
                     ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    continue;
                 }
             }
-
-            let updated_row = match block_on(
-                mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(
-                    &cx,
-                    pool,
-                    candidate.message_id,
-                ),
-            ) {
-                asupersync::Outcome::Ok(Some(row)) => row,
-                asupersync::Outcome::Err(error) => {
-                    ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_derivation_error("ack_overdue_refetch");
-                    tracing::warn!(
-                        event = "atc.sweep.ack_race_detected",
-                        action = "refetch_failed",
-                        message_id = candidate.message_id,
-                        experience_id = current_row.experience_id,
-                        %error,
-                        "failed to refetch message_sent ATC row after ack-overdue resolution"
-                    );
-                    continue;
-                }
-                _ => {
-                    ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    continue;
-                }
-            };
-
-            let resolved_label = updated_row
-                .outcome
-                .as_ref()
-                .map(|outcome| outcome.label.as_str());
-            match resolved_label {
-                Some("ack_overdue") => {
-                    rows_resolved = rows_resolved.saturating_add(1);
-                    ack_overdue_rows_resolved = ack_overdue_rows_resolved.saturating_add(1);
-                    let stratum_key = atc_experience_stratum_key(&updated_row);
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_experience_resolved("ack_overdue", &stratum_key);
-                    tracing::info!(
-                        event = "atc.sweep.ack_race_detected",
-                        action = "sweep_won",
-                        message_id = candidate.message_id,
-                        experience_id = updated_row.experience_id,
-                        "ack-overdue sweep resolved before an ack/read race"
-                    );
-                    tracing::info!(
-                        event = "atc.sweep.ack_overdue_resolved",
-                        message_id = candidate.message_id,
-                        experience_id = updated_row.experience_id,
-                        age_micros = candidate.age_micros,
-                        attribution_window_micros = candidate.window_micros,
-                        importance = candidate.importance,
-                        agent_name = %updated_row.subject,
-                        "resolved ack-overdue ATC outcome"
-                    );
-                }
-                Some("acknowledged" | "read") => {
-                    ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    tracing::info!(
-                        event = "atc.sweep.ack_race_detected",
-                        action = "ack_won",
-                        message_id = candidate.message_id,
-                        experience_id = updated_row.experience_id,
-                        outcome = resolved_label.unwrap_or("unknown"),
-                        "late ack/read won the race against ack-overdue sweep"
-                    );
-                }
-                _ => {
-                    ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
-                    tracing::debug!(
-                        event = "atc.sweep.ack_race_detected",
-                        action = "unexpected_terminal_state",
-                        message_id = candidate.message_id,
-                        experience_id = updated_row.experience_id,
-                        outcome = resolved_label.unwrap_or("unknown"),
-                        "ack-overdue sweep observed unexpected terminal state"
-                    );
-                }
-            }
-            continue;
-        }
-
-        // Ensure executed experiences transition to open before resolution.
-        // The state machine requires Executed → Open → Resolved.
-        if !promote_executed_experience_to_open_for_resolution(
-            pool,
-            experience.experience_id,
-            experience.state,
-            now_micros,
-            "failed to transition experience to open",
-        ) {
             continue;
         }
 
         let resolution_anchor_micros = atc_resolution_anchor_micros(experience);
         let age_micros = now_micros.saturating_sub(resolution_anchor_micros);
+        let reservation_related = is_reservation_related_experience(experience);
+        let reservation_outcome = if reservation_related {
+            resolve_reservation_experience(experience, resolution_anchor_micros, now_micros)
+        } else {
+            None
+        };
+        let agent_active_since = atc::atc_agent_last_activity(&experience.subject).unwrap_or(0);
+        // General activity is indexed by agent name, which is only unique
+        // within a project. It cannot establish a reservation outcome: an
+        // unrelated same-name agent may have made the observed tool call.
+        let activity_outcome = if reservation_related {
+            None
+        } else {
+            atc_resolution_outcome_from_activity(experience, agent_active_since)
+        };
+        if let Some(outcome) = reservation_outcome.as_ref().or(activity_outcome.as_ref())
+            && !atc_resolution_content_is_valid(experience, outcome, "resolution_sweep")
+        {
+            continue;
+        }
+
+        // Observed outcomes promote and resolve in one DB transaction. With
+        // no outcome, retain the existing open/wait/expire lifecycle behavior.
+        if reservation_outcome.is_none()
+            && activity_outcome.is_none()
+            && !promote_executed_experience_to_open_for_resolution(
+                pool,
+                experience.experience_id,
+                experience.state,
+                now_micros,
+                "failed to transition experience to open",
+            )
+        {
+            continue;
+        }
 
         // Reservation-specific resolution: check the engine's reservation event
         // log for release/conflict/force-release events that followed this
         // experience's creation (br-bn0vb.10).
-        if is_reservation_related_experience(experience) {
-            if let Some(outcome) =
-                resolve_reservation_experience(experience, resolution_anchor_micros, now_micros)
-            {
-                let cx = runtime_request_cx(Budget::INFINITE);
-                match block_on(mcp_agent_mail_db::queries::resolve_atc_experience(
-                    &cx,
-                    pool,
-                    experience.experience_id,
-                    &outcome,
-                )) {
-                    asupersync::Outcome::Ok(()) => {
-                        rows_resolved = rows_resolved.saturating_add(1);
-                        let stratum_key = atc_experience_stratum_key(experience);
-                        mcp_agent_mail_core::global_metrics()
-                            .atc
-                            .record_experience_resolved(&outcome.label, &stratum_key);
-                        tracing::debug!(
-                            event = "atc.sweep.reservation_resolved",
-                            experience_id = experience.experience_id,
-                            outcome = %outcome.label,
-                            age_micros,
-                            agent_name = %experience.subject,
-                            "resolved reservation experience"
-                        );
-                    }
-                    asupersync::Outcome::Err(error) => {
-                        mcp_agent_mail_core::global_metrics()
-                            .atc
-                            .record_derivation_error("resolve_reservation");
-                        tracing::warn!(
-                            experience_id = experience.experience_id,
-                            %error,
-                            "failed to resolve reservation experience"
-                        );
-                    }
-                    _ => {}
+        if let Some(outcome) = reservation_outcome {
+            let cx = runtime_request_cx(Budget::INFINITE);
+            match block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                &cx,
+                pool,
+                experience.experience_id,
+                &outcome,
+            )) {
+                asupersync::Outcome::Ok(()) => {
+                    rows_resolved = rows_resolved.saturating_add(1);
+                    let stratum_key = atc_experience_stratum_key(experience);
+                    mcp_agent_mail_core::global_metrics()
+                        .atc
+                        .record_experience_resolved(&outcome.label, &stratum_key);
+                    tracing::debug!(
+                        event = "atc.sweep.reservation_resolved",
+                        experience_id = experience.experience_id,
+                        outcome = %outcome.label,
+                        age_micros,
+                        agent_name = %experience.subject,
+                        "resolved reservation experience"
+                    );
                 }
-                continue;
+                asupersync::Outcome::Err(error) => {
+                    mcp_agent_mail_core::global_metrics()
+                        .atc
+                        .record_derivation_error("resolve_reservation");
+                    tracing::warn!(
+                        experience_id = experience.experience_id,
+                        %error,
+                        "failed to resolve reservation experience"
+                    );
+                }
+                _ => {}
             }
+            continue;
         }
 
         // Check if the subject agent has been active since this effect was
         // actually dispatched/executed. Agent activity is tracked by the
         // ATC engine.
-        let agent_active_since = atc::atc_agent_last_activity(&experience.subject).unwrap_or(0);
-        if let Some(outcome) = atc_resolution_outcome_from_activity(experience, agent_active_since)
-        {
+        if let Some(outcome) = activity_outcome {
             // Positive resolution: the agent showed activity after the
             // advisory/probe, indicating the decision was correct.
             let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_experience(
+            match block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
                 &cx,
                 pool,
                 experience.experience_id,
@@ -8152,6 +8161,15 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
         _ => return,
     };
 
+    let outcome = ExperienceOutcome {
+        observed_ts_micros: now_micros,
+        label: label.to_string(),
+        correct,
+        actual_loss: None,
+        regret: None,
+        evidence: Some(evidence),
+    };
+
     // Only resolve Conflict-subsystem experiences.
     for experience in &open_experiences {
         if experience.subsystem != ExperienceSubsystem::Conflict {
@@ -8167,28 +8185,12 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
             }
         }
 
-        let outcome = ExperienceOutcome {
-            observed_ts_micros: now_micros,
-            label: label.to_string(),
-            correct,
-            actual_loss: None,
-            regret: None,
-            evidence: Some(evidence.clone()),
-        };
-
-        if !promote_executed_experience_to_open_for_resolution(
-            pool,
-            experience.experience_id,
-            experience.state,
-            now_micros,
-            "failed to transition conflict experience to open before resolution",
-        ) {
+        if !atc_resolution_content_is_valid(experience, &outcome, "reservation_event") {
             continue;
         }
-
         let cx2 = runtime_request_cx(Budget::INFINITE);
         if let asupersync::Outcome::Err(error) =
-            block_on(mcp_agent_mail_db::queries::resolve_atc_experience(
+            block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
                 &cx2,
                 pool,
                 experience.experience_id,
@@ -8198,8 +8200,6 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
             tracing::warn!(
                 experience_id = experience.experience_id,
                 %error,
-                label,
-                agent,
                 "failed to resolve conflict experience on reservation event"
             );
         }
@@ -8208,24 +8208,22 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
 
 fn ensure_atc_executor_identity(
     runtime: &Runtime,
-    ensured_projects: &mut HashSet<String>,
+    ensured_projects: &mut AtcExecutorProjectCache,
     project_key: &str,
 ) -> Result<(), String> {
-    if ensured_projects.contains(project_key) {
-        return Ok(());
-    }
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
-    let ctx = McpContext::new(cx, 1);
-    runtime.block_on(async {
-        let pool =
-            mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|error| error.to_string())?;
-        let project = mcp_agent_mail_tools::tool_util::resolve_project(&ctx, &pool, project_key)
-            .await
-            .map_err(|error| error.to_string())?;
-        register_atc_executor_identity(ctx.cx(), &pool, project.id.unwrap_or(0)).await
-    })?;
-    ensured_projects.insert(project_key.to_string());
-    Ok(())
+    ensured_projects.ensure(project_key, || {
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = McpContext::new(cx, 1);
+        runtime.block_on(async {
+            let pool = mcp_agent_mail_tools::tool_util::get_db_pool()
+                .map_err(|error| error.to_string())?;
+            let project =
+                mcp_agent_mail_tools::tool_util::resolve_project(&ctx, &pool, project_key)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            register_atc_executor_identity(ctx.cx(), &pool, project.id.unwrap_or(0)).await
+        })
+    })
 }
 
 /// Register the ATC control plane's own `AirTrafficControl` sender identity.
@@ -8264,7 +8262,7 @@ async fn register_atc_executor_identity(
 
 fn execute_atc_advisory_effect(
     runtime: &Runtime,
-    ensured_projects: &mut HashSet<String>,
+    ensured_projects: &mut AtcExecutorProjectCache,
     effect: &atc::AtcEffectPlan,
     project_key: &str,
 ) -> Result<(), String> {
@@ -8301,7 +8299,7 @@ fn execute_atc_advisory_effect(
 
 fn execute_atc_probe_effect(
     runtime: &Runtime,
-    ensured_projects: &mut HashSet<String>,
+    ensured_projects: &mut AtcExecutorProjectCache,
     effect: &atc::AtcEffectPlan,
     project_key: &str,
 ) -> Result<(), String> {
@@ -8361,7 +8359,7 @@ fn execute_atc_release_effect(
 fn execute_atc_effect(
     runtime: Option<&Runtime>,
     executor_mode: AtcExecutorMode,
-    ensured_projects: &mut HashSet<String>,
+    ensured_projects: &mut AtcExecutorProjectCache,
     effect: &atc::AtcEffectPlan,
 ) -> String {
     match executor_mode {
@@ -8396,6 +8394,13 @@ fn execute_atc_effect(
                 let Some(project_key) = effect.project_key.as_deref() else {
                     return "suppressed:missing_project_precondition".to_string();
                 };
+                // A queued proposal may predate a capacity refusal. Recheck at
+                // execution admission, outside hydration/delivery locks, and
+                // release the engine lock before entering the reservation tool.
+                // A refusal after this boundary does not cancel admitted work.
+                if let Err(reason) = atc::atc_release_capacity_admission() {
+                    return format!("suppressed:{reason}");
+                }
                 let Some(runtime) = runtime else {
                     return "failed:executor_unavailable".to_string();
                 };
@@ -8623,7 +8628,13 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     }
     let mut recent_actions = VecDeque::with_capacity(ATC_OPERATOR_ACTION_CAPACITY);
     let mut recent_executions = VecDeque::with_capacity(ATC_OPERATOR_EXECUTION_CAPACITY);
-    let mut last_action_by_key: HashMap<String, i64> = HashMap::new();
+    let mut cooldowns = AtcOperatorCooldowns::new(
+        atc_config
+            .advisory_cooldown_micros
+            .max(atc_config.probe_interval_micros)
+            .max(atc_config.summary_interval_micros),
+        ATC_OPERATOR_COOLDOWN_CAPACITY,
+    );
     let mut last_summary_log_micros = 0_i64;
     // I3 (br-bvq1x.9.3) budget-overrun watchdog accumulators. Loop-local so they
     // persist across ticks and feed the published snapshot / health surface.
@@ -8638,7 +8649,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     let mut pending_effects: VecDeque<atc::AtcEffectPlan> = VecDeque::new();
     let mut pending_effect_keys: HashSet<String> = HashSet::new();
     let mut atc_resolution_tick_counter: u64 = 0;
-    let mut executor_registered_projects: HashSet<String> = HashSet::new();
+    let mut executor_registered_projects = AtcExecutorProjectCache::default();
     let mut next_population_sync_micros = 0_i64;
     let mut next_rollup_refresh_micros = 0_i64;
 
@@ -8719,7 +8730,6 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         Err(error) => {
                             tracing::warn!(
                                 decision_id = effect.decision_id,
-                                effect_id = %effect.effect_id,
                                 %error,
                                 "failed to append ATC experience"
                             );
@@ -8769,60 +8779,28 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
             }
         }
 
+        cooldowns.prune(now_micros);
         let mut processed_this_tick = 0_usize;
         while processed_this_tick < ATC_OPERATOR_ACTION_CAPACITY {
-            let Some(effect) = pending_effects.front() else {
+            let Some(effect) = pending_effects.pop_front() else {
                 break;
             };
-            let cooldown_key = atc_effect_semantic_key(effect);
-            let cooldown_micros = effect.semantics.cooldown_micros.max(0);
-            let throttled = last_action_by_key
-                .get(&cooldown_key)
-                .copied()
-                .is_some_and(|last| {
-                    cooldown_micros > 0 && now_micros.saturating_sub(last) < cooldown_micros
-                });
-            if throttled {
-                let Some(effect) = pending_effects.pop_front() else {
-                    continue;
-                };
-                pending_effect_keys.remove(&cooldown_key);
-                let status = format!("throttled:{}", effect.semantics.family);
-                if durable_writes_enabled && let Some(pool) = atc_db_pool.as_ref() {
-                    capture_atc_execution_result(
-                        pool,
-                        effect.experience_id,
-                        executor_mode.as_str(),
-                        &status,
-                        now_micros,
-                    );
-                }
-                let execution =
-                    atc_execution_snapshot(now_micros, &effect, executor_mode.as_str(), &status);
-                record_atc_operator_execution(
-                    &mut recent_executions,
-                    &mut recent_actions,
-                    &mut visible_actions,
-                    execution,
-                );
-                // Throttled outcomes still perform durable work, so they must
-                // count against the per-tick action budget.
-                processed_this_tick = processed_this_tick.saturating_add(1);
-                continue;
-            }
-            let Some(effect) = pending_effects.pop_front() else {
-                continue;
-            };
+            let cooldown_key = atc_effect_semantic_key(&effect);
             pending_effect_keys.remove(&cooldown_key);
-            let status = execute_atc_effect(
-                executor_runtime.as_ref(),
-                executor_mode,
-                &mut executor_registered_projects,
-                &effect,
+            let status = cooldowns.execute(
+                &cooldown_key,
+                &effect.semantics.family,
+                effect.semantics.cooldown_micros,
+                now_micros,
+                || {
+                    execute_atc_effect(
+                        executor_runtime.as_ref(),
+                        executor_mode,
+                        &mut executor_registered_projects,
+                        &effect,
+                    )
+                },
             );
-            if atc_status_consumes_cooldown(&status) {
-                last_action_by_key.insert(cooldown_key, now_micros);
-            }
             // Capture execution result into durable experience store (br-0qt6e.2.2).
             if durable_writes_enabled && let Some(pool) = atc_db_pool.as_ref() {
                 capture_atc_execution_result(
@@ -8841,6 +8819,8 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                 &mut visible_actions,
                 execution,
             );
+            // Throttled outcomes also perform capture work and consume the
+            // same per-tick action budget as actual execution attempts.
             processed_this_tick = processed_this_tick.saturating_add(1);
         }
 
@@ -9446,7 +9426,9 @@ const DEFAULT_FULL_REDRAW_MAX_SECS: f64 = 30.0;
 /// Wall-clock bound between forced physical full redraws (see
 /// [`stable_tui_diff_config`]), from `AM_TUI_FULL_REDRAW_MAX_SECS`.
 fn full_redraw_max_interval_from_env() -> Option<Duration> {
-    full_redraw_max_interval_from(std::env::var("AM_TUI_FULL_REDRAW_MAX_SECS").ok().as_deref())
+    full_redraw_max_interval_from(
+        mcp_agent_mail_core::config::env_value("AM_TUI_FULL_REDRAW_MAX_SECS").as_deref(),
+    )
 }
 
 /// Parse floating-point seconds. Unset or unparseable falls back to
@@ -12473,12 +12455,12 @@ impl HttpState {
         }
 
         let (path, _query) = split_path_query(&req.uri);
-        let is_mail_route = path == "/mail" || path.starts_with("/mail/");
-        let is_web_dashboard_route = path == "/web-dashboard"
-            || path == "/web-dashboard/"
-            || path == "/web-dashboard/state"
-            || path == "/web-dashboard/stream"
-            || path == "/web-dashboard/input";
+        let is_mail_route = path == "/mail" || path.starts_with("/mail/"); // ubs:ignore — public route classification; bearer credentials use has_expected_bearer_header
+        let is_web_dashboard_route = path == "/web-dashboard" // ubs:ignore — public route classification, not credential equality
+            || path == "/web-dashboard/" // ubs:ignore — public route classification, not credential equality
+            || path == "/web-dashboard/state" // ubs:ignore — public route classification, not credential equality
+            || path == "/web-dashboard/stream" // ubs:ignore — public route classification, not credential equality
+            || path == "/web-dashboard/input"; // ubs:ignore — public route classification, not credential equality
         let is_browser_route = is_mail_route || is_web_dashboard_route;
 
         if self.allow_local_unauthenticated(req) {
@@ -12533,9 +12515,9 @@ impl HttpState {
                 "GET"
             };
             let is_browser_json_route = Self::is_mail_json_route(&path, method_str)
-                || path == "/web-dashboard/state"
-                || path == "/web-dashboard/stream"
-                || path == "/web-dashboard/input";
+                || path == "/web-dashboard/state" // ubs:ignore — selects the public unauthorized-response format after credential rejection
+                || path == "/web-dashboard/stream" // ubs:ignore — selects the public unauthorized-response format after credential rejection
+                || path == "/web-dashboard/input"; // ubs:ignore — selects the public unauthorized-response format after credential rejection
             if is_browser_json_route {
                 return Some(self.error_response(req, 401, "Unauthorized"));
             }
@@ -14125,9 +14107,8 @@ fn append_atc_hot_path_observation_row(
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_class = %row.decision_class,
-                subject = %row.subject,
-                project_slug = %atc_effect_project_slug(row.project_key.as_deref()),
+                decision_id = row.decision_id,
+                state = %row.state,
                 %error,
                 "failed to append ATC hot-path observation"
             );
@@ -15023,6 +15004,28 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
     agent_hint: Option<&str>,
     atc_db_pool: Option<&mcp_agent_mail_db::DbPool>,
 ) {
+    record_atc_message_outcome_with_before_mutation(
+        tool_name,
+        call_args,
+        payload,
+        project_hint,
+        agent_hint,
+        atc_db_pool,
+        |_| {},
+    );
+}
+
+fn record_atc_message_outcome_with_before_mutation(
+    tool_name: &str,
+    call_args: Option<&serde_json::Value>,
+    payload: &serde_json::Value,
+    project_hint: Option<&str>,
+    agent_hint: Option<&str>,
+    atc_db_pool: Option<&mcp_agent_mail_db::DbPool>,
+    before_mutation: impl FnOnce(&ExperienceRow),
+) {
+    use mcp_agent_mail_db::queries::AtcMessageOutcomeUpdate;
+
     let config = mcp_agent_mail_core::Config::get();
     let Some(target_label) = atc_message_resolution_label(tool_name) else {
         return;
@@ -15036,10 +15039,28 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
         return;
     };
 
-    let agent_opt = ctx.agent.as_deref();
-    let project_opt = ctx.project.as_deref();
-    let agent = agent_opt.unwrap_or("unknown");
-    let project = project_opt.unwrap_or("unknown");
+    let outcome = build_message_outcome_resolution(
+        target_label,
+        tool_name,
+        message_id,
+        ctx.agent.as_deref(),
+        ctx.project.as_deref(),
+        mcp_agent_mail_db::now_micros(),
+        "message_outcome_signal",
+    );
+    if let Err(category) = outcome.validate_content() {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_derivation_error("resolution_content_rejected");
+        tracing::warn!(
+            event = "atc.content_rejected",
+            api = "message_outcome",
+            state = "unfetched",
+            category,
+            "ATC message outcome rejected before lookup or diagnostics"
+        );
+        return;
+    }
     let write_mode = atc_write_mode_label(&config);
     if config.atc_write_mode.is_shadow() {
         mcp_agent_mail_core::global_metrics()
@@ -15048,8 +15069,6 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
         tracing::trace!(
             event = "atc.hot_path.note_ack",
             tool = %tool_name,
-            agent,
-            project,
             message_id,
             outcome = target_label,
             write_mode,
@@ -15080,42 +15099,34 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
                 tracing::debug!(
                     event = "atc.hot_path.ack_race_retry",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     attempt_n = attempt,
                     "message outcome row not visible yet; retrying once"
                 );
             }
             asupersync::Outcome::Ok(None) => break,
-            asupersync::Outcome::Err(error) => {
+            asupersync::Outcome::Err(_) => {
                 mcp_agent_mail_core::global_metrics()
                     .atc
                     .record_derivation_error("message_outcome_fetch");
                 tracing::warn!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
-                    %error,
                     "failed to fetch message_sent ATC experience"
                 );
                 return;
             }
-            asupersync::Outcome::Cancelled(reason) => {
+            asupersync::Outcome::Cancelled(_) => {
                 mcp_agent_mail_core::global_metrics()
                     .atc
                     .record_derivation_error("message_outcome_fetch_cancelled");
                 tracing::warn!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
-                    reason = ?reason,
                     "message outcome lookup cancelled"
                 );
                 return;
@@ -15127,8 +15138,6 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
                 tracing::warn!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
                     "message outcome lookup panicked"
@@ -15146,8 +15155,6 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
                 tracing::debug!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     outcome = target_label,
                     write_mode,
@@ -15158,37 +15165,29 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
                 tracing::warn!(
                     event = "atc.hot_path.ack_for_unknown_message",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
                     "message outcome resolution skipped for unknown message"
                 );
             }
-            asupersync::Outcome::Err(error) => {
+            asupersync::Outcome::Err(_) => {
                 mcp_agent_mail_core::global_metrics()
                     .atc
                     .record_derivation_error("message_outcome_preflight");
                 tracing::warn!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
-                    %error,
                     "failed to classify missing message outcome row"
                 );
             }
-            asupersync::Outcome::Cancelled(reason) => {
+            asupersync::Outcome::Cancelled(_) => {
                 tracing::warn!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
-                    reason = ?reason,
                     "message existence preflight cancelled"
                 );
             }
@@ -15196,8 +15195,6 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
                 tracing::warn!(
                     event = "atc.hot_path.note_ack",
                     tool = %tool_name,
-                    agent,
-                    project,
                     message_id,
                     write_mode,
                     "message existence preflight panicked"
@@ -15207,329 +15204,108 @@ fn record_atc_message_outcome_from_tool_payload_with_pool(
         return;
     };
 
-    let now_micros = mcp_agent_mail_db::now_micros();
+    if !atc_resolution_content_is_valid(&experience, &outcome, "message_outcome") {
+        return;
+    }
     let stratum_key = atc_experience_stratum_key(&experience);
-    let existing_label = experience
-        .outcome
-        .as_ref()
-        .map(|outcome| outcome.label.to_ascii_lowercase());
-
-    let apply_outcome = |note: &str| {
-        build_message_outcome_resolution(
-            target_label,
-            tool_name,
-            message_id,
-            agent_opt,
-            project_opt,
-            now_micros,
-            note,
-        )
-    };
-
-    match experience.state {
-        ExperienceState::Executed => {
-            if !promote_executed_experience_to_open_for_resolution(
+    let experience_id = experience.experience_id;
+    // The lookup identifies the row only. Its state can change before this
+    // transaction, so the DB chooses resolution, ACK upgrade, or no-op from
+    // the current stored outcome while holding the write transaction.
+    before_mutation(&experience);
+    match atc_ledger_block_on(|cx| {
+        let outcome = &outcome;
+        async move {
+            mcp_agent_mail_db::queries::resolve_atc_message_outcome(
+                &cx,
                 pool,
-                experience.experience_id,
-                experience.state,
-                now_micros,
-                "failed to transition message_sent experience to open before ack/read resolution",
-            ) {
-                return;
-            }
-            let outcome = apply_outcome("resolved_after_execute_promote");
-            let experience_id = experience.experience_id;
-            match atc_ledger_block_on(|cx| {
-                let outcome = &outcome;
-                async move {
-                    mcp_agent_mail_db::queries::resolve_atc_experience(
-                        &cx,
-                        pool,
-                        experience_id,
-                        outcome,
-                    )
-                    .await
-                }
-            }) {
-                asupersync::Outcome::Ok(()) => {
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_experience_resolved(target_label, &stratum_key);
-                    tracing::info!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        latency_micros = atc_elapsed_micros(started_at),
-                        "resolved message_sent ATC experience from ack/read signal"
-                    );
-                }
-                asupersync::Outcome::Err(error) => {
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_derivation_error("message_outcome_resolve");
-                    tracing::warn!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        %error,
-                        "failed to resolve promoted message outcome"
-                    );
-                }
-                asupersync::Outcome::Cancelled(reason) => {
-                    tracing::warn!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        reason = ?reason,
-                        "message outcome resolve cancelled"
-                    );
-                }
-                asupersync::Outcome::Panicked(_) => {
-                    tracing::warn!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        "message outcome resolve panicked"
-                    );
-                }
-            }
+                experience_id,
+                outcome,
+            )
+            .await
         }
-        ExperienceState::Open => {
-            let outcome = apply_outcome("resolved_from_open");
-            let experience_id = experience.experience_id;
-            match atc_ledger_block_on(|cx| {
-                let outcome = &outcome;
-                async move {
-                    mcp_agent_mail_db::queries::resolve_atc_experience(
-                        &cx,
-                        pool,
-                        experience_id,
-                        outcome,
-                    )
-                    .await
-                }
-            }) {
-                asupersync::Outcome::Ok(()) => {
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_experience_resolved(target_label, &stratum_key);
-                    tracing::info!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        latency_micros = atc_elapsed_micros(started_at),
-                        "resolved open message_sent ATC experience from ack/read signal"
-                    );
-                }
-                asupersync::Outcome::Err(error) => {
-                    mcp_agent_mail_core::global_metrics()
-                        .atc
-                        .record_derivation_error("message_outcome_resolve");
-                    tracing::warn!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        %error,
-                        "failed to resolve open message outcome"
-                    );
-                }
-                asupersync::Outcome::Cancelled(reason) => {
-                    tracing::warn!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        reason = ?reason,
-                        "open message outcome resolve cancelled"
-                    );
-                }
-                asupersync::Outcome::Panicked(_) => {
-                    tracing::warn!(
-                        event = "atc.hot_path.note_ack",
-                        tool = %tool_name,
-                        agent,
-                        project,
-                        message_id,
-                        experience_id_resolved = experience.experience_id,
-                        outcome = target_label,
-                        write_mode,
-                        "open message outcome resolve panicked"
-                    );
-                }
-            }
-        }
-        ExperienceState::Resolved => {
-            let existing = existing_label.as_deref();
-            if target_label == "acknowledged" && matches!(existing, Some("read" | "ack_overdue")) {
-                let (note, event_name, upgrade_reason) = if existing == Some("ack_overdue") {
-                    (
-                        "upgrade_ack_overdue_to_acknowledged",
-                        "atc.hot_path.ack_upgrade_overdue_to_acked",
-                        "upgraded resolved message outcome from ack_overdue to acknowledged",
-                    )
-                } else {
-                    (
-                        "upgrade_read_to_acknowledged",
-                        "atc.hot_path.ack_upgrade_read_to_acked",
-                        "upgraded resolved message outcome from read to acknowledged",
-                    )
-                };
-                let outcome = apply_outcome(note);
-                let experience_id = experience.experience_id;
-                match atc_ledger_block_on(|cx| {
-                    let outcome = &outcome;
-                    async move {
-                        mcp_agent_mail_db::queries::overwrite_resolved_atc_experience_outcome(
-                            &cx,
-                            pool,
-                            experience_id,
-                            outcome,
-                        )
-                        .await
-                    }
-                }) {
-                    asupersync::Outcome::Ok(()) => {
-                        mcp_agent_mail_core::global_metrics()
-                            .atc
-                            .record_experience_resolved(target_label, &stratum_key);
-                        tracing::info!(
-                            event = event_name,
-                            tool = %tool_name,
-                            agent,
-                            project,
-                            message_id,
-                            experience_id = experience.experience_id,
-                            write_mode,
-                            latency_micros = atc_elapsed_micros(started_at),
-                            upgrade_reason,
-                            "upgraded resolved message outcome"
-                        );
-                    }
-                    asupersync::Outcome::Err(error) => {
-                        mcp_agent_mail_core::global_metrics()
-                            .atc
-                            .record_derivation_error("message_outcome_upgrade");
-                        tracing::warn!(
-                            event = "atc.hot_path.note_ack",
-                            tool = %tool_name,
-                            agent,
-                            project,
-                            message_id,
-                            experience_id_resolved = experience.experience_id,
-                            outcome = target_label,
-                            write_mode,
-                            %error,
-                            "failed to upgrade resolved message outcome"
-                        );
-                    }
-                    asupersync::Outcome::Cancelled(reason) => {
-                        tracing::warn!(
-                            event = "atc.hot_path.note_ack",
-                            tool = %tool_name,
-                            agent,
-                            project,
-                            message_id,
-                            experience_id_resolved = experience.experience_id,
-                            outcome = target_label,
-                            write_mode,
-                            reason = ?reason,
-                            "message outcome upgrade cancelled"
-                        );
-                    }
-                    asupersync::Outcome::Panicked(_) => {
-                        tracing::warn!(
-                            event = "atc.hot_path.note_ack",
-                            tool = %tool_name,
-                            agent,
-                            project,
-                            message_id,
-                            experience_id_resolved = experience.experience_id,
-                            outcome = target_label,
-                            write_mode,
-                            "message outcome upgrade panicked"
-                        );
-                    }
-                }
-                return;
-            }
-
-            if existing == Some(target_label)
-                || (target_label == "read" && existing == Some("acknowledged"))
-            {
-                tracing::debug!(
-                    event = "atc.hot_path.note_ack",
-                    tool = %tool_name,
-                    agent,
-                    project,
-                    message_id,
-                    experience_id_resolved = experience.experience_id,
-                    outcome = existing.unwrap_or("resolved"),
-                    write_mode,
-                    latency_micros = atc_elapsed_micros(started_at),
-                    "message outcome already resolved; leaving terminal state unchanged"
-                );
-                return;
-            }
-
-            tracing::debug!(
+    }) {
+        asupersync::Outcome::Ok(AtcMessageOutcomeUpdate::Resolved) => {
+            mcp_agent_mail_core::global_metrics()
+                .atc
+                .record_experience_resolved(target_label, &stratum_key);
+            tracing::info!(
                 event = "atc.hot_path.note_ack",
                 tool = %tool_name,
-                agent,
-                project,
                 message_id,
-                experience_id_resolved = experience.experience_id,
-                prior_outcome = existing.unwrap_or("unknown"),
+                experience_id_resolved = experience_id,
                 outcome = target_label,
                 write_mode,
-                "resolved message outcome not rewritten for incompatible terminal label"
+                latency_micros = atc_elapsed_micros(started_at),
+                "resolved message_sent ATC experience from ack/read signal"
             );
         }
-        state => {
+        asupersync::Outcome::Ok(
+            update @ (AtcMessageOutcomeUpdate::AcknowledgedAfterRead
+            | AtcMessageOutcomeUpdate::AcknowledgedAfterOverdue),
+        ) => {
+            let event_name = if update == AtcMessageOutcomeUpdate::AcknowledgedAfterRead {
+                "atc.hot_path.ack_upgrade_read_to_acked"
+            } else {
+                "atc.hot_path.ack_upgrade_overdue_to_acked"
+            };
+            // An ACK upgrade corrects a terminal outcome; it does not resolve
+            // another open row or decrement the open-stratum gauge again.
+            tracing::info!(
+                event = event_name,
+                tool = %tool_name,
+                message_id,
+                experience_id,
+                write_mode,
+                latency_micros = atc_elapsed_micros(started_at),
+                "upgraded resolved message outcome to acknowledged"
+            );
+        }
+        asupersync::Outcome::Ok(AtcMessageOutcomeUpdate::Unchanged) => {
             tracing::debug!(
                 event = "atc.hot_path.note_ack",
                 tool = %tool_name,
-                agent,
-                project,
                 message_id,
-                experience_id_resolved = experience.experience_id,
+                experience_id_resolved = experience_id,
                 outcome = target_label,
                 write_mode,
-                state = %state,
-                "message outcome resolution ignored for non-open terminal state"
+                "message outcome already resolved; leaving terminal state unchanged"
+            );
+        }
+        asupersync::Outcome::Err(_) => {
+            mcp_agent_mail_core::global_metrics()
+                .atc
+                .record_derivation_error("message_outcome_resolve");
+            tracing::warn!(
+                event = "atc.hot_path.note_ack",
+                tool = %tool_name,
+                message_id,
+                experience_id_resolved = experience_id,
+                outcome = target_label,
+                write_mode,
+                "failed to resolve or upgrade message outcome"
+            );
+        }
+        asupersync::Outcome::Cancelled(_) => {
+            tracing::warn!(
+                event = "atc.hot_path.note_ack",
+                tool = %tool_name,
+                message_id,
+                experience_id_resolved = experience_id,
+                outcome = target_label,
+                write_mode,
+                "message outcome resolve cancelled"
+            );
+        }
+        asupersync::Outcome::Panicked(_) => {
+            tracing::warn!(
+                event = "atc.hot_path.note_ack",
+                tool = %tool_name,
+                message_id,
+                experience_id_resolved = experience_id,
+                outcome = target_label,
+                write_mode,
+                "message outcome resolve panicked"
             );
         }
     }
@@ -15726,7 +15502,25 @@ fn append_message_flow_events(
 #[derive(Debug, Clone, Default)]
 struct DomainEventContext {
     project: Option<String>,
+    // The UI uses slugs, but inference must retain an available full path:
+    // distinct project paths can slugify to the same display label.
+    atc_project: Option<String>,
     agent: Option<String>,
+}
+
+fn resolve_atc_reservation_project(project_key: &str) -> Option<String> {
+    // Successful reservation tools already resolved this project through the
+    // mailbox pool. Reuse that authority without bootstrapping a database or
+    // creating a project from observation post-processing. A slug and its full
+    // path must enter the same exact-keyed conflict graph.
+    let pool = mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env())?;
+    atc_ledger_block_on(|cx| async move {
+        let ctx = McpContext::new(cx, 0);
+        mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key).await
+    })
+    .ok()
+    .map(|project| project.human_key)
+    .filter(|key| !key.trim().is_empty())
 }
 
 fn resolve_domain_event_context(
@@ -15734,6 +15528,11 @@ fn resolve_domain_event_context(
     project_hint: Option<&str>,
     agent_hint: Option<&str>,
 ) -> DomainEventContext {
+    let atc_project = extract_arg_str(
+        call_args,
+        &["project_key", "project", "human_key", "project_slug"],
+    )
+    .or_else(|| project_hint.map(str::to_string));
     let project = project_hint
         .map(|value| normalize_project_value(value.to_string()))
         .or_else(|| {
@@ -15757,7 +15556,11 @@ fn resolve_domain_event_context(
             ],
         )
     });
-    DomainEventContext { project, agent }
+    DomainEventContext {
+        project,
+        atc_project,
+        agent,
+    }
 }
 
 fn derive_message_domain_events(
@@ -15860,6 +15663,51 @@ fn derive_reservation_granted_domain_events(
     payload: &serde_json::Value,
     ctx: &DomainEventContext,
 ) -> Vec<tui_events::MailEvent> {
+    let events = derive_reservation_grant_event(call_args, payload, ctx);
+    // A fully denied request has no grants, but its blocking edges are the
+    // essential input to deadlock detection. Observe conflicts independently
+    // of the grant event so empty/partial grants cannot hide a wait cycle.
+    // Keep the observed conflict after grant processing: historical grants in
+    // an idempotent replay do not supersede its current conflict snapshot.
+    if let (Some(project), Some(agent), Some(conflicts)) = (
+        ctx.atc_project.as_deref(),
+        ctx.agent.as_deref(),
+        payload
+            .get("conflicts")
+            .and_then(serde_json::Value::as_array),
+    ) {
+        let observations: Vec<atc::AtcConflictObservation> = conflicts
+            .iter()
+            .filter_map(|conflict| {
+                let requested = conflict.get("path")?.as_str()?;
+                let holders = conflict.get("holders")?.as_array()?;
+                Some(holders.iter().filter_map(move |holder| {
+                    Some(atc::AtcConflictObservation {
+                        holder: holder.get("agent")?.as_str()?.to_string(),
+                        requested_path: requested.to_string(),
+                        holder_path_pattern: holder.get("path_pattern")?.as_str()?.to_string(),
+                    })
+                }))
+            })
+            .flatten()
+            .collect();
+        if !observations.is_empty() {
+            atc::atc_note_reservation_conflicts(
+                agent,
+                project,
+                &observations,
+                mcp_agent_mail_db::now_micros(),
+            );
+        }
+    }
+    events
+}
+
+fn derive_reservation_grant_event(
+    call_args: Option<&serde_json::Value>,
+    payload: &serde_json::Value,
+    ctx: &DomainEventContext,
+) -> Vec<tui_events::MailEvent> {
     let Some(granted) = payload.get("granted").and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
@@ -15892,44 +15740,14 @@ fn derive_reservation_granted_domain_events(
     };
     let agent_value = ctx.agent.clone().unwrap_or_else(|| "unknown".to_string());
     // Wire reservation grants into ATC conflict graph (br-0qt6e.2.9)
-    atc::atc_note_reservation_granted(
-        &agent_value,
-        &paths,
-        exclusive,
-        project_value,
-        mcp_agent_mail_db::now_micros(),
-    );
-
-    // Wire any conflicts into ATC conflict graph (br-0qt6e.2.9)
-    if let Some(conflicts_arr) = payload
-        .get("conflicts")
-        .and_then(serde_json::Value::as_array)
-    {
-        if !conflicts_arr.is_empty() {
-            let observations: Vec<atc::AtcConflictObservation> = conflicts_arr
-                .iter()
-                .filter_map(|c| {
-                    let requested = c.get("path")?.as_str()?;
-                    let holders = c.get("holders")?.as_array()?;
-                    Some(holders.iter().filter_map(move |h| {
-                        Some(atc::AtcConflictObservation {
-                            holder: h.get("agent")?.as_str()?.to_string(),
-                            requested_path: requested.to_string(),
-                            holder_path_pattern: h.get("path_pattern")?.as_str()?.to_string(),
-                        })
-                    }))
-                })
-                .flatten()
-                .collect();
-            if !observations.is_empty() {
-                atc::atc_note_reservation_conflicts(
-                    &agent_value,
-                    project_value,
-                    &observations,
-                    mcp_agent_mail_db::now_micros(),
-                );
-            }
-        }
+    if let Some(project) = ctx.atc_project.as_deref() {
+        atc::atc_note_reservation_granted(
+            &agent_value,
+            &paths,
+            exclusive,
+            project,
+            mcp_agent_mail_db::now_micros(),
+        );
     }
 
     vec![tui_events::MailEvent::reservation_granted(
@@ -15964,12 +15782,14 @@ fn derive_release_domain_events(
         paths.push("<all-active>".to_string());
     }
     // Wire reservation releases into ATC conflict graph (br-0qt6e.2.9)
-    atc::atc_note_reservation_released(
-        &agent_value,
-        &paths,
-        project_value,
-        mcp_agent_mail_db::now_micros(),
-    );
+    if let Some(project) = ctx.atc_project.as_deref() {
+        atc::atc_note_reservation_released(
+            &agent_value,
+            &paths,
+            project,
+            mcp_agent_mail_db::now_micros(),
+        );
+    }
 
     vec![tui_events::MailEvent::reservation_released(
         agent_value,
@@ -16014,12 +15834,14 @@ fn derive_renew_domain_events(
     if paths.is_empty() {
         paths.push("<renewed>".to_string());
     }
-    atc::atc_note_reservation_renewed(
-        &agent_value,
-        &paths,
-        project_value,
-        mcp_agent_mail_db::now_micros(),
-    );
+    if let Some(project) = ctx.atc_project.as_deref() {
+        atc::atc_note_reservation_renewed(
+            &agent_value,
+            &paths,
+            project,
+            mcp_agent_mail_db::now_micros(),
+        );
+    }
 
     vec![tui_events::MailEvent::reservation_granted(
         agent_value,
@@ -16062,12 +15884,14 @@ fn derive_force_release_domain_events(
         .or_else(|| ctx.agent.clone())
         .unwrap_or_else(|| "unknown".to_string());
     // Wire force-release into ATC conflict graph (br-bn0vb.7)
-    atc::atc_note_reservation_force_released(
-        &agent_value,
-        &paths,
-        project_value,
-        mcp_agent_mail_db::now_micros(),
-    );
+    if let Some(project) = ctx.atc_project.as_deref() {
+        atc::atc_note_reservation_force_released(
+            &agent_value,
+            &paths,
+            project,
+            mcp_agent_mail_db::now_micros(),
+        );
+    }
 
     vec![tui_events::MailEvent::reservation_released(
         agent_value,
@@ -16188,7 +16012,31 @@ fn derive_domain_events_from_tool_payload(
     project_hint: Option<&str>,
     agent_hint: Option<&str>,
 ) -> Vec<tui_events::MailEvent> {
-    let ctx = resolve_domain_event_context(call_args, project_hint, agent_hint);
+    let mut ctx = resolve_domain_event_context(call_args, project_hint, agent_hint);
+    if matches!(
+        tool_name,
+        "file_reservation_paths"
+            | "release_file_reservations"
+            | "renew_file_reservations"
+            | "force_release_file_reservation"
+            | "macro_start_session"
+            | "macro_file_reservation_cycle"
+    ) && atc::atc_enabled()
+        && mcp_agent_mail_core::Config::get().atc_write_mode.is_live()
+    {
+        ctx.atc_project = ctx
+            .atc_project
+            .as_deref()
+            .and_then(resolve_atc_reservation_project);
+        if ctx.atc_project.is_none() {
+            // A missing authority must not turn a display slug into trusted
+            // project identity. UI events still render; only ATC inference is
+            // skipped. Off mode and shadow tracing retain their existing paths.
+            mcp_agent_mail_core::global_metrics()
+                .atc
+                .record_derivation_error("reservation_project_resolution");
+        }
+    }
     match tool_name {
         "send_message" | "reply_message" => derive_message_domain_events(payload, &ctx),
         "fetch_inbox" => derive_fetch_inbox_domain_events(payload, &ctx, None),
@@ -17083,6 +16931,10 @@ fn enrich_readiness_response(
     body: &mut serde_json::Value,
 ) {
     body["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    body["atc_population_hydration"] = serde_json::json!(atc::atc_population_health_snapshot(
+        config.atc_enabled,
+        mcp_agent_mail_core::timestamps::now_micros(),
+    ));
     let cache = lock_mutex(cache);
     body["database_path"] = cache.database_path.clone();
     let is_memory = mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&config.database_url);
@@ -17877,13 +17729,13 @@ fn apply_cors_headers(
     };
     resp.headers.retain(|(k, _)| {
         let key = k.to_lowercase();
-        key != "access-control-allow-origin"
+        key != "access-control-allow-origin" // ubs:ignore — removes old headers; origin below is filtered by HttpState::cors_origin at every caller
             && key != "access-control-allow-methods"
             && key != "access-control-allow-headers"
-            && key != "access-control-allow-credentials"
+            && key != "access-control-allow-credentials" // ubs:ignore — removes old headers; credentialed origins require the explicit configured allowlist
     });
     resp.headers
-        .push(("access-control-allow-origin".to_string(), origin));
+        .push(("access-control-allow-origin".to_string(), origin)); // ubs:ignore — all callers pass HttpState::cors_origin, which refuses credentialed wildcard reflection
     resp.headers.push((
         "access-control-allow-methods".to_string(),
         cors_list_value(allow_methods),
@@ -17894,7 +17746,7 @@ fn apply_cors_headers(
     ));
     if allow_credentials {
         resp.headers.push((
-            "access-control-allow-credentials".to_string(),
+            "access-control-allow-credentials".to_string(), // ubs:ignore — origin came from HttpState::cors_origin's explicit allowlist when credentials are enabled
             "true".to_string(),
         ));
     }
@@ -23537,7 +23389,7 @@ first body
         let mut effect = sample_probe_effect();
         effect.project_key = None;
         effect.semantics.cooldown_key = "liveness_probe:-:AlphaAgent".to_string();
-        let mut ensured_projects = HashSet::new();
+        let mut ensured_projects = AtcExecutorProjectCache::default();
 
         assert_eq!(
             execute_atc_effect(None, AtcExecutorMode::Live, &mut ensured_projects, &effect),
@@ -23550,7 +23402,7 @@ first body
         let mut effect = sample_probe_effect();
         effect.project_key = None;
         effect.semantics.cooldown_key = "liveness_probe:-:AlphaAgent".to_string();
-        let mut ensured_projects = HashSet::new();
+        let mut ensured_projects = AtcExecutorProjectCache::default();
 
         assert_eq!(
             execute_atc_effect(
@@ -23566,11 +23418,84 @@ first body
     #[test]
     fn execute_atc_effect_live_probe_requires_runtime_instead_of_probe_intent() {
         let effect = sample_probe_effect();
-        let mut ensured_projects = HashSet::new();
+        let mut ensured_projects = AtcExecutorProjectCache::default();
         assert_eq!(
             execute_atc_effect(None, AtcExecutorMode::Live, &mut ensured_projects, &effect),
             "failed:executor_unavailable"
         );
+    }
+
+    #[test]
+    fn queued_atc_release_rechecks_capacity_before_dispatch() {
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = mcp_agent_mail_core::Config::default();
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("AM_ATC_POPULATION_LIMIT", "1")],
+            || {
+                atc::reset_global_atc_state_for_test(&config);
+                atc::atc_register_agent("AlphaAgent", "claude-code");
+                let mut effect = sample_probe_effect();
+                effect.kind = "release_reservations_requested".to_string();
+                effect.category = "liveness".to_string();
+                effect.semantics = sample_effect_semantics(
+                    "reservation_release",
+                    "AlphaAgent",
+                    effect.project_key.as_deref(),
+                );
+                let mut ensured_projects = AtcExecutorProjectCache::default();
+                assert_eq!(
+                    execute_atc_effect(None, AtcExecutorMode::Live, &mut ensured_projects, &effect,),
+                    "failed:executor_unavailable",
+                    "a full engine with complete coverage still admits release execution"
+                );
+
+                // The stored effect is unchanged; coverage becomes incomplete
+                // while it waits for the executor, without another planning tick.
+                atc::atc_register_agent("BeyondCapacity", "codex-cli");
+                let mut cooldowns = AtcOperatorCooldowns::new(i64::MAX, 4);
+                let status = cooldowns.execute(
+                    &effect.semantics.cooldown_key,
+                    &effect.semantics.family,
+                    effect.semantics.cooldown_micros,
+                    effect.timestamp_micros,
+                    || {
+                        execute_atc_effect(
+                            None,
+                            AtcExecutorMode::Live,
+                            &mut ensured_projects,
+                            &effect,
+                        )
+                    },
+                );
+                assert_eq!(status, "suppressed:agent_capacity");
+                assert!(cooldowns.last_action_by_key.is_empty());
+                assert!(ensured_projects.projects.is_empty());
+                let capture = atc_execution_capture(&status);
+                assert_eq!(capture.state, ExperienceState::Suppressed);
+                assert_eq!(capture.classification, "policy_suppression");
+                assert!(matches!(
+                    capture.non_execution_reason,
+                    Some(NonExecutionReason::SafetyGate { ref gate_name, .. })
+                        if gate_name == "agent_capacity"
+                ));
+                for (mode, expected) in [
+                    (AtcExecutorMode::Shadow, "suppressed:executor_mode_shadow"),
+                    (AtcExecutorMode::DryRun, "suppressed:executor_mode_dry_run"),
+                    (
+                        AtcExecutorMode::Canary,
+                        "suppressed:executor_mode_canary_release",
+                    ),
+                ] {
+                    assert_eq!(
+                        execute_atc_effect(None, mode, &mut ensured_projects, &effect),
+                        expected
+                    );
+                }
+            },
+        );
+        atc::reset_global_atc_state_for_test(&config);
     }
 
     #[test]
@@ -23835,6 +23760,15 @@ first body
         assert!(!atc_status_consumes_cooldown(
             "suppressed:missing_project_precondition"
         ));
+        for status in [
+            "suppressed:agent_capacity",
+            "suppressed:agent_coverage_unavailable",
+        ] {
+            assert!(!atc_status_consumes_cooldown(status));
+            let capture = atc_execution_capture(status);
+            assert_eq!(capture.state, ExperienceState::Suppressed);
+            assert_eq!(capture.classification, "policy_suppression");
+        }
     }
 
     #[test]
@@ -24043,6 +23977,419 @@ first body
                 .and_then(serde_json::Value::as_str),
             Some("executed")
         );
+    }
+
+    fn atc_rows_fingerprint(rows: &[mcp_agent_mail_db::sqlmodel_core::Row]) -> String {
+        // Keep the complete ordered schema and typed cells, not Row's Debug
+        // representation of its freshly randomized column lookup HashMap.
+        let contents = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.column_names().collect::<Vec<_>>(),
+                    row.values().collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("{contents:?}")
+    }
+
+    fn reopened_atc_content_snapshot(primary_path: &str) -> String {
+        let sidecar = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(primary_path);
+        let verify = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
+            .expect("independently reopen ATC sidecar");
+        let rows = verify
+            .query_sync("SELECT * FROM atc_experiences ORDER BY experience_id", &[])
+            .expect("read all persisted ATC fields");
+        let rollups = verify
+            .query_sync(
+                "SELECT * FROM atc_experience_rollups ORDER BY stratum_key",
+                &[],
+            )
+            .expect("read persisted ATC rollups");
+        format!(
+            "{}\n{}",
+            atc_rows_fingerprint(&rows),
+            atc_rows_fingerprint(&rollups)
+        )
+    }
+
+    #[test]
+    fn reopened_atc_fingerprint_is_stable_and_detects_real_privacy_and_rollup_cells() {
+        let dir = tempfile::tempdir().expect("fingerprint fixture").keep();
+        let db_path = dir.join("atc-fingerprint.sqlite3");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let pool = create_pool(&DbPoolConfig {
+            database_url: format!("sqlite:///{db_path_str}"),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("private fingerprint pool");
+        let cx = Cx::for_testing();
+        let row = sample_resolution_experience(1_700_000_000_000_000, None, None);
+        block_on(mcp_agent_mail_db::queries::append_atc_experience(
+            &cx, &pool, &row,
+        ))
+        .into_result()
+        .expect("append fingerprint control");
+        block_on(mcp_agent_mail_db::queries::update_atc_experience_rollup(
+            &cx,
+            &pool,
+            "liveness:probe:0",
+            "liveness",
+            "probe",
+            0,
+            ExperienceState::Resolved,
+            true,
+            0.5,
+            0.0,
+            200_000,
+            1_700_000_000_500_000,
+        ))
+        .into_result()
+        .expect("seed nonempty fingerprint rollup");
+        let before = reopened_atc_content_snapshot(&db_path_str);
+        for _ in 0..3 {
+            assert!(
+                reopened_atc_content_snapshot(&db_path_str) == before,
+                "unchanged independent reopen changed the fingerprint"
+            );
+        }
+
+        let sidecar = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(&db_path_str);
+        {
+            let writer = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
+                .expect("private fingerprint writer");
+            let changed = writer
+                .execute_sync(
+                    "UPDATE atc_experiences SET privacy_classification = 'metadata_only'",
+                    &[],
+                )
+                .expect("change persisted field absent from ExperienceRow");
+            assert_eq!(changed, 1, "control must change exactly one stored row");
+        }
+        let after_cell = reopened_atc_content_snapshot(&db_path_str);
+        assert!(
+            before != after_cell,
+            "fingerprint missed a real privacy cell mutation"
+        );
+        assert!(
+            reopened_atc_content_snapshot(&db_path_str) == after_cell,
+            "mutated row must remain stable across independent reopens"
+        );
+        {
+            let writer = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
+                .expect("private rollup fingerprint writer");
+            let changed = writer
+                .execute_sync(
+                    "UPDATE atc_experience_rollups SET total_count = total_count + 1",
+                    &[],
+                )
+                .expect("change a persisted rollup cell");
+            assert_eq!(changed, 1, "control must change exactly one rollup row");
+        }
+        let after_rollup = reopened_atc_content_snapshot(&db_path_str);
+        assert!(
+            after_cell != after_rollup,
+            "fingerprint missed a real rollup cell mutation"
+        );
+        assert!(
+            reopened_atc_content_snapshot(&db_path_str) == after_rollup,
+            "mutated rollup must remain stable across independent reopens"
+        );
+    }
+
+    fn reopened_atc_message_outcome(primary_path: &str) -> ExperienceOutcome {
+        let sidecar = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(primary_path);
+        let verify = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
+            .expect("independently reopen message outcome sidecar");
+        let rows = verify
+            .query_sync("SELECT state, outcome_json FROM atc_experiences", &[])
+            .expect("read persisted message outcome");
+        assert_eq!(rows.len(), 1, "message feedback must not duplicate the row");
+        assert_eq!(
+            rows[0].get_named::<String>("state").expect("stored state"),
+            "resolved"
+        );
+        let outcome_json = rows[0]
+            .get_named::<String>("outcome_json")
+            .expect("stored outcome JSON");
+        serde_json::from_str(&outcome_json).expect("decode persisted message outcome")
+    }
+
+    #[derive(Clone, Default)]
+    struct AtcFeedbackLogCapture {
+        events: Arc<Mutex<Vec<String>>>,
+        next_span_id: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[derive(Default)]
+    struct AtcFeedbackLogFields(String);
+
+    impl tracing::field::Visit for AtcFeedbackLogFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+
+            write!(&mut self.0, "{}={value:?} ", field.name()).expect("format captured field");
+        }
+    }
+
+    impl tracing::Subscriber for AtcFeedbackLogCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+            Some(tracing::metadata::LevelFilter::TRACE)
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let id = self
+                .next_span_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            tracing::span::Id::from_u64(id)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = AtcFeedbackLogFields::default();
+            event.record(&mut fields);
+            self.events
+                .lock()
+                .expect("feedback log capture lock")
+                .push(fields.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn atc_server_content_rejection_preserves_sidecar_before_state_promotion() {
+        const CANARY: &str = "ghp_ATC_SYNTHETIC_SERVER_CANARY_20261027";
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("atc-content-boundary.sqlite3");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let database_url = format!("sqlite:///{db_path_str}");
+        let pool = create_pool(&DbPoolConfig {
+            database_url: database_url.clone(),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("file-backed ATC fixture");
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("AM_ATC_WRITE_MODE", "live"),
+                ("AM_ATC_EXECUTOR_MODE", "canary"),
+            ],
+            || {
+                mcp_agent_mail_core::Config::reset_cached();
+                let config = mcp_agent_mail_core::Config::get();
+                assert!(atc_durable_writes_enabled(
+                    config.atc_write_mode,
+                    AtcExecutorMode::from_env(),
+                    Some(&pool),
+                    false,
+                ));
+                let cx = Cx::for_testing();
+                let now = mcp_agent_mail_db::now_micros();
+                let observation = build_message_sent_observation_row(
+                    "privacy-project",
+                    7401,
+                    "BlueHarbor",
+                    &["GreenCanyon".to_string()],
+                    Some("privacy-canary"),
+                    &serde_json::json!({
+                        "subject": CANARY,
+                        "body_md": CANARY,
+                        "ack_required": true,
+                        "importance": "normal",
+                    }),
+                    now,
+                );
+                append_atc_hot_path_observation_row(&pool, &observation, "message_sent");
+                let stored = block_on(
+                    mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(&cx, &pool, 7401),
+                )
+                .into_result()
+                .expect("read server observation")
+                .expect("ordinary server metrics persist");
+                assert_eq!(stored.state, ExperienceState::Executed);
+                let baseline = reopened_atc_content_snapshot(&db_path_str);
+                assert!(
+                    !baseline.contains(CANARY),
+                    "message content must not enter ATC"
+                );
+
+                let mut rejected = observation;
+                rejected.decision_id = 7402;
+                rejected.effect_id = 7402;
+                rejected.evidence_summary = CANARY.to_string();
+                append_atc_hot_path_observation_row(&pool, &rejected, "message_sent");
+                assert!(
+                    reopened_atc_content_snapshot(&db_path_str) == baseline,
+                    "rejected server append changed persisted rows or rollups"
+                );
+
+                let ack_payload = serde_json::json!({ "message_id": 7401 });
+                let rejected_ack_args = serde_json::json!({
+                    "project_key": "privacy-project",
+                    "agent_name": CANARY,
+                    "message_id": 7401,
+                });
+                record_atc_message_outcome_from_tool_payload_with_pool(
+                    "acknowledge_message",
+                    Some(&rejected_ack_args),
+                    &ack_payload,
+                    None,
+                    None,
+                    Some(&pool),
+                );
+                assert!(
+                    reopened_atc_content_snapshot(&db_path_str) == baseline,
+                    "rejected message outcome promoted or changed the stored row"
+                );
+                let valid_ack_args = serde_json::json!({
+                    "project_key": "privacy-project",
+                    "agent_name": "GreenCanyon",
+                    "message_id": 7401,
+                });
+                record_atc_message_outcome_from_tool_payload_with_pool(
+                    "acknowledge_message",
+                    Some(&valid_ack_args),
+                    &ack_payload,
+                    None,
+                    None,
+                    Some(&pool),
+                );
+                let resolved = block_on(
+                    mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(&cx, &pool, 7401),
+                )
+                .into_result()
+                .expect("read resolved server observation")
+                .expect("resolved observation exists");
+                assert_eq!(resolved.state, ExperienceState::Resolved);
+                assert_eq!(resolved.outcome.as_ref().unwrap().label, "acknowledged");
+
+                let mut conflict = sample_resolution_experience(now, Some(now), Some(now));
+                conflict.experience_id = 0;
+                conflict.decision_id = 7501;
+                conflict.effect_id = 7501;
+                conflict.state = ExperienceState::Executed;
+                conflict.subsystem = ExperienceSubsystem::Conflict;
+                let stored_conflict = block_on(mcp_agent_mail_db::queries::append_atc_experience(
+                    &cx, &pool, &conflict,
+                ))
+                .into_result()
+                .expect("append conflict fixture");
+                let before_conflict = reopened_atc_content_snapshot(&db_path_str);
+                for (label, evidence) in [
+                    (CANARY, serde_json::json!({ "reservation_count": 1 })),
+                    (
+                        "reservation_granted",
+                        serde_json::json!({ "nested": [{ "credential": CANARY }] }),
+                    ),
+                ] {
+                    resolve_conflict_experiences_on_reservation_event(
+                        &pool,
+                        &stored_conflict.subject,
+                        stored_conflict.project_key.as_deref().unwrap(),
+                        label,
+                        true,
+                        evidence,
+                    );
+                    assert!(
+                        reopened_atc_content_snapshot(&db_path_str) == before_conflict,
+                        "rejected reservation outcome changed state or rollups"
+                    );
+                }
+                resolve_conflict_experiences_on_reservation_event(
+                    &pool,
+                    &stored_conflict.subject,
+                    stored_conflict.project_key.as_deref().unwrap(),
+                    "reservation_granted",
+                    true,
+                    serde_json::json!({ "reservation_count": 1, "conflict_count": 0 }),
+                );
+                let mut planned = sample_resolution_experience(now, None, None);
+                planned.experience_id = 0;
+                planned.decision_id = 7601;
+                planned.effect_id = 7601;
+                planned.state = ExperienceState::Planned;
+                let stored_planned = block_on(mcp_agent_mail_db::queries::append_atc_experience(
+                    &cx, &pool, &planned,
+                ))
+                .into_result()
+                .expect("append planned execution fixture");
+                let before_execution = reopened_atc_content_snapshot(&db_path_str);
+                capture_atc_execution_result(
+                    &pool,
+                    Some(stored_planned.experience_id),
+                    "canary",
+                    &format!("failed:{CANARY}"),
+                    now + 1,
+                );
+                assert!(
+                    reopened_atc_content_snapshot(&db_path_str) == before_execution,
+                    "rejected execution context left a dispatched row behind"
+                );
+                capture_atc_execution_result(
+                    &pool,
+                    Some(stored_planned.experience_id),
+                    "canary",
+                    "executed",
+                    now + 2,
+                );
+                let open = block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
+                    &cx, &pool, None, 10,
+                ))
+                .into_result()
+                .expect("read final execution state");
+                assert_eq!(open.len(), 1);
+                assert_eq!(open[0].experience_id, stored_planned.experience_id);
+                assert_eq!(open[0].state, ExperienceState::Executed);
+                assert_eq!(open[0].dispatched_ts_micros, Some(now + 2));
+                assert_eq!(open[0].executed_ts_micros, Some(now + 2));
+
+                let sample = HealthSample {
+                    observed_at: Instant::now(),
+                    value: fetch_atc_experience_health(&database_url)
+                        .expect("ATC health inventory"),
+                };
+                let health = atc_experience_health_json(
+                    &database_url,
+                    config.atc_experience_max_rows,
+                    config.atc_write_mode,
+                    Some(&sample),
+                );
+                assert_eq!(health["storage"], "sidecar");
+                assert_eq!(health["raw_row_count"], 3);
+                assert_eq!(health["quick_check"], "ok");
+                assert!(!health.to_string().contains(CANARY));
+                assert!(!reopened_atc_content_snapshot(&db_path_str).contains(CANARY));
+            },
+        );
+        mcp_agent_mail_core::Config::reset_cached();
     }
 
     #[test]
@@ -24255,12 +24602,12 @@ first body
                             Some("https://a.example.test" | "https://b.example.test")
                         );
                     assert_eq!(
-                        response_header(&response, "access-control-allow-origin"),
+                        response_header(&response, "access-control-allow-origin"), // ubs:ignore — asserts allowed, denied and missing origins across real handler responses
                         origin.filter(|_| allowed),
                         "origin authorization for {path}"
                     );
                     assert_eq!(
-                        response_header(&response, "access-control-allow-credentials"),
+                        response_header(&response, "access-control-allow-credentials"), // ubs:ignore — verifies credentials appear only for explicitly allowed test origins
                         allowed.then_some("true"),
                         "credential authorization for {path}"
                     );
@@ -24292,7 +24639,7 @@ first body
         let resp = block_on(state.handle(req));
         assert!(resp.status == 200 || resp.status == 204);
         assert_eq!(
-            response_header(&resp, "access-control-allow-origin"),
+            response_header(&resp, "access-control-allow-origin"), // ubs:ignore — wildcard test explicitly disables credentials and checks their absence below
             Some("*")
         );
         assert_eq!(
@@ -24303,7 +24650,7 @@ first body
             response_header(&resp, "access-control-allow-headers"),
             Some("*")
         );
-        assert!(response_header(&resp, "access-control-allow-credentials").is_none());
+        assert!(response_header(&resp, "access-control-allow-credentials").is_none()); // ubs:ignore — negative assertion forbids credentials on this wildcard response
         assert_eq!(response_header(&resp, "vary"), Some("Origin"));
     }
 
@@ -24910,7 +25257,27 @@ first body
 
     #[test]
     fn dispatch_request_contact_preserves_contact_parameter_names() {
-        with_serialized_tool_dispatch_env(&[], |project_key| {
+        with_serialized_tool_dispatch_env(&[("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "0")], |_| {
+            // Use the real checkout as the project; the helper still isolates
+            // every mailbox/archive write, with ephemeral-root protection on.
+            let project_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("workspace root")
+                .canonicalize()
+                .expect("existing project root");
+            assert!(project_root.is_dir());
+            assert!(!mcp_agent_mail_core::ephemeral::path_has_ephemeral_root(
+                &project_root
+            ));
+            let project_key = project_root
+                .to_str()
+                .expect("project root UTF-8")
+                .to_string();
+            assert!(!mcp_agent_mail_core::ephemeral::is_ephemeral_project_path(
+                &project_key
+            ));
+            assert!(!mcp_agent_mail_core::ephemeral::ephemeral_project_roots_allowed());
             let config = mcp_agent_mail_core::Config::from_env();
             let state = build_state(config);
 
@@ -26247,12 +26614,12 @@ first body
         );
         let resp = block_on(state.handle(req));
         assert!(
-            resp.status != 401,
+            resp.status != 401, // ubs:ignore — public HTTP status assertion for preflight, not comparison of authentication material
             "OPTIONS preflight must not require bearer auth, got {}",
             resp.status
         );
         assert!(
-            resp.status == 200 || resp.status == 204,
+            resp.status == 200 || resp.status == 204, // ubs:ignore — public HTTP status assertion for preflight, not comparison of authentication material
             "expected 200 or 204 for OPTIONS preflight, got {}",
             resp.status
         );
@@ -30445,6 +30812,25 @@ first body
     }
 
     #[test]
+    fn health_readiness_exposes_disabled_atc_population_without_changing_admission() {
+        with_serialized_health_route(|| {
+            let config = mcp_agent_mail_core::Config {
+                atc_enabled: false,
+                ..isolated_health_config()
+            };
+            let state = build_state(config);
+            let req = make_request(Http1Method::Get, "/health/readiness", &[]);
+            let response = block_on(state.handle(req));
+            assert_eq!(response.status, 200);
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["status"], "ready");
+            assert_eq!(body["atc_population_hydration"]["status"], "disabled");
+            assert!(body["atc_population_hydration"]["progress"].is_null());
+            assert!(body["atc_population_hydration"]["backlog_age_ms"].is_null());
+        });
+    }
+
+    #[test]
     fn health_root_alias_returns_ready_json() {
         with_serialized_health_route(|| {
             let config = isolated_health_config();
@@ -34335,6 +34721,304 @@ first body
     }
 
     #[test]
+    fn message_feedback_interleavings_keep_ack_and_count_one_resolution() {
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("message feedback race fixtures");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("AM_ATC_WRITE_MODE", "live"),
+                ("AM_ATC_EXECUTOR_MODE", "canary"),
+            ],
+            || {
+                mcp_agent_mail_core::Config::reset_cached();
+                let cx = Cx::for_testing();
+                for initial_state in [ExperienceState::Executed, ExperienceState::Open] {
+                    for (incoming, competing) in [
+                        ("acknowledged", "read"),
+                        ("acknowledged", "ack_overdue"),
+                        ("read", "acknowledged"),
+                        ("ack_overdue", "acknowledged"),
+                    ] {
+                        // ATC uses a fixed sidecar name within the mailbox
+                        // directory, so each interleaving needs its own parent.
+                        let case_dir = dir
+                            .path()
+                            .join(format!("{initial_state}-{incoming}-{competing}"));
+                        std::fs::create_dir(&case_dir).expect("isolated feedback case directory");
+                        let db_path = case_dir.join("storage.sqlite3");
+                        let db_path_str = db_path.to_string_lossy().into_owned();
+                        let pool = create_pool(&DbPoolConfig {
+                            database_url: format!("sqlite:///{db_path_str}"),
+                            min_connections: 0,
+                            max_connections: 1,
+                            warmup_connections: 0,
+                            ..Default::default()
+                        })
+                        .expect("file-backed message feedback fixture");
+                        let now = mcp_agent_mail_db::now_micros();
+                        let observation = build_message_sent_observation_row(
+                            "feedback-race-project",
+                            8401,
+                            "RedFox",
+                            &["BlueLake".to_string()],
+                            Some("feedback-race"),
+                            &serde_json::json!({
+                                "ack_required": true,
+                                "importance": "urgent",
+                            }),
+                            now - ACK_OVERDUE_WINDOW_URGENT_MICROS - 10,
+                        );
+                        append_atc_hot_path_observation_row(&pool, &observation, "message_sent");
+                        let stored = block_on(
+                            mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(
+                                &cx, &pool, 8401,
+                            ),
+                        )
+                        .into_result()
+                        .expect("fetch race fixture")
+                        .expect("send observation exists");
+                        if initial_state == ExperienceState::Open {
+                            block_on(mcp_agent_mail_db::queries::transition_atc_experience(
+                                &cx,
+                                &pool,
+                                stored.experience_id,
+                                ExperienceState::Open,
+                                stored.created_ts_micros + 1,
+                                None,
+                                None,
+                            ))
+                            .into_result()
+                            .expect("prepare open message feedback fixture");
+                        }
+                        let args = serde_json::json!({
+                            "project_key": "feedback-race-project",
+                            "agent_name": "BlueLake",
+                            "message_id": 8401,
+                        });
+                        let payload = serde_json::json!({ "message_id": 8401 });
+                        let before_metrics = mcp_agent_mail_core::global_metrics().atc.snapshot();
+                        let mut competing_snapshot = None;
+                        let mut before_mutation = |prefetched: &ExperienceRow| {
+                            assert_eq!(prefetched.state, initial_state);
+                            assert!(competing_snapshot.is_none(), "race hook must run once");
+                            if competing == "ack_overdue" {
+                                sweep_open_experiences_for_resolution(&pool, now, i64::MAX / 4);
+                            } else {
+                                let tool = if competing == "read" {
+                                    "mark_message_read"
+                                } else {
+                                    "acknowledge_message"
+                                };
+                                record_atc_message_outcome_from_tool_payload_with_pool(
+                                    tool,
+                                    Some(&args),
+                                    &payload,
+                                    None,
+                                    None,
+                                    Some(&pool),
+                                );
+                            }
+                            assert_eq!(reopened_atc_message_outcome(&db_path_str).label, competing);
+                            competing_snapshot = Some(reopened_atc_content_snapshot(&db_path_str));
+                        };
+                        if incoming == "ack_overdue" {
+                            sweep_open_experiences_with_before_message_mutation(
+                                &pool,
+                                now,
+                                i64::MAX / 4,
+                                &mut before_mutation,
+                            );
+                        } else {
+                            let tool = if incoming == "read" {
+                                "mark_message_read"
+                            } else {
+                                "acknowledge_message"
+                            };
+                            record_atc_message_outcome_with_before_mutation(
+                                tool,
+                                Some(&args),
+                                &payload,
+                                None,
+                                None,
+                                Some(&pool),
+                                &mut before_mutation,
+                            );
+                        }
+                        let competing_snapshot = competing_snapshot.expect("race hook ran");
+                        let final_outcome = reopened_atc_message_outcome(&db_path_str);
+                        assert_eq!(final_outcome.label, "acknowledged");
+                        assert!(final_outcome.correct);
+                        let acknowledged_snapshot = reopened_atc_content_snapshot(&db_path_str);
+                        if competing == "acknowledged" {
+                            assert!(
+                                acknowledged_snapshot == competing_snapshot,
+                                "the winning ACK must preserve every stored cell"
+                            );
+                        } else {
+                            assert!(
+                                acknowledged_snapshot != competing_snapshot,
+                                "ACK upgrade must change the stored outcome"
+                            );
+                        }
+                        let resolved_count = before_metrics.experiences_resolved_total + 1;
+                        let after_metrics = mcp_agent_mail_core::global_metrics().atc.snapshot();
+                        assert_eq!(after_metrics.experiences_resolved_total, resolved_count);
+                        let stratum = atc_experience_stratum_key(&stored);
+                        let open_before = before_metrics
+                            .experiences_open_by_stratum
+                            .get(&stratum)
+                            .copied()
+                            .unwrap_or_default();
+                        assert_eq!(
+                            after_metrics
+                                .experiences_open_by_stratum
+                                .get(&stratum)
+                                .copied()
+                                .unwrap_or_default(),
+                            open_before.saturating_sub(1)
+                        );
+
+                        for tool in ["acknowledge_message", "mark_message_read"] {
+                            record_atc_message_outcome_from_tool_payload_with_pool(
+                                tool,
+                                Some(&args),
+                                &payload,
+                                None,
+                                None,
+                                Some(&pool),
+                            );
+                        }
+                        sweep_open_experiences_for_resolution(&pool, now, i64::MAX / 4);
+                        assert!(
+                            reopened_atc_content_snapshot(&db_path_str) == acknowledged_snapshot,
+                            "replayed feedback must preserve persisted rows and rollups"
+                        );
+                        assert_eq!(
+                            mcp_agent_mail_core::global_metrics()
+                                .atc
+                                .snapshot()
+                                .experiences_resolved_total,
+                            resolved_count,
+                            "replayed signals must not count another resolution"
+                        );
+                    }
+                }
+            },
+        );
+        mcp_agent_mail_core::Config::reset_cached();
+    }
+
+    #[test]
+    fn message_feedback_rejects_metadata_before_missing_terminal_or_shadow_logs() {
+        const CANARY: &str = "ghp_ATC_SYNTHETIC_FEEDBACK_LOG_CANARY_20261027";
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("feedback log privacy fixtures");
+        for mode in ["live", "shadow"] {
+            mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+                &[
+                    ("AM_ATC_WRITE_MODE", mode),
+                    ("AM_ATC_EXECUTOR_MODE", "canary"),
+                ],
+                || {
+                    mcp_agent_mail_core::Config::reset_cached();
+                    let case_dir = dir.path().join(format!("feedback-log-{mode}"));
+                    std::fs::create_dir(&case_dir).expect("isolated feedback privacy directory");
+                    let db_path = case_dir.join("storage.sqlite3");
+                    let db_path_str = db_path.to_string_lossy().into_owned();
+                    let pool = create_pool(&DbPoolConfig {
+                        database_url: format!("sqlite:///{db_path_str}"),
+                        min_connections: 0,
+                        max_connections: 1,
+                        warmup_connections: 0,
+                        ..Default::default()
+                    })
+                    .expect("file-backed feedback privacy fixture");
+                    let cx = Cx::for_testing();
+                    let now = mcp_agent_mail_db::now_micros();
+                    let observation = build_message_sent_observation_row(
+                        "feedback-privacy-project",
+                        8501,
+                        "RedFox",
+                        &["BlueLake".to_string()],
+                        Some("feedback-privacy"),
+                        &serde_json::json!({ "ack_required": true }),
+                        now,
+                    );
+                    let stored = block_on(mcp_agent_mail_db::queries::append_atc_experience(
+                        &cx,
+                        &pool,
+                        &observation,
+                    ))
+                    .into_result()
+                    .expect("prepare privacy observation");
+                    let acknowledged = build_message_outcome_resolution(
+                        "acknowledged",
+                        "acknowledge_message",
+                        8501,
+                        Some("BlueLake"),
+                        Some("feedback-privacy-project"),
+                        now + 1,
+                        "privacy fixture",
+                    );
+                    block_on(mcp_agent_mail_db::queries::resolve_atc_message_outcome(
+                        &cx,
+                        &pool,
+                        stored.experience_id,
+                        &acknowledged,
+                    ))
+                    .into_result()
+                    .expect("prepare terminal privacy observation");
+                    let baseline = reopened_atc_content_snapshot(&db_path_str);
+                    let capture = AtcFeedbackLogCapture::default();
+                    tracing::subscriber::with_default(capture.clone(), || {
+                        for message_id in [8501, 8502] {
+                            for metadata_field in ["agent_name", "project_key"] {
+                                let mut args = serde_json::json!({
+                                    "project_key": "feedback-privacy-project",
+                                    "agent_name": "BlueLake",
+                                    "message_id": message_id,
+                                });
+                                args[metadata_field] = serde_json::json!(CANARY);
+                                record_atc_message_outcome_from_tool_payload_with_pool(
+                                    "acknowledge_message",
+                                    Some(&args),
+                                    &serde_json::json!({ "message_id": message_id }),
+                                    None,
+                                    None,
+                                    Some(&pool),
+                                );
+                            }
+                        }
+                    });
+                    let events = capture.events.lock().expect("captured feedback events");
+                    assert!(events.iter().all(|event| !event.contains(CANARY)));
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| {
+                                event.contains("atc.content_rejected")
+                                    && event
+                                        .contains("outcome.evidence contains a suspected secret")
+                            })
+                            .count(),
+                        4,
+                        "each rejected signal must report only its static category"
+                    );
+                    assert!(
+                        reopened_atc_content_snapshot(&db_path_str) == baseline,
+                        "rejected feedback changed stored rows or rollups"
+                    );
+                },
+            );
+        }
+        mcp_agent_mail_core::Config::reset_cached();
+    }
+
+    #[test]
     fn ack_overdue_window_mapping_matches_importance_tiers() {
         assert_eq!(
             atc_ack_overdue_window_micros(Some("urgent")),
@@ -34884,6 +35568,246 @@ first body
             }
             other => panic!("expected ReservationGranted event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn atc_denied_reservations_reach_deadlock_detection_and_scoped_resolution() {
+        const CHILD: &str = "AM_TEST_ATC_RESERVATION_FEEDBACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // ATC write mode is a process-lifetime choice. Keep the real tool,
+            // engine and sidecar fixture isolated from other tests and mailboxes.
+            let dir = tempfile::Builder::new()
+                .prefix("am-atc-reservation-feedback-")
+                .tempdir()
+                .expect("private reservation feedback fixture");
+            std::fs::create_dir(dir.path().join("project-alpha")).expect("private project root");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::atc_denied_reservations_reach_deadlock_detection_and_scoped_resolution",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(
+                    "DATABASE_URL",
+                    format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
+                )
+                .env("STORAGE_ROOT", dir.path().join("archive"))
+                .env("AM_ATC_ENABLED", "true")
+                .env("AM_ATC_WRITE_MODE", "live")
+                .env("AM_ATC_EXECUTOR_MODE", "shadow")
+                .env("ATC_LEARNING_DISABLED", "0")
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env("XDG_DATA_HOME", dir.path().join("data"))
+                .current_dir(dir.path())
+                .output()
+                .expect("run isolated ATC reservation feedback test");
+            assert!(
+                output.status.success(),
+                "ATC reservation feedback failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let config = mcp_agent_mail_core::Config::get();
+        atc::init_global_atc(&config);
+        let pool = {
+            let request_pool =
+                mcp_agent_mail_tools::tool_util::get_db_pool().expect("real mailbox pool");
+            // Retain the fixture's engine, not one request's writer lease,
+            // across the independent tool calls below.
+            (*request_pool).clone()
+        };
+        let cx = Cx::for_testing();
+        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = std::env::current_dir()
+            .expect("fixture directory")
+            .join("project-alpha")
+            .to_string_lossy()
+            .into_owned();
+        let project = block_on(mcp_agent_mail_db::queries::ensure_project(
+            &cx,
+            &pool,
+            &project_key,
+        ))
+        .into_result()
+        .expect("project");
+        let project_id = project.id.expect("project ID");
+        for (name, path) in [("BlueLake", "src/a.rs"), ("RedFox", "src/b.rs")] {
+            block_on(mcp_agent_mail_db::queries::register_agent(
+                &cx,
+                &pool,
+                project_id,
+                name,
+                "codex-cli",
+                "test",
+                None,
+                None,
+                None,
+            ))
+            .into_result()
+            .expect("registered owner");
+            let granted = block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
+                &ctx,
+                project_key.clone(),
+                name.to_string(),
+                vec![path.to_string()],
+                Some(3600),
+                Some(true),
+                Some("ATC conflict regression".to_string()),
+                None,
+            ))
+            .expect("seed real held lease");
+            let granted: serde_json::Value = serde_json::from_str(&granted).expect("grant JSON");
+            assert_eq!(granted["granted"].as_array().expect("grants").len(), 1);
+            atc::atc_register_agent_with_project(name, "codex-cli", Some(&project_key));
+        }
+
+        // Tools accept either spelling. Both denials must enter one graph.
+        for (name, path, identifier) in [
+            ("BlueLake", "src/b.rs", &project_key),
+            ("RedFox", "src/a.rs", &project.slug),
+        ] {
+            let response = block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
+                &ctx,
+                identifier.clone(),
+                name.to_string(),
+                vec![path.to_string()],
+                Some(3600),
+                Some(true),
+                None,
+                None,
+            ))
+            .expect("real reservation denial response");
+            let payload: serde_json::Value = serde_json::from_str(&response).expect("tool JSON");
+            assert_eq!(payload["granted"], serde_json::json!([]));
+            assert_eq!(payload["conflicts"].as_array().expect("conflicts").len(), 1);
+            let call_args = serde_json::json!({
+                "project_key": identifier,
+                "agent_name": name,
+                "paths": [path],
+            });
+            let events = derive_domain_events_from_tool_result(
+                "file_reservation_paths",
+                Some(&call_args),
+                &serde_json::json!({ "content": [{ "type": "text", "text": response }] }),
+                Some(&project.slug),
+                Some(name),
+            );
+            assert!(events.is_empty(), "denial must not fabricate a grant event");
+        }
+        let report = atc::atc_tick_report(mcp_agent_mail_db::now_micros()).expect("ATC tick");
+        assert_eq!(report.summary.deadlock_cycles, 1);
+        assert!(
+            report.effects.iter().any(|effect| {
+                effect.semantics.family == "deadlock_remediation"
+                    && effect.project_key.as_deref() == Some(project_key.as_str())
+            }),
+            "fully denied real requests must produce a correctly scoped deadlock advisory"
+        );
+
+        // Same-name experiences in another project must not inherit this
+        // project's release. Reopen the durable sidecar after the actual sweep.
+        let anchor = mcp_agent_mail_db::now_micros();
+        let other_project = format!("{project_key}-other");
+        for (id, scope) in [(1_u64, &project_key), (2_u64, &other_project)] {
+            let mut row = ExperienceBuilder::new(
+                9_000 + id,
+                9_000 + id,
+                format!("scope-trace-{id}"),
+                format!("scope-claim-{id}"),
+                format!("scope-evidence-{id}"),
+                ExperienceSubsystem::Conflict,
+                "reservation_release",
+                "BlueLake",
+                EffectKind::Release,
+                "release_reservations",
+                vec![("Blocked".to_string(), 1.0)],
+                0.0,
+                "reservation feedback scope",
+                true,
+                false,
+            )
+            .project_key(scope)
+            .build(0, anchor);
+            row.state = ExperienceState::Executed;
+            row.dispatched_ts_micros = Some(anchor);
+            row.executed_ts_micros = Some(anchor);
+            block_on(mcp_agent_mail_db::queries::append_atc_experience(
+                &cx, &pool, &row,
+            ))
+            .into_result()
+            .expect("persist scoped experience");
+        }
+        let release = block_on(
+            mcp_agent_mail_tools::reservations::release_file_reservations(
+                &ctx,
+                project.slug.clone(),
+                "BlueLake".to_string(),
+                None,
+                None,
+            ),
+        )
+        .expect("release actual held lease");
+        let release_args = serde_json::json!({
+            "project_key": project.slug,
+            "agent_name": "BlueLake",
+        });
+        let events = derive_domain_events_from_tool_result(
+            "release_file_reservations",
+            Some(&release_args),
+            &serde_json::json!({ "content": [{ "type": "text", "text": release }] }),
+            Some(&project.slug),
+            Some("BlueLake"),
+        );
+        assert_eq!(events.len(), 1);
+        // The real dispatch path also observes general tool activity after
+        // domain events. That unscoped timestamp must not resolve the other
+        // project's same-name reservation experience through the fallback.
+        let activity_at = mcp_agent_mail_db::now_micros().max(anchor + 1);
+        atc::atc_observe_activity_with_project("BlueLake", Some(&project.slug), activity_at);
+        assert_eq!(atc::atc_agent_last_activity("BlueLake"), Some(activity_at));
+        assert_eq!(
+            atc::atc_tick_report(activity_at)
+                .expect("tick after slug-based release")
+                .summary
+                .deadlock_cycles,
+            0,
+            "release by slug must clear conflicts observed through the full path"
+        );
+        sweep_open_experiences_for_resolution(&pool, activity_at, 600_000_000);
+        let sidecar = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(pool.sqlite_path());
+        let verify = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
+            .expect("independent sidecar reopen");
+        let rows = verify
+            .query_sync(
+                "SELECT project_key, state, outcome_json FROM atc_experiences ORDER BY effect_id",
+                &[],
+            )
+            .expect("read durable outcomes");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].get_named::<String>("project_key").unwrap(),
+            project_key
+        );
+        assert_eq!(rows[0].get_named::<String>("state").unwrap(), "resolved");
+        let outcome: serde_json::Value =
+            serde_json::from_str(&rows[0].get_named::<String>("outcome_json").unwrap())
+                .expect("resolved outcome");
+        assert_eq!(outcome["label"], "clean_release");
+        assert_eq!(
+            rows[1].get_named::<String>("project_key").unwrap(),
+            other_project
+        );
+        assert_eq!(rows[1].get_named::<String>("state").unwrap(), "open");
+        assert!(
+            rows[1]
+                .get_named::<Option<String>>("outcome_json")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -36409,7 +37333,7 @@ first body
         let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret);
         let validation = HttpState::jwt_validation(vec![jsonwebtoken::Algorithm::HS256]);
         let decoded =
-            jsonwebtoken::decode::<serde_json::Value>(&valid_token, &decoding_key, &validation);
+            jsonwebtoken::decode::<serde_json::Value>(&valid_token, &decoding_key, &validation); // ubs:ignore — test uses the production HS256 validation and actual correct signing key; wrong-key rejection follows
         assert!(decoded.is_ok(), "valid token verifiable with correct key");
 
         // Invalid token (wrong secret): must be rejected even with stale cache.
@@ -36420,7 +37344,7 @@ first body
         )
         .unwrap();
         let decoded =
-            jsonwebtoken::decode::<serde_json::Value>(&wrong_token, &decoding_key, &validation);
+            jsonwebtoken::decode::<serde_json::Value>(&wrong_token, &decoding_key, &validation); // ubs:ignore — deliberate wrong-key test requires verification to reject the forged token
         assert!(
             decoded.is_err(),
             "invalid token must be rejected even with stale cache"
@@ -36436,6 +37360,17 @@ first body
         assert_eq!(
             state.server_info.name, COMPAT_SERVER_NAME,
             "COMPAT LOCK: build_server() must produce the locked server name"
+        );
+        assert_eq!(state.router.tools_count(), 45);
+        let templates = state.router.resource_templates();
+        assert_eq!(templates.len(), 25);
+        assert_eq!(
+            templates
+                .iter()
+                .filter(|template| template.uri_template.starts_with("resource://project/"))
+                .map(|template| template.uri_template.as_str())
+                .collect::<Vec<_>>(),
+            ["resource://project/{slug}"]
         );
     }
 
@@ -38457,12 +39392,240 @@ first body
 }
 
 #[cfg(test)]
+mod atc_operator_cache_tests {
+    use super::{
+        ATC_EXECUTOR_PROJECT_CAPACITY, ATC_OPERATOR_CACHE_KEY_BYTES,
+        ATC_OPERATOR_COOLDOWN_CAPACITY, AtcExecutorProjectCache, AtcOperatorCooldowns,
+    };
+
+    #[test]
+    fn cooldown_churn_never_evicts_live_history_or_executes_overflow() {
+        let mut cache = AtcOperatorCooldowns::new(100, ATC_OPERATOR_COOLDOWN_CAPACITY);
+        let mut executions = 0;
+        for index in 0..ATC_OPERATOR_COOLDOWN_CAPACITY {
+            assert_eq!(
+                cache.execute(&format!("agent-{index}"), "advisory", 100, 0, || {
+                    executions += 1;
+                    "executed".to_string()
+                }),
+                "executed"
+            );
+        }
+        cache.prune(99);
+        for index in 0..20_000 {
+            assert_eq!(
+                cache.execute(&format!("overflow-{index}"), "advisory", 100, 99, || {
+                    executions += 1;
+                    "executed".to_string()
+                }),
+                "throttled:cooldown_capacity"
+            );
+            assert_eq!(
+                cache.execute("agent-0", "advisory", 100, 99, || {
+                    executions += 1;
+                    "executed".to_string()
+                }),
+                "throttled:advisory"
+            );
+        }
+        assert_eq!(executions, ATC_OPERATOR_COOLDOWN_CAPACITY);
+        assert_eq!(
+            cache.last_action_by_key.len(),
+            ATC_OPERATOR_COOLDOWN_CAPACITY
+        );
+        assert_eq!(cache.last_action_by_key["agent-0"], 0);
+
+        cache.prune(100);
+        assert!(cache.last_action_by_key.is_empty());
+        assert_eq!(
+            cache.execute("overflow-0", "advisory", 100, 100, || {
+                executions += 1;
+                "executed".to_string()
+            }),
+            "executed"
+        );
+        assert_eq!(executions, ATC_OPERATOR_COOLDOWN_CAPACITY + 1);
+    }
+
+    #[test]
+    fn cooldown_retention_preserves_later_longer_intervals_and_refreshes_existing_keys() {
+        let mut cache = AtcOperatorCooldowns::new(100, 1);
+        assert_eq!(
+            cache.execute("agent", "probe", 10, 0, || "executed".to_string()),
+            "executed"
+        );
+        cache.prune(11);
+        assert_eq!(cache.last_action_by_key.len(), 1);
+        assert_eq!(
+            cache.execute("agent", "probe", 50, 11, || panic!("too early")),
+            "throttled:probe"
+        );
+        assert_eq!(
+            cache.execute("other", "probe", 10, 11, || panic!("cache is full")),
+            "throttled:cooldown_capacity"
+        );
+        assert_eq!(
+            cache.execute("agent", "probe", 50, 50, || "executed".to_string()),
+            "executed",
+            "an existing key may refresh while all slots are occupied"
+        );
+        cache.prune(100);
+        assert_eq!(cache.last_action_by_key["agent"], 50);
+        cache.prune(149);
+        assert_eq!(cache.last_action_by_key.len(), 1);
+        cache.prune(150);
+        assert!(cache.last_action_by_key.is_empty());
+    }
+
+    #[test]
+    fn cooldown_failures_retry_without_consuming_capacity_and_zero_intervals_do_not_accumulate() {
+        let mut cache = AtcOperatorCooldowns::new(100, 1);
+        for status in [
+            "failed:executor_unavailable",
+            "suppressed:missing_project_precondition",
+        ] {
+            assert_eq!(
+                cache.execute("agent", "probe", 10, 0, || status.to_string()),
+                status
+            );
+            assert!(cache.last_action_by_key.is_empty());
+        }
+        assert_eq!(
+            cache.execute("agent", "probe", 10, 0, || {
+                "suppressed:executor_mode_shadow".to_string()
+            }),
+            "suppressed:executor_mode_shadow"
+        );
+        assert_eq!(
+            cache.execute("agent", "probe", 10, 1, || panic!(
+                "shadow history is retained"
+            )),
+            "throttled:probe"
+        );
+        for index in 0..10_000 {
+            assert_eq!(
+                cache.execute(&format!("no-cooldown-{index}"), "advisory", 0, 1, || {
+                    "executed".to_string()
+                }),
+                "executed"
+            );
+        }
+        assert_eq!(cache.last_action_by_key.len(), 1);
+    }
+
+    #[test]
+    fn cooldown_clock_reversal_overflow_and_unrepresentable_policy_fail_closed() {
+        let mut cache = AtcOperatorCooldowns::new(100, 1);
+        assert_eq!(
+            cache.execute("agent", "probe", 100, i64::MAX - 50, || "executed"
+                .to_string()),
+            "executed"
+        );
+        for now in [i64::MIN, i64::MAX] {
+            cache.prune(now);
+            assert_eq!(cache.last_action_by_key.len(), 1);
+            assert_eq!(
+                cache.execute("agent", "probe", 100, now, || panic!("cooldown still live")),
+                "throttled:probe"
+            );
+        }
+        assert_eq!(
+            cache.execute("agent", "probe", 101, 0, || panic!("unsupported horizon")),
+            "throttled:cooldown_policy_horizon"
+        );
+        assert_eq!(
+            cache.execute(
+                &"a".repeat(ATC_OPERATOR_CACHE_KEY_BYTES + 1),
+                "probe",
+                10,
+                0,
+                || panic!("oversized key"),
+            ),
+            "throttled:cooldown_key_capacity"
+        );
+    }
+
+    #[test]
+    fn executor_project_churn_bounds_cache_and_rechecks_evicted_identity() {
+        let mut cache = AtcExecutorProjectCache::default();
+        let mut registrations = 0;
+        cache
+            .ensure("first", || {
+                registrations += 1;
+                Ok(())
+            })
+            .unwrap();
+        for _ in 0..10_000 {
+            cache
+                .ensure("first", || panic!("cached registration"))
+                .unwrap();
+        }
+        for index in 0..ATC_EXECUTOR_PROJECT_CAPACITY {
+            cache
+                .ensure(&format!("project-{index}"), || {
+                    registrations += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(cache.projects.len() <= ATC_EXECUTOR_PROJECT_CAPACITY);
+            assert_eq!(cache.projects.len(), cache.insertion_order.len());
+        }
+        assert!(!cache.projects.contains("first"));
+        cache
+            .ensure("first", || {
+                registrations += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(registrations, ATC_EXECUTOR_PROJECT_CAPACITY + 2);
+        assert_eq!(cache.projects.len(), ATC_EXECUTOR_PROJECT_CAPACITY);
+        assert!(
+            cache
+                .insertion_order
+                .iter()
+                .all(|key| cache.projects.contains(key))
+        );
+    }
+
+    #[test]
+    fn executor_project_failures_do_not_evict_success_and_large_keys_are_not_retained() {
+        let mut cache = AtcExecutorProjectCache {
+            capacity: 1,
+            ..AtcExecutorProjectCache::default()
+        };
+        cache.ensure("live", || Ok(())).unwrap();
+        assert_eq!(
+            cache.ensure("failed", || Err("retry me".to_string())),
+            Err("retry me".to_string())
+        );
+        assert!(cache.projects.contains("live"));
+        let oversized = "p".repeat(ATC_OPERATOR_CACHE_KEY_BYTES + 1);
+        let mut registrations = 0;
+        for _ in 0..2 {
+            cache
+                .ensure(&oversized, || {
+                    registrations += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(registrations, 2);
+        assert_eq!(cache.projects.len(), 1);
+        assert!(cache.projects.contains("live"));
+        cache.ensure("failed", || Ok(())).unwrap();
+        assert!(!cache.projects.contains("live"));
+        assert!(cache.projects.contains("failed"));
+        assert_eq!(cache.projects.len(), cache.insertion_order.len());
+    }
+}
+
+#[cfg(test)]
 mod atc_identity_tests {
     //! GH#226: the ATC control plane must be able to register its own
     //! `AirTrafficControl` sender identity even though that name can never
     //! pass the adjective+noun `register_agent` validator.
 
-    use super::register_atc_executor_identity;
+    use super::{AtcExecutorProjectCache, register_atc_executor_identity};
     use asupersync::{Cx, Outcome};
     use fastmcp_core::block_on;
     use mcp_agent_mail_db::{DbPool, DbPoolConfig, create_pool, queries};
@@ -38496,6 +39659,77 @@ mod atc_identity_tests {
                 crate::atc::ATC_AGENT_NAME
             )
         );
+    }
+
+    #[test]
+    fn executor_project_cache_eviction_reuses_the_same_durable_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = make_test_pool(&tmp);
+        let cx = Cx::for_testing();
+        let mut cache = AtcExecutorProjectCache {
+            capacity: 1,
+            ..AtcExecutorProjectCache::default()
+        };
+        let projects: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let root = tmp.path().join(name);
+                std::fs::create_dir_all(&root).unwrap();
+                let key = root.to_string_lossy().into_owned();
+                let project = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+                    &[("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")],
+                    || match block_on(queries::ensure_project(&cx, &pool, &key)) {
+                        Outcome::Ok(project) => project,
+                        other => panic!("ensure_project failed: {other:?}"),
+                    },
+                );
+                (key, project.id.expect("project id"))
+            })
+            .collect();
+        let first_key = &projects[0].0;
+        let first_id = projects[0].1;
+        cache
+            .ensure(first_key, || {
+                block_on(register_atc_executor_identity(&cx, &pool, first_id))
+            })
+            .unwrap();
+        let original = match block_on(queries::get_agent(
+            &cx,
+            &pool,
+            first_id,
+            crate::atc::ATC_AGENT_NAME,
+        )) {
+            Outcome::Ok(agent) => agent,
+            other => panic!("initial system agent missing: {other:?}"),
+        };
+
+        cache
+            .ensure(&projects[1].0, || {
+                block_on(register_atc_executor_identity(&cx, &pool, projects[1].1))
+            })
+            .unwrap();
+        assert!(!cache.projects.contains(first_key));
+        cache
+            .ensure(first_key, || {
+                block_on(register_atc_executor_identity(&cx, &pool, first_id))
+            })
+            .unwrap();
+        let repeated = match block_on(queries::get_agent(
+            &cx,
+            &pool,
+            first_id,
+            crate::atc::ATC_AGENT_NAME,
+        )) {
+            Outcome::Ok(agent) => agent,
+            other => panic!("re-registered system agent missing: {other:?}"),
+        };
+        assert_eq!(repeated.id, original.id);
+        assert_eq!(repeated.inception_ts, original.inception_ts);
+        assert_eq!(repeated.last_active_ts, original.last_active_ts);
+        assert_eq!(repeated.registration_token, original.registration_token);
+        assert_eq!(repeated.retired_at, original.retired_at);
+        assert_eq!(cache.projects.len(), 1);
+        assert_eq!(cache.insertion_order.len(), 1);
     }
 
     #[test]

@@ -472,7 +472,7 @@ const WBQ_ENQUEUE_MAX_BACKOFF_MS: u64 = 8;
 const WBQ_FLUSH_BUDGET_SECS: u64 = 30;
 /// Budget for delivering the Shutdown message at `wbq_shutdown`. Short and
 /// separate from the flush budget: if the channel is still full after the
-/// flush phase, the thread is wedged and we detach instead of hanging.
+/// flush phase, retain the worker for later reaping instead of hanging.
 const WBQ_SHUTDOWN_SEND_BUDGET_SECS: u64 = 5;
 
 static WBQ: OnceLock<WriteBehindQueue> = OnceLock::new();
@@ -1202,11 +1202,14 @@ fn new_write_behind_queue() -> WriteBehindQueue {
 }
 
 fn wbq_start_inner(wbq: &WriteBehindQueue) {
-    let _lifecycle = wbq
+    let lifecycle = wbq
         .lifecycle
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    wbq_start_locked(wbq, &lifecycle);
+}
 
+fn wbq_start_locked(wbq: &WriteBehindQueue, _lifecycle: &std::sync::MutexGuard<'_, ()>) {
     let should_spawn = {
         let handle = wbq.drain_handle.lock();
         handle
@@ -1326,6 +1329,19 @@ fn wbq_sender_clone(wbq: &WriteBehindQueue) -> Option<std::sync::mpsc::SyncSende
         .clone()
 }
 
+fn wbq_sender_for_enqueue(wbq: &WriteBehindQueue) -> Option<std::sync::mpsc::SyncSender<WbqMsg>> {
+    // Startup shares the same lifecycle gate as restart, shutdown, and counted
+    // publication. Request admission must not wait behind a shutdown flush or
+    // restart salvage before reaching its bounded channel-send path.
+    let lifecycle = match wbq.lifecycle.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    wbq_start_locked(wbq, &lifecycle);
+    wbq_sender_clone(wbq)
+}
+
 /// Spawn the WBQ drain thread. Safe to call multiple times.
 pub fn wbq_start() {
     let wbq = WBQ.get_or_init(new_write_behind_queue);
@@ -1382,6 +1398,10 @@ std::thread_local! {
     // backoff, so liveness tests do not depend on catching a timed sleep.
     static WBQ_BEFORE_RETRY_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    // Observe the real drain between publication groups, after their project
+    // locks and fence have been released. Never pause inside a mutation window.
+    static WBQ_BETWEEN_GROUPS_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1404,7 +1424,7 @@ fn wbq_try_send_counted(
     sender: &std::sync::mpsc::SyncSender<WbqMsg>,
     op_depth: &AtomicU64,
     msg: WbqMsg,
-    lifecycle: Option<&Mutex<()>>,
+    queue: Option<&WriteBehindQueue>,
 ) -> std::result::Result<(), std::sync::mpsc::TrySendError<WbqMsg>> {
     // Restart/shutdown own this mutex while replacing the receiver and its
     // counters. Serialize only this nonblocking admission attempt: a reserve
@@ -1412,7 +1432,7 @@ fn wbq_try_send_counted(
     // and no accepted op may arrive after the salvage pass has finished.
     // Contention shares the bounded channel-full retry path; neither shutdown
     // nor another producer can extend admission by holding us in a mutex wait.
-    let _admission = match lifecycle.map(Mutex::try_lock) {
+    let _admission = match queue.map(|wbq| wbq.lifecycle.try_lock()) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(std::sync::TryLockError::Poisoned(error))) => Some(error.into_inner()),
         Some(Err(std::sync::TryLockError::WouldBlock)) => {
@@ -1420,6 +1440,17 @@ fn wbq_try_send_counted(
         }
         None => None,
     };
+    // A producer may have captured this sender before shutdown acquired the
+    // lifecycle gate. Retired workers retain their receiver until they exit;
+    // do not acknowledge new work into that channel after admission closes.
+    if queue.is_some_and(|wbq| {
+        wbq.sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }) {
+        return Err(std::sync::mpsc::TrySendError::Disconnected(msg));
+    }
     // Account for the op BEFORE the receiver can observe it. Incrementing
     // after try_send lets a fast drain subtract from zero; saturating counters
     // then strand a phantom queued op and eventually report a false stall.
@@ -1473,7 +1504,7 @@ fn wbq_enqueue_with_sender_admission(
     sender: &std::sync::mpsc::SyncSender<WbqMsg>,
     op_depth: &AtomicU64,
     op: WriteOp,
-    lifecycle: Option<&Mutex<()>>,
+    queue: Option<&WriteBehindQueue>,
 ) -> WbqEnqueueResult {
     let envelope = WbqOpEnvelope {
         enqueued_at: Instant::now(),
@@ -1481,7 +1512,7 @@ fn wbq_enqueue_with_sender_admission(
     };
 
     let msg = WbqMsg::Op(envelope);
-    match wbq_try_send_counted(sender, op_depth, msg, lifecycle) {
+    match wbq_try_send_counted(sender, op_depth, msg, queue) {
         Ok(()) => WbqEnqueueResult::Enqueued,
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => WbqEnqueueResult::QueueUnavailable,
         Err(std::sync::mpsc::TrySendError::Full(msg)) => {
@@ -1499,7 +1530,7 @@ fn wbq_enqueue_with_sender_admission(
             let mut backoff = Duration::from_millis(1);
             let max_backoff = Duration::from_millis(WBQ_ENQUEUE_MAX_BACKOFF_MS);
             loop {
-                match wbq_try_send_counted(sender, op_depth, cur, lifecycle) {
+                match wbq_try_send_counted(sender, op_depth, cur, queue) {
                     Ok(()) => break WbqEnqueueResult::Enqueued,
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                         break WbqEnqueueResult::QueueUnavailable;
@@ -1544,16 +1575,15 @@ pub fn wbq_enqueue(op: WriteOp) -> WbqEnqueueResult {
         .system
         .disk_pressure_level
         .load();
-
-    let wbq = WBQ.get_or_init(new_write_behind_queue);
-    wbq_start_inner(wbq);
-    let Some(sender) = wbq_sender_clone(wbq) else {
-        return WbqEnqueueResult::QueueUnavailable;
-    };
     if disk_pressure >= mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64() {
         return WbqEnqueueResult::SkippedDiskCritical;
     }
-    wbq_enqueue_with_sender_admission(&sender, wbq.op_depth.as_ref(), op, Some(&wbq.lifecycle))
+
+    let wbq = WBQ.get_or_init(new_write_behind_queue);
+    let Some(sender) = wbq_sender_for_enqueue(wbq) else {
+        return WbqEnqueueResult::QueueUnavailable;
+    };
+    wbq_enqueue_with_sender_admission(&sender, wbq.op_depth.as_ref(), op, Some(wbq))
 }
 
 /// Execute a write op synchronously on the caller thread.
@@ -1647,15 +1677,15 @@ const DIRECT_FENCE_ADMISSION_BUDGET: Duration = Duration::from_secs(5);
 const DIRECT_FENCE_ADMISSION_MAX_PAUSE: Duration = Duration::from_millis(1);
 
 /// Admit a direct write to the publication fence. Contention is retried with a
-/// doubling pause until [`DIRECT_FENCE_ADMISSION_BUDGET`] runs out; every
-/// attempt checks `cancelled` first, and any other error returns at once.
-/// While it retries, the writer is registered so blocking acquirers give way
-/// to it ([`give_way_to_direct_writers`]).
+/// doubling pause until `deadline` (normally [`DIRECT_FENCE_ADMISSION_BUDGET`]
+/// after the write began); every attempt checks `cancelled` first, and any
+/// other error returns at once. While it retries, the writer is registered so
+/// blocking acquirers give way to it ([`give_way_to_direct_writers`]).
 fn admit_direct_publication(
     path: &Path,
+    deadline: Instant,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<ArchiveMutationGuard> {
-    let deadline = Instant::now() + DIRECT_FENCE_ADMISSION_BUDGET;
     let mut pause = Duration::from_micros(200);
     let mut waiting = None;
     loop {
@@ -1686,19 +1716,78 @@ fn admit_direct_publication(
 /// reservation's JSON files (a cheap, bounded, local filesystem write) and
 /// defers the git commit to the async commit coalescer, so a reservation grant
 /// can never be coupled to another agent's archive-drain latency.
-fn write_op_sync_direct_with_cancel(
+///
+/// `cancelled` is checked while waiting for the publication fence. Prepared
+/// reservation writes also check it while waiting for the project lock and
+/// immediately before publishing staged artifacts. Supply the request's full
+/// liveness check when its transport cancellation is independent of its
+/// asupersync context. Cancellation returns [`DirectArchiveWrite::Failed`]
+/// with [`StorageError::Io`] of kind [`std::io::ErrorKind::Interrupted`]. A
+/// caller that already committed a database mutation must retain that receipt
+/// and arrange archive reconciliation after any failed publication.
+#[must_use]
+pub fn write_op_sync_direct_with_cancel(
     op: &WriteOp,
     mut cancelled: impl FnMut() -> bool,
 ) -> DirectArchiveWrite {
+    if let WriteOp::FileReservation {
+        project_slug,
+        config,
+        reservations,
+    } = op
+        && reservation_archive_prepared(config, project_slug)
+    {
+        if direct_write_skipped_for_disk_pressure() {
+            return DirectArchiveWrite::SkippedDiskCritical;
+        }
+        // A reservation stages and syncs its artifacts outside the fence and
+        // holds it only to publish (sh27). Holding it across the fsyncs and
+        // the project-lock retries made direct writes about a fifth of all
+        // fence time at swarm load (kp50). A project's first write creates
+        // directories under the blocking fence, so it keeps the bounded
+        // window of the path below.
+        let started = Instant::now();
+        let mut cancellation_observed = false;
+        let mut observe_cancellation = || {
+            let stopped = cancelled();
+            cancellation_observed |= stopped;
+            stopped
+        };
+        let mut admission = ReservationAdmission::Direct {
+            deadline: started + DIRECT_FENCE_ADMISSION_BUDGET,
+            cancelled: &mut observe_cancellation,
+        };
+        let result = ensure_archive(config, project_slug).and_then(|archive| {
+            write_file_reservation_records_admitted(&archive, config, reservations, &mut admission)
+        });
+        return finish_direct_write(op, started, result, cancellation_observed);
+    }
+    write_archive_sync_direct_with_cancel(op, cancelled, || wbq_execute_op(op, "archive-direct"))
+}
+
+/// Count and report a direct write skipped for critical disk pressure.
+fn direct_write_skipped_for_disk_pressure() -> bool {
     let metrics = mcp_agent_mail_core::global_metrics();
     let disk_pressure = metrics.system.disk_pressure_level.load();
-    if disk_pressure >= mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64() {
-        // Host-level pressure, not an archive failure: count the skip but do
-        // not feed the per-archive circuit breaker.
-        metrics
-            .storage
-            .archive_direct_skips_disk_critical_total
-            .add(1);
+    if disk_pressure < mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64() {
+        return false;
+    }
+    // Host-level pressure, not an archive failure: count the skip but do not
+    // feed the per-archive circuit breaker.
+    metrics
+        .storage
+        .archive_direct_skips_disk_critical_total
+        .add(1);
+    true
+}
+
+/// Share direct-write admission and accounting with narrow metadata updates.
+fn write_archive_sync_direct_with_cancel(
+    op: &WriteOp,
+    mut cancelled: impl FnMut() -> bool,
+    write: impl FnOnce() -> Result<()>,
+) -> DirectArchiveWrite {
+    if direct_write_skipped_for_disk_pressure() {
         return DirectArchiveWrite::SkippedDiskCritical;
     }
 
@@ -1709,22 +1798,55 @@ fn write_op_sync_direct_with_cancel(
     // contention before any mutation bookkeeping changes. wbq_execute_op's
     // guards are then nested on this thread and therefore reuse this
     // already-held publication window.
-    let _publication = match admit_direct_publication(write_op_storage_root(op), &mut cancelled) {
-        Ok(guard) => guard,
-        Err(error) => return DirectArchiveWrite::Failed(error),
-    };
+    let deadline = Instant::now() + DIRECT_FENCE_ADMISSION_BUDGET;
+    let _publication =
+        match admit_direct_publication(write_op_storage_root(op), deadline, &mut cancelled) {
+            Ok(guard) => guard,
+            Err(error) => return DirectArchiveWrite::Failed(error),
+        };
 
     let started = Instant::now();
-    let result = wbq_execute_op(op, "archive-direct");
+    finish_direct_write(op, started, write(), false)
+}
+
+/// Record a direct write's metrics and archive outcome.
+fn finish_direct_write(
+    op: &WriteOp,
+    started: Instant,
+    result: Result<()>,
+    cancellation_observed: bool,
+) -> DirectArchiveWrite {
+    let metrics = mcp_agent_mail_core::global_metrics();
     metrics.storage.archive_direct_writes_total.add(1);
     metrics
         .storage
         .archive_direct_write_latency_us
         .record(duration_as_micros_u64(started.elapsed()));
-    if !matches!(
-        &result,
-        Err(StorageError::ReservationPublicationConflict { .. })
-    ) {
+    // A reservation refused for contention changed nothing and, like a refused
+    // admission of any other op, is not an archive failure.
+    let contended_reservation = matches!(op, WriteOp::FileReservation { .. })
+        && matches!(
+            &result,
+            Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+        );
+    // A request abandoning admission is not evidence that its archive failed.
+    // Keep the failed-request counters, but do not let cancelled callers trip
+    // the archive breaker or trigger recovery of a healthy repository. An
+    // actual filesystem interruption still counts unless admission observed
+    // the request's cancellation itself.
+    let cancelled_reservation = cancellation_observed
+        && matches!(op, WriteOp::FileReservation { .. })
+        && matches!(
+            &result,
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
+        );
+    if !contended_reservation
+        && !cancelled_reservation
+        && !matches!(
+            &result,
+            Err(StorageError::ReservationPublicationConflict { .. })
+        )
+    {
         note_archive_write_outcome(op, result.is_err());
     }
     match result {
@@ -1749,6 +1871,33 @@ pub fn write_op_sync_direct(op: &WriteOp) -> DirectArchiveWrite {
     write_op_sync_direct_with_cancel(op, || false)
 }
 
+/// Publish an operator's reaper-exemption change before returning.
+///
+/// Existing profiles retain every other field, including extension and
+/// lifecycle metadata. A missing profile is created from the caller's
+/// non-secret canonical profile. A same-value retry still repairs a missing
+/// or stale artifact after a previously committed database update.
+#[must_use]
+pub fn write_agent_reaper_exemption_sync_direct(
+    config: &Config,
+    project_slug: &str,
+    agent_profile: &serde_json::Value,
+) -> DirectArchiveWrite {
+    let op = WriteOp::AgentProfile {
+        project_slug: project_slug.to_string(),
+        config: config.clone(),
+        agent_json: agent_profile.clone(),
+    };
+    write_archive_sync_direct_with_cancel(
+        &op,
+        || false,
+        || {
+            let archive = ensure_archive(config, project_slug)?;
+            write_agent_reaper_exemption_with_config(&archive, config, agent_profile)
+        },
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Durable archive retry backlog (br-ack-fast-storage-commit-reply-3ac88)
 // ---------------------------------------------------------------------------
@@ -1763,9 +1912,9 @@ pub fn write_op_sync_direct(op: &WriteOp) -> DirectArchiveWrite {
 //
 // This backlog replaces that inline fallback with a durable retry queue drained
 // by a dedicated background thread:
-//   * `archive_backlog_push` is non-blocking for the reply path except for a
-//     single small local-disk journal write (bounded by fsync, NOT git) so the
-//     op survives a crash — the tool reply is never gated on the archive.
+//   * `archive_backlog_push` performs a small local-disk journal publication
+//     on the reply path: file sync plus directory-ancestry sync on Unix, never
+//     a git commit. Other platforms retain the existing file-flush contract.
 //   * A dedicated `archive-backlog-drain` thread retries `wbq_enqueue`; after a
 //     bounded number of failed re-enqueues it materializes the op with
 //     `write_op_sync` ON THE BACKLOG THREAD (never the request thread).
@@ -1775,9 +1924,9 @@ pub fn write_op_sync_direct(op: &WriteOp) -> DirectArchiveWrite {
 //     the message on restart via `archive_backlog_recover` (messages have no
 //     DB->archive reconcile-on-read, unlike reservations, so the journal is the
 //     crash-safety mechanism).
-//   * On backlog overflow (or a journal-write failure) the op is dropped: the
-//     DB row stays authoritative and the loss is bounded and surfaced via the
-//     `dropped_total` counter and the archive-lag health metric.
+//   * On backlog overflow the op is dropped; unconfirmed journal durability
+//     instead yields a best-effort in-memory entry. Both outcomes are surfaced
+//     by backlog counters and archive-lag health; the DB stays authoritative.
 
 /// Default cap on ops held in the archive retry backlog before overflow drops
 /// the op (DB stays authoritative). Overridable via `AM_ARCHIVE_BACKLOG_CAP`.
@@ -1836,15 +1985,18 @@ pub fn archive_lag_critical_threshold_us() -> u64 {
 /// Outcome of pushing an op onto the archive retry backlog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveBacklogPush {
-    /// The op was **durably** journaled to local disk (fsync + atomic rename)
-    /// AND enqueued for background retry. It survives a crash: `archive_backlog_recover`
-    /// replays it on the next boot.
+    /// The op was journaled and enqueued after publication flushes succeeded.
+    /// Unix flushes file data and the containing directory's full ancestry, so
+    /// the pending journal survives a crash and can be replayed on next boot.
+    /// Other platforms retain file flush + atomic rename without claiming
+    /// Unix directory-fsync guarantees.
     Queued,
     /// The op was enqueued in memory for best-effort background retry, but its
-    /// durable journal could NOT be written (local-disk error). It is drained if
-    /// the process survives, but a crash before materialization loses the archive
-    /// write — the DB row stays authoritative and the archive-lag health metric
-    /// counts it. Callers MUST NOT report this as a durable acknowledgment
+    /// journal durability could NOT be confirmed (local-disk error). A complete
+    /// candidate may still be available for recovery, but a crash before
+    /// materialization can lose the archive write. The DB stays authoritative
+    /// and archive-lag health counts it. Callers MUST NOT report this as a
+    /// durable acknowledgment
     /// (br-ack-fast: "do not report queued/durable unless the journal persisted").
     QueuedEphemeral,
     /// The backlog was at capacity; the op was dropped. The DB row remains
@@ -1999,17 +2151,33 @@ impl PersistedWriteOp {
 
 struct ArchiveBacklogEntry {
     op: WriteOp,
-    /// On-disk journal file backing this entry (None if journaling was disabled
-    /// or the journal write failed; then the entry is in-memory only).
+    /// On-disk journal candidate backing this entry. Retain it even when a
+    /// post-rename directory sync failed: recovery can replay it, and successful
+    /// materialization must retire it. None means no complete candidate was
+    /// published.
     journal_path: Option<PathBuf>,
     /// Monotonic enqueue instant, used for the archive-lag age. Reset on
     /// recovery (the pre-crash age is not recoverable and not worth persisting).
     first_enqueued_at: Instant,
     attempts: u32,
+    /// Once materialization or dead-lettering completes, retry only journal
+    /// retirement. Reapplying a mutable op while its journal move is blocked
+    /// could overwrite newer archive state.
+    retirement: Option<ArchiveBacklogRetirement>,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveBacklogRetirement {
+    Resolved,
+    Failed,
 }
 
 struct ArchiveRetryBacklog {
     queue: Mutex<VecDeque<ArchiveBacklogEntry>>,
+    /// Canonical paths owned by publishing, queued, executing, or retiring
+    /// entries. Publication registers before the final rename, and ownership
+    /// ends only after the journal leaves the active recovery directory.
+    owned_journals: Mutex<BTreeSet<PathBuf>>,
     drain_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     lifecycle: Mutex<()>,
     depth: AtomicU64,
@@ -2043,12 +2211,16 @@ enum ArchiveBacklogDrainStep {
     /// The front op exhausted [`ARCHIVE_BACKLOG_MAX_ATTEMPTS`] and was moved to
     /// the dead-letter ledger; the queue advanced to the next entry.
     DeadLettered,
+    /// A completed op still owns a journal whose retirement failed. It was
+    /// rotated behind unprocessed work, so the drainer should continue now.
+    RetirementDeferred,
 }
 
 impl ArchiveRetryBacklog {
     const fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            owned_journals: Mutex::new(BTreeSet::new()),
             drain_handle: Mutex::new(None),
             lifecycle: Mutex::new(()),
             depth: AtomicU64::new(0),
@@ -2069,12 +2241,13 @@ impl ArchiveRetryBacklog {
     }
 
     /// Durably journal and enqueue an op. `cap` bounds the in-memory queue; on
-    /// overflow the op is dropped (DB stays authoritative). Non-blocking apart
-    /// from the single local-disk journal fsync.
+    /// overflow the op is dropped (DB stays authoritative). The request path
+    /// performs journal file sync and, on Unix, directory-ancestry sync.
     ///
     /// Capacity is *reserved* under the queue lock before the (unlocked) journal
-    /// fsync and released when the entry is enqueued, so concurrent pushers can
-    /// never exceed `cap` (br-ack-fast: fixed a check-then-enqueue TOCTOU race).
+    /// publication and released when the entry is enqueued, so concurrent
+    /// pushers can never exceed `cap` (br-ack-fast: fixed a check-then-enqueue
+    /// TOCTOU race).
     /// The return value reflects **actual durability**: [`ArchiveBacklogPush::Queued`]
     /// only when the journal persisted, else [`ArchiveBacklogPush::QueuedEphemeral`].
     fn push(&self, op: WriteOp, cap: u64) -> ArchiveBacklogPush {
@@ -2102,9 +2275,10 @@ impl ArchiveRetryBacklog {
             // next pusher's capacity check.
             self.reserved.fetch_add(1, Ordering::Relaxed);
         }
-        // Journal outside the queue lock: the fsync must not stall other pushers.
-        let journal_path = archive_backlog_journal_write(&op);
-        let durable = journal_path.is_some();
+        // Journal outside the queue lock: syncs must not stall other pushers.
+        let journal = archive_backlog_journal_write(&op, Some(self));
+        let durable = journal.as_ref().is_some_and(|journal| journal.durable);
+        let journal_path = journal.map(|journal| journal.path);
         {
             let mut queue = self
                 .queue
@@ -2117,6 +2291,7 @@ impl ArchiveRetryBacklog {
                 journal_path,
                 first_enqueued_at: Instant::now(),
                 attempts: 0,
+                retirement: None,
             });
             self.store_depth(&queue);
         }
@@ -2124,21 +2299,60 @@ impl ArchiveRetryBacklog {
         if durable {
             ArchiveBacklogPush::Queued
         } else {
-            // The op is in memory only; a crash before the drain thread
-            // materializes it loses the archive write. Surface it — never claim
-            // durability the disk did not provide.
+            // No confirmed durable journal backs this entry. A complete
+            // candidate may still exist, but its directory publication was not
+            // confirmed. Never claim durability the disk did not provide.
             self.ephemeral_total.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
-                "archive retry backlog: op enqueued WITHOUT a durable journal \
-                 (local-disk journal write failed); a crash before drain loses the \
+                "archive retry backlog: op enqueued WITHOUT confirmed journal durability \
+                 (local-disk publication failed); a crash before drain can lose the \
                  archive materialization (DB authoritative; surfaced via archive-lag metric)"
             );
             ArchiveBacklogPush::QueuedEphemeral
         }
     }
 
-    /// Enqueue an op recovered from its on-disk journal (already durable).
-    fn push_recovered(&self, op: WriteOp, journal_path: PathBuf) {
+    fn claim_journal(&self, path: PathBuf) -> Option<ArchiveBacklogJournalClaim<'_>> {
+        let inserted = self
+            .owned_journals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.clone());
+        inserted.then(|| ArchiveBacklogJournalClaim {
+            backlog: self,
+            path: Some(path),
+        })
+    }
+
+    fn owns_journal(&self, path: &Path) -> bool {
+        archive_backlog_journal_key(path).is_ok_and(|path| {
+            self.owned_journals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&path)
+        })
+    }
+
+    /// Enqueue an unowned surviving journal. Repeated recovery must not append
+    /// another copy of work already publishing, queued, executing, or retiring.
+    fn push_recovered(&self, op: WriteOp, journal_path: PathBuf) -> bool {
+        let journal_path = match archive_backlog_journal_key(&journal_path) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(error = %error, path = %journal_path.display(), "archive backlog: recovery candidate is no longer available");
+                return false;
+            }
+        };
+        let Some(claim) = self.claim_journal(journal_path.clone()) else {
+            return false;
+        };
+        // A scanner can have read this candidate before the preceding owner
+        // retired it. Revalidate after taking exclusive ownership, rather than
+        // enqueueing its stale parsed payload once that owner releases the key.
+        if let Err(error) = mcp_agent_mail_core::disk::open_regular_file_no_follow(&journal_path) {
+            tracing::warn!(error = %error, path = %journal_path.display(), "archive backlog: recovery candidate changed before admission");
+            return false;
+        }
         let mut queue = self
             .queue
             .lock()
@@ -2148,10 +2362,13 @@ impl ArchiveRetryBacklog {
             journal_path: Some(journal_path),
             first_enqueued_at: Instant::now(),
             attempts: 0,
+            retirement: None,
         });
         self.store_depth(&queue);
         drop(queue);
+        claim.retain();
         self.enqueued_total.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Current `(depth, oldest_age_us)` of the backlog.
@@ -2161,9 +2378,13 @@ impl ArchiveRetryBacklog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let depth = u64::try_from(queue.len()).unwrap_or(u64::MAX);
-        let oldest = queue.front().map_or(0, |entry| {
-            duration_as_micros_u64(entry.first_enqueued_at.elapsed())
-        });
+        let oldest = queue
+            .iter()
+            .map(|entry| entry.first_enqueued_at)
+            .min()
+            .map_or(0, |enqueued_at| {
+                duration_as_micros_u64(enqueued_at.elapsed())
+            });
         (depth, oldest)
     }
 
@@ -2173,6 +2394,15 @@ impl ArchiveRetryBacklog {
     /// AND enqueues the batched async git commit — so the journal is removed only
     /// once the artifact is on disk.
     fn drain_step(&self) -> ArchiveBacklogDrainStep {
+        let retiring = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .front()
+            .is_some_and(|entry| entry.retirement.is_some());
+        if retiring {
+            return self.retire_front();
+        }
         let front = {
             let queue = self
                 .queue
@@ -2180,35 +2410,22 @@ impl ArchiveRetryBacklog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue
                 .front()
-                .map(|entry| (entry.op.clone(), entry.attempts, entry.journal_path.clone()))
+                .map(|entry| (entry.op.clone(), entry.attempts))
         };
-        let Some((op, attempts, journal_path)) = front else {
+        let Some((op, attempts)) = front else {
             return ArchiveBacklogDrainStep::Empty;
         };
         match write_op_sync(&op) {
             Ok(()) => {
-                let mut queue = self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                queue.pop_front();
-                self.store_depth(&queue);
-                drop(queue);
-                self.drained_total.fetch_add(1, Ordering::Relaxed);
-                if let Some(path) = journal_path {
-                    // Op is now durable in the archive: retire the journal
-                    // entry non-destructively (RULE 1) so recovery won't replay it.
-                    archive_backlog_journal_resolve(&path);
-                }
-                ArchiveBacklogDrainStep::Materialized
+                self.mark_front_for_retirement(ArchiveBacklogRetirement::Resolved);
+                self.retire_front()
             }
             Err(error) => {
                 let next_attempts = attempts.saturating_add(1);
                 if next_attempts >= ARCHIVE_BACKLOG_MAX_ATTEMPTS {
                     // F3: a permanently-failing head must not block the queue
                     // forever. Move it to the dead-letter ledger and advance.
-                    self.dead_letter_front(&op, next_attempts, &error);
-                    return ArchiveBacklogDrainStep::DeadLettered;
+                    return self.dead_letter_front(&op, next_attempts, &error);
                 }
                 tracing::warn!(
                     error = %error,
@@ -2241,20 +2458,121 @@ impl ArchiveRetryBacklog {
     /// Ordering: ledger append happens BEFORE the queue pop / journal
     /// quarantine. If the process dies in between, restart replays the journal
     /// idempotently and, at worst, appends a duplicate ledger line.
-    fn dead_letter_front(&self, op: &WriteOp, attempts: u32, error: &StorageError) {
+    fn dead_letter_front(
+        &self,
+        op: &WriteOp,
+        attempts: u32,
+        error: &StorageError,
+    ) -> ArchiveBacklogDrainStep {
         archive_backlog_dead_letter_append(op, attempts, error);
-        let journal_path = {
-            let mut queue = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = queue.pop_front();
-            self.store_depth(&queue);
-            entry.and_then(|entry| entry.journal_path)
+        self.mark_front_for_retirement(ArchiveBacklogRetirement::Failed);
+        self.retire_front()
+    }
+
+    fn mark_front_for_retirement(&self, retirement: ArchiveBacklogRetirement) {
+        if let Some(front) = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .front_mut()
+        {
+            front.retirement = Some(retirement);
+        }
+    }
+
+    fn retire_front(&self) -> ArchiveBacklogDrainStep {
+        let pending = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .front()
+            .and_then(|entry| {
+                entry
+                    .retirement
+                    .map(|retirement| (retirement, entry.journal_path.clone()))
+            });
+        let Some((retirement, journal_path)) = pending else {
+            return ArchiveBacklogDrainStep::Empty;
         };
-        self.dead_lettered_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(path) = journal_path.as_ref() {
+            let result = match retirement {
+                ArchiveBacklogRetirement::Resolved => archive_backlog_journal_resolve(path),
+                ArchiveBacklogRetirement::Failed => archive_backlog_quarantine_file(path, "failed"),
+            };
+            if let Err(error) = result {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let attempts = queue.front_mut().map_or(1, |entry| {
+                    entry.attempts = entry.attempts.saturating_add(1);
+                    entry.attempts
+                });
+                if let Some(entry) = queue.pop_front() {
+                    queue.push_back(entry);
+                }
+                let has_unprocessed = queue.iter().any(|entry| entry.retirement.is_none());
+                tracing::warn!(
+                    error = %error,
+                    path = %path.display(),
+                    attempts,
+                    "archive backlog: journal retirement failed; retaining ownership and retrying the move"
+                );
+                return if has_unprocessed {
+                    ArchiveBacklogDrainStep::RetirementDeferred
+                } else {
+                    ArchiveBacklogDrainStep::RetryLater(attempts)
+                };
+            }
+        }
+
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.pop_front();
+        self.store_depth(&queue);
+        drop(queue);
         if let Some(path) = journal_path {
-            archive_backlog_quarantine_file(&path, "failed");
+            self.owned_journals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&path);
+        }
+        match retirement {
+            ArchiveBacklogRetirement::Resolved => {
+                self.drained_total.fetch_add(1, Ordering::Relaxed);
+                ArchiveBacklogDrainStep::Materialized
+            }
+            ArchiveBacklogRetirement::Failed => {
+                self.dead_lettered_total.fetch_add(1, Ordering::Relaxed);
+                ArchiveBacklogDrainStep::DeadLettered
+            }
+        }
+    }
+}
+
+/// Releases an unpublished/rejected claim on early return or unwind. Once its
+/// entry is queued, the drainer owns the claim until journal retirement succeeds.
+struct ArchiveBacklogJournalClaim<'a> {
+    backlog: &'a ArchiveRetryBacklog,
+    path: Option<PathBuf>,
+}
+
+impl ArchiveBacklogJournalClaim<'_> {
+    fn retain(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for ArchiveBacklogJournalClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.as_ref() {
+            self.backlog
+                .owned_journals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
         }
     }
 }
@@ -2351,6 +2669,19 @@ fn archive_backlog_journal_dir_for(config: &Config) -> PathBuf {
     archive_storage_root(config).join(".archive_backlog")
 }
 
+/// Alias spellings of the directory share one key, but the leaf is never
+/// resolved through a symlink into another directory's retirement target.
+fn archive_backlog_journal_key(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("journal path has no filename"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
 /// Borrow the runtime `Config` carried by any `WriteOp` variant.
 const fn write_op_config(op: &WriteOp) -> &Config {
     match op {
@@ -2375,10 +2706,52 @@ fn archive_backlog_write_tmp(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Durably journal an op; returns the final journal path, or `None` if
-/// journaling is unavailable (the entry then lives in memory only and heals via
-/// reconcile on the next successful drain or is bounded-lost on crash).
-fn archive_backlog_journal_write(op: &WriteOp) -> Option<PathBuf> {
+struct ArchiveBacklogJournal {
+    path: PathBuf,
+    /// All publication flushes supported by this platform completed. Unix
+    /// includes directory ancestry; other platforms retain file-flush behavior.
+    durable: bool,
+}
+
+#[cfg(all(test, unix))]
+type ArchiveBacklogDirectorySyncTestHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static ARCHIVE_BACKLOG_DIRECTORY_SYNC_TEST_HOOK:
+        std::cell::RefCell<Option<ArchiveBacklogDirectorySyncTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Confirm the published journal's directory entries on Unix. Always sync the
+/// complete physical ancestry: another pusher may have just created a parent
+/// that exists but whose own parent entry has not reached disk yet. Canonical
+/// paths also keep relative or symlink-spelled storage roots from truncating
+/// the chain. This uses the existing trusted, stable directory namespace.
+#[cfg(unix)]
+fn archive_backlog_sync_journal_ancestry(dir: &Path) -> std::io::Result<()> {
+    let canonical = fs::canonicalize(dir)?;
+    for directory in canonical.ancestors() {
+        #[cfg(test)]
+        ARCHIVE_BACKLOG_DIRECTORY_SYNC_TEST_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(directory)?;
+            }
+            Ok::<(), std::io::Error>(())
+        })?;
+        fs::File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Publish a journal candidate and report whether every supported durability
+/// step succeeded. Keep a complete post-rename candidate even when directory
+/// sync fails, so it remains replayable and its successful drain can retire it.
+/// None means no complete candidate was published; only memory backs the op.
+fn archive_backlog_journal_write(
+    op: &WriteOp,
+    owner: Option<&ArchiveRetryBacklog>,
+) -> Option<ArchiveBacklogJournal> {
     let dir = archive_backlog_journal_dir_for(write_op_config(op));
     if let Err(error) = fs::create_dir_all(&dir) {
         tracing::warn!(
@@ -2388,6 +2761,15 @@ fn archive_backlog_journal_write(op: &WriteOp) -> Option<PathBuf> {
         );
         return None;
     }
+    // Freeze the same physical spelling used by recovery before registering
+    // ownership. Alias spellings must not admit a second copy of a live op.
+    let dir = match fs::canonicalize(&dir) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(error = %error, dir = %dir.display(), "archive backlog: cannot resolve journal dir; in-memory only");
+            return None;
+        }
+    };
     let persisted = PersistedWriteOp::from_op(op);
     let bytes = match serde_json::to_vec(&persisted) {
         Ok(bytes) => bytes,
@@ -2403,64 +2785,96 @@ fn archive_backlog_journal_write(op: &WriteOp) -> Option<PathBuf> {
         std::process::id()
     ));
     let tmp_path = final_path.with_extension("json.tmp");
+    let claim = if let Some(owner) = owner {
+        let Some(claim) = owner.claim_journal(final_path.clone()) else {
+            tracing::warn!(path = %final_path.display(), "archive backlog: journal name is already owned; in-memory only");
+            return None;
+        };
+        Some(claim)
+    } else {
+        None
+    };
     if let Err(error) = archive_backlog_write_tmp(&tmp_path, &bytes) {
         tracing::warn!(error = %error, "archive backlog: journal write failed; in-memory only");
-        archive_backlog_quarantine_file(&tmp_path, "failed");
+        let _ = archive_backlog_quarantine_file(&tmp_path, "failed");
         return None;
     }
     if let Err(error) = fs::rename(&tmp_path, &final_path) {
         tracing::warn!(error = %error, "archive backlog: journal rename failed; in-memory only");
-        archive_backlog_quarantine_file(&tmp_path, "failed");
+        let _ = archive_backlog_quarantine_file(&tmp_path, "failed");
         return None;
     }
-    Some(final_path)
+    #[cfg(unix)]
+    let durable = match archive_backlog_sync_journal_ancestry(&dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                path = %final_path.display(),
+                "archive backlog: journal directory sync failed; candidate retained \
+                 without confirmed durability"
+            );
+            false
+        }
+    };
+    // Keep the existing file-flush/atomic-rename receipt on other platforms;
+    // the portable standard library has no directory-fsync equivalent there.
+    #[cfg(not(unix))]
+    let durable = true;
+    if let Some(claim) = claim {
+        claim.retain();
+    }
+    Some(ArchiveBacklogJournal {
+        path: final_path,
+        durable,
+    })
 }
 
 /// RULE 1: the ack-fast backlog NEVER deletes journal files. Instead of removing
 /// `path`, move it into a `<journal-dir>/<subdir>/` sibling (created on demand),
-/// preserving the record for forensics/operator reclaim. Best-effort: a missing
-/// source is a no-op; a failed move leaves the file in place (recovery re-materializes
-/// idempotently, so a stray journal is never a correctness problem, only tidiness).
+/// preserving the record for forensics/operator reclaim. A missing source is a
+/// no-op; other failures retain the source and are returned to the drainer so
+/// it keeps ownership until retirement succeeds.
 ///
 /// The `resolved/`/`failed/` subdirs are NOT re-scanned by [`archive_backlog_recover`]
 /// (it reads only top-level `*.json`), so quarantined entries are never replayed.
 /// In practice these dirs stay small because the backlog is used only on the
 /// degraded WBQ-unavailable fallback path; operators reclaim them like other
 /// `.doctor`/recovery debris.
-fn archive_backlog_quarantine_file(path: &Path, subdir: &str) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let quarantine_dir = parent.join(subdir);
-    if let Err(error) = fs::create_dir_all(&quarantine_dir) {
-        tracing::debug!(
-            error = %error,
-            dir = %quarantine_dir.display(),
-            "archive backlog: cannot create {subdir} quarantine dir; leaving journal in place"
-        );
-        return;
+fn archive_backlog_quarantine_file(path: &Path, subdir: &str) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(_) => {}
     }
-    let Some(name) = path.file_name() else {
-        return;
-    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("journal path has no parent"))?;
+    let quarantine_dir = parent.join(subdir);
+    fs::create_dir_all(&quarantine_dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("journal path has no filename"))?;
     let dest = quarantine_dir.join(name);
-    if let Err(error) = fs::rename(path, &dest) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::debug!(
-                error = %error,
-                from = %path.display(),
-                to = %dest.display(),
-                "archive backlog: quarantine move failed (recovery replays idempotently)"
-            );
+    match fs::rename(path, &dest) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The destination directory can disappear too. Do not release
+            // ownership while the original active journal still exists.
+            match fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            }
         }
+        Err(error) => Err(error),
     }
 }
 
 /// Retire a durably-materialized journal entry non-destructively (RULE 1): its
 /// op is now durable in the git archive, so the entry is moved into `resolved/`
 /// rather than deleted, and recovery no longer replays it.
-fn archive_backlog_journal_resolve(path: &Path) {
-    archive_backlog_quarantine_file(path, "resolved");
+fn archive_backlog_journal_resolve(path: &Path) -> std::io::Result<()> {
+    archive_backlog_quarantine_file(path, "resolved")
 }
 
 fn archive_backlog_ensure_drain(backlog: &'static ArchiveRetryBacklog) {
@@ -2509,7 +2923,9 @@ fn archive_backlog_drain_loop(backlog: &'static ArchiveRetryBacklog) {
             // Materialized: loop immediately to drain the next entry with no sleep.
             // DeadLettered (F3): the poisoned head was ledgered and removed;
             // likewise continue immediately with the next entry.
-            ArchiveBacklogDrainStep::Materialized | ArchiveBacklogDrainStep::DeadLettered => {}
+            ArchiveBacklogDrainStep::Materialized
+            | ArchiveBacklogDrainStep::DeadLettered
+            | ArchiveBacklogDrainStep::RetirementDeferred => {}
             ArchiveBacklogDrainStep::RetryLater(attempts) => {
                 let backoff = ARCHIVE_BACKLOG_DRAIN_INTERVAL_MS
                     .saturating_mul(u64::from(attempts.min(50)))
@@ -2523,8 +2939,9 @@ fn archive_backlog_drain_loop(backlog: &'static ArchiveRetryBacklog) {
 /// Durably queue an archive write op for strictly-asynchronous background retry.
 ///
 /// This is the ack-fast replacement for the inline `write_op_sync` fallback used
-/// when the write-behind queue is unavailable: the reply path incurs at most one
-/// small local-disk journal fsync (not a git commit), then returns.
+/// when the write-behind queue is unavailable: the reply path publishes a small
+/// local-disk journal with file sync and, on Unix, directory-ancestry sync. Git
+/// archive materialization remains on the background worker.
 #[must_use]
 pub fn archive_backlog_push(op: WriteOp) -> ArchiveBacklogPush {
     let backlog = &*ARCHIVE_BACKLOG;
@@ -2569,6 +2986,9 @@ pub fn archive_backlog_recover(config: &Config) {
     let backlog = &*ARCHIVE_BACKLOG;
     let mut recovered = 0u64;
     for path in files {
+        if backlog.owns_journal(&path) {
+            continue;
+        }
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -2589,8 +3009,9 @@ pub fn archive_backlog_recover(config: &Config) {
             }
         };
         let op = persisted.into_op(config.clone());
-        backlog.push_recovered(op, path);
-        recovered = recovered.saturating_add(1);
+        if backlog.push_recovered(op, path) {
+            recovered = recovered.saturating_add(1);
+        }
     }
     if recovered > 0 {
         tracing::warn!(
@@ -2942,82 +3363,107 @@ pub fn wbq_flush() {
 /// its loop.  Without this, the thread would block on `recv_timeout`
 /// indefinitely because the sender lives in a `OnceLock` static and is
 /// never dropped.
+/// An unfinished worker remains registered after an unsuccessful shutdown;
+/// startup can reap it and salvage its channel only after it actually exits.
 pub fn wbq_shutdown() {
     if let Some(wbq) = WBQ.get() {
-        let _lifecycle = wbq
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Join only when the drain thread demonstrably keeps consuming (flush
-        // acknowledged and Shutdown delivered) or is already gone. A wedged
-        // thread with a full channel must not hang shutdown forever (br-lrrry).
-        let mut safe_to_join = true;
-        if let Some(sender) = wbq_sender_clone(wbq) {
-            let deadline = Instant::now() + Duration::from_secs(WBQ_FLUSH_BUDGET_SECS);
-            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-            match wbq_send_control_with_deadline(&sender, WbqMsg::Flush(done_tx), deadline) {
-                Ok(()) => {
-                    match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            tracing::warn!(
-                                "wbq_shutdown: flush timed out after {WBQ_FLUSH_BUDGET_SECS}s; \
-                                 drain thread may be stuck"
-                            );
-                            safe_to_join = false;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            tracing::warn!("wbq_shutdown: drain thread channel disconnected");
-                        }
+        wbq_shutdown_inner(
+            wbq,
+            Duration::from_secs(WBQ_FLUSH_BUDGET_SECS),
+            Duration::from_secs(WBQ_SHUTDOWN_SEND_BUDGET_SECS),
+        );
+    }
+}
+
+fn wbq_shutdown_inner(
+    wbq: &WriteBehindQueue,
+    flush_budget: Duration,
+    shutdown_send_budget: Duration,
+) {
+    let _lifecycle = wbq
+        .lifecycle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Join only when the drain thread demonstrably keeps consuming (flush
+    // acknowledged and Shutdown delivered) or is already gone. A wedged
+    // thread with a full channel must not hang shutdown forever (br-lrrry).
+    // In particular, a second shutdown with no sender must not join a
+    // still-running worker retained by an earlier timeout.
+    let mut flush_acked = false;
+    let mut shutdown_delivered = false;
+    if let Some(sender) = wbq_sender_clone(wbq) {
+        let deadline = Instant::now() + flush_budget;
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        match wbq_send_control_with_deadline(&sender, WbqMsg::Flush(done_tx), deadline) {
+            Ok(()) => {
+                match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(()) => flush_acked = true,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        tracing::warn!(
+                            "wbq_shutdown: flush timed out after {flush_budget:?}; \
+                             drain thread may be stuck"
+                        );
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        tracing::warn!("wbq_shutdown: drain thread channel disconnected");
                     }
                 }
-                Err(WbqControlSendError::TimedOut) => {
-                    tracing::warn!(
-                        "wbq_shutdown: could not deliver flush request within \
-                         {WBQ_FLUSH_BUDGET_SECS}s (channel full); drain thread may be stuck"
-                    );
-                    safe_to_join = false;
-                }
-                Err(WbqControlSendError::Disconnected) => {}
             }
-            // Tell the drain thread to exit, bounded for the same reason.
-            match wbq_send_control_with_deadline(
-                &sender,
-                WbqMsg::Shutdown,
-                Instant::now() + Duration::from_secs(WBQ_SHUTDOWN_SEND_BUDGET_SECS),
-            ) {
-                Ok(()) => {}
-                Err(WbqControlSendError::TimedOut) => {
-                    tracing::warn!(
-                        "wbq_shutdown: could not deliver Shutdown within \
-                         {WBQ_SHUTDOWN_SEND_BUDGET_SECS}s (channel full); detaching drain \
-                         thread without join"
-                    );
-                    safe_to_join = false;
-                }
-                Err(WbqControlSendError::Disconnected) => {}
-            }
-        }
-        // Dropping the stored sender (and our clone above, at scope end) lets
-        // the channel disconnect once in-flight clones die, which is a second
-        // exit path for the drain loop even if Shutdown was never delivered.
-        *wbq.sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let handle = {
-            let mut guard = wbq.drain_handle.lock();
-            guard.take()
-        };
-        if let Some(h) = handle {
-            if safe_to_join || h.is_finished() {
-                let _ = h.join();
-            } else {
+            Err(WbqControlSendError::TimedOut) => {
                 tracing::warn!(
-                    "wbq_shutdown: detaching wedged drain thread; ops it still holds will be \
-                     salvaged if the queue is restarted"
+                    "wbq_shutdown: could not deliver flush request within \
+                     {flush_budget:?} (channel full); drain thread may be stuck"
                 );
             }
+            Err(WbqControlSendError::Disconnected) => {}
         }
+        // Tell the drain thread to exit, bounded for the same reason.
+        match wbq_send_control_with_deadline(
+            &sender,
+            WbqMsg::Shutdown,
+            Instant::now() + shutdown_send_budget,
+        ) {
+            Ok(()) => shutdown_delivered = true,
+            Err(WbqControlSendError::TimedOut) => {
+                tracing::warn!(
+                    "wbq_shutdown: could not deliver Shutdown within \
+                     {shutdown_send_budget:?} (channel full); retaining drain \
+                     thread for later reaping"
+                );
+            }
+            Err(WbqControlSendError::Disconnected) => {}
+        }
+    }
+    // Dropping the stored sender (and our clone above, at scope end) lets
+    // the channel disconnect once in-flight clones die, which is a second
+    // exit path for the drain loop even if Shutdown was never delivered.
+    *wbq.sender
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let safe_to_join = flush_acked && shutdown_delivered;
+    let (handle, retained) = {
+        let mut guard = wbq.drain_handle.lock();
+        if safe_to_join
+            || guard
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            (guard.take(), false)
+        } else {
+            (None, guard.is_some())
+        }
+    };
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    if retained {
+        // The worker still reads the shared receiver slot between batches.
+        // Losing its identity would let startup replace that slot beneath
+        // it and run two drain generations against one queue and counters.
+        tracing::warn!(
+            "wbq_shutdown: retaining unfinished drain thread; queue restart remains \
+             unavailable until it exits"
+        );
     }
 }
 
@@ -3627,6 +4073,9 @@ fn wbq_drain_loop(
                 note_archive_write_outcome(envelopes[0].op.as_ref(), group_failed);
             }
             idx = end;
+            if idx < batch.len() {
+                wbq_yield_between_groups();
+            }
         }
 
         metrics.storage.wbq_drained_total.add(drained_u64);
@@ -3734,19 +4183,113 @@ fn message_bundle_batch_group_key(op: &WriteOp) -> Option<(&str, &Path, &str, &s
     }
 }
 
+// A dequeued burst is not one publication transaction. Bound how much of it
+// can stage/fsync while excluding unrelated publishers (GH#344, br-kp1in.13).
+// A single bundle is indivisible and may exceed either target; it runs alone.
+const WBQ_MESSAGE_BATCH_MAX_FILES: usize = 64;
+const WBQ_MESSAGE_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Count the pretty-printed envelope without allocating another payload.
+/// Going over the target makes the entire bundle a singleton; the ordinary
+/// writer remains responsible for validation and publication errors.
+#[derive(Default)]
+struct WbqMessageByteCount(usize);
+
+impl IoWrite for WbqMessageByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        if self.0 > WBQ_MESSAGE_BATCH_MAX_BYTES {
+            return Err(std::io::Error::other("message batch byte target exceeded"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn message_bundle_batch_cost(op: &WriteOp) -> (usize, usize) {
+    let WriteOp::MessageBundle {
+        message_json,
+        body_md,
+        recipients,
+        extra_paths,
+        ..
+    } = op
+    else {
+        return (usize::MAX, usize::MAX);
+    };
+    let copies = 2usize.saturating_add(recipients.len());
+    // Charge each digest append and attachment reference too, even when a
+    // shared thread/path makes this conservative. Do not deduplicate copies:
+    // the existing writer also stages repeated recipient destinations.
+    let files = copies
+        .saturating_add(extra_paths.len())
+        .saturating_add(usize::from(
+            message_json
+                .get("thread_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|thread| !thread.trim().is_empty()),
+        ));
+    let mut frontmatter = WbqMessageByteCount::default();
+    let bytes = if serde_json::to_writer_pretty(&mut frontmatter, message_json).is_ok() {
+        frontmatter
+            .0
+            .saturating_add(body_md.len())
+            .saturating_add("---json\n\n---\n\n".len())
+            .saturating_mul(copies)
+    } else {
+        usize::MAX
+    };
+    // This bounds rendered message copies, not attachment contents or an
+    // existing thread digest. BCC-redacted inboxes can only be smaller than
+    // the full-envelope upper bound. No body or private routing is logged.
+    (files, bytes)
+}
+
 fn wbq_message_bundle_batch_end(batch: &[WbqOpEnvelope], start: usize) -> usize {
     let Some(anchor_key) = message_bundle_batch_group_key(batch[start].op.as_ref()) else {
         return start + 1;
     };
 
+    let (mut files, mut bytes) = message_bundle_batch_cost(batch[start].op.as_ref());
     let mut end = start + 1;
-    while end < batch.len() {
+    while end < batch.len()
+        && files < WBQ_MESSAGE_BATCH_MAX_FILES
+        && bytes < WBQ_MESSAGE_BATCH_MAX_BYTES
+    {
         if message_bundle_batch_group_key(batch[end].op.as_ref()) != Some(anchor_key) {
             break;
         }
+        let (next_files, next_bytes) = message_bundle_batch_cost(batch[end].op.as_ref());
+        let next_files = files.saturating_add(next_files);
+        let next_bytes = bytes.saturating_add(next_bytes);
+        if next_files > WBQ_MESSAGE_BATCH_MAX_FILES || next_bytes > WBQ_MESSAGE_BATCH_MAX_BYTES {
+            break;
+        }
+        files = next_files;
+        bytes = next_bytes;
         end += 1;
     }
     end
+}
+
+fn wbq_yield_between_groups() {
+    #[cfg(test)]
+    {
+        let mut hook = WBQ_BETWEEN_GROUPS_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook.as_mut() {
+            hook();
+        }
+        WBQ_BETWEEN_GROUPS_TEST_HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+    // Immutable-message fast admission uses a try-lock, so it otherwise
+    // bypasses FenceLease::acquire's give-way for waiting request writers.
+    // Yield only after all group guards have unwound, with the same bounded
+    // waiter policy and no change to an individual bundle's durability.
+    give_way_to_direct_writers();
+    std::thread::yield_now();
 }
 
 /// Keep an archive-writer panic inside its group, after mutation and project
@@ -4157,6 +4700,62 @@ fn quarantine_startup_artifact_if_exists(
     }
 }
 
+static FILE_LOCK_GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, Arc<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+std::thread_local! {
+    static ACTIVE_PROJECT_LOCK_GENERATIONS: std::cell::RefCell<Vec<(PathBuf, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn bump_file_lock_generation(lock_path: &Path) -> u64 {
+    let counter = {
+        let mut map = FILE_LOCK_GENERATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(map.entry(lock_path.to_path_buf()).or_default())
+    };
+    counter.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+}
+
+fn active_project_lock_generation(project_root: &Path) -> Option<u64> {
+    ACTIVE_PROJECT_LOCK_GENERATIONS.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(root, _)| root == project_root)
+            .map(|(_, generation)| *generation)
+    })
+}
+
+struct ActiveProjectLockGenerationGuard {
+    pushed: bool,
+}
+
+impl ActiveProjectLockGenerationGuard {
+    fn new(project_root: &Path, generation: Option<u64>) -> Self {
+        let Some(generation) = generation else {
+            return Self { pushed: false };
+        };
+        let root = project_root.to_path_buf();
+        ACTIVE_PROJECT_LOCK_GENERATIONS.with(|stack| {
+            stack.borrow_mut().push((root, generation));
+        });
+        Self { pushed: true }
+    }
+}
+
+impl Drop for ActiveProjectLockGenerationGuard {
+    fn drop(&mut self) {
+        if self.pushed {
+            ACTIVE_PROJECT_LOCK_GENERATIONS.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
 /// Per-project advisory file lock with stale detection.
 ///
 /// Mirrors the Python `AsyncFileLock` semantics:
@@ -4171,6 +4770,8 @@ pub struct FileLock {
     stale_timeout: Duration,
     max_retries: usize,
     held: bool,
+    mutates_message_tree: bool,
+    acquired_generation: Option<u64>,
     /// Retained file handle that holds the OS-level flock.
     /// Must live as long as the lock is held; dropping releases the flock.
     lock_file: Option<fs::File>,
@@ -4193,8 +4794,19 @@ impl FileLock {
             stale_timeout: Duration::from_secs(180),
             max_retries: 5,
             held: false,
+            mutates_message_tree: true,
+            acquired_generation: None,
             lock_file: None,
         }
+    }
+
+    /// Mark this lock acquisition as not mutating the project's `messages/` tree
+    /// (e.g. reservation or agent-profile writes), preserving single-writer
+    /// canonical-ID cache continuity across non-message project lock holds.
+    #[must_use]
+    const fn without_message_tree_mutation(mut self) -> Self {
+        self.mutates_message_tree = false;
+        self
     }
 
     /// Configure timeout.
@@ -4301,6 +4913,9 @@ impl FileLock {
 
                 // Lock acquired - retain file handle to hold the OS-level flock
                 self.write_metadata()?;
+                if self.mutates_message_tree {
+                    self.acquired_generation = Some(bump_file_lock_generation(&self.path));
+                }
                 self.lock_file = Some(file);
                 self.held = true;
                 return Ok(());
@@ -4393,6 +5008,9 @@ impl FileLock {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
+        if file_meta.file_type() != path_meta.file_type() {
+            return Ok(false);
+        }
 
         #[cfg(unix)]
         {
@@ -4519,10 +5137,15 @@ pub fn with_project_lock<F, T>(archive: &ProjectArchive, f: F) -> Result<T>
 where
     F: FnOnce() -> Result<T>,
 {
-    with_project_lock_inner(archive, true, f)
+    with_project_lock_inner(archive, true, true, f)
 }
 
-fn with_project_lock_inner<F, T>(archive: &ProjectArchive, create_parent: bool, f: F) -> Result<T>
+fn with_project_lock_inner<F, T>(
+    archive: &ProjectArchive,
+    create_parent: bool,
+    mutates_message_tree: bool,
+    f: F,
+) -> Result<T>
 where
     F: FnOnce() -> Result<T>,
 {
@@ -4533,6 +5156,9 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let mut lock = FileLock::new(project_root.join(".archive.lock"));
+    if !mutates_message_tree {
+        lock = lock.without_message_tree_mutation();
+    }
     let lock_start = std::time::Instant::now();
     if create_parent {
         lock.acquire()?;
@@ -4543,7 +5169,9 @@ where
         .storage
         .archive_lock_wait_us
         .record(lock_start.elapsed().as_micros() as u64);
+    let _gen_guard = ActiveProjectLockGenerationGuard::new(&project_root, lock.acquired_generation);
     let result = f();
+    drop(_gen_guard);
     lock.release()?;
     result
 }
@@ -6708,172 +7336,248 @@ fn coalescer_commit_spilled_work(
     }
 }
 
-/// Commit a batch of requests targeting the same repository.
+/// Pure grouping policy, independent of Git, runtime and queue ownership.
+mod coalescer_batch_groups {
+    use std::collections::HashSet;
+    use std::ops::Range;
+
+    /// Keep request order while merging only disjoint paths from one author.
+    /// A conflict ends the current group, not batching for the entire drain.
+    /// Paths are borrowed; grouping never clones or rewrites queued requests.
+    pub(super) fn contiguous_ranges<'a>(
+        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>,
+        max_batch_size: usize,
+    ) -> Vec<Range<usize>> {
+        let max_batch_size = max_batch_size.max(1);
+        let mut ranges = Vec::new();
+        let mut paths = HashSet::new();
+        let mut author = None;
+        let mut start = 0;
+        let mut end = 0;
+        for (index, (name, email, request_paths)) in requests.into_iter().enumerate() {
+            if index > start
+                && (index - start >= max_batch_size
+                    || author != Some((name, email))
+                    || request_paths
+                        .iter()
+                        .any(|path| paths.contains(path.as_str())))
+            {
+                ranges.push(start..index);
+                paths.clear();
+                start = index;
+            }
+            author = Some((name, email));
+            paths.extend(request_paths.iter().map(String::as_str));
+            end = index + 1;
+        }
+        if start < end {
+            ranges.push(start..end);
+        }
+        ranges
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::contiguous_ranges;
+
+        fn paths(names: &[&str]) -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        }
+
+        #[test]
+        fn sparse_conflict_keeps_unrelated_requests_batched_in_order() {
+            let mut requests = (0..32)
+                .map(|index| vec![format!("projects/p{}/message-{index}.md", index % 3)])
+                .collect::<Vec<_>>();
+            requests[0].push("projects/p0/threads/shared.md".to_string());
+            requests[16].push("projects/p0/threads/shared.md".to_string());
+
+            assert_eq!(
+                contiguous_ranges(
+                    requests
+                        .iter()
+                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    32,
+                ),
+                vec![0..16, 16..32],
+            );
+        }
+
+        #[test]
+        fn repeated_mutable_path_keeps_every_commit_boundary() {
+            let shared = paths(&["threads/shared.md"]);
+            assert_eq!(
+                contiguous_ranges(
+                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice())),
+                    32
+                ),
+                (0..32).map(|index| index..index + 1).collect::<Vec<_>>(),
+            );
+        }
+
+        #[test]
+        fn size_bound_splits_disjoint_requests_without_reordering() {
+            let requests = (0..7)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contiguous_ranges(
+                    requests
+                        .iter()
+                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    3,
+                ),
+                vec![0..3, 3..6, 6..7],
+            );
+            assert_eq!(
+                contiguous_ranges(
+                    requests
+                        .iter()
+                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    0,
+                ),
+                (0..7).map(|index| index..index + 1).collect::<Vec<_>>(),
+            );
+        }
+
+        #[test]
+        fn author_name_and_email_changes_each_end_a_group() {
+            let a = paths(&["a.md"]);
+            let b = paths(&["b.md"]);
+            let c = paths(&["c.md"]);
+            let d = paths(&["d.md"]);
+            assert_eq!(
+                contiguous_ranges(
+                    [
+                        ("First", "same@example.com", a.as_slice()),
+                        ("Second", "same@example.com", b.as_slice()),
+                        ("Second", "other@example.com", c.as_slice()),
+                        ("Second", "other@example.com", d.as_slice()),
+                    ],
+                    32,
+                ),
+                vec![0..1, 1..2, 2..4],
+            );
+        }
+
+        #[test]
+        fn duplicate_paths_within_one_request_do_not_block_disjoint_neighbors() {
+            let a = paths(&["a.md", "a.md"]);
+            let b = paths(&["b.md"]);
+            let c = paths(&["a.md"]);
+            assert_eq!(
+                contiguous_ranges(
+                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    32,
+                ),
+                vec![0..2, 2..3],
+            );
+        }
+
+        #[test]
+        fn empty_input_has_no_commit_group() {
+            assert!(contiguous_ranges(std::iter::empty(), 32).is_empty());
+        }
+    }
+}
+
+/// Commit one nonempty, same-author group whose requests have disjoint paths.
+fn coalescer_commit_group(repo_root: &Path, requests: &[CoalescerCommitFields]) -> Result<()> {
+    let first = &requests[0];
+    let config = Config {
+        git_author_name: first.git_author_name.clone(),
+        git_author_email: first.git_author_email.clone(),
+        ..Config::default()
+    };
+    if requests.len() == 1 {
+        return coalescer_commit_with_retry(repo_root, &config, &first.message, &first.rel_paths);
+    }
+
+    let merged_paths = requests
+        .iter()
+        .flat_map(|request| request.rel_paths.iter().cloned())
+        .collect::<Vec<_>>();
+    let mut combined_msg = coalescer_batch_commit_message(requests);
+    combined_msg.push_str("\n\n");
+    for (index, request) in requests.iter().enumerate() {
+        if index > 0 {
+            combined_msg.push('\n');
+        }
+        combined_msg.push_str("- ");
+        combined_msg.push_str(request.message.lines().next().unwrap_or(""));
+    }
+    coalescer_commit_with_retry(repo_root, &config, &combined_msg, &merged_paths)
+}
+
+/// Commit a repository batch as ordered, bounded, conflict-free groups.
 ///
-/// Merges non-conflicting paths into a single commit. Falls back to
-/// sequential commits if paths conflict (same file modified by multiple requests).
+/// Conflicting paths retain separate commit boundaries. A repeated thread
+/// digest must not force unrelated projects' requests into individual commits,
+/// each of which holds the publication fence during blob/tree/ref writes.
 fn coalescer_commit_batch(
     repo_root: &Path,
     requests: &[CoalescerCommitFields],
     stats: &Arc<Mutex<CommitQueueStats>>,
     batch_sizes: &Arc<Mutex<VecDeque<usize>>>,
 ) -> CoalescerCommitOutcome {
-    if requests.is_empty() {
-        return CoalescerCommitOutcome {
-            committed_requests: 0,
-            committed_commits: 0,
-            failed_requests: Vec::new(),
-        };
+    let groups = coalescer_batch_groups::contiguous_ranges(
+        requests.iter().map(|request| {
+            (
+                request.git_author_name.as_str(),
+                request.git_author_email.as_str(),
+                request.rel_paths.as_slice(),
+            )
+        }),
+        configured_coalescer_batch_size(),
+    );
+    let mut committed_requests = 0;
+    let mut successful_sizes = Vec::with_capacity(groups.len());
+    let mut failed_commits = 0;
+    let mut failed_requests = Vec::new();
+    for range in groups {
+        let group = &requests[range];
+        match coalescer_commit_group(repo_root, group) {
+            Ok(()) => {
+                committed_requests += group.len();
+                successful_sizes.push(group.len());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    requests = group.len(),
+                    error = %error,
+                    "[commit-coalescer] commit group failed; retaining requests for retry"
+                );
+                failed_commits += 1;
+                // Keep original enqueue instants and order. The worker owns
+                // requeueing and progress accounting, exactly as before.
+                failed_requests.extend_from_slice(group);
+            }
+        }
     }
-
-    // Use the first request's author info
-    let author_name = &requests[0].git_author_name;
-    let author_email = &requests[0].git_author_email;
-    let config = Config {
-        git_author_name: author_name.clone(),
-        git_author_email: author_email.clone(),
-        ..Config::default()
-    };
-
-    // Check for path conflicts
-    let mut all_paths = HashSet::new();
-    let mut can_merge = true;
-    for req in requests {
-        for p in &req.rel_paths {
-            if !all_paths.insert(p.clone()) {
-                can_merge = false;
-                break;
-            }
-        }
-        if !can_merge {
-            break;
+    if !requests.is_empty() {
+        mcp_agent_mail_core::global_metrics()
+            .storage
+            .commit_errors_total
+            .add(u64::try_from(failed_commits).unwrap_or(u64::MAX));
+        let mut stats = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.commits += successful_sizes.len();
+        stats.batched += committed_requests;
+        stats.errors += failed_commits;
+        let mut sizes = batch_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Groups need not have equal sizes: record their actual samples,
+        // rather than an integer mean that loses partial-batch information.
+        for &size in &successful_sizes {
+            record_batch_size_samples(&mut stats, &mut sizes, size, 1);
         }
     }
-
-    // Keep batch commits bounded to avoid enormous commits under load.
-    let commit_result = if requests.len() == 1 {
-        // Single request - commit directly.
-        coalescer_commit_with_retry(
-            repo_root,
-            &config,
-            &requests[0].message,
-            &requests[0].rel_paths,
-        )
-        .map(|()| (1, 1))
-    } else if can_merge && requests.len() <= configured_coalescer_batch_size() {
-        // Merge all into a single commit
-        let merged_paths: Vec<String> = requests
-            .iter()
-            .flat_map(|r| r.rel_paths.iter().cloned())
-            .collect();
-
-        let summary_lines: Vec<String> = requests
-            .iter()
-            .map(|r| {
-                let first = r.message.lines().next().unwrap_or("");
-                format!("- {first}")
-            })
-            .collect();
-
-        let mut combined_msg = coalescer_batch_commit_message(requests);
-        if !summary_lines.is_empty() {
-            combined_msg.push_str("\n\n");
-            combined_msg.push_str(&summary_lines.join("\n"));
-        }
-
-        coalescer_commit_with_retry(repo_root, &config, &combined_msg, &merged_paths)
-            .map(|()| (1, requests.len()))
-    } else {
-        // Path conflicts — commit sequentially
-        let mut total = 0;
-        let mut failed_requests = Vec::new();
-        for req in requests {
-            let r_config = Config {
-                git_author_name: req.git_author_name.clone(),
-                git_author_email: req.git_author_email.clone(),
-                ..Config::default()
-            };
-            match coalescer_commit_with_retry(repo_root, &r_config, &req.message, &req.rel_paths) {
-                Ok(()) => total += 1,
-                Err(e) => {
-                    tracing::warn!(
-                        "[commit-coalescer] sequential request commit failed: paths={} err={e}",
-                        req.rel_paths.len()
-                    );
-                    failed_requests.push(req.clone());
-                }
-            }
-        }
-        if failed_requests.is_empty() {
-            Ok((total, total))
-        } else {
-            let committed = requests.len().saturating_sub(failed_requests.len());
-            tracing::warn!(
-                "[commit-coalescer] partial failure in sequential batch: committed={committed} failed={} total={}",
-                failed_requests.len(),
-                requests.len()
-            );
-            mcp_agent_mail_core::global_metrics()
-                .storage
-                .commit_errors_total
-                .add(u64::try_from(failed_requests.len()).unwrap_or(u64::MAX));
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.commits += total;
-            s.batched += total;
-            s.errors += failed_requests.len();
-
-            let mut sizes = batch_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            record_batch_size_samples(&mut s, &mut sizes, 1, total);
-
-            return CoalescerCommitOutcome {
-                committed_requests: u64::try_from(committed).unwrap_or(u64::MAX),
-                committed_commits: u64::try_from(committed).unwrap_or(u64::MAX),
-                failed_requests,
-            };
-        }
-    };
-
-    // Update stats
-    match commit_result {
-        Ok((num_commits, batched_items)) => {
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.commits += num_commits;
-            s.batched += batched_items;
-
-            let mut sizes = batch_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(mean_batch_size) = batched_items.checked_div(num_commits) {
-                record_batch_size_samples(&mut s, &mut sizes, mean_batch_size, num_commits);
-            }
-            CoalescerCommitOutcome {
-                committed_requests: u64::try_from(batched_items).unwrap_or(u64::MAX),
-                committed_commits: u64::try_from(num_commits).unwrap_or(u64::MAX),
-                failed_requests: Vec::new(),
-            }
-        }
-        Err(e) => {
-            tracing::warn!("[commit-coalescer] batch commit error: {e}");
-            mcp_agent_mail_core::global_metrics()
-                .storage
-                .commit_errors_total
-                .inc();
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.errors += 1;
-            CoalescerCommitOutcome {
-                committed_requests: 0,
-                committed_commits: 0,
-                failed_requests: requests.to_vec(),
-            }
-        }
+    CoalescerCommitOutcome {
+        committed_requests: u64::try_from(committed_requests).unwrap_or(u64::MAX),
+        committed_commits: u64::try_from(successful_sizes.len()).unwrap_or(u64::MAX),
+        failed_requests,
     }
 }
 
@@ -8299,6 +9003,26 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Create a directory (and parents) only if we haven't already created it.
+/// Whether a reservation write for `slug` would create nothing before its
+/// publication: the archive root, its repository, the project root and the
+/// reservation directory are all cached, so preparing the write takes no
+/// fence. Otherwise preparation takes the blocking fence, which a request path
+/// may only do inside a bounded window (GH#351).
+fn reservation_archive_prepared(config: &Config, slug: &str) -> bool {
+    let root = archive_storage_root(config);
+    let project_root = root.join("projects").join(slug);
+    let reservation_dir = project_root.join("file_reservations");
+    let dirs_cached = {
+        let cache = DIR_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        [&root, &project_root, &reservation_dir]
+            .iter()
+            .all(|dir| cache.contains(dir.as_path()))
+    };
+    dirs_cached && repo_cache_contains(&root)
+}
+
 fn ensure_dir(dir: &Path) -> std::io::Result<()> {
     {
         let cache = DIR_CACHE
@@ -8796,7 +9520,7 @@ pub fn write_agent_profile_with_config(
     // as lifecycle reconciliation. The publication fence precedes the project
     // lock, matching every other archive writer's lock order.
     let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    let rel = with_project_lock(archive, || {
+    let rel = with_project_lock_inner(archive, true, false, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         ensure_dir(&profile_dir)?;
@@ -8807,6 +9531,91 @@ pub fn write_agent_profile_with_config(
     })?;
     enqueue_async_commit(repo_root, config, &format!("agent: profile {name}"), &[rel]);
 
+    Ok(())
+}
+
+/// Update only the exemption field while holding the normal profile locks.
+fn write_agent_reaper_exemption_with_config(
+    archive: &ProjectArchive,
+    config: &Config,
+    fallback: &serde_json::Value,
+) -> Result<()> {
+    let invalid = |message: &str| {
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        ))
+    };
+    let name = fallback
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("agent profile must contain a name"))?;
+    let name = validate_archive_component("agent name", name)?;
+    let exempt = fallback
+        .get("reaper_exempt")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| invalid("agent profile must contain a boolean reaper_exempt"))?;
+    if fallback.get("registration_token").is_some() {
+        return Err(invalid("registration credentials must not be archived"));
+    }
+
+    let repo_root = archive_repo_root_checked(archive)?;
+    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
+    let changed_path = with_project_lock_inner(archive, true, false, || {
+        let project_root = archive_project_root_checked(archive)?;
+        let profile_dir = project_root.join("agents").join(name);
+        // ensure_dir's fast cache is not authority for a subsequent read.
+        // Check every existing parent even when this directory was seen before.
+        if path_existing_prefix_has_symlink(&profile_dir)? {
+            return Err(StorageError::InvalidPath(
+                "agent profile directory must not be symlinked".to_string(),
+            ));
+        }
+        let profile_path = profile_dir.join("profile.json");
+        let mut profile = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+            &profile_path,
+            1024 * 1024,
+        ) {
+            Ok(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if value.get("registration_token").is_some() {
+                    return Err(invalid("registration credentials must not be archived"));
+                }
+                let archived_name = value
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| invalid("archived agent profile must contain a name"))?;
+                if !archived_name.eq_ignore_ascii_case(name) {
+                    return Err(invalid("archived agent profile identity does not match"));
+                }
+                if value
+                    .get("reaper_exempt")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(exempt)
+                {
+                    return Ok(None);
+                }
+                value
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let fields = profile
+            .as_object_mut()
+            .ok_or_else(|| invalid("archived agent profile must be a JSON object"))?;
+        fields.insert("reaper_exempt".to_string(), serde_json::Value::Bool(exempt));
+        ensure_dir(&profile_dir)?;
+        write_json(&profile_path, &profile, true)?;
+        rel_path_cached(&archive.canonical_repo_root, &profile_path).map(Some)
+    })?;
+    if let Some(rel) = changed_path {
+        enqueue_async_commit(
+            repo_root,
+            config,
+            &format!("agent: reaper exemption {name}"),
+            &[rel],
+        );
+    }
     Ok(())
 }
 
@@ -9005,34 +9814,118 @@ fn validate_reservation_publications(checks: &[(PathBuf, i64, serde_json::Value)
     Ok(())
 }
 
+/// How a reservation publication takes the archive publication fence.
+enum ReservationAdmission<'a> {
+    /// Background writers wait for the fence as long as it takes.
+    Blocking,
+    /// A request-path writer (GH#351) waits for the fence only until
+    /// `deadline`, checking `cancelled` while it waits.
+    Direct {
+        deadline: Instant,
+        cancelled: &'a mut dyn FnMut() -> bool,
+    },
+}
+
+impl ReservationAdmission<'_> {
+    fn check_cancelled(&mut self) -> Result<()> {
+        if let Self::Direct { cancelled, .. } = self
+            && cancelled()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "reservation publication cancelled",
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Pause before a direct reservation writer that found the project's archive
+/// lock busy checks it again. It holds no fence meanwhile.
+const DIRECT_RESERVATION_LOCK_BUSY_PAUSE: Duration = Duration::from_millis(2);
+
+/// Rename staged reservation artifacts into place under the fence and the
+/// project's archive locks. Staging and its fsyncs happen before, outside the
+/// fence, so the fence is held only for the locks, validation and renames.
 fn publish_reservation_writes(
     archive: &ProjectArchive,
     staged: StagedArchiveWrites,
     checks: &[(PathBuf, i64, serde_json::Value)],
+    admission: &mut ReservationAdmission<'_>,
 ) -> Result<()> {
     let root = archive_project_root_checked(archive)?;
-    let _mutation = ArchiveMutationGuard::begin_at(&root);
-    // The fence serializes threads in this process; the ordinary project
-    // lock also excludes a terminal reconciler or writer in another process.
-    // Never add a 60-second project-lock wait to the direct request path.
     let process_lock = archive_process_lock(archive)?;
-    let _process = match process_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err(StorageError::LockContention {
-                message: "reservation publication project lock busy".to_string(),
-            });
+    loop {
+        // A prepared request can wait here without ever reaching fence
+        // admission. Observe cancellation even while the project stays busy,
+        // so an abandoned caller does not occupy a dispatch thread for the
+        // full five-second publication budget.
+        admission.check_cancelled()?;
+        // A direct writer waits out a busy project without the fence. This
+        // only peeks: the lock is released at once and taken again below, in
+        // the fence-then-project order. Admitting just to find the project
+        // busy held the fence and rewrote the epoch token on every retry.
+        if let ReservationAdmission::Direct { deadline, .. } = admission {
+            // A statement of its own: a successful peek's guard drops here.
+            let project_busy = matches!(
+                process_lock.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            if project_busy {
+                if Instant::now() >= *deadline {
+                    return Err(StorageError::LockContention {
+                        message: "reservation publication project lock busy".to_string(),
+                    });
+                }
+                std::thread::sleep(DIRECT_RESERVATION_LOCK_BUSY_PAUSE);
+                continue;
+            }
         }
-    };
-    let mut lock = FileLock::new(root.join(".archive.lock"))
-        .with_timeout(Duration::ZERO)
-        .with_max_retries(0);
-    lock.acquire()?;
-    validate_reservation_publications(checks)?;
-    let result = staged.publish();
-    lock.release()?;
-    result
+        let mutation = match admission {
+            ReservationAdmission::Blocking => ArchiveMutationGuard::begin_at(&root),
+            ReservationAdmission::Direct {
+                deadline,
+                cancelled,
+            } => admit_direct_publication(&root, *deadline, cancelled)?,
+        };
+        // The fence serializes threads in this process; the ordinary project
+        // lock also excludes a terminal reconciler or writer in another process.
+        // Never add a 60-second project-lock wait to the direct request path.
+        let process = match process_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(StorageError::LockContention {
+                message: "reservation publication project lock busy".to_string(),
+            }),
+        };
+        let mut lock = FileLock::new(root.join(".archive.lock"))
+            .with_timeout(Duration::ZERO)
+            .with_max_retries(0)
+            .without_message_tree_mutation();
+        match process.and_then(|process| lock.acquire().map(|()| process)) {
+            Ok(_process) => {
+                validate_reservation_publications(checks)?;
+                // Cancellation during lock acquisition or validation must
+                // leave the private stages unpublished. Their owner cleans
+                // them up as the locks and mutation window unwind.
+                admission.check_cancelled()?;
+                let result = staged.publish();
+                lock.release()?;
+                return result;
+            }
+            // A direct writer gives the fence back while the project is busy,
+            // then queues again within its budget, rather than sleeping on it.
+            Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+                if matches!(admission, ReservationAdmission::Direct { deadline, .. }
+                    if Instant::now() < *deadline) =>
+            {
+                drop(mutation);
+                std::thread::sleep(DIRECT_RESERVATION_LOCK_BUSY_PAUSE);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Write file reservation records to the archive and commit.
@@ -9051,6 +9944,20 @@ pub fn write_file_reservation_records(
     archive: &ProjectArchive,
     config: &Config,
     reservations: &[serde_json::Value],
+) -> Result<()> {
+    write_file_reservation_records_admitted(
+        archive,
+        config,
+        reservations,
+        &mut ReservationAdmission::Blocking,
+    )
+}
+
+fn write_file_reservation_records_admitted(
+    archive: &ProjectArchive,
+    config: &Config,
+    reservations: &[serde_json::Value],
+    admission: &mut ReservationAdmission<'_>,
 ) -> Result<()> {
     if reservations.is_empty() {
         return Ok(());
@@ -9154,7 +10061,7 @@ pub fn write_file_reservation_records(
         entries.push((agent_name, path_pattern));
     }
     let staged = StagedArchiveWrites::stage(files)?;
-    publish_reservation_writes(archive, staged, &publication_checks)?;
+    publish_reservation_writes(archive, staged, &publication_checks, admission)?;
 
     let commit_msg = build_file_reservation_commit_message(&entries);
     enqueue_async_commit(repo_root, config, &commit_msg, &rel_paths);
@@ -9420,18 +10327,43 @@ const fn message_file_stamp(_metadata: &fs::Metadata) -> Option<MessageFileStamp
 }
 
 /// Front-matter ids of one project's canonical message files, parsed once and
-/// reused while a file's stamp is unchanged.
+/// reused while a file's stamp is unchanged, plus a single-writer reverse index
+/// (`by_id`) and directory/recent-file stamps (br-dgut7, br-kp1in.47).
 ///
-/// Every canonical write checks that no other file claims its message id, and
-/// parsing every file for that made each write O(messages in the project):
-/// thousands of opens per message in large live projects (br-dgut7). The walk
-/// still lists and stats every file, but only new or changed files are parsed.
-/// An entry is trusted only when the file last changed [`RACY_STAMP_WINDOW`]
-/// before it was parsed; otherwise a rewrite inside one filesystem timestamp
-/// tick could keep the stamp while changing the id (git's racily-clean rule).
+/// The mailbox owner is the sole legitimate archive writer under `.archive.lock`.
+/// Once an initial full walk has populated `files`, `by_id`, and `dir_stamps`,
+/// subsequent batches from this process update the cache on publication and
+/// verify in O(batch) metadata calls (with 0 `read_dir` calls) that lock
+/// continuity, `messages_root`, target shard directories, recent files, target
+/// canonical paths, and any candidate colliding paths are unchanged. A full walk
+/// revalidates at startup, on untracked lock acquisition, every
+/// [`CANONICAL_ID_INDEX_REVALIDATE_INTERVAL`], or on any stamp mismatch.
 #[derive(Debug, Default)]
 struct CanonicalIdCache {
     files: HashMap<PathBuf, CanonicalIdCacheEntry>,
+    by_id: HashMap<i64, BTreeSet<PathBuf>>,
+    dir_stamps: HashMap<PathBuf, MessageFileStamp>,
+    recent_files: VecDeque<PathBuf>,
+    last_full_walk_at: Option<Instant>,
+    expected_next_lock_generation: Option<u64>,
+}
+
+const CANONICAL_ID_INDEX_REVALIDATE_INTERVAL: Duration = Duration::from_secs(300);
+const CANONICAL_ID_RECENT_WINDOW: usize = 4;
+
+impl CanonicalIdCache {
+    fn invalidate(&mut self) {
+        self.last_full_walk_at = None;
+        self.expected_next_lock_generation = None;
+    }
+
+    fn push_recent_file(&mut self, path: PathBuf) {
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.push_back(path);
+        while self.recent_files.len() > CANONICAL_ID_RECENT_WINDOW {
+            let _ = self.recent_files.pop_front();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -9453,6 +10385,160 @@ const RACY_STAMP_WINDOW: Duration = Duration::from_secs(2);
 
 static CANONICAL_ID_CACHES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<CanonicalIdCache>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+std::thread_local! {
+    static CANONICAL_ID_CHECK_FS_COUNTS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+fn canonical_id_read_dir(path: &Path) -> std::io::Result<fs::ReadDir> {
+    #[cfg(test)]
+    CANONICAL_ID_CHECK_FS_COUNTS.with(|counts| {
+        let (read_dirs, metadatas) = counts.get();
+        counts.set((read_dirs.saturating_add(1), metadatas));
+    });
+    fs::read_dir(path)
+}
+
+fn canonical_id_symlink_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(test)]
+    CANONICAL_ID_CHECK_FS_COUNTS.with(|counts| {
+        let (read_dirs, metadatas) = counts.get();
+        counts.set((read_dirs, metadatas.saturating_add(1)));
+    });
+    fs::symlink_metadata(path)
+}
+
+#[cfg(test)]
+fn reset_canonical_id_check_fs_counts() {
+    CANONICAL_ID_CHECK_FS_COUNTS.with(|counts| counts.set((0, 0)));
+}
+
+#[cfg(test)]
+fn canonical_id_check_fs_counts() -> (usize, usize) {
+    CANONICAL_ID_CHECK_FS_COUNTS.with(std::cell::Cell::get)
+}
+
+fn canonical_id_cache_for(messages_root: &Path) -> Arc<Mutex<CanonicalIdCache>> {
+    let mut caches = CANONICAL_ID_CACHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(caches.entry(messages_root.to_path_buf()).or_default())
+}
+
+fn current_path_stamp(path: &Path) -> Option<MessageFileStamp> {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| message_file_stamp(&meta))
+}
+
+fn advance_canonical_id_cache_lock_generation(messages_root: &Path, current_lock_gen: u64) {
+    let cache = canonical_id_cache_for(messages_root);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.expected_next_lock_generation == Some(current_lock_gen) {
+        cache.expected_next_lock_generation = Some(current_lock_gen.saturating_add(1));
+    }
+}
+
+fn invalidate_canonical_id_cache_for_archive(archive: &ProjectArchive) {
+    if let Ok(project_root) = archive_project_root_checked(archive) {
+        let cache = canonical_id_cache_for(&project_root.join("messages"));
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+}
+
+fn record_published_canonical_messages(
+    archive: &ProjectArchive,
+    published_canonicals: &[(&Path, Option<i64>)],
+) {
+    let Ok(project_root) = archive_project_root_checked(archive) else {
+        return;
+    };
+    let messages_root = project_root.join("messages");
+    let cache = canonical_id_cache_for(&messages_root);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.last_full_walk_at.is_none() {
+        return;
+    }
+
+    let parsed_at_ns = unix_time_ns(SystemTime::now());
+    let mut touched_dirs = BTreeSet::new();
+    touched_dirs.insert(messages_root);
+
+    for &(canonical_path, message_id) in published_canonicals {
+        let Ok(meta) = fs::symlink_metadata(canonical_path) else {
+            cache.invalidate();
+            return;
+        };
+        if !meta.file_type().is_file() {
+            cache.invalidate();
+            return;
+        }
+        let Some(stamp) = message_file_stamp(&meta) else {
+            cache.invalidate();
+            return;
+        };
+        let owned_path = canonical_path.to_path_buf();
+        if let Some(prev) = cache.files.insert(
+            owned_path.clone(),
+            CanonicalIdCacheEntry {
+                stamp,
+                parsed_at_ns,
+                id: message_id,
+            },
+        ) && let Some(prev_id) = prev.id
+            && Some(prev_id) != message_id
+            && let Some(paths) = cache.by_id.get_mut(&prev_id)
+        {
+            paths.remove(canonical_path);
+            if paths.is_empty() {
+                cache.by_id.remove(&prev_id);
+            }
+        }
+        if let Some(id) = message_id {
+            cache
+                .by_id
+                .entry(id)
+                .or_default()
+                .insert(owned_path.clone());
+        }
+        cache.push_recent_file(owned_path);
+
+        if let Some(month_dir) = canonical_path.parent() {
+            touched_dirs.insert(month_dir.to_path_buf());
+            if let Some(year_dir) = month_dir.parent() {
+                touched_dirs.insert(year_dir.to_path_buf());
+            }
+        }
+    }
+
+    for dir_path in touched_dirs {
+        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+            cache.invalidate();
+            return;
+        };
+        if !meta.file_type().is_dir() {
+            cache.invalidate();
+            return;
+        }
+        let Some(stamp) = message_file_stamp(&meta) else {
+            cache.invalidate();
+            return;
+        };
+        cache.dir_stamps.insert(dir_path, stamp);
+    }
+
+    cache.expected_next_lock_generation =
+        active_project_lock_generation(&project_root).map(|g| g.saturating_add(1));
+}
 
 fn unix_time_ns(time: SystemTime) -> i128 {
     time.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -9485,8 +10571,17 @@ fn collect_canonical_message_id_index_with_window(
             messages_root.display()
         )));
     }
-    match fs::symlink_metadata(messages_root) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
+    let active_lock_gen = messages_root
+        .parent()
+        .and_then(active_project_lock_generation);
+    let cache = canonical_id_cache_for(messages_root);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.invalidate();
+
+    let root_stamp = match canonical_id_symlink_metadata(messages_root) {
+        Ok(metadata) if metadata.file_type().is_dir() => message_file_stamp(&metadata),
         Ok(_) => {
             return Err(StorageError::InvalidPath(format!(
                 "canonical message root is not a directory: {}",
@@ -9495,22 +10590,24 @@ fn collect_canonical_message_id_index_with_window(
         }
         // A newly initialized project has no message namespace yet.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            cache.files.clear();
+            cache.by_id.clear();
+            cache.dir_stamps.clear();
+            cache.recent_files.clear();
+            cache.last_full_walk_at = Some(Instant::now());
+            cache.expected_next_lock_generation = active_lock_gen.map(|g| g.saturating_add(1));
             return Ok((index, parsed));
         }
         Err(error) => return Err(error.into()),
-    }
-    let year_entries = fs::read_dir(messages_root)?;
-    let cache = {
-        let mut caches = CANONICAL_ID_CACHES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(caches.entry(messages_root.to_path_buf()).or_default())
     };
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let year_entries = canonical_id_read_dir(messages_root)?;
     let racy_window_ns = i128::try_from(racy_window.as_nanos()).unwrap_or(i128::MAX);
-    let mut seen = HashSet::with_capacity(cache.files.len());
+    let mut seen = BTreeSet::new();
+    let mut new_by_id: HashMap<i64, BTreeSet<PathBuf>> = HashMap::new();
+    let mut new_dir_stamps = HashMap::new();
+    if let Some(root_stamp) = root_stamp {
+        new_dir_stamps.insert(messages_root.to_path_buf(), root_stamp);
+    }
     for year_entry in year_entries {
         let year_entry = year_entry?;
         let year_path = year_entry.path();
@@ -9526,8 +10623,14 @@ fn collect_canonical_message_id_index_with_window(
                 year_path.display()
             )));
         }
+        if let Some(year_stamp) = canonical_id_symlink_metadata(&year_path)
+            .ok()
+            .and_then(|meta| message_file_stamp(&meta))
+        {
+            new_dir_stamps.insert(year_path.clone(), year_stamp);
+        }
 
-        for month_entry in fs::read_dir(&year_path)? {
+        for month_entry in canonical_id_read_dir(&year_path)? {
             let month_entry = month_entry?;
             let month_path = month_entry.path();
             let Some(month_name) = month_path.file_name().and_then(|name| name.to_str()) else {
@@ -9542,14 +10645,20 @@ fn collect_canonical_message_id_index_with_window(
                     month_path.display()
                 )));
             }
+            if let Some(month_stamp) = canonical_id_symlink_metadata(&month_path)
+                .ok()
+                .and_then(|meta| message_file_stamp(&meta))
+            {
+                new_dir_stamps.insert(month_path.clone(), month_stamp);
+            }
 
-            for file_entry in fs::read_dir(&month_path)? {
+            for file_entry in canonical_id_read_dir(&month_path)? {
                 let file_entry = file_entry?;
                 let file_path = file_entry.path();
                 if file_path.extension().is_none_or(|ext| ext != "md") {
                     continue;
                 }
-                let metadata = fs::symlink_metadata(&file_path)?;
+                let metadata = canonical_id_symlink_metadata(&file_path)?;
                 if !metadata.file_type().is_file() {
                     return Err(StorageError::InvalidPath(format!(
                         "canonical message is not a regular file: {}",
@@ -9578,7 +10687,7 @@ fn collect_canonical_message_id_index_with_window(
                             return Err(error);
                         }
                     };
-                    let after = fs::symlink_metadata(&file_path)?;
+                    let after = canonical_id_symlink_metadata(&file_path)?;
                     if !after.file_type().is_file() || message_file_stamp(&after) != stamp {
                         cache.files.remove(&file_path);
                         return Err(StorageError::LockContention {
@@ -9606,6 +10715,10 @@ fn collect_canonical_message_id_index_with_window(
                 let Some(existing_id) = existing_id else {
                     continue;
                 };
+                new_by_id
+                    .entry(existing_id)
+                    .or_default()
+                    .insert(file_path.clone());
                 if wanted_ids.contains(&existing_id) {
                     index
                         .entry(existing_id)
@@ -9616,6 +10729,19 @@ fn collect_canonical_message_id_index_with_window(
         }
     }
     cache.files.retain(|path, _| seen.contains(path));
+    cache.by_id = new_by_id;
+    cache.dir_stamps = new_dir_stamps;
+    cache.recent_files.retain(|path| seen.contains(path));
+    for path in seen.iter().rev() {
+        if cache.recent_files.len() >= CANONICAL_ID_RECENT_WINDOW {
+            break;
+        }
+        if !cache.recent_files.contains(path) {
+            cache.recent_files.push_back(path.clone());
+        }
+    }
+    cache.last_full_walk_at = Some(Instant::now());
+    cache.expected_next_lock_generation = active_lock_gen.map(|g| g.saturating_add(1));
     Ok((index, parsed))
 }
 
@@ -9749,16 +10875,194 @@ fn reject_canonical_message_id_collision_from_index(
     )
 }
 
+fn try_collect_existing_batch_message_ids_fast(
+    archive: &ProjectArchive,
+    project_root: &Path,
+    messages_root: &Path,
+    entries: &[MessageBundleBatchEntry<'_>],
+    wanted_ids: &HashSet<i64>,
+) -> Result<Option<HashMap<i64, Vec<PathBuf>>>> {
+    let Some(current_lock_gen) = active_project_lock_generation(project_root) else {
+        return Ok(None);
+    };
+    let cache = canonical_id_cache_for(messages_root);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(last_walk) = cache.last_full_walk_at else {
+        return Ok(None);
+    };
+    if last_walk.elapsed() >= CANONICAL_ID_INDEX_REVALIDATE_INTERVAL {
+        return Ok(None);
+    }
+    if cache.expected_next_lock_generation != Some(current_lock_gen) {
+        return Ok(None);
+    }
+    if path_existing_prefix_has_symlink(messages_root)? {
+        return Err(StorageError::InvalidPath(format!(
+            "canonical message directory must not include symlinks: {}",
+            messages_root.display()
+        )));
+    }
+    match canonical_id_symlink_metadata(messages_root) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            let Some(root_stamp) = message_file_stamp(&meta) else {
+                return Ok(None);
+            };
+            if cache.dir_stamps.get(messages_root).copied() != Some(root_stamp) {
+                return Ok(None);
+            }
+        }
+        Ok(_) => {
+            return Err(StorageError::InvalidPath(format!(
+                "canonical message root is not a directory: {}",
+                messages_root.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if cache.dir_stamps.is_empty() && cache.files.is_empty() {
+                cache.expected_next_lock_generation = Some(current_lock_gen.saturating_add(1));
+                return Ok(Some(HashMap::new()));
+            }
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    let mut target_canonical_paths = Vec::with_capacity(entries.len());
+    let mut target_year_dirs = BTreeSet::new();
+    let mut target_month_dirs = BTreeSet::new();
+    for entry in entries {
+        let (paths, _, _) =
+            message_paths_for_bundle(archive, entry.message, entry.sender, entry.recipients)?;
+        if let Some(month_dir) = paths.canonical.parent() {
+            target_month_dirs.insert(month_dir.to_path_buf());
+            if let Some(year_dir) = month_dir.parent() {
+                target_year_dirs.insert(year_dir.to_path_buf());
+            }
+        }
+        target_canonical_paths.push(paths.canonical);
+    }
+    if let Some(last_recent) = cache.recent_files.back()
+        && let Some(month_dir) = last_recent.parent()
+    {
+        target_month_dirs.insert(month_dir.to_path_buf());
+        if let Some(year_dir) = month_dir.parent() {
+            target_year_dirs.insert(year_dir.to_path_buf());
+        }
+    }
+
+    for dir_path in target_year_dirs.iter().chain(target_month_dirs.iter()) {
+        match canonical_id_symlink_metadata(dir_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Ok(None);
+                }
+                let Some(stamp) = message_file_stamp(&meta) else {
+                    return Ok(None);
+                };
+                if cache.dir_stamps.get(dir_path).copied() != Some(stamp) {
+                    return Ok(None);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if cache.dir_stamps.contains_key(dir_path) {
+                    return Ok(None);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    for recent_path in &cache.recent_files {
+        let Some(cached_entry) = cache.files.get(recent_path) else {
+            return Ok(None);
+        };
+        let Ok(meta) = canonical_id_symlink_metadata(recent_path) else {
+            return Ok(None);
+        };
+        if !meta.file_type().is_file() || message_file_stamp(&meta) != Some(cached_entry.stamp) {
+            return Ok(None);
+        }
+    }
+
+    for target_path in &target_canonical_paths {
+        match canonical_id_symlink_metadata(target_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Ok(None);
+                }
+                let Some(stamp) = message_file_stamp(&meta) else {
+                    return Ok(None);
+                };
+                let Some(cached_entry) = cache.files.get(target_path) else {
+                    return Ok(None);
+                };
+                if cached_entry.stamp != stamp {
+                    return Ok(None);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if cache.files.contains_key(target_path) {
+                    return Ok(None);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut index = HashMap::new();
+    for &wanted_id in wanted_ids {
+        if let Some(paths) = cache.by_id.get(&wanted_id) {
+            let mut matched = Vec::with_capacity(paths.len());
+            for existing_path in paths {
+                let Some(cached_entry) = cache.files.get(existing_path) else {
+                    return Ok(None);
+                };
+                let Ok(meta) = canonical_id_symlink_metadata(existing_path) else {
+                    return Ok(None);
+                };
+                if !meta.file_type().is_file()
+                    || message_file_stamp(&meta) != Some(cached_entry.stamp)
+                {
+                    return Ok(None);
+                }
+                matched.push(existing_path.clone());
+            }
+            if !matched.is_empty() {
+                index.insert(wanted_id, matched);
+            }
+        }
+    }
+
+    cache.expected_next_lock_generation = Some(current_lock_gen.saturating_add(1));
+    Ok(Some(index))
+}
+
 fn collect_existing_batch_message_ids(
     archive: &ProjectArchive,
     entries: &[MessageBundleBatchEntry<'_>],
 ) -> Result<HashMap<i64, Vec<PathBuf>>> {
+    let project_root = archive_project_root_checked(archive)?;
+    let messages_root = project_root.join("messages");
     let wanted_ids = batch_message_ids(entries);
     if wanted_ids.is_empty() {
+        if let Some(current_lock_gen) = active_project_lock_generation(&project_root) {
+            advance_canonical_id_cache_lock_generation(&messages_root, current_lock_gen);
+        }
         return Ok(HashMap::new());
     }
 
-    let messages_root = archive_project_root_checked(archive)?.join("messages");
+    if let Some(fast_index) = try_collect_existing_batch_message_ids_fast(
+        archive,
+        &project_root,
+        &messages_root,
+        entries,
+        &wanted_ids,
+    )? {
+        return Ok(fast_index);
+    }
+
     collect_canonical_message_id_index(&messages_root, &wanted_ids)
 }
 
@@ -9774,21 +11078,30 @@ std::thread_local! {
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+enum PreparedPublicationTry<P, T> {
+    Published(T),
+    Deferred {
+        prepared: P,
+        lock_generation: Option<u64>,
+        messages_root_stamp: Option<MessageFileStamp>,
+    },
+}
+
 /// Keep an immutable message's complete identity scan out of the global fence
-/// when possible, without reusing a proof after releasing its project locks.
+/// when possible, and reuse the prepared proof across fence contention when no
+/// message-affecting project lock or `messages/` directory change intervened.
 ///
-/// `prepare` is read-only and may run twice. Both existing project locks remain
-/// held from its observation through `publish`. Taking a blocking fence here
-/// would invert the established fence-before-project order, so this first
-/// attempt ONLY tries admission. Contention releases both project locks and
-/// discards the proof before the conservative fence-first path rescans.
-/// Nested callers already own the fence and use that established path too.
+/// `prepare` is read-only and may run twice when another message writer or
+/// repair lock acquires `.archive.lock` while waiting for the global fence.
+/// Nested callers already own the fence and use the established fence-first path.
 fn with_prepared_message_publication<P, T>(
     archive: &ProjectArchive,
     mut prepare: impl FnMut() -> Result<P>,
     mut publish: impl FnMut(P) -> Result<T>,
 ) -> Result<T> {
     let repo_root = archive_repo_root_checked(archive)?;
+    let project_root = archive_project_root_checked(archive)?;
+    let messages_root = project_root.join("messages");
     let mut publish = |prepared| {
         #[cfg(test)]
         if let Some(hook) =
@@ -9798,8 +11111,9 @@ fn with_prepared_message_publication<P, T>(
         }
         publish(prepared)
     };
+    let mut deferred_prepared: Option<(P, Option<u64>, Option<MessageFileStamp>)> = None;
     if ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) == 0 {
-        let published = with_project_lock_inner(archive, false, || {
+        let outcome = with_project_lock_inner(archive, false, true, || {
             let prepared = prepare()?;
             #[cfg(test)]
             if let Some(hook) =
@@ -9809,13 +11123,26 @@ fn with_prepared_message_publication<P, T>(
             }
             let _mutation = match ArchiveMutationGuard::try_begin_repair(repo_root, || false) {
                 Ok(mutation) => mutation,
-                Err(StorageError::LockContention { .. }) => return Ok(None),
+                Err(StorageError::LockContention { .. }) => {
+                    return Ok(PreparedPublicationTry::Deferred {
+                        prepared,
+                        lock_generation: active_project_lock_generation(&project_root),
+                        messages_root_stamp: current_path_stamp(&messages_root),
+                    });
+                }
                 Err(error) => return Err(error),
             };
-            publish(prepared).map(Some)
+            publish(prepared).map(PreparedPublicationTry::Published)
         })?;
-        if let Some(result) = published {
-            return Ok(result);
+        match outcome {
+            PreparedPublicationTry::Published(result) => return Ok(result),
+            PreparedPublicationTry::Deferred {
+                prepared,
+                lock_generation,
+                messages_root_stamp,
+            } => {
+                deferred_prepared = Some((prepared, lock_generation, messages_root_stamp));
+            }
         }
         #[cfg(test)]
         if let Some(hook) =
@@ -9826,7 +11153,22 @@ fn with_prepared_message_publication<P, T>(
     }
 
     let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    with_project_lock(archive, || publish(prepare()?))
+    with_project_lock(archive, || {
+        let fallback_gen = active_project_lock_generation(&project_root);
+        let prepared = match deferred_prepared.take() {
+            Some((prepared, Some(try_gen), try_root_stamp))
+                if fallback_gen == Some(try_gen.saturating_add(1))
+                    && current_path_stamp(&messages_root) == try_root_stamp =>
+            {
+                if let Some(generation) = fallback_gen {
+                    advance_canonical_id_cache_lock_generation(&messages_root, generation);
+                }
+                prepared
+            }
+            _ => prepare()?,
+        };
+        publish(prepared)
+    })
 }
 
 fn reject_duplicate_message_ids_in_batch(entries: &[MessageBundleBatchEntry<'_>]) -> Result<()> {
@@ -9949,15 +11291,25 @@ fn append_message_bundle_files(
     let mut writes = StagedArchiveWrites::default();
     let mut targets = Vec::new();
     prepared.stage(&mut writes, &mut targets)?;
-    writes.publish_immutable_messages()?;
+    writes.publish_immutable_messages().inspect_err(|_| {
+        invalidate_canonical_id_cache_for_archive(archive);
+    })?;
     record_published_paths(archive, &targets, rel_paths)?;
-    finish_message_bundle(
+    let finish_res = finish_message_bundle(
         archive,
         entry,
         &prepared.paths.canonical,
         &prepared.timestamp_str,
         rel_paths,
-    )
+    );
+    record_published_canonical_messages(
+        archive,
+        &[(
+            prepared.paths.canonical.as_path(),
+            positive_message_id(entry.message),
+        )],
+    );
+    finish_res
 }
 
 /// One message's canonical, outbox and inbox copies, rendered and checked for
@@ -10267,9 +11619,11 @@ pub fn write_message_batch_bundle(
                     bundle.stage(&mut writes, &mut targets)?;
                     published.push((&bundle.paths.canonical, &bundle.timestamp_str));
                 }
-                writes.publish_immutable_messages()?;
+                writes.publish_immutable_messages().inspect_err(|_| {
+                    invalidate_canonical_id_cache_for_archive(archive);
+                })?;
                 record_published_paths(archive, &targets, &mut rel_paths)?;
-                entries
+                let finish_res = entries
                     .iter()
                     .zip(published)
                     .map(|(entry, (canonical, timestamp_str))| {
@@ -10281,7 +11635,19 @@ pub fn write_message_batch_bundle(
                             &mut rel_paths,
                         )
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>();
+                let published_canonicals: Vec<(&Path, Option<i64>)> = entries
+                    .iter()
+                    .zip(&bundles)
+                    .map(|(entry, bundle)| {
+                        (
+                            bundle.paths.canonical.as_path(),
+                            positive_message_id(entry.message),
+                        )
+                    })
+                    .collect();
+                record_published_canonical_messages(archive, &published_canonicals);
+                finish_res
             })();
             let commit_metas = match written {
                 Ok(metas) => metas,
@@ -14659,15 +16025,51 @@ fn archive_project_root_canonical_checked(archive: &ProjectArchive) -> Result<Pa
 }
 
 fn path_existing_prefix_has_symlink(path: &Path) -> std::io::Result<bool> {
+    // Retain the precise component and native cause: the caller's full path
+    // alone cannot identify a failing intermediate Windows volume/root probe.
+    #[derive(Debug)]
+    struct ComponentMetadataError {
+        path: PathBuf,
+        source: std::io::Error,
+    }
+
+    impl std::fmt::Display for ComponentMetadataError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "symlink_metadata({:?}): {}",
+                self.path, self.source
+            )
+        }
+    }
+
+    impl std::error::Error for ComponentMetadataError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.source)
+        }
+    }
+
     let mut current = if path.is_absolute() {
         PathBuf::new()
     } else {
         std::env::current_dir()?
     };
 
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         match component {
-            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                // A canonical Windows drive prefix (\\?\C:) alone names a
+                // volume, not its root directory. symlink_metadata on that
+                // intermediate path can fail with ERROR_INVALID_FUNCTION. Query
+                // the complete root, then every real descendant as before.
+                // Bare and drive-relative prefixes retain their usual checks.
+                if matches!(components.peek(), Some(Component::RootDir)) {
+                    current.push(Path::new(std::path::MAIN_SEPARATOR_STR));
+                    components.next();
+                }
+            }
             Component::RootDir => current.push(Path::new(std::path::MAIN_SEPARATOR_STR)),
             Component::CurDir => continue,
             Component::ParentDir => current.push(".."),
@@ -14678,11 +16080,205 @@ fn path_existing_prefix_has_symlink(path: &Path) -> std::io::Result<bool> {
             Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    ComponentMetadataError {
+                        path: current,
+                        source: err,
+                    },
+                ));
+            }
         }
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+mod path_prefix_tests {
+    use super::path_existing_prefix_has_symlink;
+    use std::fs;
+
+    #[test]
+    fn canonical_paths_validate_existing_and_missing_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        #[cfg(windows)]
+        assert!(matches!(
+            root.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+        ));
+        let existing = root.join("checkpoint.json");
+        fs::write(&existing, b"checkpoint").unwrap();
+        for path in [
+            root,
+            existing,
+            temp.path().join("missing-checkpoint.json"),
+            fs::canonicalize(temp.path())
+                .unwrap()
+                .join("missing-parent/checkpoint.json"),
+        ] {
+            assert!(
+                !path_existing_prefix_has_symlink(&path).unwrap(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_roots_validate_in_dos_and_verbatim_spelling() {
+        use std::path::{Component, PathBuf, Prefix};
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let Some(Component::Prefix(prefix)) = canonical.components().next() else {
+            panic!("canonical Windows fixture has no prefix: {canonical:?}");
+        };
+        let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+            panic!("drive-root regression requires a local drive fixture: {canonical:?}");
+        };
+        for root in [
+            PathBuf::from(format!("{}:\\", char::from(drive))),
+            PathBuf::from(format!("\\\\?\\{}:\\", char::from(drive))),
+        ] {
+            assert!(fs::symlink_metadata(&root).unwrap().is_dir());
+            assert!(
+                !path_existing_prefix_has_symlink(&root).unwrap(),
+                "the complete root must be inspected without probing its bare drive prefix: {root:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_verbatim_paths_keep_symlink_checks() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let mut directory = root.clone();
+        for index in 0..6 {
+            directory.push(format!("checkpoint-component-{index}-{}", "x".repeat(32)));
+            fs::create_dir(&directory).unwrap();
+        }
+        assert!(directory.as_os_str().encode_wide().count() > 260);
+        let evidence = directory.join("checkpoint.json");
+        fs::write(&evidence, b"unchanged checkpoint evidence").unwrap();
+        for path in [
+            directory.clone(),
+            evidence.clone(),
+            directory.join("missing-checkpoint.json"),
+            directory.join("missing-parent").join("checkpoint.json"),
+        ] {
+            assert!(
+                !path_existing_prefix_has_symlink(&path).unwrap(),
+                "a long canonical path must remain usable: {path:?}"
+            );
+        }
+
+        let parent = directory.join("linked-parent");
+        let leaf = directory.join("linked-leaf");
+        let dangling = directory.join("dangling-leaf");
+        symlink_dir(&root, &parent).unwrap();
+        symlink_file(&evidence, &leaf).unwrap();
+        symlink_file(directory.join("missing-target"), &dangling).unwrap();
+        for path in [
+            parent.join("missing").join("checkpoint.json"),
+            leaf,
+            dangling,
+        ] {
+            assert!(
+                path_existing_prefix_has_symlink(&path).unwrap(),
+                "extended-length support must not bypass symlink refusal: {path:?}"
+            );
+        }
+        assert_eq!(
+            fs::read(evidence).unwrap(),
+            b"unchanged checkpoint evidence"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn canonical_prefix_does_not_hide_symlinked_ancestors_or_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        let evidence = real.join("evidence");
+        fs::write(&evidence, b"unchanged").unwrap();
+        let parent = root.join("linked-parent");
+        let leaf = root.join("linked-leaf");
+        let dangling = root.join("dangling-leaf");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &parent).unwrap();
+            std::os::unix::fs::symlink(&evidence, &leaf).unwrap();
+            std::os::unix::fs::symlink(root.join("missing-target"), &dangling).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&real, &parent).unwrap();
+            std::os::windows::fs::symlink_file(&evidence, &leaf).unwrap();
+            std::os::windows::fs::symlink_file(root.join("missing-target"), &dangling).unwrap();
+        }
+        for link in [&parent, &leaf, &dangling] {
+            assert!(
+                fs::symlink_metadata(link).unwrap().file_type().is_symlink(),
+                "the native symlink fixture must exist: {}",
+                link.display()
+            );
+        }
+        // PathBuf::push normalizes .. on Windows verbatim paths. Preserve the
+        // actual linked-parent/.. spelling so the walker must inspect the
+        // linked ancestor before it processes the parent component.
+        let mut through_parent = parent.as_os_str().to_os_string();
+        through_parent.push(std::path::MAIN_SEPARATOR_STR);
+        through_parent.push("..");
+        through_parent.push(std::path::MAIN_SEPARATOR_STR);
+        through_parent.push("real");
+        through_parent.push(std::path::MAIN_SEPARATOR_STR);
+        through_parent.push("evidence");
+        for path in [
+            parent.join("evidence"),
+            parent.join("missing/checkpoint.json"),
+            through_parent.into(),
+            leaf,
+            dangling,
+        ] {
+            assert!(
+                path_existing_prefix_has_symlink(&path).unwrap(),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(fs::read(evidence).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn invalid_metadata_is_not_treated_as_an_absent_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let component = root.join("invalid\0name");
+        let expected = fs::symlink_metadata(&component).unwrap_err();
+        let error = path_existing_prefix_has_symlink(&component.join("checkpoint.json"))
+            .expect_err("metadata errors must fail closed");
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(error.kind(), expected.kind());
+        assert!(error.to_string().contains("symlink_metadata"));
+        assert!(error.to_string().contains(&format!("{component:?}")));
+        assert!(!error.to_string().contains("checkpoint.json"));
+        let source = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the native metadata error must remain in the source chain");
+        assert_eq!(source.kind(), expected.kind());
+        assert_eq!(source.raw_os_error(), expected.raw_os_error());
+    }
 }
 
 /// ISO 8601 timestamp for the current time.
@@ -15858,6 +17454,183 @@ mod tests {
     }
 
     #[test]
+    fn operator_reaper_exemption_preserves_other_profile_fields_and_noop_bytes() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "operator-exemption").unwrap();
+        let original = serde_json::json!({
+            "name": "BlueLake",
+            "program": "service",
+            "model": "test",
+            "task_description": "preserve archived metadata",
+            "inception_ts": "2026-01-01T00:00:00Z",
+            "last_active_ts": "2026-01-02T00:00:00Z",
+            "retired_at": "2026-01-03T00:00:00Z",
+            "deregistered_at": "2026-01-04T00:00:00Z",
+            "reaper_exempt": false,
+            "extension": {"operator_note": "keep this", "values": [1, 2, 3]}
+        });
+        write_agent_profile_with_config(&archive, &config, &original).unwrap();
+        let profile_path = archive.root.join("agents/BlueLake/profile.json");
+        let mut fallback = original.clone();
+        fallback["task_description"] = serde_json::json!("different DB metadata");
+        fallback["last_active_ts"] = serde_json::json!("2026-10-27T00:00:00Z");
+        fallback["extension"] = serde_json::Value::Null;
+
+        for exempt in [true, false] {
+            fallback["reaper_exempt"] = serde_json::Value::Bool(exempt);
+            let result =
+                write_agent_reaper_exemption_sync_direct(&config, &archive.slug, &fallback);
+            assert!(matches!(result, DirectArchiveWrite::Written), "{result:?}");
+            let mut expected = original.clone();
+            expected["reaper_exempt"] = serde_json::Value::Bool(exempt);
+            let published = fs::read(&profile_path).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&published).unwrap(),
+                expected
+            );
+            let retry = write_agent_reaper_exemption_sync_direct(&config, &archive.slug, &fallback);
+            assert!(matches!(retry, DirectArchiveWrite::Written), "{retry:?}");
+            assert_eq!(fs::read(&profile_path).unwrap(), published);
+        }
+    }
+
+    #[test]
+    fn operator_reaper_exemption_recreates_missing_profile_with_lifecycle_state() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let profile = serde_json::json!({
+            "name": "RedStone",
+            "program": "service",
+            "model": "test",
+            "task_description": "retired service identity",
+            "inception_ts": "2026-01-01T00:00:00Z",
+            "last_active_ts": "2026-01-02T00:00:00Z",
+            "retired_at": "2026-01-03T00:00:00Z",
+            "deregistered_at": "2026-01-04T00:00:00Z",
+            "reaper_exempt": false
+        });
+        let result =
+            write_agent_reaper_exemption_sync_direct(&config, "operator-missing", &profile);
+        assert!(matches!(result, DirectArchiveWrite::Written), "{result:?}");
+        let archive = ensure_archive(&config, "operator-missing").unwrap();
+        assert_eq!(
+            read_agent_profile(&archive, "RedStone").unwrap(),
+            Some(profile)
+        );
+    }
+
+    #[test]
+    fn operator_reaper_exemption_refuses_invalid_profiles_without_replacing_them() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let fallback = serde_json::json!({"name": "BlueLake", "reaper_exempt": false});
+        for (slug, bytes) in [
+            ("operator-malformed", "{broken"),
+            ("operator-nonobject", "[]"),
+            (
+                "operator-wrong-name",
+                "{\"name\":\"OtherAgent\",\"reaper_exempt\":true}",
+            ),
+            (
+                "operator-existing-secret-noop",
+                "{\"name\":\"BlueLake\",\"reaper_exempt\":false,\"registration_token\":\"private\"}",
+            ),
+            (
+                "operator-existing-secret-change",
+                "{\"name\":\"BlueLake\",\"reaper_exempt\":true,\"registration_token\":\"private\"}",
+            ),
+        ] {
+            let archive = ensure_archive(&config, slug).unwrap();
+            let profile_dir = archive.root.join("agents/BlueLake");
+            fs::create_dir_all(&profile_dir).unwrap();
+            let path = profile_dir.join("profile.json");
+            fs::write(&path, bytes).unwrap();
+            let result = write_agent_reaper_exemption_sync_direct(&config, slug, &fallback);
+            assert!(
+                matches!(result, DirectArchiveWrite::Failed(_)),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+
+        let secret = serde_json::json!({
+            "name": "SecretAgent",
+            "reaper_exempt": true,
+            "registration_token": "must-never-be-archived"
+        });
+        let result = write_agent_reaper_exemption_sync_direct(&config, "operator-secret", &secret);
+        assert!(
+            matches!(result, DirectArchiveWrite::Failed(_)),
+            "{result:?}"
+        );
+        assert!(
+            !tmp.path()
+                .join("projects/operator-secret/agents/SecretAgent/profile.json")
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_reaper_exemption_refuses_symlinked_profiles_and_cached_parents() {
+        use std::os::unix::fs::symlink;
+
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let fallback = serde_json::json!({"name": "BlueLake", "reaper_exempt": false});
+        let outside = tmp.path().join("outside-agent");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_profile = outside.join("profile.json");
+        let outside_bytes = b"{\"name\":\"BlueLake\",\"reaper_exempt\":true}";
+        fs::write(&outside_profile, outside_bytes).unwrap();
+
+        let archive = ensure_archive(&config, "operator-file-link").unwrap();
+        let profile_dir = archive.root.join("agents/BlueLake");
+        fs::create_dir_all(&profile_dir).unwrap();
+        symlink(&outside_profile, profile_dir.join("profile.json")).unwrap();
+        let result = write_agent_reaper_exemption_sync_direct(&config, &archive.slug, &fallback);
+        assert!(
+            matches!(result, DirectArchiveWrite::Failed(_)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&outside_profile).unwrap(), outside_bytes);
+
+        let archive = ensure_archive(&config, "operator-parent-link").unwrap();
+        write_agent_profile_with_config(&archive, &config, &fallback).unwrap();
+        let profile_dir = archive.root.join("agents/BlueLake");
+        // Warm ensure_dir's cache, then replace only the path authority.
+        fs::rename(&profile_dir, archive.root.join("retained-agent")).unwrap();
+        symlink(&outside, &profile_dir).unwrap();
+        let result = write_agent_reaper_exemption_sync_direct(&config, &archive.slug, &fallback);
+        assert!(
+            matches!(result, DirectArchiveWrite::Failed(_)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&outside_profile).unwrap(), outside_bytes);
+    }
+
+    #[test]
+    fn operator_reaper_exemption_honors_disk_critical_refusal() {
+        let _pressure =
+            DiskPressureReset::set(mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64());
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let profile = serde_json::json!({"name": "BlueLake", "reaper_exempt": true});
+        let result =
+            write_agent_reaper_exemption_sync_direct(&config, "operator-disk-critical", &profile);
+        assert!(
+            matches!(result, DirectArchiveWrite::SkippedDiskCritical),
+            "{result:?}"
+        );
+        assert!(!tmp.path().join("projects/operator-disk-critical").exists());
+    }
+
+    #[test]
     fn test_write_agent_profile_rejects_path_traversal() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
@@ -16704,6 +18477,180 @@ mod tests {
         );
     }
 
+    /// sh27: a request-path reservation write also stages and syncs outside
+    /// the fence and admits to it only to publish, so a held fence costs it the
+    /// hold plus its renames, and its fsyncs never extend another's wait.
+    #[test]
+    fn direct_reservation_writes_stage_outside_the_fence() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "proj").unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let op = WriteOp::FileReservation {
+            project_slug: "proj".to_string(),
+            config,
+            reservations: vec![serde_json::json!({
+                "id": 8,
+                "agent": "GreenCastle",
+                "path_pattern": "docs/**",
+                "exclusive": true,
+            })],
+        };
+        let (release, holder) = hold_publication_fence();
+        let writer = std::thread::spawn(move || write_op_sync_direct(&op));
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut staged = staged_temp_files(&reservation_dir);
+        while staged.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            staged = staged_temp_files(&reservation_dir);
+        }
+        let published_while_held = reservation_dir.join("id-8.json").exists();
+        release.send(()).expect("release the fence");
+        holder.join().expect("holder thread");
+        let result = writer.join().expect("writer thread");
+
+        assert_eq!(
+            staged.len(),
+            2,
+            "both artifacts must sync before the direct write takes the fence: {staged:?}"
+        );
+        assert!(
+            !published_while_held,
+            "publication must wait for the held fence"
+        );
+        assert!(matches!(result, DirectArchiveWrite::Written), "{result:?}");
+        assert!(reservation_dir.join("id-8.json").exists());
+        assert!(staged_temp_files(&reservation_dir).is_empty());
+    }
+
+    #[test]
+    fn direct_reservation_cancellation_ends_the_project_lock_wait() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "cancelled-project-wait").unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let process_lock = archive_process_lock(&archive).unwrap();
+        let owner = process_lock.lock().unwrap();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancellation = Arc::clone(&cancelled);
+        let op = WriteOp::FileReservation {
+            project_slug: "cancelled-project-wait".to_string(),
+            config,
+            reservations: vec![serde_json::json!({
+                "id": 9,
+                "agent": "GreenCastle",
+                "path_pattern": "src/**",
+                "exclusive": true,
+            })],
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let outcome =
+                write_op_sync_direct_with_cancel(&op, || cancellation.load(Ordering::Acquire));
+            done_tx.send(outcome).unwrap();
+            op
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut staged = staged_temp_files(&reservation_dir);
+        while staged.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            staged = staged_temp_files(&reservation_dir);
+        }
+        cancelled.store(true, Ordering::Release);
+        let started = Instant::now();
+        let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+        let cancellation_latency = started.elapsed();
+        let owner_preserved = matches!(
+            process_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        let unpublished = !reservation_dir.join("id-9.json").exists();
+        // Join the writer even when the baseline waits out the observation
+        // deadline instead of noticing cancellation behind the real owner.
+        drop(owner);
+        let op = writer.join().unwrap();
+        assert_eq!(staged.len(), 2, "the request must reach staged publication");
+        assert!(
+            matches!(&outcome, Ok(DirectArchiveWrite::Failed(StorageError::Io(error)))
+                if error.kind() == std::io::ErrorKind::Interrupted),
+            "cancelled request did not leave the held project lock: {outcome:?}; elapsed={cancellation_latency:?}"
+        );
+        assert!(
+            owner_preserved,
+            "cancellation must not release another owner"
+        );
+        assert!(unpublished, "cancelled stages must not become reservations");
+        assert!(staged_temp_files(&reservation_dir).is_empty());
+        let key = format!("{}::cancelled-project-wait", tmp.path().display());
+        assert!(
+            wbq_circuit_breaker_snapshot()
+                .iter()
+                .all(|entry| entry.archive_key != key),
+            "request cancellation must not classify a healthy archive as failed"
+        );
+        assert!(
+            matches!(write_op_sync_direct(&op), DirectArchiveWrite::Written),
+            "a fresh request must publish once the real owner releases the lock"
+        );
+        let published: serde_json::Value =
+            serde_json::from_slice(&fs::read(reservation_dir.join("id-9.json")).unwrap()).unwrap();
+        assert_eq!(published["agent"], "GreenCastle");
+    }
+
+    #[test]
+    fn direct_reservation_cancellation_after_admission_preserves_existing_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "cancelled-before-rename").unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let artifact = reservation_dir.join("id-10.json");
+        let before = b"{\"id\":10,\"agent\":\"GreenCastle\"}";
+        fs::write(&artifact, before).unwrap();
+        let staged = StagedArchiveWrites::stage(vec![(
+            artifact.clone(),
+            b"{\"id\":10,\"agent\":\"BlueLake\"}".to_vec(),
+        )])
+        .unwrap();
+        let mut saw_owned_locks = false;
+        let process_lock = archive_process_lock(&archive).unwrap();
+        let mut cancelled = || {
+            // Cancel only after the real publication fence and project mutex
+            // are both held, without relying on a count of internal callbacks.
+            let owned = ARCHIVE_MUTATION_DEPTH.with(|depth| depth.get() > 0)
+                && matches!(
+                    process_lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+            saw_owned_locks |= owned;
+            owned
+        };
+        let result = publish_reservation_writes(
+            &archive,
+            staged,
+            &[],
+            &mut ReservationAdmission::Direct {
+                deadline: Instant::now() + DIRECT_FENCE_ADMISSION_BUDGET,
+                cancelled: &mut cancelled,
+            },
+        );
+        assert!(
+            matches!(&result, Err(StorageError::Io(error))
+            if error.kind() == std::io::ErrorKind::Interrupted),
+            "{result:?}"
+        );
+        assert!(saw_owned_locks);
+        assert_eq!(fs::read(&artifact).unwrap(), before);
+        assert!(staged_temp_files(&reservation_dir).is_empty());
+        assert!(process_lock.try_lock().is_ok());
+        assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+    }
+
     /// br-9bwnb: a staged temp file is no archive state. The overload
     /// `commit_all` adds the whole worktree; it must never publish a temp file
     /// another writer staged outside the fence, while the artifact beside it
@@ -16927,6 +18874,312 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed, 2);
+    }
+
+    #[test]
+    fn canonical_id_single_writer_index_refuses_duplicate_path_and_in_place_rewrite() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "proj-single-writer").unwrap();
+        let recipients = vec!["RecipientAgent".to_string()];
+
+        for (id, day) in [(1_i64, "15"), (2, "16"), (3, "17")] {
+            let message = serde_json::json!({
+                "id": id,
+                "subject": format!("Message {id}"),
+                "created_ts": format!("2026-01-{day}T10:00:00Z"),
+                "project": "proj-single-writer",
+            });
+            write_message_bundle(
+                &archive,
+                &config,
+                &message,
+                &format!("body {id}"),
+                "SenderAgent",
+                &recipients,
+                &[],
+                None,
+            )
+            .unwrap();
+        }
+
+        // 1. Duplicate canonical ID at a different path is refused in O(batch) without read_dir.
+        reset_canonical_id_check_fs_counts();
+        let duplicate = serde_json::json!({
+            "id": 2,
+            "subject": "Different path duplicate",
+            "created_ts": "2026-01-20T10:00:00Z",
+            "project": "proj-single-writer",
+        });
+        let dup_err = write_message_bundle(
+            &archive,
+            &config,
+            &duplicate,
+            "duplicate body",
+            "SenderAgent",
+            &recipients,
+            &[],
+            None,
+        )
+        .expect_err("duplicate canonical id at different path must be refused");
+        assert!(
+            dup_err
+                .to_string()
+                .contains("canonical message id 2 already exists"),
+            "unexpected error: {dup_err}"
+        );
+        let (dup_read_dirs, _) = canonical_id_check_fs_counts();
+        assert_eq!(
+            dup_read_dirs, 0,
+            "single-writer index must reject duplicate id without directory walks"
+        );
+
+        // 2. In-place rewrite of an existing canonical file to claim id 99 is detected and refused.
+        let msg2 = serde_json::json!({
+            "id": 2,
+            "subject": "Message 2",
+            "created_ts": "2026-01-16T10:00:00Z",
+            "project": "proj-single-writer",
+        });
+        let (msg2_paths, _, _) =
+            message_paths_for_bundle(&archive, &msg2, "SenderAgent", &recipients).unwrap();
+        let rewritten_frontmatter = serde_json::json!({
+            "id": 99,
+            "subject": "Message 2 rewritten in place to claim id 99",
+            "created_ts": "2026-01-16T10:00:00Z",
+            "project": "proj-single-writer",
+        });
+        fs::write(
+            &msg2_paths.canonical,
+            render_message_bundle_content(&rewritten_frontmatter, "rewritten body in place")
+                .unwrap(),
+        )
+        .unwrap();
+
+        let claim_99 = serde_json::json!({
+            "id": 99,
+            "subject": "Colliding with in-place rewrite",
+            "created_ts": "2026-01-21T10:00:00Z",
+            "project": "proj-single-writer",
+        });
+        let rewrite_err = write_message_bundle(
+            &archive,
+            &config,
+            &claim_99,
+            "new body for 99",
+            "SenderAgent",
+            &recipients,
+            &[],
+            None,
+        )
+        .expect_err("in-place rewrite claiming id 99 must be detected and refused");
+        assert!(
+            rewrite_err
+                .to_string()
+                .contains("canonical message id 99 already exists"),
+            "unexpected error: {rewrite_err}"
+        );
+    }
+
+    #[test]
+    fn canonical_id_check_per_batch_fs_work_is_bounded_at_100_vs_10k_files_and_full_walk_fails_bound()
+     {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let recipients = vec!["RecipientAgent".to_string()];
+
+        let populate_history = |slug: &str, count: usize| -> ProjectArchive {
+            let archive = ensure_archive(&config, slug).unwrap();
+            let messages_root = archive.root.join("messages");
+            for month_idx in 1..=10 {
+                fs::create_dir_all(messages_root.join("2025").join(format!("{month_idx:02}")))
+                    .unwrap();
+            }
+            for i in 1..=count {
+                let month_idx = ((i - 1) % 10) + 1;
+                let path = messages_root
+                    .join("2025")
+                    .join(format!("{month_idx:02}"))
+                    .join(format!("2025-{month_idx:02}-01T00-00-00Z__hist__{i}.md"));
+                let content = format!("---json\n{{\"id\": {i}}}\n---\n\nhistory {i}");
+                fs::write(path, content).unwrap();
+            }
+            // Warm the project's single-writer index with one initial publication.
+            let warmup = serde_json::json!({
+                "id": 100_000,
+                "subject": "Warmup",
+                "created_ts": "2026-01-15T10:00:00Z",
+                "project": slug,
+            });
+            write_message_bundle(
+                &archive,
+                &config,
+                &warmup,
+                "warmup body",
+                "SenderAgent",
+                &recipients,
+                &[],
+                None,
+            )
+            .unwrap();
+            archive
+        };
+
+        let archive_100 = populate_history("proj-100", 100);
+        let archive_10k = populate_history("proj-10k", 10_000);
+
+        let publish_measured = |archive: &ProjectArchive, slug: &str, id: i64| -> (usize, usize) {
+            let message = serde_json::json!({
+                "id": id,
+                "subject": format!("Measured {id}"),
+                "created_ts": "2026-01-16T10:00:00Z",
+                "project": slug,
+            });
+            let entry = MessageBundleBatchEntry {
+                message: &message,
+                body_md: "measured batch body",
+                sender: "SenderAgent",
+                recipients: &recipients,
+                extra_paths: &[],
+            };
+            reset_canonical_id_check_fs_counts();
+            write_message_batch_bundle(archive, &config, std::slice::from_ref(&entry), None)
+                .unwrap();
+            canonical_id_check_fs_counts()
+        };
+
+        let (read_dirs_100, metadatas_100) = publish_measured(&archive_100, "proj-100", 100_001);
+        let (read_dirs_10k, metadatas_10k) = publish_measured(&archive_10k, "proj-10k", 100_001);
+
+        assert_eq!(
+            read_dirs_100, 0,
+            "100-file project must do 0 read_dir calls"
+        );
+        assert_eq!(
+            read_dirs_10k, 0,
+            "10k-file project must do 0 read_dir calls"
+        );
+        assert_eq!(
+            metadatas_100, metadatas_10k,
+            "per-batch metadata count must be identical at 100 vs 10k existing files"
+        );
+        assert!(
+            metadatas_10k <= 16,
+            "per-batch metadata calls must be bounded by a small constant, got {metadatas_10k}"
+        );
+
+        // Colliding against an arbitrary historical id (5_432) in the 10k-file project
+        // is also refused in O(batch) without walking the directory tree.
+        reset_canonical_id_check_fs_counts();
+        let colliding = serde_json::json!({
+            "id": 5_432,
+            "subject": "Historical duplicate",
+            "created_ts": "2026-01-17T10:00:00Z",
+            "project": "proj-10k",
+        });
+        let colliding_entry = MessageBundleBatchEntry {
+            message: &colliding,
+            body_md: "colliding body",
+            sender: "SenderAgent",
+            recipients: &recipients,
+            extra_paths: &[],
+        };
+        let err = write_message_batch_bundle(
+            &archive_10k,
+            &config,
+            std::slice::from_ref(&colliding_entry),
+            None,
+        )
+        .expect_err("collision with historical id 5432 must be refused");
+        assert!(
+            err.to_string()
+                .contains("canonical message id 5432 already exists"),
+            "unexpected error: {err}"
+        );
+        let (collision_read_dirs, collision_metadatas) = canonical_id_check_fs_counts();
+        assert_eq!(collision_read_dirs, 0);
+        assert!(collision_metadatas <= 16);
+
+        // Negative proof: the uncached full walk (`collect_canonical_message_id_index_with_window`)
+        // scales with project history and fails the small-constant bound by ~9,900 metadata calls.
+        let wanted = HashSet::from([100_002_i64]);
+        reset_canonical_id_check_fs_counts();
+        let _ = collect_canonical_message_id_index_with_window(
+            &archive_100.root.join("messages"),
+            &wanted,
+            RACY_STAMP_WINDOW,
+        )
+        .unwrap();
+        let (walk_read_dirs_100, walk_metadatas_100) = canonical_id_check_fs_counts();
+
+        reset_canonical_id_check_fs_counts();
+        let _ = collect_canonical_message_id_index_with_window(
+            &archive_10k.root.join("messages"),
+            &wanted,
+            RACY_STAMP_WINDOW,
+        )
+        .unwrap();
+        let (walk_read_dirs_10k, walk_metadatas_10k) = canonical_id_check_fs_counts();
+
+        assert!(walk_read_dirs_100 >= 12 && walk_read_dirs_10k >= 12);
+        assert!(
+            walk_metadatas_10k.saturating_sub(walk_metadatas_100) >= 9_900,
+            "full walk must fail the O(batch) bound: 100={walk_metadatas_100}, 10k={walk_metadatas_10k}"
+        );
+    }
+
+    #[test]
+    fn message_publication_fallback_reuses_prepared_proof_when_project_lock_uncontended() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "fallback-proof-reuse").unwrap();
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let prepare_calls_clone = Arc::clone(&prepare_calls);
+
+        let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let fence = ArchiveMutationGuard::begin_at(&archive.repo_root);
+        let writer_archive = archive.clone();
+
+        let writer = std::thread::spawn(move || {
+            MESSAGE_PUBLICATION_AFTER_DEFER_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    deferred_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            });
+            with_prepared_message_publication(
+                &writer_archive,
+                || {
+                    prepare_calls_clone.fetch_add(1, Ordering::AcqRel);
+                    Ok(42_u64)
+                },
+                |prepared| {
+                    assert_eq!(prepared, 42);
+                    Ok(())
+                },
+            )
+        });
+
+        deferred_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // While deferred on the global fence, a non-message project lock
+        // (such as a reservation lock) does not invalidate the message proof.
+        {
+            let mut non_msg_lock = FileLock::new(archive.root.join(".archive.lock"))
+                .with_timeout(Duration::ZERO)
+                .with_max_retries(0)
+                .without_message_tree_mutation();
+            non_msg_lock.acquire().unwrap();
+            non_msg_lock.release().unwrap();
+        }
+        drop(fence);
+        resume_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(
+            prepare_calls.load(Ordering::Acquire),
+            1,
+            "fallback must reuse the try-path proof when no message-affecting lock intervened"
+        );
     }
 
     #[test]
@@ -21860,6 +24113,292 @@ mod tests {
     }
 
     #[test]
+    fn wbq_message_batch_bounds_preserve_complete_bundles_and_group_identity() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let envelope = |id| WbqOpEnvelope {
+            enqueued_at: Instant::now(),
+            op: Box::new(backlog_test_message_op(&config, "bounded", id)),
+        };
+        // Three message copies and one thread append per bundle: sixteen
+        // complete bundles exactly fill the 64-path publication target.
+        let batch: Vec<_> = (1..=33).map(envelope).collect();
+        assert_eq!(wbq_message_bundle_batch_end(&batch, 0), 16);
+        assert_eq!(wbq_message_bundle_batch_end(&batch, 16), 32);
+        assert_eq!(wbq_message_bundle_batch_end(&batch, 32), 33);
+
+        for boundary in ["project", "root", "author", "email", "other-op"] {
+            let mut batch: Vec<_> = (1..=3).map(envelope).collect();
+            let WriteOp::MessageBundle {
+                project_slug,
+                config,
+                ..
+            } = batch[1].op.as_mut()
+            else {
+                unreachable!();
+            };
+            match boundary {
+                "project" => project_slug.push_str("-other"),
+                "root" => config.storage_root.push("other"),
+                "author" => config.git_author_name.push_str(" other"),
+                "email" => config.git_author_email.push_str(".other"),
+                "other-op" => batch[1].op = Box::new(wbq_test_clear_signal_op("bounded")),
+                _ => unreachable!(),
+            }
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 0), 1, "{boundary}");
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 1), 2, "{boundary}");
+        }
+
+        for oversized in [false, true] {
+            let mut batch: Vec<_> = (1..=3).map(envelope).collect();
+            let WriteOp::MessageBundle { extra_paths, .. } = batch[1].op.as_mut() else {
+                unreachable!();
+            };
+            *extra_paths = vec!["attachments/proven.webp".into(); if oversized { 70 } else { 60 }];
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 0), 1);
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 1), 2);
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 2), 3);
+        }
+    }
+
+    #[test]
+    fn wbq_message_batch_bytes_include_fanout_escaping_and_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let mut op = backlog_test_message_op(&config, "byte-bound", 1);
+        let WriteOp::MessageBundle {
+            message_json,
+            body_md,
+            recipients,
+            ..
+        } = &mut op
+        else {
+            unreachable!();
+        };
+        *body_md = "Unicode 🦀 and a literal newline\n".into();
+        message_json["subject"] = serde_json::json!("Quotes \" and newline\n and slash \\");
+        message_json["bcc"] = serde_json::json!(["HiddenAgent"]);
+        recipients.push("HiddenAgent".into());
+        let full = render_message_bundle_content(message_json, body_md).unwrap();
+        let redacted =
+            render_message_bundle_content(&redact_message_bcc_for_inbox(message_json), body_md)
+                .unwrap();
+        let (files, bytes) = message_bundle_batch_cost(&op);
+        assert_eq!(files, 5, "four message copies and one thread append");
+        assert_eq!(bytes, 4 * full.len());
+        assert!(bytes >= 2 * full.len() + 2 * redacted.len());
+
+        for large_metadata in [false, true] {
+            let mut op = backlog_test_message_op(&config, "byte-bound", 2);
+            let WriteOp::MessageBundle {
+                message_json,
+                body_md,
+                ..
+            } = &mut op
+            else {
+                unreachable!();
+            };
+            if large_metadata {
+                // JSON doubles these newline bytes before fanout. A body-only
+                // budget or compact-string-length estimate misses this case.
+                message_json["extension"] =
+                    serde_json::Value::String("\n".repeat(WBQ_MESSAGE_BATCH_MAX_BYTES / 8));
+            } else {
+                *body_md = "x".repeat(WBQ_MESSAGE_BATCH_MAX_BYTES / 4);
+            }
+            let cost = message_bundle_batch_cost(&op).1;
+            assert!(cost <= WBQ_MESSAGE_BATCH_MAX_BYTES);
+            assert!(cost * 2 > WBQ_MESSAGE_BATCH_MAX_BYTES);
+            let batch: Vec<_> = [op.clone(), op]
+                .into_iter()
+                .map(|op| WbqOpEnvelope {
+                    enqueued_at: Instant::now(),
+                    op: Box::new(op),
+                })
+                .collect();
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 0), 1);
+            assert_eq!(wbq_message_bundle_batch_end(&batch, 1), 2);
+        }
+
+        let mut count = WbqMessageByteCount(usize::MAX - 1);
+        assert!(count.write(b"overflow").is_err());
+        assert_eq!(
+            count.0,
+            usize::MAX,
+            "size overflow cannot wrap into admission"
+        );
+    }
+
+    #[test]
+    fn wbq_drain_releases_publication_between_bounded_message_groups() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_drain_releases_publication_between_bounded_message_groups",
+        ) {
+            return;
+        }
+
+        for oversized in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let project = "bounded-publication";
+            let archive = ensure_archive(&config, project).unwrap();
+            let count = if oversized { 3 } else { 35 };
+            let mut ops: Vec<_> = (1..=count)
+                .map(|id| backlog_test_message_op(&config, project, id))
+                .collect();
+            if oversized {
+                let WriteOp::MessageBundle {
+                    message_json,
+                    recipients,
+                    ..
+                } = &mut ops[1]
+                else {
+                    unreachable!();
+                };
+                *recipients = (0..70).map(|i| format!("Recipient{i}")).collect();
+                message_json["to"] = serde_json::json!(recipients);
+            }
+
+            let expected_boundaries = if oversized { vec![1, 2] } else { vec![16, 32] };
+            let observed = Arc::new(AtomicUsize::new(0));
+            let observed_hook = Arc::clone(&observed);
+            let observed_archive = archive.clone();
+            let reservation_config = config.clone();
+            WBQ_BETWEEN_GROUPS_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let index = observed_hook.fetch_add(1, Ordering::Relaxed);
+                    let expected = *expected_boundaries
+                        .get(index)
+                        .expect("unexpected extra window");
+                    assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                    let threads = observed_archive.root.join("messages/threads");
+                    let canonical_count =
+                        list_message_files(&observed_archive.root.join("messages"))
+                            .unwrap()
+                            .into_iter()
+                            .filter(|path| !path.starts_with(&threads))
+                            .count();
+                    assert_eq!(
+                        canonical_count, expected,
+                        "the next window has not published"
+                    );
+
+                    // A different thread cannot borrow a nested guard. This
+                    // actual same-project reservation needs BOTH the global
+                    // fence and the project lock released between windows.
+                    let reservation = publication_test_reservation(
+                        200 + i64::try_from(index).unwrap(),
+                        "aabbccdd",
+                    );
+                    let op = WriteOp::FileReservation {
+                        project_slug: project.into(),
+                        config: reservation_config.clone(),
+                        reservations: vec![reservation.clone()],
+                    };
+                    let result = std::thread::spawn(move || write_op_sync_direct(&op))
+                        .join()
+                        .unwrap();
+                    assert!(matches!(result, DirectArchiveWrite::Written), "{result:?}");
+                    flush_async_commits();
+                    for path in [
+                        publication_test_paths(&observed_archive, &reservation).0,
+                        publication_test_paths(&observed_archive, &reservation).1,
+                    ] {
+                        let published: serde_json::Value =
+                            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                        assert_eq!(published, reservation);
+                    }
+                }));
+            });
+
+            let capacity = ops.len() + 1;
+            let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+            let depth = Arc::new(AtomicU64::new(0));
+            let before = wbq_stats();
+            for op in &ops {
+                assert_eq!(
+                    wbq_enqueue_with_sender(&tx, &depth, op.clone()),
+                    WbqEnqueueResult::Enqueued,
+                );
+            }
+            tx.send(WbqMsg::Shutdown).unwrap();
+            let synced_before = archive_group_syncs();
+            wbq_drain_loop(
+                Arc::new(Mutex::new(Some(rx))),
+                Arc::clone(&depth),
+                capacity,
+                capacity,
+            );
+            WBQ_BETWEEN_GROUPS_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+            let synced = archive_group_syncs() - synced_before;
+            assert_eq!(synced, if oversized { 78 } else { 105 });
+            assert_eq!(observed.load(Ordering::Relaxed), 2);
+            assert_eq!(depth.load(Ordering::Relaxed), 0);
+            let after = wbq_stats();
+            assert_eq!(
+                after.enqueued - before.enqueued,
+                u64::try_from(count).unwrap()
+            );
+            assert_eq!(
+                after.drained - before.drained,
+                u64::try_from(count).unwrap()
+            );
+            assert_eq!(after.errors, before.errors);
+            assert_eq!(after.unrecoverable_errors, before.unrecoverable_errors);
+            flush_async_commits();
+
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for op in &ops {
+                let WriteOp::MessageBundle {
+                    message_json,
+                    body_md,
+                    sender,
+                    recipients,
+                    ..
+                } = op
+                else {
+                    unreachable!();
+                };
+                let paths = message_paths_for_bundle(&archive, message_json, sender, recipients)
+                    .unwrap()
+                    .0;
+                for path in [&paths.canonical, &paths.outbox]
+                    .into_iter()
+                    .chain(&paths.inbox)
+                {
+                    let (message, body) = read_message_file(path).unwrap();
+                    assert_eq!(&message, message_json);
+                    assert_eq!(body.trim(), body_md);
+                    let entry = tree
+                        .get_path(path.strip_prefix(&archive.repo_root).unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        repo.find_blob(entry.id()).unwrap().content(),
+                        fs::read(path).unwrap()
+                    );
+                }
+            }
+            let digest =
+                fs::read_to_string(archive.root.join("messages/threads/ACK-FAST.md")).unwrap();
+            let mut previous = None;
+            for id in 1..=count {
+                let marker = format!("### ack-fast backlog {id}\n");
+                let offset = digest
+                    .find(&marker)
+                    .expect("every message reached its thread");
+                assert_eq!(digest.matches(&marker).count(), 1, "no duplicated message");
+                assert!(
+                    previous.is_none_or(|previous| previous < offset),
+                    "no reorder"
+                );
+                previous = Some(offset);
+            }
+            assert!(temp_files_under(&archive.root).is_empty());
+        }
+    }
+
+    #[test]
     fn wbq_message_identity_scan_allows_unrelated_reservations() {
         if !isolated_coalescer_regression(
             "tests::wbq_message_identity_scan_allows_unrelated_reservations",
@@ -22499,14 +25038,22 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
         let op = backlog_test_message_op(&config, "journal-proj", 9);
-        let path = archive_backlog_journal_write(&op).expect("journal write");
+        let journal = archive_backlog_journal_write(&op, None).expect("journal write");
+        assert!(journal.durable);
+        let path = journal.path;
         assert!(path.exists());
-        assert!(path.starts_with(config.storage_root.join(".archive_backlog")));
+        assert!(
+            path.starts_with(
+                fs::canonicalize(&config.storage_root)
+                    .unwrap()
+                    .join(".archive_backlog")
+            )
+        );
         let bytes = std::fs::read(&path).unwrap();
         let parsed: PersistedWriteOp = serde_json::from_slice(&bytes).unwrap();
         assert!(matches!(parsed, PersistedWriteOp::MessageBundle { .. }));
         // RULE 1: resolve moves the journal into `resolved/` rather than deleting.
-        archive_backlog_journal_resolve(&path);
+        archive_backlog_journal_resolve(&path).unwrap();
         assert!(!path.exists(), "original journal path no longer present");
         let resolved = path
             .parent()
@@ -22517,6 +25064,503 @@ mod tests {
             resolved.exists(),
             "journal preserved under resolved/ (not deleted)"
         );
+    }
+
+    #[cfg(unix)]
+    struct ArchiveBacklogDirectorySyncTestGuard;
+
+    #[cfg(unix)]
+    impl Drop for ArchiveBacklogDirectorySyncTestGuard {
+        fn drop(&mut self) {
+            ARCHIVE_BACKLOG_DIRECTORY_SYNC_TEST_HOOK.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    fn install_archive_backlog_directory_sync_test_hook(
+        hook: impl FnMut(&Path) -> std::io::Result<()> + 'static,
+    ) -> ArchiveBacklogDirectorySyncTestGuard {
+        ARCHIVE_BACKLOG_DIRECTORY_SYNC_TEST_HOOK.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        ArchiveBacklogDirectorySyncTestGuard
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_journal_syncs_full_ancestry_with_concurrent_creator() {
+        // A relative storage root through a symlink must still sync the real
+        // directory chain all the way to the filesystem root.
+        let tmp = tempfile::Builder::new()
+            .prefix("backlog-ancestry-")
+            .tempdir_in(".")
+            .unwrap();
+        let physical = fs::canonicalize(tmp.path()).unwrap().join("physical");
+        fs::create_dir(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, tmp.path().join("alias")).unwrap();
+        let relative =
+            PathBuf::from(tmp.path().file_name().unwrap()).join("alias/new/parent/storage");
+        assert!(relative.is_relative());
+        let config = test_config(&relative);
+        let backlog = Arc::new(ArchiveRetryBacklog::new());
+        let (created_tx, created_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let first_backlog = Arc::clone(&backlog);
+        let first_op = backlog_test_message_op(&config, "directory-race", 1);
+        let first = std::thread::spawn(move || {
+            let mut first_sync = true;
+            let _hook = install_archive_backlog_directory_sync_test_hook(move |_| {
+                if first_sync {
+                    first_sync = false;
+                    created_tx.send(()).unwrap();
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("resume the pusher that created the directory tree");
+                }
+                Ok(())
+            });
+            first_backlog.push(first_op, 8)
+        });
+        created_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first pusher must create directories and publish before directory sync");
+
+        // The second pusher sees an existing tree whose parent links have not
+        // been synced by its creator. It must establish durability itself,
+        // rather than stop at whichever ancestor happens to exist already.
+        let canonical = fs::canonicalize(archive_backlog_journal_dir_for(&config)).unwrap();
+        let expected: Vec<PathBuf> = canonical.ancestors().map(Path::to_path_buf).collect();
+        assert_eq!(expected.last().unwrap(), Path::new("/"));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_syncs = Arc::clone(&observed);
+        let hook = install_archive_backlog_directory_sync_test_hook(move |directory| {
+            observed_syncs.lock().unwrap().push(directory.to_path_buf());
+            Ok(())
+        });
+        let second = backlog.push(backlog_test_message_op(&config, "directory-race", 2), 8);
+        drop(hook);
+        assert_eq!(second, ArchiveBacklogPush::Queued);
+        assert_eq!(*observed.lock().unwrap(), expected);
+        assert!(!first.is_finished(), "the original creator is still paused");
+        resume_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), ArchiveBacklogPush::Queued);
+        assert_eq!(backlog.backlog_state().0, 2);
+        assert_eq!(backlog.reserved.load(Ordering::Relaxed), 0);
+        assert_eq!(backlog.ephemeral_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_directory_sync_failure_preserves_and_retires_candidate() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_directory_sync_failure_preserves_and_retires_candidate",
+        ) {
+            return;
+        }
+        for fail_at_leaf in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap().join("new/storage");
+            let mut config = test_config(&root);
+            config.notifications_enabled = true;
+            config.notifications_signals_dir = root.join("signals");
+            let fail_at = if fail_at_leaf {
+                root.join(".archive_backlog")
+            } else {
+                root.parent().unwrap().to_path_buf()
+            };
+            let op = WriteOp::NotificationSignal {
+                config: config.clone(),
+                project_slug: "directory-failure".to_string(),
+                agent_name: "RetainedSignal".to_string(),
+                metadata: None,
+            };
+            let expected = serde_json::to_vec(&PersistedWriteOp::from_op(&op)).unwrap();
+            let hook = install_archive_backlog_directory_sync_test_hook(move |directory| {
+                if directory == fail_at {
+                    return Err(std::io::Error::other("injected directory sync failure"));
+                }
+                Ok(())
+            });
+            let backlog = ArchiveRetryBacklog::new();
+            assert_eq!(backlog.push(op, 8), ArchiveBacklogPush::QueuedEphemeral);
+            drop(hook);
+            assert_eq!(backlog.backlog_state().0, 1);
+            assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
+            assert_eq!(backlog.ephemeral_total.load(Ordering::Relaxed), 1);
+            assert_eq!(backlog.reserved.load(Ordering::Relaxed), 0);
+            let path = backlog
+                .queue
+                .lock()
+                .unwrap()
+                .front()
+                .unwrap()
+                .journal_path
+                .clone()
+                .expect("a complete candidate must remain tracked after directory sync failure");
+            assert_eq!(path.parent().unwrap(), root.join(".archive_backlog"));
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            assert!(!root.join(".archive_backlog/failed").exists());
+
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::Materialized
+            ));
+            assert_eq!(backlog.backlog_state().0, 0);
+            assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+            assert!(
+                config
+                    .notifications_signals_dir
+                    .join("projects/directory-failure/agents/RetainedSignal.signal")
+                    .is_file()
+            );
+            assert!(
+                !path.exists(),
+                "materialization must retire the tracked candidate"
+            );
+            let resolved = path
+                .parent()
+                .unwrap()
+                .join("resolved")
+                .join(path.file_name().unwrap());
+            assert_eq!(fs::read(resolved).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_recovers_candidate_after_directory_sync_failure() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovers_candidate_after_directory_sync_failure",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "directory-recovery".to_string(),
+            agent_name: "RecoveredSignal".to_string(),
+            metadata: None,
+        };
+        let hook = install_archive_backlog_directory_sync_test_hook(|_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        });
+        let abandoned = ArchiveRetryBacklog::new();
+        assert_eq!(abandoned.push(op, 8), ArchiveBacklogPush::QueuedEphemeral);
+        drop(hook);
+        let path = abandoned
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .unwrap()
+            .journal_path
+            .clone()
+            .unwrap();
+        let candidate = fs::read(&path).unwrap();
+        drop(abandoned);
+
+        // Simulate loss of the original in-memory queue. The real recovery
+        // scanner and background writer must still find and retire the valid
+        // candidate; a failed durability receipt must not quarantine it away.
+        archive_backlog_recover(&config);
+        assert!(archive_backlog_flush_blocking(Duration::from_secs(10)));
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/directory-recovery/agents/RecoveredSignal.signal")
+                .is_file()
+        );
+        // The worker pops the materialized entry immediately before moving
+        // its journal. Wait for that real retirement, not just queue depth.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "recovery must retire its journal"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let resolved = path
+            .parent()
+            .unwrap()
+            .join("resolved")
+            .join(path.file_name().unwrap());
+        assert_eq!(fs::read(resolved).unwrap(), candidate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_recovery_cannot_duplicate_a_live_publisher() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovery_cannot_duplicate_a_live_publisher",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp.path().join("storage"));
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "owned-journal".to_string(),
+            agent_name: "OwnedSignal".to_string(),
+            metadata: None,
+        };
+        let backlog = &*ARCHIVE_BACKLOG;
+        let (published_tx, published_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let publisher = std::thread::spawn(move || {
+            let mut paused = false;
+            let _hook = install_archive_backlog_directory_sync_test_hook(move |_| {
+                if !paused {
+                    paused = true;
+                    published_tx.send(()).unwrap();
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("release live journal publisher");
+                }
+                Ok(())
+            });
+            backlog.push(op, 8)
+        });
+        published_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("journal must be visible before the publisher queues its op");
+        assert_eq!(backlog.reserved.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.backlog_state().0, 0);
+        let journal = backlog
+            .owned_journals
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap()
+            .clone();
+        let parsed: PersistedWriteOp =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+
+        // The actual recovery entrypoint must ignore both the in-flight
+        // publisher and an alias spelling of its configured directory.
+        archive_backlog_recover(&config);
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&config.storage_root, &alias).unwrap();
+        let mut aliased = config.clone();
+        aliased.storage_root = alias;
+        archive_backlog_recover(&aliased);
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 0);
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert_eq!(backlog.owned_journals.lock().unwrap().len(), 1);
+        assert!(backlog.drain_handle.lock().unwrap().is_none());
+        resume_tx.send(()).unwrap();
+        assert_eq!(publisher.join().unwrap(), ArchiveBacklogPush::Queued);
+
+        archive_backlog_recover(&config);
+        archive_backlog_recover(&aliased);
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(backlog.owned_journals.lock().unwrap().len(), 1);
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/owned-journal/agents/OwnedSignal.signal")
+                .is_file()
+        );
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        // This parsed observation predates retirement. Once the old owner
+        // releases its key, it still must not become a new queued mutation.
+        assert!(!backlog.push_recovered(parsed.into_op(config), journal));
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_backlog_failed_retirement_keeps_ownership_without_reapplying() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_failed_retirement_keeps_ownership_without_reapplying",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let signal_op = |agent: &str| WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "retirement-retry".to_string(),
+            agent_name: agent.to_string(),
+            metadata: None,
+        };
+        let signal_path = |agent: &str| {
+            config
+                .notifications_signals_dir
+                .join(format!("projects/retirement-retry/agents/{agent}.signal"))
+        };
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(
+            backlog.push(signal_op("OldSignal"), 8),
+            ArchiveBacklogPush::Queued
+        );
+        let (journal, oldest) = {
+            let queue = backlog.queue.lock().unwrap();
+            let entry = queue.front().unwrap();
+            (entry.journal_path.clone().unwrap(), entry.first_enqueued_at)
+        };
+        let journal_bytes = fs::read(&journal).unwrap();
+        let dir = journal.parent().unwrap();
+        fs::write(dir.join("resolved"), b"retirement blocker").unwrap();
+        assert_eq!(
+            backlog.push(signal_op("HealthySignal"), 8),
+            ArchiveBacklogPush::Queued
+        );
+
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetirementDeferred
+        ));
+        assert!(signal_path("OldSignal").is_file());
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+        assert!(backlog.owns_journal(&journal));
+        assert!(!backlog.push_recovered(signal_op("OldSignal"), journal.clone()));
+        assert!(!backlog.push_recovered(signal_op("OldSignal"), journal.clone()));
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 2);
+        assert_eq!(backlog.backlog_state().0, 2);
+        let old_age = duration_as_micros_u64(oldest.elapsed());
+        assert!(backlog.backlog_state().1 >= old_age);
+
+        // Later archive state must survive every retirement retry. A retained
+        // entry no longer executes its original mutation after materialization.
+        fs::write(signal_path("OldSignal"), b"newer archive state").unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(_)
+        ));
+        assert!(signal_path("HealthySignal").is_file());
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(_)
+        ));
+        assert_eq!(
+            fs::read(signal_path("OldSignal")).unwrap(),
+            b"newer archive state"
+        );
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(backlog.owned_journals.lock().unwrap().len(), 2);
+
+        // Preserve the obstruction as evidence, then let both retained
+        // candidates finish normal retirement without re-running either op.
+        fs::rename(dir.join("resolved"), dir.join("resolved-blocker-preserved")).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::Materialized
+            ));
+        }
+        assert_eq!(
+            fs::read(signal_path("OldSignal")).unwrap(),
+            b"newer archive state"
+        );
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 2);
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        assert_eq!(
+            fs::read(dir.join("resolved").join(journal.file_name().unwrap())).unwrap(),
+            journal_bytes
+        );
+
+        // A journal that is already absent needs no destination directory.
+        fs::write(dir.join("blocked-destination"), b"preserved").unwrap();
+        assert!(
+            archive_backlog_quarantine_file(&dir.join("absent.json"), "blocked-destination")
+                .is_ok()
+        );
+        assert_eq!(
+            fs::read(dir.join("blocked-destination")).unwrap(),
+            b"preserved"
+        );
+    }
+
+    #[test]
+    fn archive_backlog_failed_dead_letter_retirement_does_not_repeat_the_ledger() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_failed_dead_letter_retirement_does_not_repeat_the_ledger",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        fs::write(&config.notifications_signals_dir, b"signal write blocker").unwrap();
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "dead-letter-retirement".to_string(),
+            agent_name: "FailedSignal".to_string(),
+            metadata: None,
+        };
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push(op, 8), ArchiveBacklogPush::Queued);
+        let journal = backlog
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .unwrap()
+            .journal_path
+            .clone()
+            .unwrap();
+        let dir = journal.parent().unwrap();
+        fs::write(dir.join("failed"), b"dead-letter retirement blocker").unwrap();
+        for _ in 0..ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(_)
+            ));
+        }
+        let ledger_path = config.storage_root.join("doctor/backlog_dead_letter.jsonl");
+        let ledger = fs::read(&ledger_path).unwrap();
+        assert_eq!(
+            String::from_utf8(ledger.clone()).unwrap().lines().count(),
+            1
+        );
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert!(backlog.owns_journal(&journal));
+        fs::rename(
+            &config.notifications_signals_dir,
+            tmp.path().join("signal-blocker-preserved"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(_)
+            ));
+            assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+            assert!(!config.notifications_signals_dir.exists());
+        }
+        fs::rename(dir.join("failed"), dir.join("failed-blocker-preserved")).unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert!(!config.notifications_signals_dir.exists());
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -22957,7 +26001,9 @@ mod tests {
 
         // Simulate the crash gap: journal exists, archive bundle does not.
         let op = backlog_test_message_op(&config, project_slug, 4242);
-        let journal_path = archive_backlog_journal_write(&op).expect("journal write");
+        let journal = archive_backlog_journal_write(&op, None).expect("journal write");
+        assert!(journal.durable);
+        let journal_path = journal.path;
         assert!(journal_path.exists(), "journaled op present pre-recovery");
 
         // Restart path replays and drains.
@@ -23092,9 +26138,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
         let op = backlog_test_message_op(&config, "resolved-proj", 11);
-        let journal_path = archive_backlog_journal_write(&op).expect("journal write");
+        let journal = archive_backlog_journal_write(&op, None).expect("journal write");
+        assert!(journal.durable);
+        let journal_path = journal.path;
 
-        archive_backlog_journal_resolve(&journal_path);
+        archive_backlog_journal_resolve(&journal_path).unwrap();
         assert!(
             !journal_path.exists(),
             "moved out of the top-level journal dir"
@@ -23626,7 +26674,7 @@ mod tests {
                 &producer_sender,
                 producer_wbq.op_depth.as_ref(),
                 admitted_op,
-                Some(&producer_wbq.lifecycle),
+                Some(&producer_wbq),
             )
         });
         reserved_rx
@@ -23665,7 +26713,7 @@ mod tests {
                 &old_sender,
                 wbq.op_depth.as_ref(),
                 signal_op("BronzeHare"),
-                Some(&wbq.lifecycle),
+                Some(&wbq),
             ),
             WbqEnqueueResult::Enqueued
         );
@@ -23700,7 +26748,7 @@ mod tests {
                 &old_sender,
                 wbq.op_depth.as_ref(),
                 signal_op("CobaltRobin"),
-                Some(&wbq.lifecycle),
+                Some(&wbq),
             ),
             WbqEnqueueResult::QueueUnavailable,
             "an old sender cannot publish behind the completed salvage pass"
@@ -23725,7 +26773,7 @@ mod tests {
                 &old_sender,
                 wbq.op_depth.as_ref(),
                 signal_op("SilverFox"),
-                Some(&wbq.lifecycle),
+                Some(&wbq),
             ),
             WbqEnqueueResult::QueueUnavailable
         );
@@ -23741,6 +26789,348 @@ mod tests {
         let metrics = mcp_agent_mail_core::global_metrics();
         assert_eq!(metrics.storage.wbq_respawn_salvaged_total.load(), 2);
         assert_eq!(metrics.storage.wbq_respawn_lost_total.load(), 0);
+        println!("{COMPLETED}");
+    }
+
+    #[test]
+    fn wbq_public_enqueue_does_not_wait_for_lifecycle_owner() {
+        const CHILD: &str = "AM_TEST_WBQ_ENQUEUE_LIFECYCLE";
+        const COMPLETED: &str = "WBQ public enqueue lifecycle bound verified";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = TempDir::new().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::wbq_public_enqueue_does_not_wait_for_lifecycle_owner",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("STORAGE_ROOT", isolated.path())
+                .env("AM_WBQ_ENQUEUE_TIMEOUT_MS", "10")
+                .output()
+                .expect("isolated public WBQ admission");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(COMPLETED));
+            return;
+        }
+
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(15));
+            eprintln!("WBQ public enqueue lifecycle watchdog expired");
+            std::process::exit(1);
+        });
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let signal_op = |agent: &str| WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "enqueue-lifecycle".to_string(),
+            agent_name: agent.to_string(),
+            metadata: None,
+        };
+        let signal_path = |agent: &str| {
+            config
+                .notifications_signals_dir
+                .join(format!("projects/enqueue-lifecycle/agents/{agent}.signal"))
+        };
+        let wbq = WBQ.get_or_init(new_write_behind_queue);
+
+        for (rejected, accepted, prior_enqueued) in [
+            ("ColdRejected", "ColdAccepted", 0),
+            ("LiveRejected", "LiveAccepted", 1),
+        ] {
+            // Exercise the actual public entrypoint both before first startup
+            // and with a healthy worker. The producer must finish while the
+            // lifecycle owner still holds its guard, not after its release.
+            let lifecycle = wbq.lifecycle.lock().unwrap();
+            let op = signal_op(rejected);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let producer = std::thread::spawn(move || done_tx.send(wbq_enqueue(op)));
+            let result = done_rx.recv_timeout(Duration::from_secs(1));
+
+            // Critical pressure must still select the explicit disk guard,
+            // even while startup is unavailable. QueueUnavailable would send
+            // this operation to the durable backlog instead of skipping it.
+            let pressure = &mcp_agent_mail_core::global_metrics()
+                .system
+                .disk_pressure_level;
+            pressure.set(mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64());
+            let critical_agent = format!("{rejected}Critical");
+            let critical_op = signal_op(&critical_agent);
+            let (critical_tx, critical_rx) = std::sync::mpsc::sync_channel(1);
+            let critical_producer =
+                std::thread::spawn(move || critical_tx.send(wbq_enqueue(critical_op)));
+            let critical_result = critical_rx.recv_timeout(Duration::from_secs(1));
+            pressure.set(0);
+            drop(lifecycle);
+            producer
+                .join()
+                .expect("public enqueue producer")
+                .expect("publish enqueue result");
+            critical_producer
+                .join()
+                .expect("public enqueue critical-pressure producer")
+                .expect("publish critical-pressure enqueue result");
+            assert_eq!(
+                result,
+                Ok(WbqEnqueueResult::QueueUnavailable),
+                "lifecycle contention must reach fallback before the owner releases its lock"
+            );
+            assert_eq!(
+                critical_result,
+                Ok(WbqEnqueueResult::SkippedDiskCritical),
+                "critical disk pressure must skip archive work even when startup is contended"
+            );
+            assert_eq!(wbq.op_depth.load(Ordering::Relaxed), 0);
+            assert_eq!(archive_lag_snapshot().wbq_depth, 0);
+            assert_eq!(wbq_stats().enqueued, prior_enqueued);
+            assert!(!signal_path(rejected).exists());
+            assert!(!signal_path(&critical_agent).exists());
+            if prior_enqueued == 0 {
+                assert!(wbq.drain_handle.lock().is_none());
+                assert!(wbq_sender_clone(wbq).is_none());
+            }
+
+            // Contention must not poison startup or a running queue. Accepted
+            // work still reaches the real archive writer after the gate opens.
+            assert_eq!(wbq_enqueue(signal_op(accepted)), WbqEnqueueResult::Enqueued);
+            assert_eq!(wbq_flush_status(), WbqFlushOutcome::Drained);
+            assert!(signal_path(accepted).is_file());
+            assert_eq!(wbq.op_depth.load(Ordering::Relaxed), 0);
+            assert_eq!(archive_lag_snapshot().wbq_depth, 0);
+            assert_eq!(wbq_stats().enqueued, prior_enqueued + 1);
+            assert_eq!(wbq_stats().drained, prior_enqueued + 1);
+        }
+        wbq_shutdown();
+        println!("{COMPLETED}");
+    }
+
+    #[test]
+    fn wbq_timed_out_shutdown_retains_worker_until_restart_is_safe() {
+        const CHILD: &str = "AM_TEST_WBQ_RETIRED_WORKER";
+        const COMPLETED: &str = "WBQ retired worker ownership verified";
+        let Ok(scenario) = std::env::var(CHILD) else {
+            for scenario in ["flush_timeout", "delivery_timeout"] {
+                let isolated = TempDir::new().unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::wbq_timed_out_shutdown_retains_worker_until_restart_is_safe",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, scenario)
+                    .env("STORAGE_ROOT", isolated.path())
+                    .env("AM_WBQ_ENQUEUE_TIMEOUT_MS", "10")
+                    .output()
+                    .expect("isolated WBQ worker retirement");
+                assert!(
+                    output.status.success(),
+                    "{scenario}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                assert!(String::from_utf8_lossy(&output.stdout).contains(COMPLETED));
+            }
+            return;
+        };
+
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            eprintln!("WBQ worker retirement watchdog expired");
+            std::process::exit(1);
+        });
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let signal_op = |agent: &str| WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "worker-retirement".to_string(),
+            agent_name: agent.to_string(),
+            metadata: None,
+        };
+        let signal_path = |agent: &str| {
+            config
+                .notifications_signals_dir
+                .join(format!("projects/worker-retirement/agents/{agent}.signal"))
+        };
+        let wbq = WBQ.get_or_init(new_write_behind_queue);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        *wbq.sender.lock().unwrap() = Some(sender.clone());
+        *wbq.receiver_slot.lock().unwrap() = Some(receiver);
+        assert_eq!(
+            wbq_enqueue_with_sender_admission(
+                &sender,
+                wbq.op_depth.as_ref(),
+                signal_op("OldInFlight"),
+                Some(wbq),
+            ),
+            WbqEnqueueResult::Enqueued,
+        );
+
+        // Install the existing execution hook on the actual worker thread,
+        // after dequeue/accounting but before the real notification write.
+        let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let worker_slot = Arc::clone(&wbq.receiver_slot);
+        let worker_depth = Arc::clone(&wbq.op_depth);
+        let worker = std::thread::spawn(move || {
+            WBQ_BEFORE_EXECUTE_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("release retired archive worker");
+                }));
+            });
+            wbq_drain_loop(worker_slot, worker_depth, 4, 1);
+        });
+        let old_worker_id = worker.thread().id();
+        *wbq.drain_handle.lock() = Some(worker);
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old worker must be executing its first accepted operation");
+
+        let delivery_timeout = scenario == "delivery_timeout";
+        let buffered: u64 = if delivery_timeout { 4 } else { 1 };
+        for index in 0..buffered {
+            assert_eq!(
+                wbq_enqueue(signal_op(&format!("OldBuffered{index}"))),
+                WbqEnqueueResult::Enqueued,
+            );
+        }
+        let mut captured_sender = Some(wbq_sender_for_enqueue(wbq).unwrap());
+        drop(sender);
+        let inflight_since = WBQ_INFLIGHT_SINCE_US.load(Ordering::Relaxed);
+        let inflight_oldest = WBQ_INFLIGHT_OLDEST_ENQUEUED_US.load(Ordering::Relaxed);
+        let last_progress = WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed);
+        assert!(inflight_since > 0);
+        let metrics = mcp_agent_mail_core::global_metrics();
+        let salvaged_before = metrics.storage.wbq_respawn_salvaged_total.load();
+        let lost_before = metrics.storage.wbq_respawn_lost_total.load();
+        let budget = Duration::from_millis(10);
+
+        // Exercise the real shutdown path with short budgets, both when Flush
+        // is delivered but cannot be acknowledged and when both controls find
+        // a full channel. Neither outcome grants ownership to a replacement.
+        let started = Instant::now();
+        wbq_shutdown_inner(wbq, budget, budget);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(wbq_sender_clone(wbq).is_none());
+        {
+            let handle = wbq.drain_handle.lock();
+            let worker = handle.as_ref().expect("unfinished worker must stay owned");
+            assert_eq!(worker.thread().id(), old_worker_id);
+            assert!(!worker.is_finished());
+        }
+
+        // A repeated shutdown must not infer termination from sender=None.
+        let started = Instant::now();
+        wbq_shutdown_inner(wbq, budget, budget);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            wbq_enqueue(signal_op("NewRejected")),
+            WbqEnqueueResult::QueueUnavailable,
+        );
+        assert_eq!(
+            wbq_enqueue_with_sender_admission(
+                captured_sender.as_ref().unwrap(),
+                wbq.op_depth.as_ref(),
+                signal_op("CapturedRejected"),
+                Some(wbq),
+            ),
+            WbqEnqueueResult::QueueUnavailable,
+            "a producer captured before shutdown must not publish after admission closes",
+        );
+        wbq_start_inner(wbq);
+        assert!(wbq_sender_clone(wbq).is_none());
+        assert_eq!(
+            wbq.drain_handle.lock().as_ref().unwrap().thread().id(),
+            old_worker_id,
+        );
+        assert_eq!(wbq.op_depth.load(Ordering::Relaxed), buffered);
+        assert_eq!(archive_lag_snapshot().wbq_depth, buffered);
+        assert_eq!(
+            WBQ_INFLIGHT_SINCE_US.load(Ordering::Relaxed),
+            inflight_since
+        );
+        assert_eq!(
+            WBQ_INFLIGHT_OLDEST_ENQUEUED_US.load(Ordering::Relaxed),
+            inflight_oldest,
+        );
+        assert_eq!(WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed), last_progress);
+        assert_eq!(
+            metrics.storage.wbq_respawn_salvaged_total.load(),
+            salvaged_before,
+        );
+        assert_eq!(metrics.storage.wbq_respawn_lost_total.load(), lost_before);
+        assert_eq!(wbq_stats().enqueued, buffered + 1);
+        assert_eq!(wbq_stats().drained, 0);
+        assert!(!signal_path("OldInFlight").exists());
+        for index in 0..buffered {
+            assert!(!signal_path(&format!("OldBuffered{index}")).exists());
+        }
+
+        // If neither control fit, releasing the last captured sender supplies
+        // the normal disconnect exit path. Otherwise keep it to prove restart
+        // eventually disconnects this exact retired channel.
+        if delivery_timeout {
+            drop(captured_sender.take());
+        }
+        resume_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if wbq.drain_handle.lock().as_ref().unwrap().is_finished() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "old drain must finish its own work"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(signal_path("OldInFlight").is_file());
+        for index in 0..buffered {
+            assert!(signal_path(&format!("OldBuffered{index}")).is_file());
+        }
+        assert!(!signal_path("NewRejected").exists());
+        assert!(!signal_path("CapturedRejected").exists());
+        assert_eq!(wbq.op_depth.load(Ordering::Relaxed), 0);
+        assert_eq!(archive_lag_snapshot().wbq_depth, 0);
+        assert_eq!(WBQ_INFLIGHT_SINCE_US.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().enqueued, buffered + 1);
+        assert_eq!(wbq_stats().drained, buffered + 1);
+        assert_eq!(wbq_stats().errors, 0);
+
+        wbq_start_inner(wbq);
+        assert_ne!(
+            wbq.drain_handle.lock().as_ref().unwrap().thread().id(),
+            old_worker_id,
+        );
+        if let Some(sender) = captured_sender {
+            assert!(matches!(
+                sender.try_send(WbqMsg::Shutdown),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)),
+            ));
+        }
+        assert_eq!(
+            wbq_enqueue(signal_op("FreshAccepted")),
+            WbqEnqueueResult::Enqueued
+        );
+        assert_eq!(wbq_flush_status(), WbqFlushOutcome::Drained);
+        assert!(signal_path("FreshAccepted").is_file());
+        assert_eq!(wbq.op_depth.load(Ordering::Relaxed), 0);
+        assert_eq!(archive_lag_snapshot().wbq_depth, 0);
+        assert_eq!(wbq_stats().enqueued, buffered + 2);
+        assert_eq!(wbq_stats().drained, buffered + 2);
+        wbq_shutdown();
+        assert!(wbq.drain_handle.lock().is_none());
         println!("{COMPLETED}");
     }
 
@@ -24275,6 +27665,72 @@ mod tests {
             .find(|row| row.archive_key == key)
             .expect("failed direct write must feed the per-archive circuit breaker");
         assert!(row.consecutive_failures >= 1);
+    }
+
+    #[test]
+    fn non_reservation_interrupted_io_still_feeds_the_archive_breaker() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let op = direct_clear_signal_op(&tmp, "direct-interrupted-io");
+        let result = write_archive_sync_direct_with_cancel(
+            &op,
+            || false,
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "archive filesystem operation interrupted",
+                )
+                .into())
+            },
+        );
+
+        assert!(
+            matches!(&result, DirectArchiveWrite::Failed(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted),
+            "{result:?}"
+        );
+        let key = format!("{}::direct-interrupted-io", tmp.path().display());
+        assert!(
+            wbq_circuit_breaker_snapshot()
+                .iter()
+                .any(|entry| entry.archive_key == key && entry.consecutive_failures == 1),
+            "an interrupted filesystem operation is not request cancellation"
+        );
+    }
+
+    #[test]
+    fn reservation_interrupted_io_without_cancellation_feeds_the_archive_breaker() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let op = WriteOp::FileReservation {
+            project_slug: "reservation-interrupted-io".to_string(),
+            config: test_config(tmp.path()),
+            reservations: Vec::new(),
+        };
+        let result = write_archive_sync_direct_with_cancel(
+            &op,
+            || false,
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "reservation filesystem operation interrupted",
+                )
+                .into())
+            },
+        );
+
+        assert!(
+            matches!(&result, DirectArchiveWrite::Failed(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted),
+            "{result:?}"
+        );
+        let key = format!("{}::reservation-interrupted-io", tmp.path().display());
+        assert!(
+            wbq_circuit_breaker_snapshot()
+                .iter()
+                .any(|entry| entry.archive_key == key && entry.consecutive_failures == 1),
+            "a reservation filesystem failure is not request cancellation"
+        );
     }
 
     #[test]
@@ -25741,6 +29197,266 @@ mod tests {
         assert_eq!(stats.commits, 1);
         assert_eq!(stats.batched, 1);
         assert_eq!(stats.errors, 1);
+    }
+
+    fn coalescer_group_test_request(
+        message: String,
+        rel_paths: Vec<String>,
+    ) -> CoalescerCommitFields {
+        CoalescerCommitFields {
+            enqueued_at: Instant::now(),
+            enqueued_wall: Utc::now(),
+            git_author_name: "Test".to_string(),
+            git_author_email: "test@example.com".to_string(),
+            message,
+            rel_paths,
+        }
+    }
+
+    #[test]
+    fn coalescer_sparse_thread_conflict_commits_two_ordered_git_groups() {
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "32")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).expect("init repository");
+            let shared = "projects/p0/threads/shared.md";
+            fs::create_dir_all(tmp.path().join("projects/p0/threads")).unwrap();
+            fs::write(tmp.path().join(shared), "thread digest\n").unwrap();
+            let requests = (0..32)
+                .map(|index| {
+                    let path = format!("projects/p{}/message-{index}.md", index % 3);
+                    let target = tmp.path().join(&path);
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(&target, format!("message {index}\n")).unwrap();
+                    let mut paths = vec![path];
+                    if index == 0 || index == 16 {
+                        paths.push(shared.to_string());
+                    }
+                    coalescer_group_test_request(format!("request {index}"), paths)
+                })
+                .collect::<Vec<_>>();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let batch_sizes = Arc::new(Mutex::new(VecDeque::new()));
+
+            let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &batch_sizes);
+
+            assert_eq!(outcome.committed_requests, 32);
+            assert_eq!(outcome.committed_commits, 2);
+            assert!(outcome.failed_requests.is_empty());
+            let newest = repo.head().unwrap().peel_to_commit().unwrap();
+            let first = newest.parent(0).expect("second group follows first");
+            assert_eq!(newest.parent_count(), 1);
+            assert_eq!(first.parent_count(), 0, "exactly two Git commits");
+            assert_eq!(newest.author().name(), Some("Test"));
+            assert_eq!(first.author().email(), Some("test@example.com"));
+            let first_tree = first.tree().unwrap();
+            let final_tree = newest.tree().unwrap();
+            for (index, request) in requests.iter().enumerate() {
+                let path = Path::new(&request.rel_paths[0]);
+                assert_eq!(first_tree.get_path(path).is_ok(), index < 16);
+                let blob = repo
+                    .find_blob(final_tree.get_path(path).unwrap().id())
+                    .unwrap();
+                assert_eq!(blob.content(), format!("message {index}\n").as_bytes());
+                let summary = format!("- request {index}");
+                assert_eq!(
+                    first.message().unwrap().lines().any(|line| line == summary),
+                    index < 16
+                );
+                assert_eq!(
+                    newest
+                        .message()
+                        .unwrap()
+                        .lines()
+                        .any(|line| line == summary),
+                    index >= 16
+                );
+            }
+            assert!(first_tree.get_path(Path::new(shared)).is_ok());
+            assert!(final_tree.get_path(Path::new(shared)).is_ok());
+            let stats = stats.lock().unwrap();
+            assert_eq!(stats.commits, 2);
+            assert_eq!(stats.batched, 32);
+            assert_eq!(stats.errors, 0);
+            assert_eq!(stats.batch_size_histogram, BTreeMap::from([(16, 2)]));
+            assert_eq!(stats.avg_batch_size, 16.0);
+        });
+    }
+
+    #[test]
+    fn coalescer_repeated_path_preserves_each_git_commit_boundary() {
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "32")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            fs::write(tmp.path().join("shared.md"), "latest shared contents\n").unwrap();
+            let requests = (0..4)
+                .map(|index| {
+                    let path = format!("message-{index}.md");
+                    fs::write(tmp.path().join(&path), format!("message {index}\n")).unwrap();
+                    coalescer_group_test_request(
+                        format!("request {index}"),
+                        vec!["shared.md".to_string(), path],
+                    )
+                })
+                .collect::<Vec<_>>();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let batch_sizes = Arc::new(Mutex::new(VecDeque::new()));
+
+            let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &batch_sizes);
+
+            assert_eq!(outcome.committed_requests, 4);
+            assert_eq!(outcome.committed_commits, 4);
+            assert!(outcome.failed_requests.is_empty());
+            let mut commit = repo.head().unwrap().peel_to_commit().unwrap();
+            for index in (0..4).rev() {
+                assert_eq!(commit.summary(), Some(format!("request {index}").as_str()));
+                let tree = commit.tree().unwrap();
+                for message in 0..4 {
+                    assert_eq!(
+                        tree.get_path(Path::new(&format!("message-{message}.md")))
+                            .is_ok(),
+                        message <= index,
+                    );
+                }
+                if index == 0 {
+                    assert_eq!(commit.parent_count(), 0);
+                } else {
+                    commit = commit.parent(0).unwrap();
+                }
+            }
+            assert_eq!(
+                stats.lock().unwrap().batch_size_histogram,
+                BTreeMap::from([(1, 4)])
+            );
+        });
+    }
+
+    #[test]
+    fn coalescer_group_failure_retains_exact_requests_and_queue_age() {
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "32")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            for path in ["shared.md", "a.md", "b.md", "c.md", "d.md", "e.md"] {
+                fs::write(tmp.path().join(path), format!("{path}\n")).unwrap();
+            }
+            let request_paths = [
+                vec!["shared.md", "a.md"],
+                vec!["b.md"],
+                vec!["shared.md", "../invalid.md"],
+                vec!["c.md"],
+                vec!["shared.md", "d.md"],
+                vec!["e.md"],
+            ];
+            let requests = request_paths
+                .into_iter()
+                .enumerate()
+                .map(|(index, paths)| {
+                    coalescer_group_test_request(
+                        format!("request {index}"),
+                        paths.into_iter().map(str::to_string).collect(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let batch_sizes = Arc::new(Mutex::new(VecDeque::new()));
+
+            let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &batch_sizes);
+
+            assert_eq!(outcome.committed_requests, 4);
+            assert_eq!(outcome.committed_commits, 2);
+            assert_eq!(outcome.failed_requests.len(), 2);
+            for (failed, original) in outcome.failed_requests.iter().zip(&requests[2..4]) {
+                assert_eq!(failed.message, original.message);
+                assert_eq!(failed.rel_paths, original.rel_paths);
+                assert_eq!(failed.enqueued_at, original.enqueued_at);
+                assert_eq!(failed.enqueued_wall, original.enqueued_wall);
+            }
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in ["shared.md", "a.md", "b.md", "d.md", "e.md"] {
+                assert!(tree.get_path(Path::new(path)).is_ok());
+            }
+            assert!(tree.get_path(Path::new("c.md")).is_err());
+            let rq = RepoQueue::default();
+            coalescer_requeue_requests(&rq, outcome.failed_requests);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 2);
+            let queue = rq.queue.lock().unwrap();
+            assert_eq!(queue[0].message, requests[2].message);
+            assert_eq!(queue[1].message, requests[3].message);
+            assert_eq!(queue[0].enqueued_at, requests[2].enqueued_at);
+            assert_eq!(queue[1].enqueued_at, requests[3].enqueued_at);
+            let stats = stats.lock().unwrap();
+            assert_eq!(stats.commits, 2);
+            assert_eq!(stats.batched, 4);
+            assert_eq!(
+                stats.errors, 1,
+                "one failed Git group, two retained requests"
+            );
+            assert_eq!(stats.batch_size_histogram, BTreeMap::from([(2, 2)]));
+        });
+    }
+
+    #[test]
+    fn coalescer_group_stats_record_unequal_sizes_and_author_boundaries() {
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "3")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            let requests = (0..7)
+                .map(|index| {
+                    let path = format!("message-{index}.md");
+                    fs::write(tmp.path().join(&path), format!("message {index}\n")).unwrap();
+                    let mut request =
+                        coalescer_group_test_request(format!("request {index}"), vec![path]);
+                    if index >= 5 {
+                        request.git_author_name = "Other".to_string();
+                        request.git_author_email = "other@example.com".to_string();
+                    }
+                    request
+                })
+                .collect::<Vec<_>>();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let batch_sizes = Arc::new(Mutex::new(VecDeque::new()));
+
+            let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &batch_sizes);
+
+            assert_eq!(outcome.committed_requests, 7);
+            assert_eq!(outcome.committed_commits, 3);
+            assert!(outcome.failed_requests.is_empty());
+            let newest = repo.head().unwrap().peel_to_commit().unwrap();
+            assert_eq!(newest.author().name(), Some("Other"));
+            assert_eq!(newest.author().email(), Some("other@example.com"));
+            let middle = newest.parent(0).unwrap();
+            let first = middle.parent(0).unwrap();
+            assert_eq!(middle.author().name(), Some("Test"));
+            assert_eq!(first.author().name(), Some("Test"));
+            assert_eq!(first.parent_count(), 0);
+            assert!(
+                first
+                    .tree()
+                    .unwrap()
+                    .get_path(Path::new("message-3.md"))
+                    .is_err()
+            );
+            assert!(
+                middle
+                    .tree()
+                    .unwrap()
+                    .get_path(Path::new("message-4.md"))
+                    .is_ok()
+            );
+            assert!(
+                middle
+                    .tree()
+                    .unwrap()
+                    .get_path(Path::new("message-5.md"))
+                    .is_err()
+            );
+            let stats = stats.lock().unwrap();
+            assert_eq!(stats.commits, 3);
+            assert_eq!(stats.batched, 7);
+            assert_eq!(stats.errors, 0);
+            assert_eq!(stats.batch_size_histogram, BTreeMap::from([(2, 2), (3, 1)]));
+            assert_eq!(stats.avg_batch_size, 2.33);
+            assert_eq!(*batch_sizes.lock().unwrap(), VecDeque::from([3, 2, 2]));
+        });
     }
 
     #[test]

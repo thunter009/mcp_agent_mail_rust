@@ -20,6 +20,7 @@ use crate::models::{
 use crate::pool::DbPool;
 use crate::timestamps::now_micros;
 use asupersync::{CancelReason, Outcome};
+use mcp_agent_mail_core::experience::validate_atc_context;
 use mcp_agent_mail_core::pattern_overlap::CompiledPattern;
 use mcp_agent_mail_core::{
     ExperienceOutcome, ExperienceRow, ExperienceState, FEATURE_SCHEMA_VERSION, FeatureExtension,
@@ -707,6 +708,12 @@ fn merge_context_patch(
     let Some(patch) = patch else {
         return Ok(existing);
     };
+    // Bound both operands before the recursive merge can clone or descend
+    // into caller-supplied JSON. The merged row is checked again before SQL.
+    validate_atc_content("context_patch", None, validate_atc_context(patch))?;
+    if let Some(value) = existing.as_ref() {
+        validate_atc_content("context_patch", None, validate_atc_context(value))?;
+    }
     let serde_json::Value::Object(patch_map) = patch else {
         return Err(DbError::invalid(
             "context_patch",
@@ -725,6 +732,19 @@ fn merge_context_patch(
     };
     merge_json_object(&mut merged, patch_map);
     Ok(Some(serde_json::Value::Object(merged)))
+}
+
+/// Report only trusted operation/state labels and a static rejection category.
+/// Never include a payload, JSON key, project key, or supplied label in errors.
+fn validate_atc_content(
+    api: &'static str,
+    state: Option<ExperienceState>,
+    result: std::result::Result<(), &'static str>,
+) -> std::result::Result<(), DbError> {
+    result.map_err(|category| {
+        tracing::warn!(api, ?state, category, "ATC persistence rejected content");
+        DbError::invalid("atc_content", category)
+    })
 }
 
 pub(crate) fn decode_atc_experience_row(
@@ -2800,8 +2820,9 @@ fn append_atc_experience_file_backed(
         // safety boundary. Enforce the configured ceiling before this insert
         // commits so a burst cannot recreate the historic unbounded-growth
         // incident during the sweep interval.
+        let mut evicted = 0;
         if inserted > 0 && pool.atc_experience_max_rows() > 0 {
-            let evicted = crate::atc_queries::enforce_experience_row_ceiling_in_transaction(
+            evicted = crate::atc_queries::enforce_experience_row_ceiling_in_transaction(
                 &conn,
                 pool.atc_experience_max_rows(),
             )?;
@@ -2813,13 +2834,19 @@ fn append_atc_experience_file_backed(
                 );
             }
         }
-        commit_canonical_atc_write_tx(&conn)
+        commit_canonical_atc_write_tx(&conn)?;
+        Ok::<usize, DbError>(evicted)
     })();
     if write_result.is_err() {
         rollback_canonical_atc_write_tx(&conn);
     }
     close_canonical_db_conn(conn, "canonical ATC append connection");
-    write_result?;
+    let evicted = write_result?;
+    if evicted > 0 {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_retention_deleted(u64::try_from(evicted).unwrap_or(u64::MAX));
+    }
 
     canonical_fetch_atc_experience_by_decision_effect(pool, decision_id, effect_id)?.ok_or_else(
         || {
@@ -2830,6 +2857,92 @@ fn append_atc_experience_file_backed(
     )
 }
 
+/// Prepare a complete replacement in memory, without mutating SQLite. Both
+/// storage implementations use this before their single transactional UPDATE.
+fn prepare_atc_experience_transition(
+    experience: &mut ExperienceRow,
+    new_state: ExperienceState,
+    ts_micros: i64,
+    non_execution_reason: Option<&NonExecutionReason>,
+    context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
+) -> std::result::Result<(), DbError> {
+    validate_atc_content(
+        "transition_atc_experience",
+        Some(experience.state),
+        experience.validate_content(),
+    )?;
+
+    // Execution capture used to commit Dispatched before checking the final
+    // execution metadata. Stage both lifecycle steps in the same transaction
+    // so a rejected patch cannot leave a partially advanced experience.
+    if dispatch_if_planned && experience.state == ExperienceState::Planned {
+        experience.state = ExperienceState::Dispatched;
+        experience.dispatched_ts_micros.get_or_insert(ts_micros);
+    }
+
+    if experience.state != new_state
+        && let Err(reason) = validate_transition(experience.state, new_state)
+    {
+        return Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} cannot transition from {} to {}: {reason}",
+                experience.experience_id, experience.state, new_state
+            ),
+        ));
+    }
+    if non_execution_reason.is_some() && !new_state.is_non_execution() {
+        return Err(DbError::invalid(
+            "non_execution_reason",
+            format!(
+                "non_execution_reason is only valid for throttled/suppressed/skipped states, got {new_state}"
+            ),
+        ));
+    }
+    if new_state.is_non_execution()
+        && experience.state != new_state
+        && non_execution_reason.is_none()
+    {
+        return Err(DbError::invalid(
+            "non_execution_reason",
+            format!("non_execution_reason is required when transitioning to {new_state}"),
+        ));
+    }
+
+    experience.state = new_state;
+    match new_state {
+        ExperienceState::Planned | ExperienceState::Open => {}
+        ExperienceState::Dispatched => {
+            experience.dispatched_ts_micros.get_or_insert(ts_micros);
+        }
+        ExperienceState::Executed
+        | ExperienceState::Failed
+        | ExperienceState::Throttled
+        | ExperienceState::Suppressed
+        | ExperienceState::Skipped => {
+            experience.executed_ts_micros.get_or_insert(ts_micros);
+        }
+        ExperienceState::Resolved | ExperienceState::Censored | ExperienceState::Expired => {
+            experience.resolved_ts_micros.get_or_insert(ts_micros);
+        }
+    }
+
+    if new_state.is_non_execution() {
+        if let Some(reason) = non_execution_reason {
+            experience.non_execution_reason = Some(reason.clone());
+        }
+    } else {
+        experience.non_execution_reason = None;
+    }
+    experience.context = merge_context_patch(experience.context.take(), context_patch)?;
+    validate_atc_content(
+        "transition_atc_experience",
+        Some(new_state),
+        experience.validate_content(),
+    )
+}
+
 fn transition_atc_experience_file_backed(
     pool: &DbPool,
     experience_id: u64,
@@ -2837,6 +2950,7 @@ fn transition_atc_experience_file_backed(
     ts_micros: i64,
     non_execution_reason: Option<&NonExecutionReason>,
     context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
 ) -> std::result::Result<(), DbError> {
     let sql_experience_id = i64::try_from(experience_id).map_err(|_| {
         DbError::Internal(format!(
@@ -2863,75 +2977,14 @@ fn transition_atc_experience_file_backed(
         };
         let mut experience = decode_atc_experience_row(stored)?;
 
-        if experience.state != new_state
-            && let Err(reason) = validate_transition(experience.state, new_state)
-        {
-            return Err(DbError::invalid(
-                "state",
-                format!(
-                    "experience {experience_id} cannot transition from {} to {}: {reason}",
-                    experience.state, new_state
-                ),
-            ));
-        }
-
-        if non_execution_reason.is_some() && !new_state.is_non_execution() {
-            return Err(DbError::invalid(
-                "non_execution_reason",
-                format!(
-                    "non_execution_reason is only valid for throttled/suppressed/skipped states, got {new_state}"
-                ),
-            ));
-        }
-        if new_state.is_non_execution()
-            && experience.state != new_state
-            && non_execution_reason.is_none()
-        {
-            return Err(DbError::invalid(
-                "non_execution_reason",
-                format!("non_execution_reason is required when transitioning to {new_state}"),
-            ));
-        }
-
-        if let Err(reason) = experience.transition_to(new_state) {
-            return Err(DbError::invalid(
-                "state",
-                format!("experience {experience_id} transition rejected: {reason}"),
-            ));
-        }
-
-        match new_state {
-            ExperienceState::Planned => {}
-            ExperienceState::Dispatched => {
-                if experience.dispatched_ts_micros.is_none() {
-                    experience.dispatched_ts_micros = Some(ts_micros);
-                }
-            }
-            ExperienceState::Executed
-            | ExperienceState::Failed
-            | ExperienceState::Throttled
-            | ExperienceState::Suppressed
-            | ExperienceState::Skipped => {
-                if experience.executed_ts_micros.is_none() {
-                    experience.executed_ts_micros = Some(ts_micros);
-                }
-            }
-            ExperienceState::Open => {}
-            ExperienceState::Resolved | ExperienceState::Censored | ExperienceState::Expired => {
-                if experience.resolved_ts_micros.is_none() {
-                    experience.resolved_ts_micros = Some(ts_micros);
-                }
-            }
-        }
-
-        if new_state.is_non_execution() {
-            if let Some(reason) = non_execution_reason {
-                experience.non_execution_reason = Some(reason.clone());
-            }
-        } else {
-            experience.non_execution_reason = None;
-        }
-        experience.context = merge_context_patch(experience.context.take(), context_patch)?;
+        prepare_atc_experience_transition(
+            &mut experience,
+            new_state,
+            ts_micros,
+            non_execution_reason,
+            context_patch,
+            dispatch_if_planned,
+        )?;
 
         let non_exec_json =
             encode_json_optional(&experience.non_execution_reason, "non_execution_json")?;
@@ -3043,7 +3096,8 @@ fn resolve_atc_experience_file_backed(
     pool: &DbPool,
     experience_id: u64,
     outcome: &ExperienceOutcome,
-) -> std::result::Result<(), DbError> {
+    policy: AtcOutcomeResolutionPolicy,
+) -> std::result::Result<AtcMessageOutcomeUpdate, DbError> {
     let id = i64::try_from(experience_id).map_err(|_| {
         DbError::Internal(format!(
             "experience_id exceeds SQLite INTEGER range: {experience_id}"
@@ -3051,33 +3105,39 @@ fn resolve_atc_experience_file_backed(
     })?;
     let outcome_json = encode_json(outcome, "outcome_json")?;
 
-    let conn = open_canonical_atc_conn(pool, "resolve_atc_experience")?;
+    let conn = open_canonical_atc_conn(pool, policy.api())?;
     let result = (|| {
         begin_canonical_atc_write_tx(&conn)?;
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
+        let rows = canonical_query_atc_rows(
+            &conn,
+            &select_sql,
+            &[Value::BigInt(id)],
+            "resolve_atc_experience select",
+        )?;
+        let experience = rows
+            .first()
+            .map(decode_atc_experience_row)
+            .transpose()?
+            .ok_or_else(|| DbError::not_found("experience", experience_id.to_string()))?;
+        let update = atc_outcome_resolution_update(&experience, outcome, policy)?;
+        if update == AtcMessageOutcomeUpdate::Unchanged {
+            commit_canonical_atc_write_tx(&conn)?;
+            return Ok(update);
+        }
         let sql = "UPDATE atc_experiences \
                    SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
-                   WHERE experience_id = ? AND state = 'open'";
+                   WHERE experience_id = ? AND state = ?";
         let params = [
             Value::BigInt(outcome.observed_ts_micros),
             Value::Text(outcome_json),
             Value::BigInt(id),
+            Value::Text(experience.state.to_string()),
         ];
-        let rows_affected =
-            canonical_execute_atc(&conn, sql, &params, "resolve_atc_experience update")?;
-        if rows_affected == 0 {
-            let rows = canonical_query_atc_rows(
-                &conn,
-                "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
-                &[Value::BigInt(id)],
-                "resolve_atc_experience select",
-            )?;
-            let state = rows
-                .first()
-                .map(|row| row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state")))
-                .transpose()?;
-            resolve_atc_experience_noop_result(state, experience_id)?;
-        }
-        commit_canonical_atc_write_tx(&conn)
+        canonical_execute_atc(&conn, sql, &params, "resolve_atc_experience update")?;
+        commit_canonical_atc_write_tx(&conn)?;
+        Ok(update)
     })();
     if result.is_err() {
         rollback_canonical_atc_write_tx(&conn);
@@ -3101,16 +3161,19 @@ fn overwrite_resolved_atc_experience_outcome_file_backed(
     let conn = open_canonical_atc_conn(pool, "overwrite_resolved_atc_experience_outcome")?;
     let result = (|| {
         begin_canonical_atc_write_tx(&conn)?;
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
         let rows = canonical_query_atc_rows(
             &conn,
-            "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
+            &select_sql,
             &[Value::BigInt(id)],
             "overwrite_resolved_atc_experience_outcome select",
         )?;
         let row = rows
             .first()
             .ok_or_else(|| DbError::not_found("experience", experience_id.to_string()))?;
-        let current_state: ExperienceState = parse_enum(row_text(row, 0, "state")?, "state")?;
+        let experience = decode_atc_experience_row(row)?;
+        let current_state = experience.state;
         if current_state != ExperienceState::Resolved {
             return Err(DbError::invalid(
                 "state",
@@ -3119,6 +3182,11 @@ fn overwrite_resolved_atc_experience_outcome_file_backed(
                 ),
             ));
         }
+        validate_atc_content(
+            "overwrite_resolved_atc_experience_outcome",
+            Some(current_state),
+            experience.validate_content_with_outcome(outcome),
+        )?;
         canonical_execute_atc(
             &conn,
             "UPDATE atc_experiences \
@@ -3140,18 +3208,44 @@ fn overwrite_resolved_atc_experience_outcome_file_backed(
     result
 }
 
-fn resolve_atc_experience_noop_result(
-    current_state: Option<ExperienceState>,
-    experience_id: u64,
-) -> std::result::Result<(), DbError> {
-    match current_state {
-        Some(ExperienceState::Resolved) => Ok(()),
-        Some(current_state) => Err(DbError::invalid(
-            "state",
-            format!("experience {experience_id} is {current_state}, must be open to resolve"),
-        )),
-        None => Err(DbError::not_found("experience", experience_id.to_string())),
+fn validate_atc_resolution(
+    experience: &ExperienceRow,
+    resolution: &ResolutionKind,
+) -> std::result::Result<bool, DbError> {
+    let current_state = experience.state;
+    let target = resolution.target_state();
+    if current_state == target {
+        return Ok(false);
     }
+    if current_state.is_terminal() {
+        return Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} already terminal as {current_state}, cannot re-resolve as {target}",
+                experience.experience_id
+            ),
+        ));
+    }
+    if current_state != ExperienceState::Open {
+        return Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} is {current_state}, must be open to resolve",
+                experience.experience_id
+            ),
+        ));
+    }
+    validate_atc_content(
+        "resolve_experience",
+        Some(current_state),
+        match resolution {
+            ResolutionKind::Resolved(outcome) => experience.validate_content_with_outcome(outcome),
+            ResolutionKind::Censored { .. } | ResolutionKind::Expired { .. } => {
+                experience.validate_content()
+            }
+        },
+    )?;
+    Ok(true)
 }
 
 fn resolve_experience_file_backed(
@@ -3169,36 +3263,20 @@ fn resolve_experience_file_backed(
     let result = (|| {
         begin_canonical_atc_write_tx(&conn)?;
 
-        let select_sql = "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1";
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
         let rows = canonical_query_atc_rows(
             &conn,
-            select_sql,
+            &select_sql,
             &[Value::BigInt(id)],
             "resolve_experience select",
         )?;
         let row = rows
             .first()
             .ok_or_else(|| DbError::not_found("experience", experience_id.to_string()))?;
-        let current_state: ExperienceState = parse_enum(row_text(row, 0, "state")?, "state")?;
-        let target = resolution.target_state();
-
-        if current_state == target {
-            return Ok(());
-        }
-        if current_state.is_terminal() {
-            return Err(DbError::invalid(
-                "state",
-                format!(
-                    "experience {experience_id} already terminal as {current_state}, \
-                     cannot re-resolve as {target}"
-                ),
-            ));
-        }
-        if current_state != ExperienceState::Open {
-            return Err(DbError::invalid(
-                "state",
-                format!("experience {experience_id} is {current_state}, must be open to resolve"),
-            ));
+        let experience = decode_atc_experience_row(row)?;
+        if !validate_atc_resolution(&experience, resolution)? {
+            return commit_canonical_atc_write_tx(&conn);
         }
 
         match resolution {
@@ -4171,6 +4249,66 @@ static MVCC_RETRIES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// Global counter: MVCC conflicts that exhausted all retries.
 static MVCC_EXHAUSTED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Global counter: total plain SQLite write-contention retries performed.
+static WRITE_CONTENTION_RETRIES_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Global counter: plain SQLite write-contention conflicts that exhausted all retries.
+static WRITE_CONTENTION_EXHAUSTED_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+struct RollingMinuteCounter {
+    timestamps_ms: std::sync::Mutex<std::collections::VecDeque<u64>>,
+}
+
+impl RollingMinuteCounter {
+    const fn new() -> Self {
+        Self {
+            timestamps_ms: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    fn current_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn record(&self) {
+        let now_ms = Self::current_epoch_ms();
+        let cutoff_ms = now_ms.saturating_sub(60_000);
+        let mut guard = self
+            .timestamps_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.front().is_some_and(|ts| *ts < cutoff_ms) {
+            guard.pop_front();
+        }
+        if guard.len() >= 16_384 {
+            guard.pop_front();
+        }
+        guard.push_back(now_ms);
+    }
+
+    fn count_last_minute(&self) -> u64 {
+        let now_ms = Self::current_epoch_ms();
+        let cutoff_ms = now_ms.saturating_sub(60_000);
+        let mut guard = self
+            .timestamps_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.front().is_some_and(|ts| *ts < cutoff_ms) {
+            guard.pop_front();
+        }
+        u64::try_from(guard.len()).unwrap_or(u64::MAX)
+    }
+}
+
+static MVCC_RETRIES_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+static MVCC_EXHAUSTED_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+static WRITE_CONTENTION_RETRIES_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+static WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+
 /// Check if a [`DbError`] is an MVCC write conflict.
 ///
 /// `BusySnapshot` arrives from frankensqlite as a lock-classified
@@ -4303,6 +4441,7 @@ where
         match op().await {
             Outcome::Err(e) if is_mvcc_error(&e) && attempt < max => {
                 MVCC_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MVCC_RETRIES_LAST_MINUTE.record();
                 tracing::warn!(
                     attempt,
                     max_retries = max,
@@ -4315,6 +4454,8 @@ where
                 }
             }
             Outcome::Err(e) if is_plain_write_contention_error(&e) && attempt < max => {
+                WRITE_CONTENTION_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WRITE_CONTENTION_RETRIES_LAST_MINUTE.record();
                 tracing::warn!(
                     attempt,
                     max_retries = max,
@@ -4328,6 +4469,7 @@ where
             }
             Outcome::Err(e) if is_mvcc_error(&e) => {
                 MVCC_EXHAUSTED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MVCC_EXHAUSTED_LAST_MINUTE.record();
                 tracing::error!(
                     attempts = max + 1,
                     error = %e,
@@ -4337,6 +4479,8 @@ where
                 return Outcome::Err(exhausted(e));
             }
             Outcome::Err(e) if is_plain_write_contention_error(&e) => {
+                WRITE_CONTENTION_EXHAUSTED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE.record();
                 tracing::error!(
                     attempts = max + 1,
                     error = %e,
@@ -4419,15 +4563,27 @@ fn mvcc_backoff(cx: &Cx, attempt: u32) -> std::result::Result<(), CancelReason> 
     }
 }
 
-/// Snapshot of MVCC retry metrics for health/diagnostics.
-#[derive(Debug, Clone, serde::Serialize)]
+/// Snapshot of MVCC and write-contention retry metrics for health/diagnostics (br-kp1in.16).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MvccRetryMetrics {
     pub max_retries: u32,
     pub retries_total: u64,
     pub exhausted_total: u64,
+    #[serde(default)]
+    pub retries_last_minute: u64,
+    #[serde(default)]
+    pub exhausted_last_minute: u64,
+    #[serde(default)]
+    pub write_contention_retries_total: u64,
+    #[serde(default)]
+    pub write_contention_exhausted_total: u64,
+    #[serde(default)]
+    pub write_contention_retries_last_minute: u64,
+    #[serde(default)]
+    pub write_contention_exhausted_last_minute: u64,
 }
 
-/// Get current MVCC retry metrics.
+/// Get current MVCC and write-contention retry metrics, including per-minute rolling rates.
 #[must_use]
 pub fn mvcc_retry_metrics() -> MvccRetryMetrics {
     use std::sync::atomic::Ordering;
@@ -4435,6 +4591,14 @@ pub fn mvcc_retry_metrics() -> MvccRetryMetrics {
         max_retries: *MVCC_MAX_RETRIES,
         retries_total: MVCC_RETRIES_TOTAL.load(Ordering::Relaxed),
         exhausted_total: MVCC_EXHAUSTED_TOTAL.load(Ordering::Relaxed),
+        retries_last_minute: MVCC_RETRIES_LAST_MINUTE.count_last_minute(),
+        exhausted_last_minute: MVCC_EXHAUSTED_LAST_MINUTE.count_last_minute(),
+        write_contention_retries_total: WRITE_CONTENTION_RETRIES_TOTAL.load(Ordering::Relaxed),
+        write_contention_exhausted_total: WRITE_CONTENTION_EXHAUSTED_TOTAL.load(Ordering::Relaxed),
+        write_contention_retries_last_minute: WRITE_CONTENTION_RETRIES_LAST_MINUTE
+            .count_last_minute(),
+        write_contention_exhausted_last_minute: WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE
+            .count_last_minute(),
     }
 }
 
@@ -7408,6 +7572,169 @@ pub async fn list_deregistered_agent_ids(
     }
 }
 
+/// Result of changing an operator-owned inactivity-reaper exemption.
+#[derive(Debug, Clone)]
+pub struct AgentReaperExemptionUpdate {
+    pub agent: AgentRow,
+    pub previous_exempt: bool,
+    pub changed: bool,
+    pub deregistered_at: Option<i64>,
+}
+
+async fn resolve_agent_for_operator(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    name: &str,
+) -> Outcome<(AgentRow, Option<i64>), DbError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Outcome::Err(DbError::invalid("agent_name", "agent name cannot be empty"));
+    }
+    let rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            "SELECT a.id, a.project_id, a.name, a.program, a.model, a.task_description, \
+             a.inception_ts, a.last_active_ts, a.attachments_policy, a.contact_policy, \
+             a.reaper_exempt, a.registration_token, a.retired_at, d.deregistered_at \
+             FROM agents a LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
+             WHERE a.project_id = ? AND a.name = ? COLLATE NOCASE ORDER BY a.id ASC LIMIT 2",
+            &[Value::BigInt(project_id), Value::Text(name.to_string())],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    if rows.len() > 1 {
+        return Outcome::Err(DbError::invalid(
+            "agent_name",
+            format!("agent name {name:?} is ambiguous in project {project_id}"),
+        ));
+    }
+    let Some(row) = rows.first() else {
+        return Outcome::Err(DbError::not_found("Agent", format!("{project_id}:{name}")));
+    };
+    Outcome::Ok((
+        decode_agent_row_indexed(row),
+        row.get(13).and_then(value_as_i64),
+    ))
+}
+
+/// Resolve one existing identity for an operator without caching or mutating it.
+///
+/// The lifecycle timestamp comes from the same SELECT as the agent. Unlike
+/// ordinary compatibility lookups, an operator mutation must refuse legacy
+/// case-variant duplicates rather than silently choose one of them.
+pub async fn get_agent_for_operator(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+) -> Outcome<(AgentRow, Option<i64>), DbError> {
+    run_read_with_mvcc_retry(cx, "get_agent_for_operator", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        resolve_agent_for_operator(cx, &tracked(&*conn), project_id, name).await
+    })
+    .await
+}
+
+/// Change only the reaper exemption on a uniquely resolved existing identity.
+///
+/// This does not register, revive, touch or rotate credentials. Retired and
+/// deregistered identities retain their lifecycle state, and a same-value
+/// request performs no UPDATE. Archive publishers receive the tombstone from
+/// the same transaction so writing an updated profile preserves it as well.
+pub async fn set_agent_reaper_exempt(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+    exempt: bool,
+) -> Outcome<AgentReaperExemptionUpdate, DbError> {
+    let update = match run_with_mvcc_retry(cx, "set_agent_reaper_exempt", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let (mut agent, deregistered_at) = try_in_tx!(
+            cx,
+            &tracked,
+            resolve_agent_for_operator(cx, &tracked, project_id, name).await
+        );
+        let previous_exempt = agent.reaper_exempt != 0;
+        let changed = previous_exempt != exempt;
+        if !changed {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Ok(AgentReaperExemptionUpdate {
+                agent,
+                previous_exempt,
+                changed,
+                deregistered_at,
+            });
+        }
+        let Some(agent_id) = agent.id else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::Internal(format!(
+                "operator lookup returned agent without id for {project_id}:{name}"
+            )));
+        };
+        let affected = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    "UPDATE agents SET reaper_exempt = ? WHERE id = ?",
+                    &[Value::BigInt(i64::from(exempt)), Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        if affected != 1 {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("Agent", agent_id.to_string()));
+        }
+        agent.reaper_exempt = i64::from(exempt);
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(AgentReaperExemptionUpdate {
+            agent,
+            previous_exempt,
+            changed,
+            deregistered_at,
+        })
+    })
+    .await
+    {
+        Outcome::Ok(update) => update,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+
+    if update.changed {
+        let cache = crate::cache::read_cache();
+        let scope = cache_scope_for_pool(pool);
+        let agent = &update.agent;
+        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
+        cache.put_agent_scoped(&scope, agent);
+    }
+    Outcome::Ok(update)
+}
+
 /// Set or clear an agent's retirement timestamp.
 pub async fn set_agent_retired_at(
     cx: &Cx,
@@ -7605,6 +7932,106 @@ pub async fn sweep_stale_agents(
         cache.put_agent_scoped(&scope, agent);
     }
     Outcome::Ok(swept)
+}
+
+/// Retire an agent only if it is still eligible for the operator's stale sweep.
+///
+/// Candidate lists are observations, not mutation authority: an agent may
+/// become active, exempt, retired or deregistered before the sweep reaches it.
+/// Recheck the complete predicate in the write transaction. `Some` describes
+/// a new retirement; `None` means the current row no longer qualifies. This
+/// never refreshes activity, rotates credentials, or changes other metadata.
+pub async fn retire_agent_if_stale(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    cutoff_us: i64,
+    retired_at: i64,
+) -> Outcome<Option<AgentRow>, DbError> {
+    let changed = match run_with_mvcc_retry(cx, "retire_agent_if_stale", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+
+        if try_in_tx!(
+            cx,
+            &tracked,
+            get_agent_deregistered_at_in_tx(cx, &tracked, agent_id).await
+        )
+        .is_some()
+        {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Ok(None);
+        }
+
+        let affected = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    "UPDATE agents SET retired_at = ? WHERE id = ? \
+                     AND last_active_ts < ? AND retired_at IS NULL AND reaper_exempt = 0",
+                    &[
+                        Value::BigInt(retired_at),
+                        Value::BigInt(agent_id),
+                        Value::BigInt(cutoff_us),
+                    ],
+                )
+                .await
+            )
+        );
+        // Read through the same transaction, including no-op updates, so a
+        // missing identity is an explicit error rather than a reported skip.
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_query(
+                    cx,
+                    &tracked,
+                    "SELECT id, project_id, name, program, model, task_description, \
+                     inception_ts, last_active_ts, attachments_policy, contact_policy, reaper_exempt, \
+                     registration_token, retired_at \
+                     FROM agents WHERE id = ? LIMIT 1",
+                    &[Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        let Some(row) = rows.first() else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("Agent", agent_id.to_string()));
+        };
+        if affected == 0 {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Ok(None);
+        }
+        let agent = decode_agent_row_indexed(row);
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(Some(agent))
+    })
+    .await
+    {
+        Outcome::Ok(changed) => changed,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+
+    if let Some(agent) = &changed {
+        let cache = crate::cache::read_cache();
+        let scope = cache_scope_for_pool(pool);
+        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
+        cache.put_agent_scoped(&scope, agent);
+    }
+    Outcome::Ok(changed)
 }
 
 /// Mark an agent deregistered while preserving its row, reservations, and message history.
@@ -16642,6 +17069,300 @@ pub async fn list_file_reservations(
     .await
 }
 
+/// Complete single-message context from the server resource read pool.
+pub async fn message_context_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    id: i64,
+) -> Outcome<crate::message_context::MessageContextSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "message_context_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match crate::message_context::message_context_from_conn(&**conn, project, id, now_micros())
+        {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// Complete conversation context from the server resource read pool.
+pub async fn thread_context_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    thread: &str,
+    limit: usize,
+    since: Option<i64>,
+    include_bodies: bool,
+) -> Outcome<crate::message_context::ThreadContextSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "thread_context_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match crate::message_context::thread_context_from_conn(
+            &**conn,
+            project,
+            thread,
+            limit,
+            since,
+            include_bodies,
+            now_micros(),
+        ) {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// Maximum rows (and holder identities) in one complete reservation snapshot.
+pub const FILE_RESERVATION_SNAPSHOT_MAX_ROWS: usize = 10_000;
+/// Maximum raw string bytes and serialized JSON bytes for the snapshot resource.
+pub const FILE_RESERVATION_SNAPSHOT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct FileReservationSnapshotAgent {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+}
+
+/// Project authority, holder identities, and leases observed in one read scope.
+/// Retired identities remain available to resolve historical reservations.
+#[derive(Debug)]
+pub struct FileReservationSnapshot {
+    pub project: ProjectRow,
+    pub agents: Vec<FileReservationSnapshotAgent>,
+    pub reservations: Vec<FileReservationRow>,
+    pub captured_ts: i64,
+    pub active_only: bool,
+}
+
+/// Read the complete bounded reservation set through an already-admitted pool.
+pub async fn file_reservation_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    active_only: bool,
+) -> Outcome<FileReservationSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "file_reservation_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match file_reservation_snapshot_from_conn(&**conn, project, active_only, now_micros()) {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// A read savepoint keeps preflight bounds, identity, release state, and rows
+/// together even when another connection grants/releases leases concurrently.
+#[allow(clippy::too_many_lines)]
+pub fn file_reservation_snapshot_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    expected_project: &ProjectRow,
+    active_only: bool,
+    captured_ts: i64,
+) -> std::result::Result<FileReservationSnapshot, DbError> {
+    crate::sync::with_read_snapshot(conn, || {
+        let project_id = expected_project.id.ok_or_else(|| {
+            DbError::invalid("project", "reservation snapshot requires a stored project")
+        })?;
+        let query = |sql: &str, params: &[Value]| {
+            conn.query_sync(sql, params)
+                .map_err(|error| map_sql_error(&error))
+        };
+        let project_params = [Value::BigInt(project_id)];
+        let predicate = if active_only {
+            format!(
+                " AND {} AND fr.expires_ts > ?",
+                active_reservation_predicate_for("fr")
+            )
+        } else {
+            String::new()
+        };
+        let mut reservation_params = vec![Value::BigInt(project_id)];
+        if active_only {
+            reservation_params.push(Value::BigInt(captured_ts));
+        }
+        // Preflight before materializing ANY project strings or lease bodies.
+        // COUNT alone does not bound a single pathological path/reason/name.
+        let reservation_bounds = query(
+            &format!(
+                "SELECT COUNT(*) AS row_count, COALESCE(SUM(\
+                COALESCE(length(CAST(fr.path_pattern AS BLOB)), 0) + COALESCE(length(CAST(fr.reason AS BLOB)), 0)), 0) AS raw_bytes \
+                FROM file_reservations fr WHERE fr.project_id = ?{predicate}"
+            ),
+            &reservation_params,
+        )?;
+        let agent_bounds = query(
+            "SELECT COUNT(*) AS row_count, COALESCE(SUM(length(CAST(name AS BLOB))), 0) AS raw_bytes \
+             FROM agents WHERE project_id = ?",
+            &project_params,
+        )?;
+        let project_bounds = query(
+            "SELECT COUNT(*) AS row_count, COALESCE(SUM(COALESCE(length(CAST(slug AS BLOB)), 0) + \
+             COALESCE(length(CAST(human_key AS BLOB)), 0)), 0) AS raw_bytes FROM projects WHERE id = ?",
+            &project_params,
+        )?;
+        let mut raw_bytes = 0_i64;
+        let mut expected_counts = Vec::with_capacity(3);
+        for bounds in [&reservation_bounds, &agent_bounds, &project_bounds] {
+            let row = bounds.first().ok_or_else(|| {
+                DbError::Internal("missing reservation snapshot bounds".to_string())
+            })?;
+            let count = row
+                .get_named::<i64>("row_count")
+                .map_err(|error| map_sql_error(&error))?;
+            let bytes = row
+                .get_named::<i64>("raw_bytes")
+                .map_err(|error| map_sql_error(&error))?;
+            raw_bytes = raw_bytes.checked_add(bytes).ok_or_else(|| {
+                DbError::invalid("snapshot", "reservation snapshot byte limit exceeded")
+            })?;
+            if count < 0
+                || count > i64::try_from(FILE_RESERVATION_SNAPSHOT_MAX_ROWS).unwrap_or(i64::MAX)
+                || bytes < 0
+                || raw_bytes
+                    > i64::try_from(FILE_RESERVATION_SNAPSHOT_MAX_BYTES).unwrap_or(i64::MAX)
+            {
+                return Err(DbError::invalid(
+                    "snapshot",
+                    "complete reservation snapshot exceeds the 10000-row or 4 MiB limit; narrow to active_only=true or use explicit resource pages",
+                ));
+            }
+            expected_counts.push(
+                usize::try_from(count)
+                    .map_err(|_| DbError::Internal("invalid snapshot count".to_string()))?,
+            );
+        }
+        let projects = query(
+            "SELECT id, slug, human_key, created_at FROM projects WHERE id = ?",
+            &project_params,
+        )?;
+        let project = projects
+            .first()
+            .ok_or_else(|| DbError::not_found("Project", project_id.to_string()))?;
+        let project = ProjectRow::from_row(project).map_err(|error| map_sql_error(&error))?;
+        if project.id != expected_project.id
+            || project.slug != expected_project.slug
+            || project.human_key != expected_project.human_key
+            || project.created_at != expected_project.created_at
+        {
+            return Err(DbError::invalid(
+                "project",
+                "project identity changed during reservation snapshot",
+            ));
+        }
+        let agents = query(
+            "SELECT id, project_id, name FROM agents WHERE project_id = ? ORDER BY id LIMIT 10001",
+            &project_params,
+        )?
+        .iter()
+        .map(|row| {
+            Ok(FileReservationSnapshotAgent {
+                id: row.get_named("id").map_err(|error| map_sql_error(&error))?,
+                project_id: row
+                    .get_named("project_id")
+                    .map_err(|error| map_sql_error(&error))?,
+                name: row
+                    .get_named("name")
+                    .map_err(|error| map_sql_error(&error))?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, DbError>>()?;
+        let released = if active_only {
+            "NULL"
+        } else {
+            // Match the historical resource's sidecar-first legacy timestamp conversion.
+            "COALESCE(rr.released_ts, CASE WHEN fr.released_ts IS NULL THEN NULL \
+             WHEN typeof(fr.released_ts) = 'text' THEN CAST(strftime('%s', fr.released_ts) AS INTEGER) * 1000000 + \
+             CASE WHEN instr(fr.released_ts, '.') > 0 \
+                  THEN CAST(substr(REPLACE(fr.released_ts, 'Z', '') || '000000', instr(fr.released_ts, '.') + 1, 6) AS INTEGER) \
+                  ELSE 0 END ELSE fr.released_ts END)"
+        };
+        let release_join = if active_only {
+            ""
+        } else {
+            " LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id"
+        };
+        let rows = query(
+            &format!(
+                "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
+             fr.created_ts, fr.expires_ts, {released} AS released_ts \
+             FROM file_reservations fr{release_join} WHERE fr.project_id = ?{predicate} \
+             ORDER BY fr.created_ts, fr.id LIMIT 10001"
+            ),
+            &reservation_params,
+        )?;
+        let reservations = rows
+            .iter()
+            .map(decode_file_reservation_row)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if reservations.len() != expected_counts[0]
+            || agents.len() != expected_counts[1]
+            || projects.len() != 1
+            || expected_counts[2] != 1
+        {
+            return Err(DbError::Internal(
+                "reservation snapshot row count changed or exceeded its bound".to_string(),
+            ));
+        }
+        // Keep the release anti-join out of a holder join: the pinned planner
+        // otherwise rescans the release ledger for every candidate (GH#180).
+        // The initial preflight already bounds all materialized strings; now
+        // bound repeated holder names before the resource clones them per row.
+        let holders: HashMap<_, _> = agents
+            .iter()
+            .map(|agent| (agent.id, agent.name.as_str()))
+            .collect();
+        for row in &reservations {
+            let name = holders
+                .get(&row.agent_id)
+                .filter(|_| row.project_id == project_id)
+                .ok_or_else(|| {
+                    DbError::invalid(
+                        "snapshot",
+                        "reservation holder is missing or belongs to another project",
+                    )
+                })?;
+            raw_bytes = raw_bytes
+                .checked_add(i64::try_from(name.len()).unwrap_or(i64::MAX))
+                .ok_or_else(|| {
+                    DbError::invalid("snapshot", "reservation snapshot byte limit exceeded")
+                })?;
+            if raw_bytes > i64::try_from(FILE_RESERVATION_SNAPSHOT_MAX_BYTES).unwrap_or(i64::MAX) {
+                return Err(DbError::invalid(
+                    "snapshot",
+                    "complete reservation snapshot exceeds the 4 MiB limit",
+                ));
+            }
+        }
+        Ok(FileReservationSnapshot {
+            project,
+            agents,
+            reservations,
+            captured_ts,
+            active_only,
+        })
+    })
+}
+
 /// List one deterministically ordered page of file reservations.
 ///
 /// Resource handlers must use this instead of loading the historical table
@@ -18786,22 +19507,19 @@ pub async fn insert_experience(
     let state = row.state;
     let subsystem = row.subsystem;
     let effect_kind = row.effect_kind;
-    let feature_vector_size = experience_feature_vector_size(&row);
-    let project_key = row.project_key.clone().unwrap_or_default();
-
     if let Err(error) = validate_experience_row_for_insert(&row) {
         tracing::warn!(
             requested_experience_id,
             state = %state,
             subsystem = %subsystem,
             effect_kind = %effect_kind,
-            feature_vector_size,
-            project_key,
             error = %error,
             "atc.db.insert_experience rejected invalid row"
         );
         return Outcome::Err(error);
     }
+
+    let feature_vector_size = experience_feature_vector_size(&row);
 
     let started = std::time::Instant::now();
     match append_atc_experience(cx, pool, &row).await {
@@ -18827,7 +19545,6 @@ pub async fn insert_experience(
                 subsystem = %subsystem,
                 effect_kind = %effect_kind,
                 feature_vector_size,
-                project_key,
                 error = %error,
                 "atc.db.insert_experience failed"
             );
@@ -18843,6 +19560,17 @@ pub async fn append_atc_experience(
     pool: &DbPool,
     row: &ExperienceRow,
 ) -> Outcome<ExperienceRow, DbError> {
+    // Production callers use this API directly, bypassing insert_experience.
+    // Validate before pool initialization, feature migration, cloning or JSON
+    // encoding in either backend. Valid duplicate inputs still reselect the
+    // first row without changing it.
+    if let Err(error) = validate_atc_content(
+        "append_atc_experience",
+        Some(row.state),
+        row.validate_content(),
+    ) {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -19028,6 +19756,7 @@ async fn transition_atc_experience_tx(
     ts_micros: i64,
     non_execution_reason: Option<&NonExecutionReason>,
     context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
 ) -> Outcome<(), DbError> {
     try_in_tx!(cx, tracked, begin_concurrent_tx(cx, tracked).await);
 
@@ -19060,85 +19789,17 @@ async fn transition_atc_experience_tx(
         }
     };
 
-    if experience.state != new_state
-        && let Err(reason) = validate_transition(experience.state, new_state)
-    {
+    if let Err(error) = prepare_atc_experience_transition(
+        &mut experience,
+        new_state,
+        ts_micros,
+        non_execution_reason,
+        context_patch,
+        dispatch_if_planned,
+    ) {
         rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!(
-                "experience {experience_id} cannot transition from {} to {}: {reason}",
-                experience.state, new_state
-            ),
-        ));
+        return Outcome::Err(error);
     }
-
-    if non_execution_reason.is_some() && !new_state.is_non_execution() {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "non_execution_reason",
-            format!(
-                "non_execution_reason is only valid for throttled/suppressed/skipped states, got {new_state}"
-            ),
-        ));
-    }
-    if new_state.is_non_execution()
-        && experience.state != new_state
-        && non_execution_reason.is_none()
-    {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "non_execution_reason",
-            format!("non_execution_reason is required when transitioning to {new_state}"),
-        ));
-    }
-
-    if let Err(reason) = experience.transition_to(new_state) {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!("experience {experience_id} transition failed: {reason}"),
-        ));
-    }
-
-    match new_state {
-        ExperienceState::Planned => {}
-        ExperienceState::Dispatched => {
-            if experience.dispatched_ts_micros.is_none() {
-                experience.dispatched_ts_micros = Some(ts_micros);
-            }
-        }
-        ExperienceState::Executed
-        | ExperienceState::Failed
-        | ExperienceState::Throttled
-        | ExperienceState::Suppressed
-        | ExperienceState::Skipped => {
-            if experience.executed_ts_micros.is_none() {
-                experience.executed_ts_micros = Some(ts_micros);
-            }
-        }
-        ExperienceState::Open => {}
-        ExperienceState::Resolved | ExperienceState::Censored | ExperienceState::Expired => {
-            if experience.resolved_ts_micros.is_none() {
-                experience.resolved_ts_micros = Some(ts_micros);
-            }
-        }
-    }
-
-    if new_state.is_non_execution() {
-        if let Some(reason) = non_execution_reason {
-            experience.non_execution_reason = Some(reason.clone());
-        }
-    } else {
-        experience.non_execution_reason = None;
-    }
-    experience.context = match merge_context_patch(experience.context.take(), context_patch) {
-        Ok(value) => value,
-        Err(error) => {
-            rollback_tx(cx, tracked).await;
-            return Outcome::Err(error);
-        }
-    };
 
     let non_exec_json =
         match encode_json_optional(&experience.non_execution_reason, "non_execution_json") {
@@ -19195,8 +19856,8 @@ async fn transition_atc_experience_tx(
 /// state machine: invalid transitions (e.g., `Resolved → Planned`) return
 /// an error.
 ///
-/// **Idempotent**: Same-state transitions succeed without mutation (the
-/// state machine treats `(S, S)` as a no-op).
+/// **Idempotent lifecycle**: Same-state transitions retain existing timestamps,
+/// while still validating and applying any supplied context/reason amendment.
 ///
 /// # Parameters
 ///
@@ -19217,6 +19878,78 @@ pub async fn transition_atc_experience(
     non_execution_reason: Option<&NonExecutionReason>,
     context_patch: Option<&serde_json::Value>,
 ) -> Outcome<(), DbError> {
+    transition_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        new_state,
+        ts_micros,
+        non_execution_reason,
+        context_patch,
+        false,
+    )
+    .await
+}
+
+/// Record execution metadata and its lifecycle steps atomically.
+///
+/// A planned experience first advances through Dispatched in memory; its
+/// execution state, timestamps, reason and merged context commit together.
+/// Invalid content leaves even the dispatch timestamp unchanged.
+pub async fn record_atc_execution_outcome(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    new_state: ExperienceState,
+    ts_micros: i64,
+    non_execution_reason: Option<&NonExecutionReason>,
+    context_patch: Option<&serde_json::Value>,
+) -> Outcome<(), DbError> {
+    if !matches!(
+        new_state,
+        ExperienceState::Executed
+            | ExperienceState::Failed
+            | ExperienceState::Throttled
+            | ExperienceState::Suppressed
+            | ExperienceState::Skipped
+    ) {
+        return Outcome::Err(DbError::invalid(
+            "state",
+            "expected an execution result state",
+        ));
+    }
+    transition_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        new_state,
+        ts_micros,
+        non_execution_reason,
+        context_patch,
+        true,
+    )
+    .await
+}
+
+async fn transition_atc_experience_inner(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    new_state: ExperienceState,
+    ts_micros: i64,
+    non_execution_reason: Option<&NonExecutionReason>,
+    context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
+) -> Outcome<(), DbError> {
+    // Reject before initializing a sidecar, cloning a reason, or merging JSON.
+    let content_check = non_execution_reason
+        .map_or(Ok(()), NonExecutionReason::validate_content)
+        .and_then(|()| context_patch.map_or(Ok(()), validate_atc_context));
+    if let Err(error) =
+        validate_atc_content("transition_atc_experience", Some(new_state), content_check)
+    {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -19231,6 +19964,7 @@ pub async fn transition_atc_experience(
             ts_micros,
             non_execution_reason,
             context_patch,
+            dispatch_if_planned,
         ) {
             Ok(()) => Outcome::Ok(()),
             Err(error) => Outcome::Err(error),
@@ -19265,6 +19999,7 @@ pub async fn transition_atc_experience(
                 ts_micros,
                 non_execution_reason,
                 context_patch,
+                dispatch_if_planned,
             )
             .await
         })
@@ -19297,6 +20032,7 @@ pub async fn transition_atc_experience(
                             ts_micros,
                             non_execution_reason,
                             context_patch,
+                            dispatch_if_planned,
                         )
                         .await
                     })
@@ -19455,11 +20191,99 @@ pub async fn fetch_message_sent_atc_experience(
     }
 }
 
+/// The durable effect of applying one message acknowledgement/read observation.
+///
+/// Callers must use this receipt, rather than a previously fetched row, when
+/// recording resolution metrics or reporting an acknowledgement upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtcMessageOutcomeUpdate {
+    /// The experience entered Resolved for the first time.
+    Resolved,
+    /// Acknowledgement replaced a resolved read observation.
+    AcknowledgedAfterRead,
+    /// Acknowledgement replaced a resolved overdue observation.
+    AcknowledgedAfterOverdue,
+    /// A replay or lower-priority observation left the row untouched.
+    Unchanged,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtcOutcomeResolutionPolicy {
+    OpenOnly,
+    Observed,
+    Message,
+}
+
+impl AtcOutcomeResolutionPolicy {
+    const fn api(self) -> &'static str {
+        match self {
+            Self::OpenOnly => "resolve_atc_experience",
+            Self::Observed => "resolve_atc_observed_outcome",
+            Self::Message => "resolve_atc_message_outcome",
+        }
+    }
+}
+
+/// Decide from the same transaction snapshot that will receive the outcome.
+/// Generic resolvers retain first-resolution-wins; only message feedback can
+/// upgrade read/overdue to acknowledged, and an acknowledged replay is a no-op.
+fn atc_outcome_resolution_update(
+    experience: &ExperienceRow,
+    outcome: &ExperienceOutcome,
+    policy: AtcOutcomeResolutionPolicy,
+) -> std::result::Result<AtcMessageOutcomeUpdate, DbError> {
+    validate_atc_content(
+        policy.api(),
+        Some(experience.state),
+        experience.validate_content_with_outcome(outcome),
+    )?;
+    if policy == AtcOutcomeResolutionPolicy::Message && experience.decision_class != "message_sent"
+    {
+        return Err(DbError::invalid(
+            "decision_class",
+            "message outcome requires a message_sent experience",
+        ));
+    }
+
+    match experience.state {
+        ExperienceState::Open => Ok(AtcMessageOutcomeUpdate::Resolved),
+        ExperienceState::Executed if policy != AtcOutcomeResolutionPolicy::OpenOnly => {
+            Ok(AtcMessageOutcomeUpdate::Resolved)
+        }
+        ExperienceState::Resolved => {
+            if policy == AtcOutcomeResolutionPolicy::Message
+                && outcome.label == "acknowledged"
+                && let Some(previous) = &experience.outcome
+            {
+                if previous.label.eq_ignore_ascii_case("read") {
+                    return Ok(AtcMessageOutcomeUpdate::AcknowledgedAfterRead);
+                }
+                if previous.label.eq_ignore_ascii_case("ack_overdue") {
+                    return Ok(AtcMessageOutcomeUpdate::AcknowledgedAfterOverdue);
+                }
+            }
+            Ok(AtcMessageOutcomeUpdate::Unchanged)
+        }
+        current_state => Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} is {current_state}, must be open{} to resolve",
+                experience.experience_id,
+                if policy == AtcOutcomeResolutionPolicy::OpenOnly {
+                    ""
+                } else {
+                    " or executed"
+                },
+            ),
+        )),
+    }
+}
+
 /// Resolve an ATC experience with an observed outcome.
 ///
 /// Transitions the experience from `open` to `resolved` and stores the
-/// outcome data. Callers that still hold an `executed` row must first
-/// promote it to `open` via `transition_atc_experience`. This is the
+/// outcome data. Callers that still hold an `executed` row can use
+/// `resolve_atc_observed_outcome` to promote and resolve atomically. This is the
 /// terminal attribution step for message-driven experiences.
 ///
 /// **Idempotent**: Resolving an already-resolved experience succeeds
@@ -19470,6 +20294,88 @@ pub async fn resolve_atc_experience(
     experience_id: u64,
     outcome: &ExperienceOutcome,
 ) -> Outcome<(), DbError> {
+    resolve_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        outcome,
+        AtcOutcomeResolutionPolicy::OpenOnly,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Persist an observed outcome atomically, including Executed → Open when needed.
+///
+/// Rejected content cannot leave the lifecycle partially advanced.
+/// Open experiences resolve normally; valid already-resolved replays are no-ops.
+pub async fn resolve_atc_observed_outcome(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    outcome: &ExperienceOutcome,
+) -> Outcome<(), DbError> {
+    resolve_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        outcome,
+        AtcOutcomeResolutionPolicy::Observed,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Apply `read`, `acknowledged`, or `ack_overdue` to a `message_sent` experience.
+///
+/// The transaction both selects the current row and decides precedence:
+/// Executed/Open resolve, and acknowledged upgrades a resolved read/overdue.
+/// A later read, overdue observation, or duplicate acknowledgement cannot
+/// replace the first acknowledged payload or its timestamp. Other terminal
+/// outcomes retain their original result; non-resolvable states are refused.
+/// Content and aggregate bounds apply before precedence, including no-op
+/// candidates. Returned effects describe committed changes only.
+pub async fn resolve_atc_message_outcome(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    outcome: &ExperienceOutcome,
+) -> Outcome<AtcMessageOutcomeUpdate, DbError> {
+    resolve_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        outcome,
+        AtcOutcomeResolutionPolicy::Message,
+    )
+    .await
+}
+
+async fn resolve_atc_experience_inner(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    outcome: &ExperienceOutcome,
+    policy: AtcOutcomeResolutionPolicy,
+) -> Outcome<AtcMessageOutcomeUpdate, DbError> {
+    if let Err(error) = validate_atc_content(
+        policy.api(),
+        Some(ExperienceState::Resolved),
+        outcome.validate_content(),
+    ) {
+        return Outcome::Err(error);
+    }
+    if policy == AtcOutcomeResolutionPolicy::Message
+        && !matches!(
+            outcome.label.as_str(),
+            "read" | "acknowledged" | "ack_overdue"
+        )
+    {
+        return Outcome::Err(DbError::invalid(
+            "outcome",
+            "unsupported message outcome label",
+        ));
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -19477,8 +20383,8 @@ pub async fn resolve_atc_experience(
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         }
-        return match resolve_atc_experience_file_backed(pool, experience_id, outcome) {
-            Ok(()) => Outcome::Ok(()),
+        return match resolve_atc_experience_file_backed(pool, experience_id, outcome, policy) {
+            Ok(update) => Outcome::Ok(update),
             Err(error) => Outcome::Err(error),
         };
     }
@@ -19497,74 +20403,64 @@ pub async fn resolve_atc_experience(
         Err(error) => return Outcome::Err(error),
     };
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let tracked = tracked(&*conn);
-
-    // Only update rows that are in `open` state. The state machine
-    // requires Executed → Open before Open → Resolved. The caller
-    // must ensure the Executed → Open transition happens first (e.g.,
-    // via the resolution sweep). A zero-row update is treated as a
-    // follow-up state read so stale callers cannot report false success
-    // for missing or non-open rows.
-    let sql = "UPDATE atc_experiences \
-               SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
-               WHERE experience_id = ? AND state = 'open'";
-
-    let params = vec![
-        Value::BigInt(outcome.observed_ts_micros),
-        Value::Text(outcome_json),
-        Value::BigInt(id),
-    ];
-
-    match traw_execute(cx, &tracked, sql, &params).await {
-        Outcome::Ok(rows_affected) => {
-            if rows_affected > 0 {
-                return Outcome::Ok(());
+    run_with_mvcc_retry(cx, policy.api(), || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_query(cx, &tracked, &select_sql, &[Value::BigInt(id)]).await)
+        );
+        let experience = match rows.first().map(decode_atc_experience_row).transpose() {
+            Ok(value) => value,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
             }
-
-            match traw_query(
-                cx,
-                &tracked,
-                "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
-                &[Value::BigInt(id)],
-            )
-            .await
-            {
-                Outcome::Ok(rows) => {
-                    let state = match rows
-                        .first()
-                        .map(|row| {
-                            row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state"))
-                        })
-                        .transpose()
-                    {
-                        Ok(state) => state,
-                        Err(error) => return Outcome::Err(error),
-                    };
-                    match resolve_atc_experience_noop_result(state, experience_id) {
-                        Ok(()) => Outcome::Ok(()),
-                        Err(error) => Outcome::Err(error),
-                    }
-                }
-                Outcome::Err(error) => Outcome::Err(DbError::Internal(format!(
-                    "failed to inspect experience {experience_id} after resolve no-op: {error}"
-                ))),
-                Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-                Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        };
+        let Some(experience) = experience else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
+        };
+        let update = match atc_outcome_resolution_update(&experience, outcome, policy) {
+            Ok(update) => update,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
             }
+        };
+        if update == AtcMessageOutcomeUpdate::Unchanged {
+            try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+            return Outcome::Ok(update);
         }
-        Outcome::Err(error) => Outcome::Err(DbError::Internal(format!(
-            "failed to resolve experience {experience_id}: {error}"
-        ))),
-        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => Outcome::Panicked(payload),
-    }
+        // The aggregate budget is checked against the same snapshot that is
+        // updated, so concurrent context amendments cannot bypass it.
+        let sql = "UPDATE atc_experiences \
+                   SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
+                   WHERE experience_id = ? AND state = ?";
+        let params = [
+            Value::BigInt(outcome.observed_ts_micros),
+            Value::Text(outcome_json.clone()),
+            Value::BigInt(id),
+            Value::Text(experience.state.to_string()),
+        ];
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
+        );
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(update)
+    })
+    .await
 }
 
 /// Overwrite the outcome payload for an already-resolved ATC experience.
@@ -19579,6 +20475,13 @@ pub async fn overwrite_resolved_atc_experience_outcome(
     experience_id: u64,
     outcome: &ExperienceOutcome,
 ) -> Outcome<(), DbError> {
+    if let Err(error) = validate_atc_content(
+        "overwrite_resolved_atc_experience_outcome",
+        Some(ExperienceState::Resolved),
+        outcome.validate_content(),
+    ) {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -19620,6 +20523,8 @@ pub async fn overwrite_resolved_atc_experience_outcome(
     let tracked = tracked(&*conn);
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
 
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
         let rows = try_in_tx!(
             cx,
             &tracked,
@@ -19627,7 +20532,7 @@ pub async fn overwrite_resolved_atc_experience_outcome(
                 traw_query(
                     cx,
                     &tracked,
-                    "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
+                    &select_sql,
                     &[Value::BigInt(id)],
                 )
                 .await,
@@ -19637,14 +20542,14 @@ pub async fn overwrite_resolved_atc_experience_outcome(
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
         };
-        let current_state: ExperienceState =
-            match row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state")) {
-                Ok(state) => state,
-                Err(error) => {
-                    rollback_tx(cx, &tracked).await;
-                    return Outcome::Err(error);
-                }
-            };
+        let experience = match decode_atc_experience_row(row) {
+            Ok(value) => value,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        };
+        let current_state = experience.state;
         if current_state != ExperienceState::Resolved {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::invalid(
@@ -19653,6 +20558,14 @@ pub async fn overwrite_resolved_atc_experience_outcome(
                     "experience {experience_id} is {current_state}, must be resolved to overwrite outcome"
                 ),
             ));
+        }
+        if let Err(error) = validate_atc_content(
+            "overwrite_resolved_atc_experience_outcome",
+            Some(current_state),
+            experience.validate_content_with_outcome(outcome),
+        ) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(error);
         }
 
         try_in_tx!(
@@ -19698,6 +20611,15 @@ pub async fn resolve_experience(
     experience_id: u64,
     resolution: &ResolutionKind,
 ) -> Outcome<(), DbError> {
+    if let ResolutionKind::Resolved(outcome) = resolution
+        && let Err(error) = validate_atc_content(
+            "resolve_experience",
+            Some(ExperienceState::Resolved),
+            outcome.validate_content(),
+        )
+    {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -19720,100 +20642,82 @@ pub async fn resolve_experience(
         }
     };
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let tracked = tracked(&*conn);
-
-    let select_sql = "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1";
-    let rows = match traw_query(cx, &tracked, select_sql, &[Value::BigInt(id)]).await {
-        Outcome::Ok(r) => r,
-        Outcome::Err(error) => {
-            return Outcome::Err(DbError::Internal(format!(
-                "resolve_experience select failed: {error}"
-            )));
-        }
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let row = match rows.first() {
-        Some(r) => r,
-        None => {
-            return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
-        }
-    };
-
-    let current_state: ExperienceState =
-        match row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state")) {
-            Ok(s) => s,
-            Err(e) => return Outcome::Err(e),
+    run_with_mvcc_retry(cx, "resolve_experience", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-
-    let target = resolution.target_state();
-
-    if current_state == target {
-        return Outcome::Ok(());
-    }
-    if current_state.is_terminal() {
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!(
-                "experience {experience_id} already terminal as {current_state}, \
-                 cannot re-resolve as {target}"
-            ),
-        ));
-    }
-    if current_state != ExperienceState::Open {
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!("experience {experience_id} is {current_state}, must be open to resolve"),
-        ));
-    }
-
-    let (sql, params) = match resolution {
-        ResolutionKind::Resolved(outcome) => {
-            let outcome_json = match encode_json(outcome, "outcome_json") {
-                Ok(v) => v,
-                Err(e) => return Outcome::Err(e),
-            };
-            (
-                "UPDATE atc_experiences \
-                 SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
-                 WHERE experience_id = ?",
-                vec![
-                    Value::BigInt(outcome.observed_ts_micros),
-                    Value::Text(outcome_json),
-                    Value::BigInt(id),
-                ],
-            )
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_query(cx, &tracked, &select_sql, &[Value::BigInt(id)]).await)
+        );
+        let Some(row) = rows.first() else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
+        };
+        let needs_update = decode_atc_experience_row(row)
+            .and_then(|experience| validate_atc_resolution(&experience, resolution));
+        match needs_update {
+            Ok(true) => {}
+            Ok(false) => {
+                try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+                return Outcome::Ok(());
+            }
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
         }
-        ResolutionKind::Censored { ts_micros } => (
-            "UPDATE atc_experiences \
-             SET state = 'censored', resolved_ts = ? \
-             WHERE experience_id = ?",
-            vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
-        ),
-        ResolutionKind::Expired { ts_micros } => (
-            "UPDATE atc_experiences \
-             SET state = 'expired', resolved_ts = ? \
-             WHERE experience_id = ?",
-            vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
-        ),
-    };
 
-    match traw_execute(cx, &tracked, sql, &params).await {
-        Outcome::Ok(_) => Outcome::Ok(()),
-        Outcome::Err(error) => Outcome::Err(DbError::Internal(format!(
-            "failed to resolve experience {experience_id}: {error}"
-        ))),
-        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => Outcome::Panicked(payload),
-    }
+        let (sql, params) = match resolution {
+            ResolutionKind::Resolved(outcome) => {
+                let outcome_json = match encode_json(outcome, "outcome_json") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        rollback_tx(cx, &tracked).await;
+                        return Outcome::Err(error);
+                    }
+                };
+                (
+                    "UPDATE atc_experiences \
+                     SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
+                     WHERE experience_id = ? AND state = 'open'",
+                    vec![
+                        Value::BigInt(outcome.observed_ts_micros),
+                        Value::Text(outcome_json),
+                        Value::BigInt(id),
+                    ],
+                )
+            }
+            ResolutionKind::Censored { ts_micros } => (
+                "UPDATE atc_experiences \
+                 SET state = 'censored', resolved_ts = ? \
+                 WHERE experience_id = ? AND state = 'open'",
+                vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
+            ),
+            ResolutionKind::Expired { ts_micros } => (
+                "UPDATE atc_experiences \
+                 SET state = 'expired', resolved_ts = ? \
+                 WHERE experience_id = ? AND state = 'open'",
+                vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
+            ),
+        };
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
+        );
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(())
+    })
+    .await
 }
 
 /// Update rollup statistics for an ATC experience stratum on resolution.
@@ -20474,6 +21378,82 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
     use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    #[test]
+    fn reservation_snapshot_is_complete_readonly_and_preserves_retired_holders() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-snapshot")
+                .await.into_result().unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                 VALUES (1, {project_id}, 'RetiredHolder', 'test', 'test', 1, 1, 2); BEGIN"
+            )).unwrap();
+            for id in 1..=300 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations \
+                     (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     VALUES ({id}, {project_id}, 1, 'src/{id}.rs', 1, 'snapshot', {id}, 1000)"
+                )).unwrap();
+            }
+            conn.execute_raw("INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (1, 450); COMMIT; PRAGMA query_only=ON; BEGIN").unwrap();
+            let active = file_reservation_snapshot_from_conn(&**conn, &project, true, 500).unwrap();
+            assert_eq!(active.reservations.len(), 299);
+            assert_eq!(active.agents[0].name, "RetiredHolder");
+            assert!(active.reservations.iter().all(|row| row.id != Some(1)));
+            let history = file_reservation_snapshot_from_conn(&**conn, &project, false, 500).unwrap();
+            assert_eq!(history.reservations.len(), 300);
+            assert_eq!(history.reservations[0].released_ts, Some(450));
+            // The nested read savepoint releases only itself, preserving the
+            // caller's transaction and query-only setting.
+            conn.execute_raw("ROLLBACK; PRAGMA query_only=OFF; BEGIN IMMEDIATE; ROLLBACK").unwrap();
+            let mut rebound = project.clone();
+            rebound.created_at += 1;
+            assert!(file_reservation_snapshot_from_conn(&**conn, &rebound, false, 500).is_err());
+            conn.execute_raw("INSERT INTO projects (id, slug, human_key, created_at) VALUES (99, 'foreign-snapshot', '/tmp/foreign-snapshot', 1); \
+                INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES (99, 99, 'ForeignHolder', 'test', 'test', 1, 1); \
+                UPDATE file_reservations SET agent_id = 99 WHERE id = 2").unwrap();
+            assert!(file_reservation_snapshot_from_conn(&**conn, &project, false, 500).is_err());
+        });
+    }
+
+    #[test]
+    fn reservation_snapshot_bounds_payloads_before_returning_rows() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot_bounds.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-snapshot-bounds")
+                .await.into_result().unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (1, {project_id}, 'BlueLake', 'test', 'test', 1, 1); \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES (1, {project_id}, 1, 'src/**', 1, '', 1, 1000)"
+            )).unwrap();
+            conn.execute_sync("UPDATE file_reservations SET reason = ? WHERE id = 1",
+                &[Value::Text("x".repeat(FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1))]).unwrap();
+            assert!(file_reservation_snapshot_from_conn(&**conn, &project, true, 500).unwrap_err().to_string().contains("4 MiB"));
+            conn.execute_raw("UPDATE file_reservations SET reason = ''; BEGIN").unwrap();
+            for _ in 0..14 {
+                conn.execute_raw(
+                    "INSERT INTO file_reservations (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     SELECT project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts FROM file_reservations"
+                ).unwrap();
+            }
+            conn.execute_raw("COMMIT").unwrap();
+            assert!(file_reservation_snapshot_from_conn(&**conn, &project, true, 500).unwrap_err().to_string().contains("10000-row"));
+        });
+    }
 
     #[cfg(unix)]
     #[test]
@@ -22962,6 +23942,498 @@ mod tests {
         });
     }
 
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reaper_rechecks_candidates_after_activity_exemption_and_lifecycle_changes() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("reaper race runtime");
+        let (cx, pool, _dir) = setup_test_pool("reaper-candidate-races.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/reaper-candidate-races")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let projection = "SELECT id, project_id, name, program, model, task_description, \
+                              inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                              reaper_exempt, registration_token, retired_at FROM agents ORDER BY id";
+            let (candidates, before) = {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                for (id, name) in [
+                    (501_i64, "GreenStone"),
+                    (502, "BlueLake"),
+                    (503, "RedFox"),
+                    (504, "AmberBear"),
+                    (505, "SilverCloud"),
+                    (506, "GoldCove"),
+                ] {
+                    conn.execute_sync(
+                        "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+                         inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                         reaper_exempt, registration_token, retired_at) \
+                         VALUES (?, ?, ?, 'codex-cli', 'test-model', 'keep this task', \
+                         50, 100, 'file', 'contacts_only', 0, ?, NULL)",
+                        &[
+                            Value::BigInt(id),
+                            Value::BigInt(project_id),
+                            Value::Text(name.to_string()),
+                            Value::Text(format!("synthetic-token-{id}")),
+                        ],
+                    )
+                    .unwrap();
+                }
+                let candidates = conn
+                    .query_sync(
+                        "SELECT id FROM agents WHERE last_active_ts < 200 \
+                         AND retired_at IS NULL AND reaper_exempt = 0 ORDER BY id",
+                        &[],
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get_as::<i64>(0).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(candidates, [501, 502, 503, 504, 505, 506]);
+
+                // These are real intervening database writes after discovery,
+                // not a prefiltered fixture. Every ID remains in the sweep.
+                conn.execute_raw("UPDATE agents SET last_active_ts = 201 WHERE id = 502")
+                    .unwrap();
+                conn.execute_raw("UPDATE agents SET last_active_ts = 200 WHERE id = 503")
+                    .unwrap();
+                conn.execute_raw("UPDATE agents SET reaper_exempt = 1 WHERE id = 504")
+                    .unwrap();
+                conn.execute_raw("UPDATE agents SET retired_at = 222 WHERE id = 505")
+                    .unwrap();
+                conn.execute_raw(
+                    "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (506, 222)",
+                )
+                .unwrap();
+                let before = conn
+                    .query_sync(projection, &[])
+                    .unwrap()
+                    .iter()
+                    .map(decode_agent_row_indexed)
+                    .collect::<Vec<_>>();
+                (candidates, before)
+            };
+
+            let mut retired = Vec::new();
+            for id in &candidates {
+                if let Some(agent) = retire_agent_if_stale(&cx, &pool, *id, 200, 300)
+                    .await
+                    .into_result()
+                    .unwrap()
+                {
+                    retired.push(agent.id.unwrap());
+                    assert_eq!(agent.retired_at, Some(300));
+                }
+            }
+            assert_eq!(retired, [501], "only a still-eligible candidate may retire");
+            for id in candidates {
+                assert!(
+                    retire_agent_if_stale(&cx, &pool, id, 200, 400)
+                        .await
+                        .into_result()
+                        .unwrap()
+                        .is_none(),
+                    "repeat sweeps must not count an existing retirement again"
+                );
+            }
+
+            let cached = get_agent_by_id(&cx, &pool, 501)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(cached.retired_at, Some(300));
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let after = conn.query_sync(projection, &[]).unwrap();
+            assert_eq!(after.len(), before.len());
+            for (mut expected, row) in before.into_iter().zip(&after) {
+                if expected.id == Some(501) {
+                    expected.retired_at = Some(300);
+                }
+                assert_eq!(
+                    serde_json::to_value(decode_agent_row_indexed(row)).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "tokens, activity, policies, identity and all skipped rows must be preserved"
+                );
+            }
+            assert_eq!(
+                conn.query_sync("SELECT deregistered_at FROM agent_deregistrations", &[])
+                    .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                222
+            );
+            drop(conn);
+            assert!(matches!(
+                retire_agent_if_stale(&cx, &pool, 999, 200, 300).await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn cancelled_reaper_preserves_identity_and_leaves_the_pool_usable() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("cancelled reaper runtime");
+        let (cx, pool, _dir) = setup_test_pool("reaper-cancellation.db");
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reaper-cancellation")
+                .await
+                .into_result()
+                .unwrap();
+            let original = register_agent(
+                &cx,
+                &pool,
+                project.id.unwrap(),
+                "BlueLake",
+                "codex-cli",
+                "test-model",
+                Some("keep the original task"),
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let agent_id = original.id.unwrap();
+            let cancelled = Cx::for_testing();
+            cancelled.cancel_with(asupersync::types::CancelKind::User, Some("cancel reaper"));
+            assert!(matches!(
+                retire_agent_if_stale(&cancelled, &pool, agent_id, i64::MAX, now_micros()).await,
+                Outcome::Cancelled(_)
+            ));
+            let unchanged = get_agent_by_id_fresh(&cx, &pool, agent_id)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&unchanged).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+            assert!(
+                retire_agent_if_stale(&cx, &pool, agent_id, i64::MAX, now_micros())
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .is_some(),
+                "a cancelled sweep must not strand the one-slot pool or its transaction"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn operator_reaper_exemption_preserves_identity_and_lifecycle() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("operator exemption runtime");
+        let (cx, pool, _dir) = setup_test_pool("operator-reaper-exemption.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/operator-reaper-exemption")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                for (id, name) in [
+                    (601_i64, "GreenStone"),
+                    (602, "BlueLake"),
+                    (603, "RedFox"),
+                ] {
+                    conn.execute_sync(
+                        "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+                         inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                         reaper_exempt, registration_token, retired_at) \
+                         VALUES (?, ?, ?, 'operator-test', 'preserved-model', 'preserved task', \
+                         50, 100, 'file', 'contacts_only', 0, ?, NULL)",
+                        &[
+                            Value::BigInt(id),
+                            Value::BigInt(project_id),
+                            Value::Text(name.to_string()),
+                            Value::Text(format!("preserved-token-{id}")),
+                        ],
+                    )
+                    .unwrap();
+                }
+                conn.execute_raw("UPDATE agents SET retired_at = 120 WHERE id = 602")
+                    .unwrap();
+            }
+            deregister_agent(&cx, &pool, 603, 140)
+                .await
+                .into_result()
+                .unwrap();
+
+            for (name, expected_deregistered_at) in
+                [("GREENSTONE", None), ("bluelake", None), ("redfox", Some(140))]
+            {
+                let (original, deregistered_at) =
+                    get_agent_for_operator(&cx, &pool, project_id, name)
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(deregistered_at, expected_deregistered_at);
+                let agent_id = original.id.unwrap();
+                let _ = get_agent_by_id(&cx, &pool, agent_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let update = set_agent_reaper_exempt(&cx, &pool, project_id, name, true)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(!update.previous_exempt);
+                assert!(update.changed);
+                assert_eq!(update.deregistered_at, deregistered_at);
+                let mut expected = original.clone();
+                expected.reaper_exempt = 1;
+                assert_eq!(
+                    serde_json::to_value(&update.agent).unwrap(),
+                    serde_json::to_value(&expected).unwrap(),
+                    "changing exemption must preserve every other identity field"
+                );
+                let cached = get_agent_by_id(&cx, &pool, agent_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&cached).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+
+                let repeated = set_agent_reaper_exempt(&cx, &pool, project_id, name, true)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(repeated.previous_exempt);
+                assert!(!repeated.changed);
+                assert_eq!(repeated.deregistered_at, deregistered_at);
+                assert_eq!(
+                    serde_json::to_value(&repeated.agent).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+
+                let restored = set_agent_reaper_exempt(&cx, &pool, project_id, name, false)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(restored.previous_exempt);
+                assert!(restored.changed);
+                assert_eq!(restored.deregistered_at, deregistered_at);
+                let (fresh, fresh_deregistered_at) =
+                    get_agent_for_operator(&cx, &pool, project_id, name)
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(fresh_deregistered_at, deregistered_at);
+                assert_eq!(
+                    serde_json::to_value(&restored.agent).unwrap(),
+                    serde_json::to_value(&original).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_value(&fresh).unwrap(),
+                    serde_json::to_value(&original).unwrap(),
+                    "tokens, timestamps, policies, task and lifecycle must survive a round trip"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn operator_agent_lookup_is_uncached_and_works_in_a_query_only_pool() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("operator read-only runtime");
+        let (cx, pool, dir) = setup_test_pool("operator-query-only.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/operator-query-only")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let original = register_agent(
+                &cx,
+                &pool,
+                project_id,
+                "BlueLake",
+                "codex-cli",
+                "test-model",
+                Some("keep this identity"),
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let agent_id = original.id.unwrap();
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE agents SET reaper_exempt = 1, last_active_ts = 100, retired_at = 120 \
+                     WHERE id = ?",
+                    &[Value::BigInt(agent_id)],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (?, 140)",
+                    &[Value::BigInt(agent_id)],
+                )
+                .unwrap();
+            }
+            let read_cfg = crate::pool::DbPoolConfig {
+                database_url: format!(
+                    "sqlite:///{}",
+                    dir.path().join("operator-query-only.db").display()
+                ),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            let read_pool = crate::create_query_only_pool(&read_cfg).expect("query-only pool");
+            {
+                let conn = acquire_conn(&cx, &read_pool).await.into_result().unwrap();
+                assert_eq!(
+                    conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                        .get_as::<i64>(0)
+                        .unwrap(),
+                    1,
+                    "the operator dry-run must work with database writes disabled"
+                );
+            }
+            let cache = crate::cache::read_cache();
+            let scope = cache_scope_for_pool(&read_pool);
+            cache.put_agent_scoped(&scope, &original);
+            let (actual, deregistered_at) =
+                get_agent_for_operator(&cx, &read_pool, project_id, "bluelake")
+                    .await
+                    .into_result()
+                    .unwrap();
+            let mut expected = original.clone();
+            expected.reaper_exempt = 1;
+            expected.last_active_ts = 100;
+            expected.retired_at = Some(120);
+            assert_eq!(deregistered_at, Some(140));
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(cache.get_agent_by_id_scoped(&scope, agent_id).unwrap())
+                    .unwrap(),
+                serde_json::to_value(original).unwrap(),
+                "operator previews must bypass and leave the read cache untouched"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn operator_reaper_exemption_refuses_ambiguous_and_missing_identities() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("operator ambiguity runtime");
+        let (cx, pool, _dir) = setup_test_pool("operator-ambiguous.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/operator-ambiguous")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let other_project_id = ensure_project(&cx, &pool, "/tmp/operator-unambiguous")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let projection = "SELECT id, project_id, name, program, model, task_description, \
+                              inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                              reaper_exempt, registration_token, retired_at FROM agents ORDER BY id";
+            let before = {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                // Legacy databases may predate the case-insensitive unique index.
+                conn.execute_raw("DROP INDEX IF EXISTS idx_agents_project_name_nocase")
+                    .unwrap();
+                for (id, project, name) in [
+                    (701_i64, project_id, "GreenStone"),
+                    (702, project_id, "greenstone"),
+                    (703, other_project_id, "GreenStone"),
+                ] {
+                    conn.execute_sync(
+                        "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+                         inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                         reaper_exempt, registration_token, retired_at) \
+                         VALUES (?, ?, ?, 'operator-test', 'test-model', 'keep identity', \
+                         50, 100, 'file', 'contacts_only', 0, ?, NULL)",
+                        &[
+                            Value::BigInt(id),
+                            Value::BigInt(project),
+                            Value::Text(name.to_string()),
+                            Value::Text(format!("original-token-{id}")),
+                        ],
+                    )
+                    .unwrap();
+                }
+                conn.query_sync(projection, &[])
+                    .unwrap()
+                    .iter()
+                    .map(decode_agent_row_indexed)
+                    .collect::<Vec<_>>()
+            };
+            for name in ["GreenStone", "greenstone", "GREENSTONE"] {
+                assert!(matches!(
+                    get_agent_for_operator(&cx, &pool, project_id, name).await,
+                    Outcome::Err(DbError::InvalidArgument { field: "agent_name", message })
+                        if message.contains("ambiguous")
+                ));
+                for exempt in [false, true] {
+                    assert!(matches!(
+                        set_agent_reaper_exempt(&cx, &pool, project_id, name, exempt).await,
+                        Outcome::Err(DbError::InvalidArgument { field: "agent_name", message })
+                            if message.contains("ambiguous")
+                    ));
+                }
+            }
+            assert!(matches!(
+                get_agent_for_operator(&cx, &pool, project_id, "MissingAgent").await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+            assert!(matches!(
+                set_agent_reaper_exempt(&cx, &pool, project_id, "MissingAgent", true).await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+            let update =
+                set_agent_reaper_exempt(&cx, &pool, other_project_id, "greenstone", true)
+                    .await
+                    .into_result()
+                    .unwrap();
+            assert_eq!(update.agent.id, Some(703));
+            assert!(update.changed);
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let after = conn.query_sync(projection, &[]).unwrap();
+            assert_eq!(after.len(), before.len(), "missing lookups must not register agents");
+            for (mut expected, row) in before.into_iter().zip(&after) {
+                if expected.id == Some(703) {
+                    expected.reaper_exempt = 1;
+                }
+                assert_eq!(
+                    serde_json::to_value(decode_agent_row_indexed(row)).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "ambiguous identities must remain untouched; resolution stays project-scoped"
+                );
+            }
+        });
+    }
+
     fn open_direct_repair_connection(db_path: &std::path::Path) -> crate::DbConn {
         crate::open_sqlite_file_with_recovery(
             db_path
@@ -23402,6 +24874,372 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn atc_content_validation_covers_direct_append_before_persistence() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let (cx, file_pool, _dir) = setup_test_pool("atc_content_append.db");
+        let memory_pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: "sqlite:///:memory:".to_string(),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("memory pool");
+
+        rt.block_on(async {
+            for pool in [&file_pool, &memory_pool] {
+                let valid = make_insert_experience_test_row(
+                    70_001,
+                    80_001,
+                    ExperienceState::Resolved,
+                    1_700_000_000_000_000,
+                );
+                let baseline = append_atc_experience(&cx, pool, &valid)
+                    .await
+                    .into_result()
+                    .expect("positive append");
+                let repeated = append_atc_experience(&cx, pool, &valid)
+                    .await
+                    .into_result()
+                    .expect("positive idempotent append");
+                assert_eq!(baseline, repeated);
+
+                // atc_engine's deadlock_cycle events deliberately have no
+                // Bayesian posterior. Append accepts this observation shape;
+                // the stricter learning insert contract remains unchanged.
+                let mut event = valid.clone();
+                event.decision_id += 1000;
+                event.effect_id += 1000;
+                event.posterior.clear();
+                event.decision_class = "deadlock_cycle".to_string();
+                event.effect_kind = EffectKind::Advisory;
+                assert!(
+                    insert_experience(&cx, pool, event.clone())
+                        .await
+                        .into_result()
+                        .is_err(),
+                    "learning insert retains its structural gate"
+                );
+                let observation = append_atc_experience(&cx, pool, &event)
+                    .await
+                    .into_result()
+                    .expect("event-only positive append");
+                assert_eq!(observation.posterior, Vec::<(String, f64)>::new());
+
+                for field in 0..6 {
+                    let mut invalid = valid.clone();
+                    invalid.decision_id += field + 1;
+                    invalid.effect_id += field + 1;
+                    match field {
+                        0 => invalid.evidence_summary = "ghp_synthetic_atc_canary".to_string(),
+                        1 => {
+                            invalid.context = Some(serde_json::json!({
+                                "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                            }));
+                        }
+                        2 => {
+                            invalid.outcome.as_mut().expect("outcome").label =
+                                "ghp_synthetic_atc_canary".to_string();
+                        }
+                        3 => {
+                            invalid.outcome.as_mut().expect("outcome").evidence =
+                                Some(serde_json::json!({
+                                    "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                                }));
+                        }
+                        4 => {
+                            invalid.context = Some(serde_json::json!({
+                                "metric": "x".repeat(16 * 1024)
+                            }));
+                        }
+                        _ => {
+                            let mut nested = serde_json::Value::Null;
+                            for _ in 0..17 {
+                                nested = serde_json::json!([nested]);
+                            }
+                            invalid.outcome.as_mut().expect("outcome").evidence = Some(nested);
+                        }
+                    }
+                    let error = append_atc_experience(&cx, pool, &invalid)
+                        .await
+                        .into_result()
+                        .expect_err("direct append must validate content");
+                    assert!(matches!(
+                        error,
+                        asupersync::OutcomeError::Err(DbError::InvalidArgument { .. })
+                    ));
+                    assert!(!format!("{error:?}").contains("synthetic_atc_canary"));
+                    let counts = if pool.sqlite_path() == ":memory:" {
+                        durability_probe_query(
+                            &cx,
+                            pool,
+                            "SELECT COUNT(*) FROM atc_experiences",
+                            &[],
+                        )
+                        .await
+                        .into_result()
+                        .expect("count memory rows")
+                    } else {
+                        let conn = open_canonical_atc_conn(pool, "reopen after invalid append")
+                            .expect("independent sidecar reopen");
+                        let counts = canonical_query_atc_rows(
+                            &conn,
+                            "SELECT COUNT(*) FROM atc_experiences",
+                            &[],
+                            "count rejected rows",
+                        )
+                        .expect("count sidecar rows");
+                        close_canonical_db_conn(conn, "reopen after invalid append");
+                        counts
+                    };
+                    assert_eq!(
+                        counts.first().and_then(row_first_i64),
+                        Some(2),
+                        "durable store must contain only the two accepted positive rows"
+                    );
+                }
+                let reopened = fetch_durable_atc_experience_by_id(
+                    &cx,
+                    pool,
+                    i64::try_from(baseline.experience_id).expect("id"),
+                )
+                .await
+                .into_result()
+                .expect("reopen")
+                .expect("positive row retained");
+                assert_eq!(reopened, baseline);
+            }
+        });
+    }
+
+    #[test]
+    fn atc_content_validation_preserves_rows_after_rejected_updates() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let (cx, file_pool, _dir) = setup_test_pool("atc_content_updates.db");
+        let memory_pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: "sqlite:///:memory:".to_string(),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("memory pool");
+
+        rt.block_on(async {
+            for pool in [&file_pool, &memory_pool] {
+                let row = make_insert_experience_test_row(
+                    70_100,
+                    80_100,
+                    ExperienceState::Open,
+                    1_700_000_000_000_000,
+                );
+                let mut before = append_atc_experience(&cx, pool, &row)
+                    .await
+                    .into_result()
+                    .expect("append positive row");
+                let first = serde_json::Value::Object(
+                    (0..9)
+                        .map(|index| {
+                            (
+                                format!("first_metric_{index}"),
+                                serde_json::Value::String("x".repeat(4096)),
+                            )
+                        })
+                        .collect(),
+                );
+                transition_atc_experience(
+                    &cx,
+                    pool,
+                    before.experience_id,
+                    ExperienceState::Open,
+                    0,
+                    None,
+                    Some(&first),
+                )
+                .await
+                .into_result()
+                .expect("bounded metric patch accepted");
+                before = fetch_durable_atc_experience_by_id(
+                    &cx,
+                    pool,
+                    i64::try_from(before.experience_id).expect("id"),
+                )
+                .await
+                .into_result()
+                .expect("reopen patched row")
+                .expect("row");
+                let second = serde_json::Value::Object(
+                    (0..9)
+                        .map(|index| {
+                            (
+                                format!("second_metric_{index}"),
+                                serde_json::Value::String("x".repeat(4096)),
+                            )
+                        })
+                        .collect(),
+                );
+                // Each patch is individually valid, but storing both would
+                // cross the shared text budget. Verify transaction rollback.
+                assert!(
+                    transition_atc_experience(
+                        &cx,
+                        pool,
+                        before.experience_id,
+                        ExperienceState::Open,
+                        0,
+                        None,
+                        Some(&second)
+                    )
+                    .await
+                    .into_result()
+                    .is_err()
+                );
+                let after = fetch_durable_atc_experience_by_id(
+                    &cx,
+                    pool,
+                    i64::try_from(before.experience_id).expect("id"),
+                )
+                .await
+                .into_result()
+                .expect("reopen after oversized merge")
+                .expect("row");
+                assert_eq!(after, before);
+                let good = ExperienceOutcome {
+                    observed_ts_micros: 1_700_000_000_010_000,
+                    label: "acknowledged".to_string(),
+                    correct: true,
+                    actual_loss: Some(0.0),
+                    regret: Some(0.0),
+                    evidence: Some(serde_json::json!({"latency_micros": 10_000})),
+                };
+                let mut rollups_before = fetch_atc_rollups(&cx, pool)
+                    .await
+                    .into_result()
+                    .expect("initial rollups");
+                for api in 0..4 {
+                    for field in 0..2 {
+                        let mut bad = good.clone();
+                        if field == 0 {
+                            bad.label = "ghp_synthetic_atc_canary".to_string();
+                        } else {
+                            bad.evidence = Some(serde_json::json!({
+                                "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                            }));
+                        }
+                        let patch = serde_json::json!({
+                            "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                        });
+                        let result = match api {
+                            0 => {
+                                transition_atc_experience(
+                                    &cx,
+                                    pool,
+                                    before.experience_id,
+                                    ExperienceState::Open,
+                                    0,
+                                    None,
+                                    Some(&patch),
+                                )
+                                .await
+                            }
+                            1 => {
+                                resolve_atc_experience(&cx, pool, before.experience_id, &bad).await
+                            }
+                            2 => {
+                                resolve_experience(
+                                    &cx,
+                                    pool,
+                                    before.experience_id,
+                                    &ResolutionKind::Resolved(bad),
+                                )
+                                .await
+                            }
+                            _ => {
+                                overwrite_resolved_atc_experience_outcome(
+                                    &cx,
+                                    pool,
+                                    before.experience_id,
+                                    &bad,
+                                )
+                                .await
+                            }
+                        };
+                        let error = result.into_result().expect_err("invalid update must fail");
+                        assert!(matches!(
+                            error,
+                            asupersync::OutcomeError::Err(DbError::InvalidArgument { .. })
+                        ));
+                        assert!(!format!("{error:?}").contains("synthetic_atc_canary"));
+                        let after = fetch_durable_atc_experience_by_id(
+                            &cx,
+                            pool,
+                            i64::try_from(before.experience_id).expect("id"),
+                        )
+                        .await
+                        .into_result()
+                        .expect("independent reopen")
+                        .expect("row retained");
+                        assert_eq!(after, before, "rejected update changed durable row");
+                        let rollups_after = fetch_atc_rollups(&cx, pool)
+                            .await
+                            .into_result()
+                            .expect("reopen rollups after rejected update");
+                        assert_eq!(rollups_after, rollups_before);
+                    }
+                    if api == 2 {
+                        resolve_atc_experience(&cx, pool, before.experience_id, &good)
+                            .await
+                            .into_result()
+                            .expect("valid outcome resolves");
+                        before = fetch_durable_atc_experience_by_id(
+                            &cx,
+                            pool,
+                            i64::try_from(before.experience_id).expect("id"),
+                        )
+                        .await
+                        .into_result()
+                        .expect("reopen positive resolution")
+                        .expect("resolved row");
+                        assert_eq!(before.state, ExperienceState::Resolved);
+                        assert_eq!(before.outcome.as_ref(), Some(&good));
+                        update_atc_experience_rollup(
+                            &cx,
+                            pool,
+                            "liveness:probe:0",
+                            "liveness",
+                            "probe",
+                            0,
+                            ExperienceState::Resolved,
+                            true,
+                            0.0,
+                            0.0,
+                            10_000,
+                            good.observed_ts_micros,
+                        )
+                        .await
+                        .into_result()
+                        .expect("real positive rollup");
+                        rollups_before = fetch_atc_rollups(&cx, pool)
+                            .await
+                            .into_result()
+                            .expect("reopen positive rollup");
+                        assert_eq!(rollups_before.len(), 1);
+                        assert_eq!(rollups_before[0].2, 1, "resolved_count");
+                    }
+                }
+                overwrite_resolved_atc_experience_outcome(&cx, pool, before.experience_id, &good)
+                    .await
+                    .into_result()
+                    .expect("valid acknowledgement amendment");
+            }
+        });
     }
 
     #[test]
@@ -26970,10 +28808,7 @@ mod tests {
                  INSERT INTO message_recipients (message_id, agent_id, kind)
                  VALUES (1, 2, 'to');
                  INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
-                 VALUES (2, 1, 'to', 200), (3, 1, 'to', 300);
-                 INSERT OR REPLACE INTO inbox_stats
-                     (agent_id, total_count, unread_count, ack_pending_count)
-                 VALUES (2, 99, 99, 99);",
+                 VALUES (2, 1, 'to', 200), (3, 1, 'to', 300);",
             )
             .unwrap();
             // Install the real trigger before pooled transactions begin.
@@ -26990,6 +28825,29 @@ mod tests {
             .unwrap();
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime context");
+                {
+                    // Pool initialization repairs aggregate statistics. Plant
+                    // the rollback witness only after that real startup pass.
+                    let conn = pool.acquire(&cx).await.into_result().unwrap();
+                    conn.execute_raw(
+                        "INSERT OR REPLACE INTO inbox_stats
+                         (agent_id, total_count, unread_count, ack_pending_count)
+                         VALUES (2, 99, 99, 99);",
+                    ).unwrap();
+                    let rows = conn.query_sync(
+                        "SELECT total_count, unread_count, ack_pending_count FROM inbox_stats WHERE agent_id = 2",
+                        &[],
+                    ).unwrap();
+                    assert_eq!(
+                        (
+                            rows[0].get_named::<i64>("total_count").unwrap(),
+                            rows[0].get_named::<i64>("unread_count").unwrap(),
+                            rows[0].get_named::<i64>("ack_pending_count").unwrap(),
+                        ),
+                        (99, 99, 99),
+                        "{label}: rollback witness follows pool initialization"
+                    );
+                }
                 let outcome = if uncapped {
                     mark_all_messages_read_in_project(&cx, &pool, 1, 2).await.map(|_| ())
                 } else {
@@ -27061,6 +28919,9 @@ mod tests {
             let rows = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2", &[]).unwrap();
             assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None, "neither failed action commits direct receipts");
             conn.execute_raw("ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;").unwrap();
+            conn.execute_raw(
+                "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state",
+            ).unwrap();
             drop(conn);
             assert_eq!(
                 mark_all_messages_read_in_project(&cx, &pool, 1, 2)
@@ -31024,6 +32885,11 @@ mod tests {
                             "ALTER TABLE project_mailbox_deliveries RENAME TO saved_cleanup_deliveries",
                         ).expect("preserve delivery table under another name");
                     }
+                    if case == "legacy" {
+                        conn.execute_raw(
+                            "ALTER TABLE inbox_delivery_cursor_state RENAME TO saved_cleanup_cursor_state",
+                        ).expect("preserve cursor authority under another name for the legacy fixture");
+                    }
                     if case == "unreadable" {
                         conn.execute_raw(
                             "ALTER TABLE project_mailbox_receipts RENAME COLUMN read_ts TO unreadable_read_ts",
@@ -33996,10 +35862,23 @@ mod tests {
                 min_connections: 1,
                 max_connections: writers,
                 run_migrations: true,
-                warmup_connections: 0,
+                warmup_connections: 1,
                 ..Default::default()
             };
             let pool = crate::create_pool(&cfg).expect("create pool");
+            // Ensure schema initialization completes before the writer threads
+            // race at the barrier so host load cannot trip the 10s init_gate
+            // before the first autocommit write is issued.
+            let warmup_rt = RuntimeBuilder::current_thread()
+                .build()
+                .expect("warmup runtime");
+            warmup_rt.block_on(async {
+                let cx = Cx::current().expect("warmup cx");
+                assert!(
+                    matches!(acquire_conn(&cx, &pool).await, Outcome::Ok(_)),
+                    "warmup acquire_conn failed"
+                );
+            });
             let per_writer = 8_usize;
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
             // Spawn every writer before joining any: they meet at the barrier.
@@ -34072,6 +35951,137 @@ mod tests {
                 .collect();
             assert_eq!(integrity, vec!["ok".to_string()], "{writers} writers");
         }
+    }
+
+    #[test]
+    fn autocommit_writer_storm_compares_mvcc_and_serialized_modes_and_records_retry_metrics() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let writers = 16_usize;
+        let per_writer = 6_usize;
+        for concurrent_mode_on in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mode_name = if concurrent_mode_on {
+                "mvcc_concurrent"
+            } else {
+                "serialized"
+            };
+            let db_path = dir.path().join(format!("autocommit_ab_{mode_name}.db"));
+            let cfg = crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", db_path.display()),
+                min_connections: 1,
+                max_connections: writers,
+                run_migrations: true,
+                warmup_connections: 1,
+                ..Default::default()
+            };
+            let pool = crate::create_pool(&cfg).expect("create pool");
+            let warmup_rt = RuntimeBuilder::current_thread()
+                .build()
+                .expect("warmup runtime");
+            warmup_rt.block_on(async {
+                let cx = Cx::current().expect("warmup cx");
+                assert!(
+                    matches!(acquire_conn(&cx, &pool).await, Outcome::Ok(_)),
+                    "warmup acquire_conn failed"
+                );
+            });
+
+            let before_metrics = mvcc_retry_metrics();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
+            let mut handles = Vec::with_capacity(writers);
+            for writer in 0..writers {
+                let pool = pool.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let rt = RuntimeBuilder::current_thread()
+                        .build()
+                        .expect("writer runtime");
+                    barrier.wait();
+                    let mut failures = Vec::new();
+                    for row in 0..per_writer {
+                        let slug = format!("ab-{mode_name}-{writer}-{row}");
+                        let outcome = rt.block_on(async {
+                            let cx = Cx::current().expect("runtime installs a context");
+                            run_with_mvcc_retry(&cx, "autocommit ab insert", || async {
+                                let conn = match acquire_conn(&cx, &pool).await {
+                                    Outcome::Ok(conn) => conn,
+                                    Outcome::Err(error) => return Outcome::Err(error),
+                                    Outcome::Cancelled(reason) => {
+                                        return Outcome::Cancelled(reason);
+                                    }
+                                    Outcome::Panicked(payload) => {
+                                        return Outcome::Panicked(payload);
+                                    }
+                                };
+                                let pragma = if concurrent_mode_on {
+                                    "PRAGMA fsqlite.concurrent_mode = ON"
+                                } else {
+                                    "PRAGMA fsqlite.concurrent_mode = OFF"
+                                };
+                                let _ = conn.execute_raw(pragma);
+                                match conn.execute_raw(&format!(
+                                    "INSERT INTO projects (slug, human_key, created_at) \
+                                         VALUES ('{slug}', '/tmp/{slug}', 0)"
+                                )) {
+                                    Ok(()) => Outcome::Ok(()),
+                                    Err(error) => Outcome::Err(map_sql_error(&error)),
+                                }
+                            })
+                            .await
+                        });
+                        if !matches!(outcome, Outcome::Ok(())) {
+                            failures.push(format!("{slug}: {outcome:?}"));
+                        }
+                    }
+                    failures
+                }));
+            }
+            let failures: Vec<String> = handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("writer thread"))
+                .collect();
+            let after_metrics = mvcc_retry_metrics();
+            assert!(
+                failures.is_empty(),
+                "mode={mode_name}: expected zero lost rows / RESOURCE_BUSY failures, got {failures:?}"
+            );
+            assert!(
+                after_metrics.retries_total >= before_metrics.retries_total
+                    && after_metrics.write_contention_retries_total
+                        >= before_metrics.write_contention_retries_total,
+                "mode={mode_name}: retry counters must be monotonic ({before_metrics:?} -> {after_metrics:?})"
+            );
+            drop(pool);
+
+            let verify = crate::CanonicalDbConn::open_file(db_path.display().to_string())
+                .expect("independent C SQLite connection");
+            let count = verify
+                .query_sync("SELECT count(*) FROM projects", &[])
+                .expect("count projects")
+                .first()
+                .and_then(|row| row.get_as::<i64>(0).ok());
+            assert_eq!(
+                count,
+                Some(i64::try_from(writers * per_writer).expect("row count fits")),
+                "mode={mode_name}: autocommit writers must lose no rows"
+            );
+            let integrity: Vec<String> = verify
+                .query_sync("PRAGMA integrity_check", &[])
+                .expect("integrity_check")
+                .iter()
+                .filter_map(|row| row.get_as::<String>(0).ok())
+                .collect();
+            assert_eq!(integrity, vec!["ok".to_string()], "mode={mode_name}");
+        }
+
+        // Also verify the rolling per-minute counter directly when an MVCC conflict is retried.
+        let before = mvcc_retry_metrics();
+        MVCC_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MVCC_RETRIES_LAST_MINUTE.record();
+        let after = mvcc_retry_metrics();
+        assert!(after.retries_total > before.retries_total);
+        assert!(after.retries_last_minute >= 1);
     }
 
     #[test]
@@ -37180,6 +39190,10 @@ mod tests {
             let conn = pool.acquire(&cx).await.into_result().unwrap();
             conn.execute_raw("ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;")
                 .unwrap();
+            conn.execute_raw(
+                "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state",
+            )
+            .unwrap();
             drop(conn);
             let rows = fetch_unacked_for_agent(&cx, &pool, 1, 2, 10)
                 .await

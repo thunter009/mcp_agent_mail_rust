@@ -52,6 +52,7 @@ fastmcp-transport.workspace = true
 chrono.workspace = true
 web-time.workspace = true
 dirs.workspace = true
+git2.workspace = true
 glob.workspace = true
 walkdir.workspace = true
 sha2.workspace = true

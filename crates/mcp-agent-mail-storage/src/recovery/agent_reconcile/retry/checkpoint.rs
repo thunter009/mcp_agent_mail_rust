@@ -60,6 +60,11 @@ impl Binding {
         }
         let database = std::fs::canonicalize(database)?;
         let archive = std::fs::canonicalize(archive)?;
+        #[cfg(windows)]
+        let source = mcp_agent_mail_core::disk::open_regular_file_no_follow(&database)?;
+        #[cfg(windows)]
+        let metadata = source.metadata()?;
+        #[cfg(not(windows))]
         let metadata = std::fs::metadata(&database)?;
         if !metadata.is_file() || !archive.is_dir() {
             return Err(invalid(
@@ -76,7 +81,15 @@ impl Binding {
             use std::os::unix::fs::MetadataExt;
             format!("{}:{}:{created:?}", metadata.dev(), metadata.ino())
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let file_identity = {
+            let (volume, index) = mcp_agent_mail_core::disk::windows_file_identity(&source)?;
+            let created = created.ok_or_else(|| invalid("source has no stable file identity"))?;
+            // NTFS can preserve creation time when a different file replaces
+            // this path. Bind to the opened file's identity as well.
+            format!("{volume}:{index}:{created:?}")
+        };
+        #[cfg(not(any(unix, windows)))]
         let file_identity = format!(
             "{:?}",
             created.ok_or_else(|| invalid("source has no stable file identity"))?
@@ -278,6 +291,13 @@ fn check_path(path: &Path) -> io::Result<()> {
                     return Err(invalid("checkpoint path has multiple hard links"));
                 }
             }
+            #[cfg(windows)]
+            {
+                let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
+                if mcp_agent_mail_core::disk::windows_file_link_count(&file)? != 1 {
+                    return Err(invalid("checkpoint path has multiple hard links"));
+                }
+            }
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -308,8 +328,26 @@ impl Store {
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let lock = options.open(&lock_path)?;
-        FileExt::try_lock_exclusive(&lock)?;
+        FileExt::try_lock_exclusive(&lock).map_err(|error| {
+            // Windows reports ERROR_LOCK_VIOLATION, which std does not map to
+            // WouldBlock. A live owner must defer repair, not select the
+            // memory-only fallback used for unavailable checkpoint storage.
+            if error
+                .raw_os_error()
+                .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
+            {
+                io::Error::new(io::ErrorKind::WouldBlock, error)
+            } else {
+                error
+            }
+        })?;
         let store = Self {
             binding,
             path,
@@ -331,6 +369,16 @@ impl Store {
         {
             use std::os::unix::fs::MetadataExt;
             if opened.nlink() != 1 || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+                return Err(invalid("checkpoint lock identity changed"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let named_file =
+                mcp_agent_mail_core::disk::open_regular_file_no_follow(&self.lock_path)?;
+            if mcp_agent_mail_core::disk::windows_file_identity(&self.lock)?
+                != mcp_agent_mail_core::disk::windows_file_identity(&named_file)?
+            {
                 return Err(invalid("checkpoint lock identity changed"));
             }
         }
@@ -547,6 +595,19 @@ mod tests {
         Binding::at(&database, &archive, "aabb".into()).unwrap()
     }
 
+    #[cfg(windows)]
+    fn match_creation_time(path: &Path, original: &File) {
+        use std::os::windows::fs::FileTimesExt as _;
+
+        let created = original.metadata().unwrap().created().unwrap();
+        let replacement =
+            mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(path).unwrap();
+        replacement
+            .set_times(std::fs::FileTimes::new().set_created(created))
+            .unwrap();
+        assert_eq!(replacement.metadata().unwrap().created().unwrap(), created);
+    }
+
     fn debt(now: Instant) -> AgentReconcileCursor {
         let mut cursor = AgentReconcileCursor {
             source_identity: "live-pool-only".into(),
@@ -689,8 +750,13 @@ mod tests {
                 .path()
                 .unwrap()
         );
+        #[cfg(windows)]
+        let retained =
+            mcp_agent_mail_core::disk::open_regular_file_no_follow(&before.database).unwrap();
         std::fs::rename(&before.database, temp.path().join("retained-database")).unwrap();
         std::fs::write(&before.database, b"source identity").unwrap();
+        #[cfg(windows)]
+        match_creation_time(&before.database, &retained);
         let replacement = Binding::at(&before.database, &before.archive, "aabb".into()).unwrap();
         assert_ne!(replacement, before);
         assert!(snapshot.validate(&replacement).is_err());
@@ -700,26 +766,28 @@ mod tests {
     fn store_round_trip_holds_exclusive_ownership_until_drop() {
         let temp = tempfile::tempdir().unwrap();
         let binding = binding(&temp);
+        #[cfg(windows)]
+        assert!(matches!(
+            binding.database.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+        ));
         let store = Store::open(binding.clone()).unwrap();
         assert!(store.load().unwrap().is_none());
-        store.save(&debt(Instant::now())).unwrap();
+        let mut cursor = debt(Instant::now());
+        store.save(&cursor).unwrap();
         assert_eq!(store.load().unwrap().unwrap().after, 432);
         assert_eq!(
             Store::open(binding.clone()).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         assert!(!binding.archive.join(".git").exists());
+        cursor.after = 433;
+        store.save(&cursor).unwrap();
         drop(store);
-        assert_eq!(
-            Store::open(binding)
-                .unwrap()
-                .load()
-                .unwrap()
-                .unwrap()
-                .retries
-                .len(),
-            2
-        );
+        let restored = Store::open(binding).unwrap().load().unwrap().unwrap();
+        assert_eq!(restored.after, 433);
+        assert_eq!(restored.retries.len(), 2);
     }
 
     #[test]
@@ -734,6 +802,55 @@ mod tests {
             assert!(store.load().is_err());
             assert_eq!(std::fs::read(&store.path).unwrap(), bytes);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hardlinked_checkpoint_and_lock_paths_fail_closed() {
+        for is_lock in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let binding = binding(&temp);
+            let checkpoint = binding.path().unwrap();
+            let lock = checkpoint.with_extension("json.lock");
+            let unsafe_path = if is_lock { &lock } else { &checkpoint };
+            let evidence = temp.path().join(if is_lock {
+                "lock-evidence"
+            } else {
+                "checkpoint-evidence"
+            });
+            std::fs::write(&evidence, b"preserve me").unwrap();
+            std::fs::hard_link(&evidence, unsafe_path).unwrap();
+
+            let error = Store::open(binding).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert!(error.to_string().contains("multiple hard links"), "{error}");
+            assert_eq!(std::fs::read(&evidence).unwrap(), b"preserve me");
+            assert_eq!(std::fs::read(unsafe_path).unwrap(), b"preserve me");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_replaced_lock_with_equal_creation_time_cannot_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let binding = binding(&temp);
+        let original = Store::open(binding.clone()).unwrap();
+        let mut cursor = debt(Instant::now());
+        original.save(&cursor).unwrap();
+        let previous = std::fs::read(&original.path).unwrap();
+        std::fs::rename(&original.lock_path, temp.path().join("retained-lock")).unwrap();
+        std::fs::write(&original.lock_path, b"replacement owner").unwrap();
+        match_creation_time(&original.lock_path, &original.lock);
+        let replacement = Store::open(binding).unwrap();
+        assert!(original.load().is_err());
+        cursor.after = 433;
+        assert!(original.save(&cursor).is_err());
+        assert_eq!(std::fs::read(&original.path).unwrap(), previous);
+        replacement.save(&cursor).unwrap();
+        assert_eq!(replacement.load().unwrap().unwrap().after, 433);
+        let published = std::fs::read(&replacement.path).unwrap();
+        assert!(original.save(&cursor).is_err());
+        assert_eq!(std::fs::read(&replacement.path).unwrap(), published);
     }
 
     #[cfg(unix)]
@@ -841,6 +958,42 @@ mod tests {
         assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
         assert!(!String::from_utf8_lossy(&bytes).contains("never-checkpoint-this-token"));
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn gh369_competing_checkpoint_owner_defers_agent_repair_without_memory_fallback() {
+        with_mailbox(|cx, pool, config, _| {
+            let stop = AtomicBool::new(false);
+            let owner = Store::open(Binding::capture(cx, pool, config, &stop).unwrap()).unwrap();
+            owner.save(&AgentReconcileCursor::default()).unwrap();
+            let saved = std::fs::read(&owner.path).unwrap();
+            let profile_path = config
+                .storage_root
+                .join("projects/project/agents/BlueLake/profile.json");
+            let mut contender = AgentReconcileCursor::default();
+            for _ in 0..3 {
+                let error = contender
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap_err();
+                assert_eq!(
+                    error,
+                    "agent reconciliation deferred: checkpoint is owned by another worker"
+                );
+                assert_eq!(contender.after, 0);
+                assert!(!contender.retries.persistence.restore_attempted);
+                assert!(!contender.retries.persistence.warned);
+                assert!(!profile_path.exists());
+                assert_eq!(std::fs::read(&owner.path).unwrap(), saved);
+            }
+            drop(owner);
+            let resumed = contender
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!(resumed.repaired, 1);
+            profile(config);
+            let store = contender.retries.persistence.store.as_ref().unwrap();
+            assert_eq!(store.load().unwrap().unwrap().after, contender.after);
+        });
     }
 
     #[test]
