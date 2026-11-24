@@ -11,6 +11,7 @@ use crate::DbConn;
 use crate::error::{DbError, DbResult, is_lock_error};
 use crate::integrity;
 use crate::never_written_pages::{self, NeverWrittenOrphanPages};
+use crate::pool::{SQLITE_INVENTORY_BUSY_RETRY_EXHAUSTED, is_mailbox_inventory_retry_exhausted};
 use crate::queries::UNKNOWN_SENDER_DISPLAY;
 use crate::schema;
 use asupersync::{Cx, Outcome};
@@ -1564,23 +1565,35 @@ where
     primary_anchor.verify_unchanged(action).map_err(|error| {
         AutomaticRecoveryRunError::admission(AutomaticRecoveryAdmissionFailureKind::Other, error)
     })?;
-    let _breaker_file_lock =
-        crate::recovery_breaker::try_acquire_file_lock(primary_path).map_err(|error| {
-            let reason = if error.kind() == std::io::ErrorKind::WouldBlock
-                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-            {
-                "another process owns the durable recovery-breaker election lock"
-            } else {
-                "the durable recovery-breaker election lock could not be acquired"
-            };
-            AutomaticRecoveryRunError::admission(
-                AutomaticRecoveryAdmissionFailureKind::Other,
-                SqlError::Custom(format!(
-                    "{action} for {} was deferred because {reason}: {error}",
-                    primary_path.display()
-                )),
+    let breaker_file_lock = {
+        #[cfg(unix)]
+        {
+            crate::recovery_breaker::try_acquire_file_lock_in_parent(
+                primary_path,
+                &primary_anchor.parent_dir,
             )
-        })?;
+        }
+        #[cfg(not(unix))]
+        {
+            crate::recovery_breaker::try_acquire_file_lock(primary_path)
+        }
+    }
+    .map_err(|error| {
+        let reason = if error.kind() == std::io::ErrorKind::WouldBlock
+            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+        {
+            "another process owns the durable recovery-breaker election lock"
+        } else {
+            "the durable recovery-breaker election lock could not be acquired"
+        };
+        AutomaticRecoveryRunError::admission(
+            AutomaticRecoveryAdmissionFailureKind::Other,
+            SqlError::Custom(format!(
+                "{action} for {} was deferred because {reason}: {error}",
+                primary_path.display()
+            )),
+        )
+    })?;
     primary_anchor.verify_unchanged(action).map_err(|error| {
         AutomaticRecoveryRunError::admission(AutomaticRecoveryAdmissionFailureKind::Other, error)
     })?;
@@ -1593,7 +1606,7 @@ where
     // failures for the same recovery lineage in a sidecar and refuses HERE,
     // before any capture, until the cooldown elapses, completed-attempt content
     // changes, or an operator path runs under RecoveryBreakerBypassGuard.
-    let breaker_prior = match crate::recovery_breaker::load(primary_path) {
+    let breaker_prior = match breaker_file_lock.load() {
         Ok(state) => state,
         Err(error) if breaker_bypass => {
             tracing::warn!(
@@ -1676,7 +1689,7 @@ where
                 error,
             )
         })?;
-        crate::recovery_breaker::store(primary_path, &armed).map_err(|error| {
+        breaker_file_lock.store(&armed).map_err(|error| {
             AutomaticRecoveryRunError::admission(
                 AutomaticRecoveryAdmissionFailureKind::Other,
                 SqlError::Custom(format!(
@@ -1690,6 +1703,21 @@ where
         None
     };
 
+    // Operator bypass only bypasses breaker history, never the election.
+    // Mutation-only admission has no attempt write to perform this check.
+    let revalidate_breaker_election = |context: &str| {
+        breaker_file_lock.revalidate().map_err(|error| {
+            AutomaticRecoveryRunError::admission(
+                AutomaticRecoveryAdmissionFailureKind::Other,
+                SqlError::Custom(format!(
+                    "{action} for {} {context} because durable recovery election authority changed: {error}",
+                    primary_path.display()
+                )),
+            )
+        })
+    };
+    revalidate_breaker_election("was refused before execution")?;
+
     let operation_result = if let Some(mut armed) = armed_attempt {
         // Preserve the original panic payload. Retargeting is best effort:
         // if persistence fails (or the process aborts instead of unwinding),
@@ -1700,7 +1728,7 @@ where
                 if primary_anchor.verify_parent_only(action).is_ok() {
                     armed.db_fingerprint = recovery_breaker_fingerprint(primary_path, None);
                     armed.last_failure_unix = now_unix();
-                    if let Err(error) = crate::recovery_breaker::store(primary_path, &armed) {
+                    if let Err(error) = breaker_file_lock.store(&armed) {
                         tracing::error!(
                             path = %primary_path.display(),
                             %error,
@@ -1714,6 +1742,11 @@ where
     } else {
         operation()
     };
+    let terminal_context = match &operation_result {
+        Ok(_) => "completed but its result was refused".to_string(),
+        Err(error) => format!("failed ({error}) and its result was refused"),
+    };
+    revalidate_breaker_election(&terminal_context)?;
     if outcome_policy == RecoveryAdmissionOutcomePolicy::GuardMutationOnly {
         return operation_result.map_err(AutomaticRecoveryRunError::Operation);
     }
@@ -1730,8 +1763,11 @@ where
                 primary_path,
                 None,
             ));
-            if let Err(error) = crate::recovery_breaker::store(primary_path, &cleared) {
+            if let Err(error) = breaker_file_lock.store(&cleared) {
                 if breaker_bypass {
+                    revalidate_breaker_election(
+                        "completed but its outcome could not be published",
+                    )?;
                     tracing::warn!(
                         path = %primary_path.display(),
                         %error,
@@ -1793,7 +1829,7 @@ where
                         prior
                     },
                 );
-                if let Err(store_error) = crate::recovery_breaker::store(primary_path, &restored) {
+                if let Err(store_error) = breaker_file_lock.store(&restored) {
                     tracing::warn!(
                         path = %primary_path.display(),
                         error = %store_error,
@@ -1824,8 +1860,11 @@ where
                     parked. Intervene with `am doctor repair` / `am doctor reconstruct`."
                 );
             }
-            if let Err(store_error) = crate::recovery_breaker::store(primary_path, &failed) {
+            if let Err(store_error) = breaker_file_lock.store(&failed) {
                 if breaker_bypass {
+                    revalidate_breaker_election(&format!(
+                        "failed ({error}) and its outcome could not be published"
+                    ))?;
                     tracing::warn!(
                         path = %primary_path.display(),
                         error = %store_error,
@@ -2763,10 +2802,10 @@ pub fn evaluate_write_route(
 /// a 16-hour outage was undiagnosable for exactly this reason). 10s leaves the
 /// dispatcher 20s of headroom to surface the attributed failure.
 ///
-/// The timeout bounds only the *wait* for a connection: the
-/// connection-create/init path (migrations, archive reconstruction) is not cut
-/// off by it, so a slow first-time init still completes. Waiters on that init
-/// are bounded separately by [`SqliteInitGate`].
+/// The acquisition deadline includes connection creation and initialization.
+/// A non-preemptible initialization call can run past it, but the pool checks
+/// the deadline before publishing the connection and refuses a late success.
+/// Waiters on another initializer are also bounded by [`SqliteInitGate`].
 ///
 /// Override via `DATABASE_POOL_TIMEOUT` (seconds; values of 1000 or more are read
 /// as milliseconds, see [`pool_timeout_ms_from_setting`]); sizing via
@@ -2893,8 +2932,16 @@ impl DbPoolConfig {
     ///    restore the legacy Python defaults (not recommended for production).
     #[must_use]
     pub fn from_env() -> Self {
-        let core_config = mcp_agent_mail_core::Config::from_env();
+        Self::from_config(&mcp_agent_mail_core::Config::from_env())
+    }
 
+    /// Build the serving pool from an already-resolved mailbox configuration.
+    ///
+    /// Startup and request admission must use the same mailbox authority and
+    /// pool shape. Re-reading ambient configuration during warmup can initialize
+    /// a different pool from the one the listener will actually serve.
+    #[must_use]
+    pub fn from_config(core_config: &mcp_agent_mail_core::Config) -> Self {
         // Config reads DATABASE_URL via infra_env_value (a project-local .env
         // cannot hijack the database path) and, when it is unset, derives the
         // storage-root-relative default.
@@ -2929,7 +2976,7 @@ impl DbPoolConfig {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0)
             .min(min_conn);
-        let storage_root = core_config.storage_root;
+        let storage_root = core_config.storage_root.clone();
         let cache_budget_kb = core_config.database_cache_budget_kb;
 
         Self {
@@ -4157,7 +4204,11 @@ impl DbPool {
                         // released when recovery finishes), so a checkout
                         // that lost the fence race retries like a failed
                         // validation ping instead of failing the tool call.
-                        is_checkout_validation_failure(&msg) || msg.contains("recovery in progress")
+                        // Inventory preflight owns a separate bounded wait;
+                        // do not restart it after that budget is exhausted.
+                        !is_mailbox_inventory_retry_exhausted(&msg)
+                            && (is_checkout_validation_failure(&msg)
+                                || msg.contains("recovery in progress"))
                     } =>
                 {
                     attempt += 1;
@@ -4530,20 +4581,23 @@ impl DbPool {
 
     /// Eagerly open up to `n` connections to avoid first-burst latency.
     ///
-    /// Connections are acquired and immediately returned to the pool idle set.
-    /// Bounded: stops after `timeout` elapses or on first acquire error.
+    /// Connections are held through warmup, then returned to the pool idle set.
+    /// Pending acquisitions share one `timeout` budget and stop on first error.
+    /// Synchronous initialization must yield before a timeout can be observed.
     /// Returns the number of connections successfully warmed up.
     pub async fn warmup(&self, cx: &Cx, n: usize, timeout: std::time::Duration) -> usize {
-        let deadline = Instant::now() + timeout;
+        let deadline = cx.now() + timeout;
         let mut opened = 0usize;
         // Acquire connections in batches; hold them briefly then release.
         let mut batch: Vec<PooledConnection<DbConn>> = Vec::with_capacity(n);
         for _ in 0..n {
-            if Instant::now() >= deadline {
+            if cx.now() >= deadline {
                 break;
             }
-            match self.acquire(cx).await {
-                Outcome::Ok(conn) => {
+            // Dropping a timed-out checkout removes its pending waiter without
+            // cancelling the caller or releasing another caller's connection.
+            match asupersync::time::timeout_at(deadline, self.acquire(cx)).await {
+                Ok(Outcome::Ok(conn)) => {
                     batch.push(conn);
                     opened += 1;
                 }
@@ -5970,6 +6024,17 @@ struct PoolCacheKey {
     max_lifetime_ms: u64,
 }
 
+impl PoolCacheKey {
+    fn same_pool_shape(&self, other: &Self) -> bool {
+        self.sqlite_identity == other.sqlite_identity
+            && self.storage_root_identity == other.storage_root_identity
+            && self.min_connections == other.min_connections
+            && self.max_connections == other.max_connections
+            && self.acquire_timeout_ms == other.acquire_timeout_ms
+            && self.max_lifetime_ms == other.max_lifetime_ms
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SqliteInitGateKey {
     sqlite_identity: Option<PathBuf>,
@@ -5978,8 +6043,66 @@ struct SqliteInitGateKey {
 
 static SQLITE_INIT_GATES: OnceLock<OrderedRwLock<HashMap<SqliteInitGateKey, Arc<SqliteInitGate>>>> =
     OnceLock::new();
-static POOL_CACHE: OnceLock<OrderedRwLock<HashMap<PoolCacheKey, Weak<Pool<DbConn>>>>> =
-    OnceLock::new();
+#[derive(Clone)]
+struct CachedPool {
+    pool: Weak<Pool<DbConn>>,
+    sqlite_authority: Option<Weak<FrozenDirectoryAuthority>>,
+    storage_root_authority: Weak<FrozenDirectoryAuthority>,
+}
+
+impl CachedPool {
+    fn new(pool: &DbPool) -> Self {
+        Self {
+            pool: Arc::downgrade(&pool.pool),
+            sqlite_authority: pool.sqlite_authority.as_ref().map(Arc::downgrade),
+            storage_root_authority: Arc::downgrade(&pool.storage_root_authority),
+        }
+    }
+
+    /// Reuse the original frozen descriptors, including directories latched
+    /// after lazy construction. A freshly resolved wrapper must never forget
+    /// those bindings or mistake their legitimate creation for a new engine.
+    fn bind_authority(&self, requested: &DbPoolAuthority) -> Option<DbPoolAuthority> {
+        let sqlite_authority = match self.sqlite_authority.as_ref() {
+            Some(authority) => Some(authority.upgrade()?),
+            None => None,
+        };
+        let storage_root_authority = self.storage_root_authority.upgrade()?;
+        validate_frozen_sqlite_open_authority_with_descriptor(
+            &requested.sqlite_path,
+            requested.sqlite_identity.as_deref(),
+            sqlite_authority.as_deref(),
+            "cached pool authority",
+        )
+        .ok()?;
+        verify_frozen_storage_root_with_descriptor(
+            &requested.storage_root,
+            &requested.storage_root_alias,
+            &storage_root_authority,
+            "cached pool authority",
+        )
+        .ok()?;
+        if sqlite_authority
+            .as_ref()
+            .map(|authority| authority.materialized_chain_ids())
+            != requested
+                .sqlite_authority
+                .as_ref()
+                .map(|authority| authority.existing_chain_ids())
+            || storage_root_authority.materialized_chain_ids()
+                != requested.storage_root_authority.existing_chain_ids()
+        {
+            return None;
+        }
+        Some(DbPoolAuthority {
+            sqlite_authority,
+            storage_root_authority,
+            ..requested.clone()
+        })
+    }
+}
+
+static POOL_CACHE: OnceLock<OrderedRwLock<HashMap<PoolCacheKey, CachedPool>>> = OnceLock::new();
 /// Strict query-only pools for the live mailbox read lane, held strongly.
 ///
 /// Request-path reads used to build a fresh uncached pool per call, so every
@@ -6009,16 +6132,13 @@ struct LiveQueryOnlyPoolEntry {
     pool: DbPool,
 }
 
-/// `(st_dev, st_ino)` widened to `u64`: `dev_t` is `i32` on macOS, `u64` on Linux.
-#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
-#[cfg(unix)]
-fn stat_file_id(stat: &rustix::fs::Stat) -> (u64, u64) {
-    (stat.st_dev as u64, stat.st_ino as u64)
+fn live_query_only_file_id(sqlite_identity: &Path) -> Option<(u64, u64)> {
+    health_probe_file_stamp(sqlite_identity)
+        .ok()
+        .flatten()
+        .map(|stamp| stamp.identity)
 }
 
-fn live_query_only_file_id(sqlite_identity: &Path) -> Option<(u64, u64)> {
-    health_probe_file_stamp(sqlite_identity).map(|(device, file, _, _)| (device, file))
-}
 /// Upper bound on [`LIVE_QUERY_ONLY_POOL_CACHE`] entries. A server reads one
 /// mailbox, so this only binds processes that touch many mailboxes (a test
 /// binary creates one per test), where an unbounded strong registry would pin
@@ -6042,7 +6162,7 @@ fn retire_cached_runtime_state_after_recovery_with_owner(
     trigger: &str,
     initializing_owner: Option<&InitializingPoolOwner>,
 ) {
-    let (mut retired_pools, initializing_cache_keys) = {
+    let (mut retired_pools, initializing_cache_entries) = {
         let cache =
             POOL_CACHE.get_or_init(|| OrderedRwLock::new(LockLevel::DbPoolCache, HashMap::new()));
         let mut guard = cache.write();
@@ -6052,11 +6172,13 @@ fn retire_cached_runtime_state_after_recovery_with_owner(
             .cloned()
             .collect::<Vec<_>>();
         let mut pools = Vec::new();
-        let mut initializing_cache_keys = Vec::new();
+        let mut initializing_cache_entries = Vec::new();
         for key in &matching_keys {
-            if let Some(pool) = guard.remove(key).and_then(|weak| weak.upgrade()) {
+            if let Some(entry) = guard.remove(key)
+                && let Some(pool) = entry.pool.upgrade()
+            {
                 if initializing_owner.is_some_and(|owner| Arc::ptr_eq(&owner.pool, &pool)) {
-                    initializing_cache_keys.push(key.clone());
+                    initializing_cache_entries.push((key.clone(), entry));
                 }
                 if !pools
                     .iter()
@@ -6084,7 +6206,7 @@ fn retire_cached_runtime_state_after_recovery_with_owner(
                 false
             });
         }
-        (pools, initializing_cache_keys)
+        (pools, initializing_cache_entries)
     };
 
     let (message_id_allocator_invalidated, retired_generations, adopted_initializing_owner) = {
@@ -6202,10 +6324,8 @@ fn retire_cached_runtime_state_after_recovery_with_owner(
         let cache =
             POOL_CACHE.get_or_init(|| OrderedRwLock::new(LockLevel::DbPoolCache, HashMap::new()));
         let mut guard = cache.write();
-        for key in initializing_cache_keys {
-            guard
-                .entry(key)
-                .or_insert_with(|| Arc::downgrade(&owner.pool));
+        for (key, entry) in initializing_cache_entries {
+            guard.entry(key).or_insert(entry);
         }
     }
 
@@ -6477,7 +6597,37 @@ struct FrozenDirectoryAuthority {
     latched_suffix_dirs: Mutex<Vec<(u64, u64)>>,
 }
 
+/// The `(st_dev, st_ino)` identity that frozen directory authorities record and compare.
+// stat field widths differ across Unix targets (macOS st_dev is i32); std's
+// dev() widens with the same `as u64`, so both sides compare alike.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+const fn stat_dir_identity(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
 impl FrozenDirectoryAuthority {
+    #[must_use]
+    fn materialized_chain_ids(&self) -> Vec<(u64, u64)> {
+        let chain = self.existing_chain_ids();
+        #[cfg(unix)]
+        {
+            let mut chain = chain;
+            chain.extend(
+                self.latched_suffix_dirs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .copied(),
+            );
+            chain
+        }
+        #[cfg(not(unix))]
+        {
+            chain
+        }
+    }
+
     #[must_use]
     fn existing_chain_ids(&self) -> Vec<(u64, u64)> {
         #[cfg(unix)]
@@ -6630,8 +6780,7 @@ impl FrozenDirectoryAuthority {
                 ),
             })?;
             let mut anchor_dir = std::fs::File::from(root_fd);
-            let mut ancestor_chain =
-                vec![(PathBuf::from("/"), stat_file_id(&root_stat))];
+            let mut ancestor_chain = vec![(PathBuf::from("/"), stat_dir_identity(&root_stat))];
             let mut unresolved_suffix = Vec::new();
             let mut current_path = PathBuf::from("/");
 
@@ -6674,10 +6823,8 @@ impl FrozenDirectoryAuthority {
                                         }
                                     })?;
                                 anchor_dir = resolved_file;
-                                ancestor_chain.push((
-                                    resolved.clone(),
-                                    stat_file_id(&resolved_stat),
-                                ));
+                                ancestor_chain
+                                    .push((resolved.clone(), stat_dir_identity(&resolved_stat)));
                                 current_path = resolved;
                                 continue;
                             }
@@ -6733,8 +6880,7 @@ impl FrozenDirectoryAuthority {
                             });
                         }
                         anchor_dir = std::fs::File::from(next_fd);
-                        ancestor_chain
-                            .push((current_path.clone(), stat_file_id(&next_stat)));
+                        ancestor_chain.push((current_path.clone(), stat_dir_identity(&next_stat)));
                     }
                     Err(rustix::io::Errno::NOENT) => {
                         missing_started = true;
@@ -6824,7 +6970,7 @@ impl FrozenDirectoryAuthority {
             ))
         })?;
         if let Some((_, expected_root)) = self.ancestor_chain.first()
-            && stat_file_id(&root_stat) != *expected_root
+            && stat_dir_identity(&root_stat) != *expected_root
         {
             return Err(SqlError::Custom(format!(
                 "{context}: root directory identity changed while verifying {} authority {}; refusing to cross {} authority",
@@ -6889,7 +7035,7 @@ impl FrozenDirectoryAuthority {
                         self.authority_name
                     ))
                 })?;
-                if stat_file_id(&next_stat) != stat_file_id(&entry_stat) {
+                if stat_dir_identity(&next_stat) != stat_dir_identity(&entry_stat) {
                     return Err(SqlError::Custom(format!(
                         "{context}: frozen {} ancestor {} changed concurrently during verification; refusing to cross {} authority",
                         self.authority_name,
@@ -6907,7 +7053,7 @@ impl FrozenDirectoryAuthority {
                     self.authority_name
                 ))
             })?;
-            if stat_file_id(&walk_stat) != *expected_id {
+            if stat_dir_identity(&walk_stat) != *expected_id {
                 return Err(SqlError::Custom(format!(
                     "{context}: frozen {} ancestor {} was replaced with a different directory inode; refusing to cross {} authority",
                     self.authority_name,
@@ -6934,8 +7080,8 @@ impl FrozenDirectoryAuthority {
                 self.authority_name
             ))
         })?;
-        if stat_file_id(&anchor_live_stat)
-            != stat_file_id(&walk_final_stat)
+        if stat_dir_identity(&anchor_live_stat)
+            != stat_dir_identity(&walk_final_stat)
             || anchor_live_stat.st_nlink == 0
         {
             return Err(SqlError::Custom(format!(
@@ -7004,8 +7150,8 @@ impl FrozenDirectoryAuthority {
                             self.authority_name
                         ))
                     })?;
-                    if stat_file_id(&next_stat)
-                        != stat_file_id(&entry_stat)
+                    if stat_dir_identity(&next_stat)
+                        != stat_dir_identity(&entry_stat)
                         || FileType::from_raw_mode(next_stat.st_mode) != FileType::Directory
                     {
                         return Err(SqlError::Custom(format!(
@@ -7015,7 +7161,7 @@ impl FrozenDirectoryAuthority {
                             self.authority_name
                         )));
                     }
-                    let observed_id = stat_file_id(&next_stat);
+                    let observed_id = stat_dir_identity(&next_stat);
                     if let Some(expected_id) = latched.get(idx).copied() {
                         if observed_id != expected_id {
                             return Err(SqlError::Custom(format!(
@@ -8017,13 +8163,13 @@ async fn run_sqlite_init_once(
     }
 
     // Rebuild inbox_stats from ground truth, drop legacy triggers, and fix
-    // mixed-scale timestamps left by the Python server.
+    // mixed-scale timestamps left by the Python server. A rolled-back repair
+    // preserves the old data, but does not prove that mail is ready to serve.
+    // Keep the initialization gate retryable until the repair really succeeds.
     if let Err(err) = startup_data_repairs(&runtime_conn) {
-        tracing::warn!(
-            path = %sqlite_path,
-            error = %err,
-            "startup data repairs failed; some counters/timestamps may be stale"
-        );
+        return Outcome::Err(SqlError::Custom(format!(
+            "sqlite init stage=startup_data_repairs failed: {err}"
+        )));
     }
 
     drop(runtime_conn);
@@ -8090,76 +8236,81 @@ async fn initialize_in_memory_connection(
 
 /// One-shot data repairs run at startup before pool connections are handed out.
 ///
-/// 1. Drop legacy `inbox_stats` triggers (redundant with explicit rebuilds).
-/// 2. Rebuild `inbox_stats` from ground truth.
-/// 3. Fix mixed-scale timestamps (seconds/millis → microseconds).
+/// Normalize legacy timestamps before rebuilding their derived inbox counters.
+/// Publish the repair atomically: a failed recount must not leave an empty
+/// `inbox_stats` table, partially normalized messages, or removed triggers.
 #[allow(clippy::result_large_err)]
 fn startup_data_repairs(conn: &DbConn) -> Result<(), SqlError> {
-    // ── inbox_stats rebuild ──────────────────────────────────────────
-    let has_inbox_stats = !conn
-        .query_sync(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='inbox_stats'",
-            &[],
-        )?
-        .is_empty();
-
-    if has_inbox_stats {
-        // Drop legacy triggers to prevent double-counting.
-        conn.execute_raw("DROP TRIGGER IF EXISTS trg_inbox_stats_insert")?;
-        conn.execute_raw("DROP TRIGGER IF EXISTS trg_inbox_stats_mark_read")?;
-        conn.execute_raw("DROP TRIGGER IF EXISTS trg_inbox_stats_ack")?;
-
-        // Full rebuild from ground truth.
-        conn.execute_raw("DELETE FROM inbox_stats")?;
-        conn.execute_raw(
-            "INSERT INTO inbox_stats \
-                (agent_id, total_count, unread_count, ack_pending_count, last_message_ts) \
-            SELECT \
-                r.agent_id, \
-                COUNT(*) AS total_count, \
-                SUM(CASE WHEN r.read_ts IS NULL THEN 1 ELSE 0 END) AS unread_count, \
-                SUM(CASE WHEN m.ack_required = 1 AND r.ack_ts IS NULL THEN 1 ELSE 0 END) AS ack_pending_count, \
-                MAX(m.created_ts) AS last_message_ts \
-            FROM message_recipients r \
-            JOIN messages m ON m.id = r.message_id \
-            GROUP BY r.agent_id",
-        )?;
+    // A savepoint also preserves any caller-owned transaction. Only release
+    // it after the timestamp and counter views describe the same data.
+    conn.execute_raw("SAVEPOINT am_startup_data_repairs")?;
+    let repaired: Result<(), SqlError> = (|| {
+        let has_messages = !conn
+            .query_sync(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='messages'",
+                &[],
+            )?
+            .is_empty();
+        if has_messages {
+            // The Python server occasionally wrote seconds or milliseconds.
+            // Normalize millis [10^12, 10^15), then seconds (0, 10^12), so
+            // inbox_stats.last_message_ts is computed in microseconds too.
+            conn.execute_raw(
+                "UPDATE messages SET created_ts = created_ts * 1000 \
+                 WHERE created_ts >= 1000000000000 AND created_ts < 1000000000000000",
+            )?;
+            conn.execute_raw(
+                "UPDATE messages SET created_ts = created_ts * 1000000 \
+                 WHERE created_ts > 0 AND created_ts < 1000000000000",
+            )?;
+        }
+        let has_inbox_stats = !conn
+            .query_sync(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='inbox_stats'",
+                &[],
+            )?
+            .is_empty();
+        if has_inbox_stats {
+            // Drop legacy triggers to prevent double-counting after startup.
+            conn.execute_raw("DROP TRIGGER IF EXISTS trg_inbox_stats_insert")?;
+            conn.execute_raw("DROP TRIGGER IF EXISTS trg_inbox_stats_mark_read")?;
+            conn.execute_raw("DROP TRIGGER IF EXISTS trg_inbox_stats_ack")?;
+            conn.execute_raw("DELETE FROM inbox_stats")?;
+            conn.execute_raw(
+                "INSERT INTO inbox_stats \
+                    (agent_id, total_count, unread_count, ack_pending_count, last_message_ts) \
+                SELECT \
+                    r.agent_id, \
+                    COUNT(*) AS total_count, \
+                    SUM(CASE WHEN r.read_ts IS NULL THEN 1 ELSE 0 END) AS unread_count, \
+                    SUM(CASE WHEN m.ack_required = 1 AND r.ack_ts IS NULL THEN 1 ELSE 0 END) AS ack_pending_count, \
+                    MAX(m.created_ts) AS last_message_ts \
+                FROM message_recipients r \
+                JOIN messages m ON m.id = r.message_id \
+                GROUP BY r.agent_id",
+            )?;
+        }
+        conn.execute_raw("RELEASE SAVEPOINT am_startup_data_repairs")?;
+        Ok(())
+    })();
+    if let Err(error) = repaired {
+        // Never release after a failed rollback: that could commit precisely
+        // the partial repair we are trying to preserve against. The caller
+        // drops this initialization connection after the returned error.
+        conn.execute_raw("ROLLBACK TO SAVEPOINT am_startup_data_repairs")
+            .map_err(|rollback| {
+                SqlError::Custom(format!(
+                    "startup data repairs failed: {error}; rollback failed: {rollback}"
+                ))
+            })?;
+        conn.execute_raw("RELEASE SAVEPOINT am_startup_data_repairs")
+            .map_err(|release| {
+                SqlError::Custom(format!(
+                    "startup data repairs failed: {error}; savepoint release failed: {release}"
+                ))
+            })?;
+        return Err(error);
     }
-
-    // ── Fix mixed-scale timestamps ───────────────────────────────────
-    // The Python server occasionally wrote created_ts in seconds or
-    // milliseconds instead of microseconds.  Detect and upscale:
-    //   seconds  (< 1e13)  → × 1_000_000
-    //   millis   (< 1e16)  → × 1_000
-    let has_messages = !conn
-        .query_sync(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='messages'",
-            &[],
-        )?
-        .is_empty();
-
-    if has_messages {
-        // Magnitude-based detection (non-overlapping ranges):
-        //   2026 seconds  ≈ 1.77 × 10⁹   →  < 10¹² is definitely seconds
-        //   2026 millis   ≈ 1.77 × 10¹²   →  [10¹², 10¹⁵) is definitely millis
-        //   2026 micros   ≈ 1.77 × 10¹⁵   →  ≥ 10¹⁵ is already correct
-        //
-        // Order matters: handle millis FIRST to avoid seconds check catching
-        // millis values that happen to be < 10¹² (they can't — millis are ≥ 10¹²).
-        // But we still process millis first as a safety measure.
-
-        // Milliseconds → microseconds  [10^12, 10^15)
-        conn.execute_raw(
-            "UPDATE messages SET created_ts = created_ts * 1000 \
-             WHERE created_ts >= 1000000000000 AND created_ts < 1000000000000000",
-        )?;
-        // Seconds → microseconds  (0, 10^12)
-        conn.execute_raw(
-            "UPDATE messages SET created_ts = created_ts * 1000000 \
-             WHERE created_ts > 0 AND created_ts < 1000000000000",
-        )?;
-    }
-
     Ok(())
 }
 
@@ -8169,8 +8320,8 @@ fn should_retry_sqlite_init_error(error: &SqlError) -> bool {
     is_sqlite_recovery_error_message(&msg) || is_lock_error(&msg)
 }
 
-/// How long initialization keeps retrying a lock/busy failure while another
-/// process initializes or migrates the same file (br-wp4am).
+/// How long each initialization phase retries contention while another
+/// process recovers or migrates the same file (br-wp4am, GH#400).
 const SQLITE_INIT_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(30);
 const SQLITE_INIT_BUSY_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
 
@@ -8178,6 +8329,11 @@ const SQLITE_INIT_BUSY_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
 thread_local! {
     /// Busy retries taken by `retry_sqlite_init_while_busy` on this thread.
     static SQLITE_INIT_BUSY_RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Busy retries taken by startup's read-only mailbox inventory.
+    static SQLITE_INVENTORY_BUSY_RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Errors returned at the inventory boundary to exercise pre-init wiring.
+    static SQLITE_INVENTORY_FAULTS: std::cell::RefCell<std::collections::VecDeque<SqlError>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// Errors the next `run_sqlite_init_once` calls on this thread return
     /// before touching the file, oldest first.
     static SQLITE_INIT_FAULTS: std::cell::RefCell<std::collections::VecDeque<SqlError>> =
@@ -8253,6 +8409,13 @@ pub fn is_checkout_validation_failure(message: &str) -> bool {
 
 #[must_use]
 pub fn is_sqlite_recovery_error_message(message: &str) -> bool {
+    // A certificate validation refusal cannot authorize generic recovery,
+    // even when an outer adapter adds the broad "internal error" wrapper.
+    if crate::error::classify_db_error_message(message).class
+        == crate::error::DbErrorClass::WalCertificateCorruption
+    {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     // FrankenSQLite reports coordinator-launch contention with the generic
     // "internal error" prefix. It is a transient busy condition, not evidence
@@ -8330,6 +8493,10 @@ pub fn archive_metadata_advantage_is_decisive(
 
 #[allow(clippy::result_large_err)]
 pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInventory, SqlError> {
+    #[cfg(test)]
+    if let Some(fault) = SQLITE_INVENTORY_FAULTS.with(|faults| faults.borrow_mut().pop_front()) {
+        return Err(fault);
+    }
     if primary_path.as_os_str() == ":memory:" {
         return Err(SqlError::Custom(
             "DB inventory is unavailable for in-memory databases".to_string(),
@@ -8423,6 +8590,97 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     })
 }
 
+/// Writable startup may encounter recovery contention before it reaches the
+/// migration retry loop (GH#400). Give only the inventory phase a bounded
+/// wait: retrying all of reconciliation could repeat archive mutations, and
+/// extending the public inventory probe would delay read-only diagnostics.
+#[allow(clippy::result_large_err)]
+fn inspect_mailbox_db_inventory_for_init(
+    primary_path: &Path,
+) -> Result<MailboxDbInventory, SqlError> {
+    retry_mailbox_db_inventory(
+        primary_path,
+        || inspect_mailbox_db_inventory(primary_path),
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+fn is_mailbox_inventory_busy_error(error: &SqlError) -> bool {
+    let message = error.to_string();
+    // The general lock classifier also includes path/I/O errors and live
+    // owner refusals. Those must not acquire a new 30-second wait here, nor
+    // may a busy wrapper hide an underlying corruption or authority refusal.
+    if is_mailbox_inventory_retry_exhausted(&message)
+        || crate::error::classify_db_error_message(&message).class
+            != crate::error::DbErrorClass::BusyRetryable
+        || is_sqlite_recovery_error_message(&message)
+    {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    !lower.contains("refus")
+        && (lower.contains("database is busy")
+            || lower.contains("database is locked")
+            || lower.contains("database table is locked")
+            || lower.contains("database schema is locked")
+            || lower.contains("sqlite_busy")
+            || lower.contains("locked by another process"))
+}
+
+#[allow(clippy::result_large_err)]
+fn retry_mailbox_db_inventory<F, N, S>(
+    primary_path: &Path,
+    mut inspect: F,
+    mut now: N,
+    mut sleep: S,
+) -> Result<MailboxDbInventory, SqlError>
+where
+    F: FnMut() -> Result<MailboxDbInventory, SqlError>,
+    N: FnMut() -> Instant,
+    S: FnMut(Duration),
+{
+    // Start after the archive scan/health checks: their time must not consume
+    // the contention budget before the first inventory attempt can retry.
+    let deadline = now() + SQLITE_INIT_BUSY_RETRY_BUDGET;
+    let mut delay = Duration::from_millis(25);
+    let mut attempt = 0_u32;
+    let error = loop {
+        let error = match inspect() {
+            Ok(inventory) => return Ok(inventory),
+            Err(error) if is_mailbox_inventory_busy_error(&error) => error,
+            Err(error) => return Err(error),
+        };
+        // The failed inspection has dropped its connection and namespace
+        // lease before sleeping, allowing another process to finish recovery.
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            break error;
+        }
+        let pause = delay.min(remaining);
+        attempt += 1;
+        tracing::warn!(
+            path = %primary_path.display(),
+            error = %error,
+            attempt,
+            delay_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+            "mailbox startup inventory is busy; retrying read-only inspection"
+        );
+        sleep(pause);
+        if now() >= deadline {
+            break error;
+        }
+        #[cfg(test)]
+        SQLITE_INVENTORY_BUSY_RETRIES.with(|retries| retries.set(retries.get() + 1));
+        delay = (delay * 2).min(SQLITE_INIT_BUSY_RETRY_MAX_DELAY);
+    };
+    Err(SqlError::Custom(format!(
+        "{SQLITE_INVENTORY_BUSY_RETRY_EXHAUSTED} after {} ms for {}: {error}",
+        SQLITE_INIT_BUSY_RETRY_BUDGET.as_millis(),
+        primary_path.display()
+    )))
+}
+
 fn archive_has_real_projects(storage_root: &Path) -> bool {
     // A symlinked storage root is never archive authority: the server's
     // startup probe and `reconstruct_from_archive_impl` both refuse it, and
@@ -8448,6 +8706,36 @@ fn archive_has_real_projects(storage_root: &Path) -> bool {
                 .file_type()
                 .is_ok_and(|file_type| file_type.is_dir() && !file_type.is_symlink())
         })
+}
+
+/// An absent project archive does not prove a new mailbox when coordination
+/// recovery evidence survives. Refuse before opening a fresh database, whose
+/// startup checkpoint would supersede that evidence with an empty generation.
+#[allow(clippy::result_large_err)]
+fn refuse_fresh_initialization_with_recovery_evidence(
+    primary_path: &Path,
+    storage_root: &Path,
+) -> Result<(), SqlError> {
+    if has_quarantined_primary_artifact(primary_path) {
+        return Err(SqlError::Custom(format!(
+            "database file {} is missing but quarantined recovery artifact(s) exist; refusing blank reinitialization without operator action",
+            primary_path.display()
+        )));
+    }
+    let recovery_state = storage_root.join(crate::recovery_state::DIRECTORY);
+    match std::fs::symlink_metadata(&recovery_state) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(SqlError::Custom(format!(
+            "cannot prove archive recovery-state evidence is absent at {}: {error}; refusing fresh initialization for {}",
+            recovery_state.display(),
+            primary_path.display()
+        ))),
+        Ok(_) => Err(SqlError::Custom(format!(
+            "database file {} is missing but archive recovery-state evidence exists at {}; refusing fresh initialization that could supersede its checkpoint or cursor witness. Restore a verified backup or inspect `am doctor reconstruct --dry-run`",
+            primary_path.display(),
+            recovery_state.display()
+        ))),
+    }
 }
 
 #[must_use]
@@ -8572,10 +8860,6 @@ fn reconcile_archive_state_before_init_with_owner(
         return Ok(false);
     }
 
-    if !archive_has_real_projects(storage_root) {
-        return Ok(false);
-    }
-
     // #126(a): A read-only caller must not trigger an archive-driven
     // reconstruction (reconstruction is a mutation that contends with the
     // owning daemon's WAL). When the primary file is missing under read
@@ -8583,6 +8867,25 @@ fn reconcile_archive_state_before_init_with_owner(
     // error (the larger #126(b) daemon-proxy work) — short-circuit here so
     // the open path can proceed for a present-and-healthy primary.
     if read_only_intent_is_active() {
+        return Ok(false);
+    }
+
+    // An incomplete walk cannot prove an empty archive, clear pending drift,
+    // or authorize rebuilding a missing primary from a partial observation.
+    let archive = crate::reconstruct::scan_archive_message_inventory(storage_root);
+    if archive.parse_errors > 0 {
+        record_pending_archive_drift(primary_path);
+        return Err(SqlError::Custom(format!(
+            "archive inventory is incomplete at {}: {} unreadable or unparseable entries; no reconciliation attempted",
+            storage_root.display(),
+            archive.parse_errors
+        )));
+    }
+
+    if !archive_has_real_projects(storage_root) {
+        if !path_is_occupied(primary_path) {
+            refuse_fresh_initialization_with_recovery_evidence(primary_path, storage_root)?;
+        }
         return Ok(false);
     }
 
@@ -8609,7 +8912,6 @@ fn reconcile_archive_state_before_init_with_owner(
         return Ok(false);
     }
 
-    let archive = crate::reconstruct::scan_archive_message_inventory(storage_root);
     if archive.projects == 0 && archive.agents == 0 && archive.unique_message_ids == 0 {
         // An empty archive cannot be ahead of anything: converge any stale
         // pending-drift record for this path.
@@ -8617,7 +8919,10 @@ fn reconcile_archive_state_before_init_with_owner(
         return Ok(false);
     }
 
-    let db_inventory = inspect_mailbox_db_inventory(primary_path)?;
+    let db_inventory = inspect_mailbox_db_inventory_for_init(primary_path)?;
+    // A competing server may have become the owner during the bounded wait.
+    // Revalidate before either reconciling the archive or continuing init.
+    refuse_mutating_mailbox_when_owned(primary_path, storage_root)?;
     let archive_max_id = archive.latest_message_id.unwrap_or(0);
     let archive_message_count = archive.unique_message_ids;
     let db_message_count = db_inventory.messages;
@@ -8722,7 +9027,8 @@ fn reconcile_archive_state_before_init_with_owner(
         .map_err(|error| SqlError::Custom(error.to_string()))
     }) {
         Ok(crate::reconstruct::ArchiveDeltaApplyOutcome::Applied(applied)) => {
-            let db_after = inspect_mailbox_db_inventory(primary_path)?;
+            let db_after = inspect_mailbox_db_inventory_for_init(primary_path)?;
+            refuse_mutating_mailbox_when_owned(primary_path, storage_root)?;
             let still_missing_projects = crate::reconstruct::archive_missing_project_identities(
                 &archive,
                 &db_after.project_identities,
@@ -9528,6 +9834,8 @@ impl AnchoredRecoveryParent {
 
     #[allow(clippy::result_large_err)]
     fn quarantine_self_to(&self, quarantined_source: &Path) -> Result<(), SqlError> {
+        use rustix::fs::{AtFlags, FileType, statat};
+
         let context = "quarantine live database";
         self.verify_unchanged(context)?;
         let quarantined_name = quarantined_source
@@ -9546,6 +9854,47 @@ impl AnchoredRecoveryParent {
             quarantined_name,
             context,
         )?;
+        // NOREPLACE protects the destination, not the source name. Another
+        // actor can replace that name after verify_unchanged and before the
+        // rename. Never accept a different inode as the locked generation.
+        let verified = self.verify_parent_only(context).and_then(|()| {
+            let moved = statat(
+                &self.parent_dir,
+                quarantined_name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|error| {
+                SqlError::Custom(format!(
+                    "{context}: failed to verify moved source identity: {error}"
+                ))
+            })?;
+            if self.initial_leaf_stat.as_ref().is_none_or(|expected| {
+                !Self::same_inode(expected, &moved)
+                    || (FileType::from_raw_mode(moved.st_mode) == FileType::RegularFile
+                        && moved.st_nlink != 1)
+            }) {
+                return Err(SqlError::Custom(format!(
+                    "{context}: source identity changed during quarantine; refusing the unverified generation"
+                )));
+            }
+            Ok(())
+        });
+        if let Err(error) = verified {
+            // Keep using the anchored directory even if its pathname moved.
+            // A new source leaf must survive; a failed no-replace restore
+            // leaves the unverified object at the quarantine name instead.
+            let restored = Self::rename_noreplace_between_parents(
+                &self.parent_dir,
+                quarantined_name,
+                &self.parent_dir,
+                &self.file_name,
+                "restore unverified quarantine source",
+            );
+            let synced = self.sync_parent("sync unverified quarantine restoration");
+            return Err(SqlError::Custom(format!(
+                "{error}; restoring unverified source: {restored:?}; parent durability: {synced:?}"
+            )));
+        }
         self.sync_parent(context)
     }
 
@@ -9695,6 +10044,291 @@ impl AnchoredRecoveryParent {
 pub struct CanonicalSnapshotTempDir {
     guard: tempfile::TempDir,
     canonical_path: PathBuf,
+}
+
+/// Disposable database copies whose abandoned directories can be reclaimed.
+/// Recovery candidates retained for forensic inspection deliberately use
+/// [`CanonicalSnapshotTempDir`] instead.
+#[derive(Debug, Clone, Copy)]
+pub enum EphemeralSnapshotKind {
+    LiveSalvage,
+    Mailbox,
+    FullMailbox,
+}
+
+impl EphemeralSnapshotKind {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::LiveSalvage => "reconstruct-live-salvage-",
+            Self::Mailbox => "canonical-mailbox-snapshot-",
+            Self::FullMailbox => "canonical-mailbox-full-snapshot-",
+        }
+    }
+
+    const fn database_name(self) -> &'static str {
+        match self {
+            Self::LiveSalvage => "salvage.sqlite3",
+            Self::Mailbox | Self::FullMailbox => "mailbox.sqlite3",
+        }
+    }
+
+    fn from_directory_name(name: &OsStr) -> Option<Self> {
+        let name = name.to_str()?;
+        [Self::LiveSalvage, Self::Mailbox, Self::FullMailbox]
+            .into_iter()
+            .find(|kind| {
+                name.strip_prefix(kind.prefix())
+                    .is_some_and(|suffix| !suffix.is_empty())
+            })
+    }
+}
+
+const EPHEMERAL_SNAPSHOT_LEASE: &str = ".agent-mail-snapshot-lease";
+const EPHEMERAL_SNAPSHOT_LEASE_CONTENT: &[u8] = b"agent-mail ephemeral SQLite snapshot v1\n";
+
+/// A private scratch directory with immediate cleanup and crash recovery.
+///
+/// A `TempDir` alone cannot clean up after a timed-out CLI is killed (GH#401).
+/// The lease is locked before its complete recognition record is written and
+/// stays locked until this owner drops. Subsequent allocations in the same
+/// temp root reclaim only positively identified, unlocked scratch directories.
+/// There is no age cutoff: an arbitrarily slow live reader keeps its snapshot.
+/// Keep this owner alive until every connection to its database has closed.
+#[derive(Debug)]
+pub struct EphemeralSnapshotTempDir {
+    directory: Option<tempfile::TempDir>,
+    canonical_path: PathBuf,
+    lease: Option<std::fs::File>,
+}
+
+impl EphemeralSnapshotTempDir {
+    pub fn new(kind: EphemeralSnapshotKind) -> std::io::Result<Self> {
+        Self::new_in(kind, &snapshot_temp_root())
+    }
+
+    pub fn new_in(kind: EphemeralSnapshotKind, root: &Path) -> std::io::Result<Self> {
+        use std::io::Write as _;
+
+        // Freeze the cleanup guard's spelling too, not only the database path:
+        // neither a relative TMPDIR nor a changed symlink may strand the copy.
+        let root = root.canonicalize()?;
+        // Reclaim before allocating: abandoned copies may have filled TMPDIR.
+        sweep_abandoned_ephemeral_snapshots_in(&root);
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(kind.prefix());
+        // tempfile creates directories with the process umask (usually 0755),
+        // and the sweep only reclaims owner-private directories. Without an
+        // explicit 0700 every abandoned copy was refused forever (GH#401), and
+        // other local users could list the mailbox copy.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(&root)?;
+        let canonical_path = directory.path().to_path_buf();
+        let mut lease = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(canonical_path.join(EPHEMERAL_SNAPSHOT_LEASE))?;
+        fs2::FileExt::try_lock_exclusive(&lease)?;
+        // An interrupted/partial write is deliberately not authority to reap.
+        lease.write_all(EPHEMERAL_SNAPSHOT_LEASE_CONTENT)?;
+        Ok(Self {
+            directory: Some(directory),
+            canonical_path,
+            lease: Some(lease),
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.canonical_path
+    }
+}
+
+impl Drop for EphemeralSnapshotTempDir {
+    fn drop(&mut self) {
+        // Windows may refuse deletion while a lease handle remains open.
+        // The owner has finished using the database before releasing the lease.
+        #[cfg(windows)]
+        drop(self.lease.take());
+        if let Some(directory) = self.directory.take()
+            && let Err(error) = remove_ephemeral_snapshot_directory(&directory.keep())
+        {
+            // Do not silently hide a filesystem failure during normal cleanup.
+            tracing::warn!(
+                path = %self.canonical_path.display(),
+                %error,
+                "could not remove ephemeral SQLite snapshot"
+            );
+        }
+        drop(self.lease.take());
+    }
+}
+
+fn ephemeral_snapshot_entry_is_owned(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.uid() == rustix::process::geteuid().as_raw()
+            && (!metadata.is_file() || metadata.nlink() == 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
+    }
+}
+
+fn ephemeral_snapshot_payload_name(kind: EphemeralSnapshotKind, name: &OsStr) -> bool {
+    let Some(suffix) = name.to_str().and_then(|name| {
+        name.strip_prefix(kind.database_name()).or_else(|| {
+            // ATC simulate snapshots its telemetry alongside the mailbox.
+            match kind {
+                EphemeralSnapshotKind::FullMailbox => name.strip_prefix("atc.sqlite3"),
+                EphemeralSnapshotKind::LiveSalvage | EphemeralSnapshotKind::Mailbox => None,
+            }
+        })
+    }) else {
+        return false;
+    };
+    // Reconstruction compacts the private database before exposing it. A kill
+    // during FrankenSQLite's VACUUM can leave its random rebuild image and
+    // that image's own sidecars in the same directory.
+    let suffix = if let Some(rebuild) = suffix.strip_prefix(".fsqlite-vacuum-rebuild-") {
+        let Some((nonce, suffix)) = rebuild.split_once(".tmp") else {
+            return false;
+        };
+        if nonce.len() != 32
+            || !nonce
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return false;
+        }
+        suffix
+    } else {
+        suffix
+    };
+    // The engine publishes its first-open marker with a private sibling, so
+    // interruption may leave the staging file instead of the final marker.
+    if let Some(staging) = suffix.strip_prefix(".fsqlite-migration-state.tmp.") {
+        return staging.split_once('.').is_some_and(|(pid, sequence)| {
+            !pid.is_empty()
+                && !sequence.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && sequence.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    }
+    matches!(
+        suffix,
+        "" | "-wal"
+            | "-shm"
+            | "-journal"
+            | "-wal-cert"
+            | "-wal-cert-head"
+            | "-fsqlite-ns-gate"
+            | "-fsqlite-ns-use"
+            | "-fsqlite-ns-gate.retired-private-salvage"
+            | "-fsqlite-ns-use.retired-private-salvage"
+            | "-wal-cert.retired-private-salvage"
+            | "-wal-cert-head.retired-private-salvage"
+            | ".fsqlite-migration-state"
+    )
+}
+
+fn reclaim_abandoned_ephemeral_snapshot(
+    path: &Path,
+    kind: EphemeralSnapshotKind,
+) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || !ephemeral_snapshot_entry_is_owned(&metadata) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if metadata.mode() & 0o077 != 0 {
+        // Only private directories allocated by this owner qualify.
+        return Ok(false);
+    }
+    let directory_identity = same_file::Handle::from_path(path)?;
+    let lease_path = path.join(EPHEMERAL_SNAPSHOT_LEASE);
+    let mut lease = mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&lease_path)?;
+    let lease_metadata = lease.metadata()?;
+    if !ephemeral_snapshot_entry_is_owned(&lease_metadata)
+        || lease_metadata.len() != EPHEMERAL_SNAPSHOT_LEASE_CONTENT.len() as u64
+        || fs2::FileExt::try_lock_exclusive(&lease).is_err()
+    {
+        return Ok(false);
+    }
+    let mut record = [0_u8; EPHEMERAL_SNAPSHOT_LEASE_CONTENT.len()];
+    lease.read_exact(&mut record)?;
+    if record != EPHEMERAL_SNAPSHOT_LEASE_CONTENT {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if !metadata.is_file()
+            || !ephemeral_snapshot_entry_is_owned(&metadata)
+            || (name != EPHEMERAL_SNAPSHOT_LEASE && !ephemeral_snapshot_payload_name(kind, &name))
+        {
+            return Ok(false);
+        }
+    }
+    // Recheck identities after locking and inspection. A renamed directory or
+    // replaced marker is not the scratch owner whose lease we acquired.
+    if !std::fs::symlink_metadata(path)?.is_dir()
+        || directory_identity != same_file::Handle::from_path(path)?
+        || same_file::Handle::from_file(lease.try_clone()?)?
+            != same_file::Handle::from_file(
+                mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&lease_path)?,
+            )?
+    {
+        return Ok(false);
+    }
+    drop(directory_identity);
+    #[cfg(windows)]
+    drop(lease);
+    remove_ephemeral_snapshot_directory(path)?;
+    Ok(true)
+}
+
+/// Remove the lease last: an I/O error or another killed poll during cleanup
+/// must not strand a full database after losing its ownership record. A kill
+/// between the final two unlinks can leave only an empty directory.
+fn remove_ephemeral_snapshot_directory(path: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_name() != EPHEMERAL_SNAPSHOT_LEASE {
+            // Scratch payloads are flat files. Do not recursively remove an
+            // unexpected directory even when it was placed in our tempdir.
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_file(path.join(EPHEMERAL_SNAPSHOT_LEASE))?;
+    std::fs::remove_dir(path)
+}
+
+fn sweep_abandoned_ephemeral_snapshots_in(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut reclaimed = 0;
+    for entry in entries.flatten() {
+        let Some(kind) = EphemeralSnapshotKind::from_directory_name(&entry.file_name()) else {
+            continue;
+        };
+        let path = entry.path();
+        if reclaim_abandoned_ephemeral_snapshot(&path, kind).unwrap_or(false) {
+            reclaimed += 1;
+            tracing::debug!(path = %path.display(), "reclaimed abandoned SQLite snapshot");
+        }
+    }
+    reclaimed
 }
 
 /// The staging directory chosen by [`ensure_usable_snapshot_temp_root`] when
@@ -10537,7 +11171,7 @@ async fn initialize_sqlite_file_once_with_authorities(
         }
     }
 
-    match run_sqlite_init_once(cx, sqlite_path, run_migrations).await {
+    let initialized = match run_sqlite_init_once(cx, sqlite_path, run_migrations).await {
         ok @ Outcome::Ok(()) => {
             if sqlite_path != ":memory:"
                 && let Some(authority) = sqlite_authority
@@ -10602,8 +11236,20 @@ async fn initialize_sqlite_file_once_with_authorities(
                 // startup: another process may be migrating the same fresh
                 // file, and one immediate retry lands inside its migration
                 // (br-wp4am). Skip corruption probes; back off until it ends.
-                return retry_sqlite_init_while_busy(cx, sqlite_path, run_migrations, first_err)
-                    .await;
+                let retry =
+                    retry_sqlite_init_while_busy(cx, sqlite_path, run_migrations, first_err).await;
+                if run_migrations
+                    && matches!(retry, Outcome::Ok(()))
+                    && let Err(error) = checkpoint_recovery_state_after_init(
+                        sqlite_path,
+                        storage_root,
+                        sqlite_authority,
+                        storage_root_authority,
+                    )
+                {
+                    return Outcome::Err(error);
+                }
+                return retry;
             }
 
             if sqlite_path != ":memory:"
@@ -10614,7 +11260,69 @@ async fn initialize_sqlite_file_once_with_authorities(
             }
             run_sqlite_init_once(cx, sqlite_path, run_migrations).await
         }
+    };
+    // Explicit nonmigrating/diagnostic pools can expose only a historical base
+    // schema. They do not authorize startup writes to migration-only tables.
+    if run_migrations
+        && matches!(initialized, Outcome::Ok(()))
+        && let Err(error) = checkpoint_recovery_state_after_init(
+            sqlite_path,
+            storage_root,
+            sqlite_authority,
+            storage_root_authority,
+        )
+    {
+        return Outcome::Err(error);
     }
+    initialized
+}
+
+/// Capture pre-upgrade coordination state before the first live checkout. The
+/// archive checkpoint is written once per database generation; subsequent
+/// receipt/contact mutations maintain bounded per-key records (GH#404).
+#[allow(clippy::result_large_err)]
+fn checkpoint_recovery_state_after_init(
+    sqlite_path: &str,
+    storage_root: &Path,
+    sqlite_authority: Option<&FrozenDirectoryAuthority>,
+    storage_root_authority: Option<&FrozenDirectoryAuthority>,
+) -> Result<(), SqlError> {
+    if sqlite_path == ":memory:" {
+        return Ok(());
+    }
+    for authority in [sqlite_authority, storage_root_authority]
+        .into_iter()
+        .flatten()
+    {
+        authority.verify("archive recovery checkpoint precheck")?;
+    }
+    let conn = crate::guard_db_conn(
+        open_sqlite_file_with_lock_retry(sqlite_path)?,
+        "archive recovery checkpoint initialization",
+    );
+    if crate::queries::db_generation_id_conn(&conn).is_none() {
+        let generation = mcp_agent_mail_core::setup::generate_token()
+            .map_err(|error| SqlError::Custom(format!("recovery checkpoint identity: {error}")))?;
+        conn.execute_sync(
+            "INSERT OR IGNORE INTO db_identity(singleton, generation_id) VALUES (0, ?)",
+            &[Value::Text(generation)],
+        )?;
+    }
+    crate::reconstruct_state::checkpoint_cursor(&*conn, storage_root)
+        .and_then(|()| crate::recovery_state::ensure_checkpoint(&*conn, storage_root))
+        .map(|_| ())
+        .map_err(|error| {
+            SqlError::Custom(format!(
+                "sqlite init stage=archive_recovery_checkpoint failed: {error}"
+            ))
+        })?;
+    for authority in [sqlite_authority, storage_root_authority]
+        .into_iter()
+        .flatten()
+    {
+        authority.verify("archive recovery checkpoint postcheck")?;
+    }
+    Ok(())
 }
 
 /// Check whether an error message indicates `SQLite` file corruption.
@@ -10623,6 +11331,11 @@ async fn initialize_sqlite_file_once_with_authorities(
 /// restoration or reinitialization.
 #[must_use]
 pub fn is_corruption_error_message(message: &str) -> bool {
+    if crate::error::classify_db_error_message(message).class
+        == crate::error::DbErrorClass::WalCertificateCorruption
+    {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     // NOTE: "wal file too small" intentionally NOT listed here.
     //
@@ -10679,6 +11392,7 @@ pub fn private_copy_integrity_probe_failure_is_verdict(message: &str) -> bool {
             | crate::error::DbErrorClass::PoolExhaustion
             | crate::error::DbErrorClass::BusyRetryable
             | crate::error::DbErrorClass::LiveOwnerNoActivityLock
+            | crate::error::DbErrorClass::WalCertificateCorruption
     )
 }
 
@@ -10755,10 +11469,12 @@ pub fn canonical_details_are_collated_index_disagreement(
     all_collated
 }
 
-/// Whether `index_name` (or a column of its table) declares a non-BINARY
-/// collation.
+/// Whether an actual field of `index_name` uses a non-BINARY collation.
 ///
-/// Read from `sqlite_master` on an open canonical connection. `None` when the schema cannot be read or the index does not exist.
+/// Include auxiliary fields, such as a WITHOUT ROWID table's primary key.
+/// Table-wide DDL is insufficient: unrelated columns and explicit BINARY
+/// overrides do not determine this index's ordering. `None` when metadata
+/// cannot be read or the index does not exist.
 #[must_use]
 fn canonical_conn_index_declares_collation(
     conn: &crate::CanonicalDbConn,
@@ -10768,35 +11484,26 @@ fn canonical_conn_index_declares_collation(
     let rows = conn
         .query_sync(
             &format!(
-                "SELECT COALESCE(sql, '') AS sql, tbl_name FROM sqlite_master \
+                "SELECT name FROM sqlite_master \
                  WHERE type = 'index' AND name = '{quoted}' LIMIT 1"
             ),
             &[],
         )
         .ok()?;
-    let row = rows.first()?;
-    let index_sql = row.get_named::<String>("sql").unwrap_or_default();
-    if sql_declares_non_binary_collation(&index_sql) {
-        return Some(true);
-    }
-    let table = row
-        .get_named::<String>("tbl_name")
-        .unwrap_or_default()
-        .replace('\'', "''");
-    let table_rows = conn
-        .query_sync(
-            &format!(
-                "SELECT COALESCE(sql, '') AS sql FROM sqlite_master \
-                 WHERE type = 'table' AND name = '{table}' LIMIT 1"
-            ),
-            &[],
-        )
+    // index_xinfo also accepts WITHOUT ROWID table names. Confirm the
+    // diagnostic actually names an index before consulting its metadata.
+    rows.first()?;
+    let columns = conn
+        .query_sync(&format!("PRAGMA index_xinfo('{quoted}')"), &[])
         .ok()?;
-    let table_sql = table_rows
-        .first()
-        .and_then(|row| row.get_named::<String>("sql").ok())
-        .unwrap_or_default();
-    Some(sql_declares_non_binary_collation(&table_sql))
+    columns.first()?;
+    columns.iter().try_fold(false, |has_collation, column| {
+        let collation = column.get_named::<String>("coll").ok()?;
+        if collation.is_empty() {
+            return None;
+        }
+        Some(has_collation || !collation.eq_ignore_ascii_case("BINARY"))
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -10995,8 +11702,11 @@ fn sqlite_canonical_file_check_proving_orphans(
     proven_orphans: &RefCell<Option<NeverWrittenOrphanPages>>,
 ) -> Result<bool, SqlError> {
     const CONTEXT: &str = "canonical SQLite integrity diagnostic";
-    let (verdict, staged) =
-        with_canonical_diagnostic_conn_inspecting(path, CONTEXT, |conn, private_copy| {
+    let rejection_witness = RefCell::new(None);
+    let (verdict, staged) = with_canonical_diagnostic_conn_inspecting(
+        path,
+        CONTEXT,
+        |conn, private_copy| {
             let details = sqlite_pragma_check_details_canonical(conn, kind)?;
             if integrity::details_indicate_ok(&details) {
                 return Ok(true);
@@ -11029,10 +11739,155 @@ fn sqlite_canonical_file_check_proving_orphans(
                     }
                 }
             }
-            Ok(integrity::integrity_details_are_suspect(&details)
-                || canonical_details_are_collated_index_disagreement(conn, &details))
-        })?;
+            let accepted = integrity::integrity_details_are_suspect(&details)
+                || canonical_details_are_collated_index_disagreement(conn, &details);
+            if !accepted && let Some(copy) = private_copy {
+                match staged_rejection_witness(copy, details) {
+                    Ok(witness) => {
+                        rejection_witness.replace(Some(witness));
+                    }
+                    Err(error) => tracing::debug!(
+                        path = %path.display(),
+                        error = %error,
+                        "could not fingerprint a rejected staged copy; the rejection stays inconclusive"
+                    ),
+                }
+            }
+            Ok(accepted)
+        },
+    )?;
+    if verdict || !staged {
+        forget_staged_rejection(path, kind);
+    } else if let Some(witness) = rejection_witness.into_inner()
+        && let Some(standing) = staged_rejection_confirmed(
+            path,
+            kind,
+            witness,
+            Instant::now(),
+            STAGED_REJECTION_CONFIRMATION_SPAN,
+        )
+    {
+        tracing::warn!(
+            path = %path.display(),
+            check = %kind,
+            standing_secs = standing.as_secs(),
+            "canonical SQLite rejected byte-identical staged copies of the live family taken \
+             {}s apart; nothing changed the family in between, so neither copy can be torn and \
+             the rejection is canonical (GH#392)",
+            standing.as_secs()
+        );
+        return Ok(false);
+    }
     canonical_boolean_verdict(path, CONTEXT, verdict, staged)
+}
+
+/// How long a staged canonical rejection must stand, on byte-identical copies,
+/// before it counts as a canonical rejection (GH#392). Integrity cycles are
+/// further apart than this, so in practice the second cycle confirms.
+const STAGED_REJECTION_CONFIRMATION_SPAN: Duration = Duration::from_secs(10);
+
+/// A staged copy that canonical SQLite rejected: the copy's bytes and what
+/// canonical SQLite said about them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedRejectionWitness {
+    /// SHA-256 over the staged copy's main file and WAL.
+    family_digest: [u8; 32],
+    details: Vec<String>,
+}
+
+type StagedRejectionKey = (PathBuf, String);
+
+/// The first rejection of each unchanged staged family, per path and check
+/// kind, with when it was seen.
+static STAGED_CANONICAL_REJECTIONS: std::sync::LazyLock<
+    Mutex<HashMap<StagedRejectionKey, (StagedRejectionWitness, Instant)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn staged_rejection_key(path: &Path, kind: integrity::CheckKind) -> StagedRejectionKey {
+    (path.to_path_buf(), kind.to_string())
+}
+
+fn staged_rejection_witness(
+    copy: &Path,
+    details: Vec<String>,
+) -> std::io::Result<StagedRejectionWitness> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    let mut hasher = sha2::Sha256::new();
+    for suffix in ["", "-wal"] {
+        let member = if suffix.is_empty() {
+            copy.to_path_buf()
+        } else {
+            sqlite_sidecar_path(copy, suffix)
+        };
+        let mut file = match std::fs::File::open(&member) {
+            Ok(file) => file,
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(b"absent");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        hasher.update(file.metadata()?.len().to_le_bytes());
+        let mut buffer = vec![0_u8; 256 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+    }
+    Ok(StagedRejectionWitness {
+        family_digest: hasher.finalize().into(),
+        details,
+    })
+}
+
+/// Whether a staged rejection of `path` is confirmed by an earlier one.
+///
+/// One rejected staged copy proves nothing: a copy taken while a writer is
+/// active can be torn. Copies taken at least `span` apart that are
+/// byte-identical and draw the same rows show that nothing changed the family
+/// in between, so neither copy was torn by a write; the rejection is canonical
+/// SQLite's verdict on the live bytes, the verdict startup reaches on them
+/// once the server is stopped. Without this, a running server deferred on such
+/// a family forever while skipping its full checks and maintenance (GH#392).
+///
+/// Returns how long the rejection has stood when it is confirmed. A changed
+/// copy or a different verdict restarts the observation.
+fn staged_rejection_confirmed(
+    path: &Path,
+    kind: integrity::CheckKind,
+    witness: StagedRejectionWitness,
+    now: Instant,
+    span: Duration,
+) -> Option<Duration> {
+    const MAX_TRACKED: usize = 64;
+
+    let key = staged_rejection_key(path, kind);
+    let mut registry = STAGED_CANONICAL_REJECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((first, first_seen)) = registry.get(&key)
+        && *first == witness
+    {
+        let standing = now.saturating_duration_since(*first_seen);
+        return (standing >= span).then_some(standing);
+    }
+    if registry.len() >= MAX_TRACKED {
+        registry.clear();
+    }
+    registry.insert(key, (witness, now));
+    None
+}
+
+fn forget_staged_rejection(path: &Path, kind: integrity::CheckKind) {
+    STAGED_CANONICAL_REJECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&staged_rejection_key(path, kind));
 }
 
 /// Prove never-used pages of a family that was inspected through a direct
@@ -11174,6 +12029,10 @@ fn is_known_collated_index_false_positive(
 
 /// Whether a `CREATE TABLE` / `CREATE INDEX` statement declares any collation
 /// other than `BINARY`.
+///
+/// Retained for the existing SQL-tokenizer controls only. Runtime verdicts
+/// inspect actual index fields through `canonical_conn_index_declares_collation`.
+#[cfg(test)]
 #[must_use]
 fn sql_declares_non_binary_collation(sql: &str) -> bool {
     let upper = sql.to_ascii_uppercase();
@@ -11734,6 +12593,9 @@ fn reconcile_with_canonical_proving_orphans(
                 // reconstructing. A genuinely corrupt file will be re-probed on
                 // the next cycle once contention clears, and `Ok(false)` (a real
                 // canonical rejection) still preserves the verdict and recovers.
+                // For a family canonical SQLite can only inspect through a staged
+                // copy, that `Ok(false)` comes from byte-identical rejected copies
+                // on two cycles (GH#392).
                 let canonical_error_msg = canonical_error.to_string();
                 if crate::error::is_lock_error(&canonical_error_msg)
                     || is_sqlite_snapshot_conflict_error_message(&canonical_error_msg)
@@ -12571,8 +13433,19 @@ pub fn atc_sidecar_sqlite_path(primary: &str) -> String {
 /// not exist yet (ATC never wrote) — callers then report empty ATC telemetry.
 #[must_use]
 pub fn open_atc_sidecar_conn(primary_sqlite_path: &str) -> Option<crate::CanonicalDbConn> {
+    try_open_atc_sidecar_conn(primary_sqlite_path)
+        .ok()
+        .flatten()
+}
+
+/// Open the ATC sidecar, distinguishing an empty mailbox from a failed read.
+///
+/// Returns `Ok(None)` for an in-memory mailbox or an absent or empty sidecar.
+pub fn try_open_atc_sidecar_conn(
+    primary_sqlite_path: &str,
+) -> DbResult<Option<crate::CanonicalDbConn>> {
     if primary_sqlite_path == ":memory:" {
-        return None;
+        return Ok(None);
     }
     let atc_path = atc_sidecar_sqlite_path(primary_sqlite_path);
     // A 0-byte sidecar is indistinguishable from an absent one: SQLite creates
@@ -12580,12 +13453,193 @@ pub fn open_atc_sidecar_conn(primary_sqlite_path: &str) -> Option<crate::Canonic
     // open (e.g. a maintenance probe) can leave an empty file with no ATC
     // schema behind. Treat it as the normal "ATC never wrote" state (GH#232).
     match std::fs::metadata(&atc_path) {
-        Ok(meta) if meta.len() > 0 => {}
-        _ => return None,
+        Ok(meta) if meta.len() == 0 => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(DbError::Sqlite(format!("inspect {atc_path}: {error}"))),
     }
-    let conn = crate::CanonicalDbConn::open_file(atc_path.as_str()).ok()?;
+    let conn = crate::CanonicalDbConn::open_file(&atc_path)
+        .map_err(|error| DbError::Sqlite(format!("open {atc_path}: {error}")))?;
     let _ = conn.execute_raw(crate::schema::PRAGMA_CONN_SETTINGS_SQL);
-    Some(conn)
+    Ok(Some(conn))
+}
+
+/// Attribute ATC decisions to roster IDs in the observed mailbox.
+///
+/// Use the recorded project human key when present. An unscoped subject needs
+/// a unique owner across the mailbox, including retired or hidden identities.
+#[must_use]
+pub fn read_agent_decision_counts(
+    mailbox: &impl SyncQuery,
+    sidecar: &crate::CanonicalDbConn,
+    agents: &[(i64, &str)],
+    window_start: i64,
+) -> HashMap<i64, u64> {
+    let requested: HashMap<_, _> = agents.iter().copied().collect();
+    read_agent_decisions_for_subjects(
+        mailbox,
+        sidecar,
+        agents.iter().map(|(_, name)| *name),
+        window_start,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|row| requested.get(&row.agent_id).copied() == Some(row.subject.as_str()))
+    .map(|row| (row.agent_id, row.count))
+    .collect()
+}
+
+/// Distinct decisions belonging to a single mailbox identity.
+pub struct AgentDecisionCount {
+    pub agent_id: i64,
+    pub project_slug: String,
+    pub subject: String,
+    pub count: u64,
+}
+
+struct DecisionOwner {
+    identity: AgentDecisionCount,
+    project_key: Option<String>,
+    accepts_unscoped: bool,
+}
+
+/// Read only decision telemetry and the mailbox identities needed to attribute it.
+///
+/// A failed read returns `None` so a poller can retain its last observation.
+pub fn read_agent_decisions_for_subjects<'a>(
+    mailbox: &impl SyncQuery,
+    sidecar: &crate::CanonicalDbConn,
+    subjects: impl Iterator<Item = &'a str>,
+    window_start: i64,
+) -> Option<Vec<AgentDecisionCount>> {
+    let mut seen = HashSet::new();
+    let subjects: Vec<_> = subjects.filter(|name| seen.insert(*name)).collect();
+    let mut result = Vec::new();
+    // Bound bind counts for large CLI projects. The TUI's 500-row projection
+    // fits in a single batch.
+    for subjects in subjects.chunks(500) {
+        let placeholders = vec!["?"; subjects.len()].join(", ");
+        let mut params = vec![Value::BigInt(window_start)];
+        params.extend(subjects.iter().map(|name| Value::Text((*name).into())));
+        let sql = format!(
+            "SELECT DISTINCT subject FROM atc_experiences WHERE created_ts >= ? AND subject IN ({placeholders})"
+        );
+        let mut observed = HashSet::new();
+        for row in sidecar.query_sync(&sql, &params).ok()? {
+            observed.insert(row.get_named::<String>("subject").ok()?);
+        }
+        if observed.is_empty() {
+            continue;
+        }
+
+        let names: Vec<_> = observed
+            .iter()
+            .map(|name| Value::Text(name.to_ascii_lowercase()))
+            .collect();
+        let placeholders = vec!["?"; names.len()].join(", ");
+        let sql = format!(
+            "SELECT a.id, a.name, a.project_id, p.slug, p.human_key AS project_key FROM agents a \
+             LEFT JOIN projects p ON p.id = a.project_id \
+             WHERE lower(trim(a.name)) IN ({placeholders})"
+        );
+        let owners = mailbox.query_sync(&sql, &names).ok()?;
+        let mut unique_owners = HashMap::new();
+        let mut identities = HashMap::new();
+        for row in owners {
+            let name = row.get_named::<String>("name").ok()?;
+            let name = name.trim_matches(' ');
+            let id = row.get_named::<i64>("id").ok()?;
+            let slug = row.get_named::<String>("slug").unwrap_or_default();
+            let slug = if slug.trim().is_empty() {
+                format!(
+                    "[unknown-project-{}]",
+                    row.get_named::<i64>("project_id").unwrap_or(0)
+                )
+            } else {
+                slug.trim().to_owned()
+            };
+            if observed.contains(name) {
+                identities.insert(
+                    id,
+                    DecisionOwner {
+                        identity: AgentDecisionCount {
+                            agent_id: id,
+                            project_slug: slug,
+                            subject: name.to_owned(),
+                            count: 0,
+                        },
+                        project_key: None,
+                        accepts_unscoped: false,
+                    },
+                );
+            }
+            let name = name.to_ascii_lowercase();
+            let project = row
+                .get_named::<String>("project_key")
+                .ok()
+                .filter(|key| !key.is_empty());
+            for scope in std::iter::once(None).chain(project.map(Some)) {
+                unique_owners
+                    .entry((name.clone(), scope))
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some(id));
+            }
+        }
+        for ((_, scope), owner) in unique_owners {
+            if let Some(identity) = owner.and_then(|id| identities.get_mut(&id)) {
+                if scope.is_some() {
+                    identity.project_key = scope;
+                } else {
+                    identity.accepts_unscoped = true;
+                }
+            }
+        }
+        let owners: Vec<_> = identities
+            .into_values()
+            .filter(|owner| owner.accepts_unscoped || owner.project_key.is_some())
+            .collect();
+        result.extend(count_owned_decisions(sidecar, owners, window_start)?);
+    }
+    Some(result)
+}
+
+fn count_owned_decisions(
+    sidecar: &crate::CanonicalDbConn,
+    mut owners: Vec<DecisionOwner>,
+    window_start: i64,
+) -> Option<Vec<AgentDecisionCount>> {
+    // Four binds per owner plus the window, below SQLite's 999-bind limit.
+    for batch in owners.chunks_mut(249) {
+        let values = vec!["(?, ?, ?, ?)"; batch.len()].join(", ");
+        let mut params = Vec::with_capacity(4 * batch.len() + 1);
+        for (index, owner) in batch.iter().enumerate() {
+            params.extend([
+                Value::BigInt(i64::try_from(index).ok()?),
+                Value::Text(owner.identity.subject.clone()),
+                owner.project_key.clone().map_or(Value::Null, Value::Text),
+                Value::BigInt(i64::from(owner.accepts_unscoped)),
+            ]);
+        }
+        params.push(Value::BigInt(window_start));
+        // Drive the indexed subject/time lookup from the small roster. Effects
+        // count once per owner and decision, even across scopes. The trace
+        // distinguishes a numeric decision ID reused after an engine restart.
+        let sql = format!(
+            "WITH owners(owner_index, subject, project_key, unscoped) AS (VALUES {values}) \
+             SELECT owner_index, COUNT(*) AS n FROM (\
+                 SELECT o.owner_index FROM owners o CROSS JOIN atc_experiences e \
+                 WHERE e.subject = o.subject AND e.created_ts >= ? \
+                   AND (e.project_key = o.project_key OR (e.project_key IS NULL AND o.unscoped)) \
+                 GROUP BY o.owner_index, e.decision_id, e.trace_id\
+             ) GROUP BY owner_index"
+        );
+        for row in sidecar.query_sync(&sql, &params).ok()? {
+            let index = usize::try_from(row.get_named::<i64>("owner_index").ok()?).ok()?;
+            batch.get_mut(index)?.identity.count =
+                u64::try_from(row.get_named::<i64>("n").ok()?).ok()?;
+        }
+    }
+    Some(owners.into_iter().map(|owner| owner.identity).collect())
 }
 
 /// Health snapshot of the ATC telemetry sidecar (`atc.sqlite3`) for surfacing in
@@ -13192,16 +14246,47 @@ fn stage_native_family_for_health_probe(
     }))
 }
 
+/// Copy a regular file into a fresh destination, never replacing an existing one.
+///
+/// Fork helper (05ca13b6): upstream's witness copier covers the SQLite recovery
+/// sidecars only, not the FrankenSQLite migration ledger.
+fn copy_file_without_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()
+}
+
 /// [`stage_sqlite_family_for_health_probe_once`], staging into an explicit
 /// root instead of the shared [`snapshot_temp_root`].
 fn stage_sqlite_family_for_health_probe_once_in(
     source: &Path,
     root: Option<&Path>,
 ) -> std::io::Result<Option<SqliteHealthProbeSource>> {
-    stage_sqlite_family_for_health_probe_with_copy_hook(source, root, || {})
+    stage_sqlite_family_for_health_probe_with_copy_hook(source, root, || {
+        #[cfg(test)]
+        HEALTH_PROBE_COPY_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static HEALTH_PROBE_COPY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 type HealthFamilyWitness = Vec<(&'static str, Option<SqliteFileWitness>)>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("SQLite health-copy source authority was invalidated; refusing a new raw open")]
+struct InvalidatedSqliteHealthSource;
 
 fn capture_idle_health_family(source: &Path) -> std::io::Result<Option<HealthFamilyWitness>> {
     let mut family = Vec::new();
@@ -13239,6 +14324,24 @@ fn verify_idle_health_family(
     before: &HealthFamilyWitness,
 ) -> std::io::Result<()> {
     let changed = || {
+        // A staged-byte mismatch must not hide a simultaneous source or
+        // parent replacement. Check retained identities on every retryable
+        // exit, without opening a possibly foreign generation.
+        #[cfg(unix)]
+        if before.iter().any(|(suffix, expected)| {
+            let Some(expected) = expected else {
+                return false;
+            };
+            match expected.matches_identity_at(&sqlite_sidecar_path(source, suffix)) {
+                Ok(matches) => !matches,
+                Err(error) => suffix.is_empty() || error.kind() != std::io::ErrorKind::NotFound,
+            }
+        }) {
+            return std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                InvalidatedSqliteHealthSource,
+            );
+        }
         std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             "idle physical health family changed identity, presence, metadata or bytes during copy",
@@ -13257,12 +14360,24 @@ fn verify_idle_health_family(
             return Err(changed());
         }
     }
-    let after = capture_idle_health_family(source)?.ok_or_else(changed)?;
-    for ((_, expected), (_, observed)) in before.iter().zip(&after) {
-        match (expected, observed) {
-            (None, None) => {}
-            (Some(expected), Some(observed)) if expected.unchanged_at_path(observed) => {}
-            _ => return Err(changed()),
+    for (suffix, expected) in before {
+        let path = sqlite_sidecar_path(source, suffix);
+        if let Some(expected) = expected {
+            match expected
+                .check_unchanged_at_path(&path)
+                .map_err(|_| changed())?
+            {
+                SqliteWitnessState::Unchanged => {}
+                SqliteWitnessState::Replaced => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        InvalidatedSqliteHealthSource,
+                    ));
+                }
+                SqliteWitnessState::Changed => return Err(changed()),
+            }
+        } else if path_is_occupied(&path) {
+            return Err(changed());
         }
     }
     Ok(())
@@ -13367,31 +14482,18 @@ fn stage_sqlite_family_for_health_probe_with_copy_hook(
         None => CanonicalSnapshotTempDir::new(&prefix)?,
     };
     let staged_path = directory.path().join(HEALTH_PROBE_STAGED_STEM);
-    copy_file_without_overwrite(source, &staged_path)?;
+    let main = before
+        .first()
+        .and_then(|(_, witness)| witness.as_ref())
+        .ok_or_else(|| {
+            std::io::Error::other("physical health copy has no retained main witness")
+        })?;
+    main.copy_without_overwrite(&staged_path)?;
     after_main_copy();
 
-    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
-        .into_iter()
-        .chain(std::iter::once(FSQLITE_MIGRATION_STATE_SUFFIX))
-    {
-        let source_sidecar = sqlite_sidecar_path(source, suffix);
-        match std::fs::symlink_metadata(&source_sidecar) {
-            Ok(metadata) if metadata.file_type().is_file() => {
-                #[cfg(unix)]
-                if metadata.nlink() != 1 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "physical health copying refuses a hard-linked recovery sidecar",
-                    ));
-                }
-                copy_file_without_overwrite(
-                    &source_sidecar,
-                    &sqlite_sidecar_path(&staged_path, suffix),
-                )?;
-            }
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+    for (suffix, witness) in before.iter().skip(1) {
+        if let Some(witness) = witness {
+            witness.copy_without_overwrite(&sqlite_sidecar_path(&staged_path, suffix))?;
         }
     }
 
@@ -13433,6 +14535,18 @@ pub fn stage_sqlite_family_for_health_probe(
     for _ in 0..3 {
         match stage_sqlite_family_for_health_probe_once(source) {
             Ok(staged) => return Ok(staged),
+            Err(error)
+                if error.get_ref().is_some_and(
+                    <dyn std::error::Error + Send + Sync>::is::<InvalidatedSqliteHealthSource>,
+                ) =>
+            {
+                // Keep this path-free, typed refusal separate from busy
+                // fallback: a filename may itself contain lock/damage words.
+                return Err(SqlError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    error,
+                )));
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -14073,13 +15187,28 @@ enum HealthVerdictVariant {
 /// Family metadata that must be unchanged for a healthy verdict to be reused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HealthVerdictFingerprint {
-    /// Main database file: device, inode, length, mtime in nanoseconds.
-    main: (u64, u64, u64, i128),
-    /// Sidecars whose bytes decide the verdict: suffix, length, mtime.
-    content_sidecars: Vec<(&'static str, u64, i128)>,
+    main: HealthProbeFileStamp,
+    /// Sidecars whose bytes decide the verdict, including generation identity.
+    content_sidecars: Vec<(&'static str, HealthProbeFileStamp)>,
     /// Sidecars whose presence and length matter but whose bytes churn with
-    /// every reader (`-shm` read marks, namespace use counters): suffix, length.
-    shape_sidecars: Vec<(&'static str, u64)>,
+    /// every reader. Identity and permissions still belong to the generation;
+    /// only their modification/change times are omitted.
+    shape_sidecars: Vec<(&'static str, HealthProbeFileStamp)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HealthProbeFileStamp {
+    identity: (u64, u64),
+    len: u64,
+    modified_ns: i128,
+    #[cfg(unix)]
+    changed_ns: i128,
+    #[cfg(unix)]
+    owner: (u32, u32),
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    links: u64,
 }
 
 struct HealthVerdictEntry {
@@ -14103,52 +15232,90 @@ fn health_verdict_reuse_window() -> Duration {
     Duration::from_secs(secs.min(HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS))
 }
 
-/// Device/volume, inode/file index, length, and mtime of a regular file.
-/// `None` for missing, nonregular, or unidentifiable files means "never reuse".
-fn health_probe_file_stamp(path: &Path) -> Option<(u64, u64, u64, i128)> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+/// Read metadata without opening a source descriptor or following a leaf link.
+/// Only absence is `Ok(None)`: unsafe, unreadable or unidentifiable entries
+/// disable reuse for the entire family instead of disappearing from its key.
+fn health_probe_file_stamp(path: &Path) -> std::io::Result<Option<HealthProbeFileStamp>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if !metadata.file_type().is_file() {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "health verdict reuse requires regular family members",
+        ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mtime =
-            i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
-        Some((metadata.dev(), metadata.ino(), metadata.len(), mtime))
+        Ok(Some(HealthProbeFileStamp {
+            identity: (metadata.dev(), metadata.ino()),
+            len: metadata.len(),
+            modified_ns: i128::from(metadata.mtime()) * 1_000_000_000
+                + i128::from(metadata.mtime_nsec()),
+            changed_ns: i128::from(metadata.ctime()) * 1_000_000_000
+                + i128::from(metadata.ctime_nsec()),
+            owner: (metadata.uid(), metadata.gid()),
+            mode: metadata.mode(),
+            links: metadata.nlink(),
+        }))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // Windows timestamps use 100 ns ticks from its native epoch. Cache
         // entries are process-local, so only exact equality is significant.
-        Some((
-            u64::from(metadata.volume_serial_number()?),
-            metadata.file_index()?,
-            metadata.len(),
-            i128::from(metadata.last_write_time()) * 100,
-        ))
+        let volume = metadata
+            .volume_serial_number()
+            .ok_or_else(|| std::io::Error::other("health file volume identity unavailable"))?;
+        let index = metadata
+            .file_index()
+            .ok_or_else(|| std::io::Error::other("health file identity unavailable"))?;
+        Ok(Some(HealthProbeFileStamp {
+            identity: (u64::from(volume), index),
+            len: metadata.len(),
+            modified_ns: i128::from(metadata.last_write_time()) * 100,
+        }))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        None
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "health file identity unavailable on this platform",
+        ))
     }
 }
 
 fn health_verdict_fingerprint(path: &Path) -> Option<HealthVerdictFingerprint> {
-    let main = health_probe_file_stamp(path)?;
-    let mut content_sidecars = Vec::new();
-    for suffix in ["-wal", "-journal", "-wal-cert", "-wal-cert-head"] {
-        if let Some((_, _, len, mtime)) =
-            health_probe_file_stamp(&sqlite_sidecar_path(path, suffix))
-        {
-            content_sidecars.push((suffix, len, mtime));
-        }
+    let main = health_probe_file_stamp(path).ok().flatten()?;
+    #[cfg(unix)]
+    if main.links != 1 {
+        return None;
     }
+    let mut content_sidecars = Vec::new();
     let mut shape_sidecars = Vec::new();
-    for suffix in ["-shm", "-fsqlite-ns-gate", "-fsqlite-ns-use"] {
-        if let Some((_, _, len, _)) = health_probe_file_stamp(&sqlite_sidecar_path(path, suffix)) {
-            shape_sidecars.push((suffix, len));
+    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+        .into_iter()
+        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES)
+    {
+        if let Some(mut stamp) = health_probe_file_stamp(&sqlite_sidecar_path(path, suffix)).ok()? {
+            #[cfg(unix)]
+            if stamp.links != 1 {
+                return None;
+            }
+            if suffix == "-shm" || FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.contains(&suffix) {
+                // Coordination updates must not defeat unchanged-family reuse.
+                stamp.modified_ns = 0;
+                #[cfg(unix)]
+                {
+                    stamp.changed_ns = 0;
+                }
+                shape_sidecars.push((suffix, stamp));
+            } else {
+                content_sidecars.push((suffix, stamp));
+            }
         }
     }
     Some(HealthVerdictFingerprint {
@@ -14252,6 +15419,10 @@ pub fn sqlite_compatibility_read_path_is_healthy(path: &Path) -> Result<bool, Sq
 
 #[allow(clippy::result_large_err)]
 pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
+    let _ = take_last_unhealthy_reason(path);
+    // A cached canonical identity must not admit a new, symlinked spelling
+    // that staging would refuse. Validate the caller's path before reuse.
+    validate_sqlite_target_path(path, "SQLite health-probe source")?;
     let fingerprint = health_verdict_fingerprint(path);
     if let Some(fingerprint) = &fingerprint
         && healthy_verdict_reusable(path, HealthVerdictVariant::WithFamilyCleanup, fingerprint)
@@ -14293,6 +15464,8 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
 /// refusal to the runtime's first database open.
 #[allow(clippy::result_large_err)]
 pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool, SqlError> {
+    let _ = take_last_unhealthy_reason(path);
+    validate_sqlite_target_path(path, "SQLite health-probe source")?;
     let fingerprint = health_verdict_fingerprint(path);
     if let Some(fingerprint) = &fingerprint
         && healthy_verdict_reusable(
@@ -14318,6 +15491,8 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
             HealthVerdictVariant::WithoutFamilyCleanup,
             fingerprint,
         );
+    } else {
+        transfer_unhealthy_reason(&staged.path, path);
     }
     Ok(healthy)
 }
@@ -15275,20 +16450,84 @@ fn lock_holder_pids_via_proc(path: &Path) -> Vec<(u32, bool)> {
     holders.into_iter().collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn lock_holder_pids_via_proc(path: &Path) -> Vec<(u32, bool)> {
-    // macOS/BSD do not expose `/proc/locks`.  Treat an Agent Mail process
-    // with the activity-lock file open as a conservative holder candidate;
-    // the caller filters these PIDs through `pid_is_agent_mail`.  This is
-    // intentionally fail-closed: misclassifying an open-but-not-locked Agent
-    // Mail process as live only defers repair, while missing the real holder
-    // can authorize repair/reconstruct against an active database (GH#195).
-    // Without a lock-mode column every candidate is reported as an exclusive
-    // holder for the same fail-closed reason.
-    pids_holding_file_via_lsof(path)
-        .into_iter()
-        .map(|pid| (pid, true))
-        .collect()
+/// Who has the mailbox files locked or open, for [`inspect_mailbox_ownership`].
+///
+/// Linux reads `/proc/locks` and `/proc/*/fd`. Other platforms have only
+/// `lsof`, and `lsof -- <file>` reads the descriptor table of every process on
+/// the host: about 1.2 s of kernel time with ~3,200 processes on macOS. One
+/// inspection asks about three files, and every CLI call that resolves its
+/// server inspects first, including each `am check-inbox` hook, so a busy
+/// agent host spent several cores of kernel time on it (2026-11-11). Ownership
+/// only counts processes that pass [`pid_is_agent_mail`], so this probe lists
+/// those from the process table, once and only when a probed file exists, and
+/// has `lsof` read only their descriptors. When the process table cannot be
+/// read it falls back to every process: slower, but it misses no holder. A
+/// process that starts after the listing is not read, just as one that opens
+/// the file after `lsof` reads it was never seen by the full scan either.
+struct MailboxFileHolders {
+    /// The PIDs whose descriptors are read, listed on first use; `None` reads
+    /// every process.
+    #[cfg(not(target_os = "linux"))]
+    candidates: std::cell::OnceCell<Option<Vec<u32>>>,
+}
+
+impl MailboxFileHolders {
+    #[cfg(target_os = "linux")]
+    const fn probe() -> Self {
+        Self {}
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    const fn probe() -> Self {
+        Self {
+            candidates: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// `(pid, exclusive)` holders of the `flock` on `path`.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unused_self)] // the non-Linux probe needs its candidate list
+    fn lock_holders(&self, path: &Path) -> Vec<(u32, bool)> {
+        lock_holder_pids_via_proc(path)
+    }
+
+    /// `(pid, exclusive)` holders of the `flock` on `path`.
+    ///
+    /// macOS/BSD do not expose `/proc/locks`.  Treat an Agent Mail process
+    /// with the activity-lock file open as a conservative holder candidate;
+    /// the caller filters these PIDs through `pid_is_agent_mail`.  This is
+    /// intentionally fail-closed: misclassifying an open-but-not-locked Agent
+    /// Mail process as live only defers repair, while missing the real holder
+    /// can authorize repair/reconstruct against an active database (GH#195).
+    /// Without a lock-mode column every candidate is reported as an exclusive
+    /// holder for the same fail-closed reason.
+    #[cfg(not(target_os = "linux"))]
+    fn lock_holders(&self, path: &Path) -> Vec<(u32, bool)> {
+        self.open_holders(path)
+            .into_iter()
+            .map(|pid| (pid, true))
+            .collect()
+    }
+
+    /// PIDs with `path` open.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unused_self)] // the non-Linux probe needs its candidate list
+    fn open_holders(&self, path: &Path) -> Vec<u32> {
+        pids_holding_file_via_proc(path)
+    }
+
+    /// PIDs with `path` open.
+    #[cfg(not(target_os = "linux"))]
+    fn open_holders(&self, path: &Path) -> Vec<u32> {
+        // A missing file has no holders; skip listing the process table.
+        if !path.exists() {
+            return Vec::new();
+        }
+        let candidates = self
+            .candidates
+            .get_or_init(agent_mail_pids_from_process_table);
+        pids_holding_file_via_lsof(path, candidates.as_deref())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -15357,7 +16596,7 @@ fn pids_holding_file_via_proc(path: &Path) -> Vec<u32> {
 
 #[cfg(not(target_os = "linux"))]
 fn pids_holding_file_via_proc(path: &Path) -> Vec<u32> {
-    pids_holding_file_via_lsof(path)
+    pids_holding_file_via_lsof(path, None)
 }
 
 /// Enumerate PIDs with `path` open on platforms without Linux `/proc`.
@@ -15367,10 +16606,18 @@ fn pids_holding_file_via_proc(path: &Path) -> Vec<u32> {
 /// diagnostics.  Passing `--` prevents a path beginning with `-` from being
 /// interpreted as an option.  Any probe failure returns no evidence; callers
 /// remain read-only and can combine this with other liveness signals.
+///
+/// `among` limits the search to those PIDs (see [`MailboxFileHolders`]);
+/// `None` reads every process's descriptors, which costs about a second of
+/// kernel time on a host with a few thousand processes.
 #[cfg(not(target_os = "linux"))]
-fn pids_holding_file_via_lsof(path: &Path) -> Vec<u32> {
+fn pids_holding_file_via_lsof(path: &Path, among: Option<&[u32]>) -> Vec<u32> {
+    // lsof reports no holder for a file it cannot stat, so skip running it.
+    if among.is_some_and(<[u32]>::is_empty) || !path.exists() {
+        return Vec::new();
+    }
     let Ok(output) = std::process::Command::new("lsof")
-        .args(["-t", "-w", "--"])
+        .args(lsof_holder_args(among))
         .arg(path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -15378,10 +16625,99 @@ fn pids_holding_file_via_lsof(path: &Path) -> Vec<u32> {
     else {
         return Vec::new();
     };
+    // A PID that exits before lsof reads it makes lsof exit 1 even when it
+    // printed the holders it did find, so only empty output means none.
     if !output.status.success() && output.stdout.is_empty() {
         return Vec::new();
     }
     parse_pid_lines(&output.stdout)
+}
+
+/// `lsof` arguments up to the file name: PIDs only (`-t`), no warnings
+/// (`-w`), and with `among`, `-a -p <pids>` so the PID list and the file name
+/// must both match and only those processes are read.
+#[cfg(any(test, not(target_os = "linux")))]
+fn lsof_holder_args(among: Option<&[u32]>) -> Vec<String> {
+    let mut args = vec!["-t".to_string(), "-w".to_string()];
+    if let Some(pids) = among {
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        args.extend(["-a".to_string(), "-p".to_string(), pids.join(",")]);
+    }
+    args.push("--".to_string());
+    args
+}
+
+/// PIDs that [`pid_is_agent_mail`] accepts, from two whole-table `ps` reads
+/// of the same `command=` and `comm=` columns it reads one PID at a time.
+/// The reads run side by side. `None` when either fails or omits this
+/// process, so the caller falls back to reading every process.
+#[cfg(not(target_os = "linux"))]
+fn agent_mail_pids_from_process_table() -> Option<Vec<u32>> {
+    let commands = spawn_ps_table("command=");
+    let executables = spawn_ps_table("comm=");
+    // Collect both before `?`, so neither child is left unwaited.
+    let commands = commands.and_then(collect_ps_table);
+    let executables = executables.and_then(collect_ps_table);
+    Some(agent_mail_pids_in_process_table(&commands?, &executables?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_ps_table(column: &str) -> Option<std::process::Child> {
+    std::process::Command::new("ps")
+        .args(["-ww", "-ax", "-o", &format!("pid=,{column}")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_ps_table(child: std::process::Child) -> Option<Vec<(u32, String)>> {
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let rows = parse_ps_table(&output.stdout);
+    // A listing that lacks the process reading it was not parsed correctly.
+    let me = std::process::id();
+    rows.iter().any(|(pid, _)| *pid == me).then_some(rows)
+}
+
+/// `(pid, value)` rows of `ps -o pid=,<column>=` output. Rows with an empty
+/// value are dropped, as [`parse_ps_output_value`] treats them as absent.
+#[cfg(any(test, not(target_os = "linux")))]
+fn parse_ps_table(stdout: &[u8]) -> Vec<(u32, String)> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, value) = line.trim_start().split_once(char::is_whitespace)?;
+            let value = value.trim();
+            let pid = pid.parse::<u32>().ok()?;
+            (!value.is_empty()).then(|| (pid, value.to_owned()))
+        })
+        .collect()
+}
+
+/// The rows that pass [`pid_is_agent_mail`]'s two tests: the command line
+/// ([`command_line_is_agent_mail_process`]) or the executable path
+/// ([`executable_path_has_agent_mail_signature`]).
+#[cfg(any(test, not(target_os = "linux")))]
+fn agent_mail_pids_in_process_table(
+    commands: &[(u32, String)],
+    executables: &[(u32, String)],
+) -> Vec<u32> {
+    let by_command = commands
+        .iter()
+        .filter(|(_, command)| command_line_is_agent_mail_process(command));
+    let by_executable = executables
+        .iter()
+        .filter(|(_, executable)| executable_path_has_agent_mail_signature(Path::new(executable)));
+    by_command
+        .chain(by_executable)
+        .map(|(pid, _)| *pid)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
@@ -15515,19 +16851,25 @@ fn pid_executable_deleted(pid: u32) -> bool {
 }
 
 fn pid_is_agent_mail(pid: u32) -> bool {
-    pid_command_line(pid).is_some_and(|command| {
-        // Rust binary (argv0 basename) OR a co-resident Python Agent Mail
-        // shadow (interpreter argv0 + agent-mail module). The Python case
-        // is what makes the pre-write mailbox-ownership gate refuse a
-        // concurrent legacy server (br-bvq1x.9.4 / I4).
-        command_line_has_agent_mail_signature(&command)
-            || command_is_python_agent_mail_shadow(&command)
-    }) || pid_executable_path(pid)
-        .and_then(|exe| {
-            exe.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .is_some_and(|basename| executable_name_has_agent_mail_signature(&basename))
+    pid_command_line(pid).is_some_and(|command| command_line_is_agent_mail_process(&command))
+        || pid_executable_path(pid)
+            .is_some_and(|executable| executable_path_has_agent_mail_signature(&executable))
+}
+
+/// The command-line test of [`pid_is_agent_mail`]: the Rust binary by its
+/// `argv0` basename, or a co-resident Python Agent Mail shadow (interpreter
+/// `argv0` plus the agent-mail module). The Python case is what makes the
+/// pre-write mailbox-ownership gate refuse a concurrent legacy server
+/// (br-bvq1x.9.4 / I4).
+fn command_line_is_agent_mail_process(command: &str) -> bool {
+    command_line_has_agent_mail_signature(command) || command_is_python_agent_mail_shadow(command)
+}
+
+/// The executable test of [`pid_is_agent_mail`]: the executable's basename.
+fn executable_path_has_agent_mail_signature(executable: &Path) -> bool {
+    executable
+        .file_name()
+        .is_some_and(|name| executable_name_has_agent_mail_signature(&name.to_string_lossy()))
 }
 
 fn add_mailbox_process_surface(
@@ -15745,8 +17087,9 @@ pub fn inspect_mailbox_ownership(
     let storage_lock_path = mailbox_activity_lock_path_for_storage_root(storage_root);
     let sqlite_lock_path = mailbox_activity_lock_path_for_sqlite(primary_path);
 
+    let holders = MailboxFileHolders::probe();
     let mut processes = HashMap::new();
-    for (pid, exclusive) in lock_holder_pids_via_proc(&storage_lock_path) {
+    for (pid, exclusive) in holders.lock_holders(&storage_lock_path) {
         if pid_is_agent_mail(pid) {
             add_mailbox_process_surface(&mut processes, pid, |process| {
                 process.holds_storage_root_lock = true;
@@ -15754,7 +17097,7 @@ pub fn inspect_mailbox_ownership(
             });
         }
     }
-    for (pid, exclusive) in lock_holder_pids_via_proc(&sqlite_lock_path) {
+    for (pid, exclusive) in holders.lock_holders(&sqlite_lock_path) {
         if pid_is_agent_mail(pid) {
             add_mailbox_process_surface(&mut processes, pid, |process| {
                 process.holds_sqlite_lock = true;
@@ -15763,7 +17106,7 @@ pub fn inspect_mailbox_ownership(
         }
     }
     if primary_path.exists() {
-        for pid in pids_holding_file_via_proc(primary_path) {
+        for pid in holders.open_holders(primary_path) {
             if pid_is_agent_mail(pid) {
                 add_mailbox_process_surface(&mut processes, pid, |process| {
                     process.holds_database_file = true;
@@ -17112,18 +18455,6 @@ fn restore_candidate_path(primary_path: &Path, timestamp: &str) -> PathBuf {
     candidate
 }
 
-fn copy_file_without_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let mut source_file = mcp_agent_mail_core::disk::open_regular_file_no_follow(source)?;
-    let mut destination_file =
-        mcp_agent_mail_core::disk::create_new_private_file_no_follow(destination)?;
-    // Normalize the empty destination before any mailbox bytes are copied.
-    // Source permissions are untrusted recovery input and must never make the
-    // promoted database world-readable or read-only.
-    mcp_agent_mail_core::disk::set_private_writable_file_permissions(&destination_file)?;
-    std::io::copy(&mut source_file, &mut destination_file)?;
-    destination_file.sync_all()
-}
-
 /// Atomically move one filesystem object without replacing an occupied target.
 ///
 /// Linux and Apple targets use the kernel's no-replace rename primitive;
@@ -17398,6 +18729,14 @@ pub fn sqlite_recovery_candidate_passes_full_integrity_check(
     normalize_recovery_candidate_probe_result(probe)
 }
 
+/// A known replacement cannot safely share the health probe's churn retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqliteWitnessState {
+    Unchanged,
+    Changed,
+    Replaced,
+}
+
 /// A retained open handle prevents file-id reuse; a digest detects in-place
 /// writes even when the writer restores the file's length and timestamps.
 struct SqliteFileWitness {
@@ -17489,16 +18828,155 @@ impl SqliteFileWitness {
             && self.sha256 == observed.sha256
     }
 
-    fn unchanged_at_path(&self, observed: &Self) -> bool {
-        #[cfg(unix)]
-        if self.changed != observed.changed {
-            return false;
+    fn check_unchanged_at_path(&self, path: &Path) -> std::io::Result<SqliteWitnessState> {
+        let state = self.check_regular_at(path)?;
+        if state != SqliteWitnessState::Unchanged {
+            return Ok(state);
         }
-        self.same_generation(observed) && self.modified == observed.modified
+        let observed = self.identity.as_file().metadata()?;
+        #[cfg(unix)]
+        if self.changed != (observed.ctime(), observed.ctime_nsec()) {
+            return Ok(SqliteWitnessState::Changed);
+        }
+        Ok(if self.modified == observed.modified().ok() {
+            SqliteWitnessState::Unchanged
+        } else {
+            SqliteWitnessState::Changed
+        })
+    }
+
+    fn matches_regular_at(&self, path: &Path) -> std::io::Result<bool> {
+        Ok(self.check_regular_at(path)? == SqliteWitnessState::Unchanged)
+    }
+
+    #[cfg(unix)]
+    fn matches_identity_at(&self, path: &Path) -> std::io::Result<bool> {
+        let anchor = AnchoredRecoveryParent::capture(path, "SQLite witness revalidation")
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.matches_anchored_identity(&anchor)
+    }
+
+    #[cfg(unix)]
+    fn matches_anchored_identity(&self, anchor: &AnchoredRecoveryParent) -> std::io::Result<bool> {
+        use rustix::fs::{AtFlags, FileType, fstat, statat};
+
+        anchor
+            .verify_parent_only("SQLite witness revalidation")
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let expected = fstat(self.identity.as_file())?;
+        let observed = statat(
+            &anchor.parent_dir,
+            &anchor.file_name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        Ok(
+            FileType::from_raw_mode(observed.st_mode) == FileType::RegularFile
+                && AnchoredRecoveryParent::same_inode(&expected, &observed),
+        )
+    }
+
+    /// Revalidate a known generation without opening a possible replacement.
+    /// Closing such a probe on Unix would erase this process's POSIX locks on
+    /// the replacement. Hash the retained descriptor instead, with positional
+    /// reads so validation does not share a cursor with a staging copy.
+    fn check_regular_at(&self, path: &Path) -> std::io::Result<SqliteWitnessState> {
+        #[cfg(unix)]
+        {
+            use sha2::Digest as _;
+            use std::os::unix::fs::FileExt as _;
+
+            let anchor = AnchoredRecoveryParent::capture(path, "SQLite witness revalidation")
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let matches_path = || self.matches_anchored_identity(&anchor);
+            if !matches_path()? {
+                return Ok(SqliteWitnessState::Replaced);
+            }
+            let file = self.identity.as_file();
+            let before = file.metadata()?;
+            if before.len() != self.len {
+                return Ok(if matches_path()? {
+                    SqliteWitnessState::Changed
+                } else {
+                    SqliteWitnessState::Replaced
+                });
+            }
+            let mut digest = sha2::Sha256::new();
+            let mut offset = 0_u64;
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let limit = self.len.saturating_add(1);
+            while offset < limit {
+                let capacity = usize::try_from(limit - offset)
+                    .unwrap_or(usize::MAX)
+                    .min(buffer.len());
+                let count = match file.read_at(&mut buffer[..capacity], offset) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if count == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                digest.update(&buffer[..count]);
+            }
+            let after = file.metadata()?;
+            let observed_digest: [u8; 32] = digest.finalize().into();
+            // Classify identity even when the content seal failed: otherwise
+            // a health retry could reopen a replacement and erase its locks.
+            if !matches_path()? {
+                return Ok(SqliteWitnessState::Replaced);
+            }
+            Ok(
+                if offset == self.len
+                    && after.len() == before.len()
+                    && after.modified().ok() == before.modified().ok()
+                    && after.ctime() == before.ctime()
+                    && after.ctime_nsec() == before.ctime_nsec()
+                    && observed_digest == self.sha256
+                {
+                    SqliteWitnessState::Unchanged
+                } else {
+                    SqliteWitnessState::Changed
+                },
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows file locks belong to handles, not process-wide inodes.
+            let observed = Self::capture_regular(path)?;
+            Ok(if self.identity != observed.identity {
+                SqliteWitnessState::Replaced
+            } else if self.same_generation(&observed) {
+                SqliteWitnessState::Unchanged
+            } else {
+                SqliteWitnessState::Changed
+            })
+        }
+    }
+
+    fn copy_without_overwrite(&self, destination: &Path) -> std::io::Result<()> {
+        use std::io::{Read as _, Seek as _};
+
+        let mut source = self.identity.as_file();
+        source.rewind()?;
+        let mut source = source.take(self.len.saturating_add(1));
+        let mut destination_file =
+            mcp_agent_mail_core::disk::create_new_private_file_no_follow(destination)?;
+        mcp_agent_mail_core::disk::set_private_writable_file_permissions(&destination_file)?;
+        if std::io::copy(&mut source, &mut destination_file)? != self.len {
+            return Err(std::io::Error::other(
+                "witnessed SQLite source length changed during copy",
+            ));
+        }
+        destination_file.sync_all()
     }
 
     fn verify(&self, path: &Path) -> DbResult<()> {
-        if self.same_generation(&Self::capture_standalone(path)?) {
+        if sqlite_recovery_candidate_is_standalone(path)
+            && self
+                .matches_regular_at(path)
+                .map_err(|error| DbError::Sqlite(error.to_string()))?
+            && sqlite_recovery_candidate_is_standalone(path)
+        {
             Ok(())
         } else {
             Err(DbError::Sqlite(format!(
@@ -17903,31 +19381,35 @@ where
         }
         before_copy(&restore_candidate);
         parent_anchor.verify_parent_only("sqlite backup restore staging")?;
-        let current_source = SqliteFileWitness::capture_regular(backup_path).map_err(|error| {
-            SqlError::Custom(format!(
-                "failed to stage sqlite backup {} into {}: {error}",
-                backup_path.display(),
-                restore_candidate.display()
-            ))
-        })?;
-        if !source_witness.same_generation(&current_source) {
+        let source_matches = source_witness
+            .matches_regular_at(backup_path)
+            .map_err(|error| {
+                SqlError::Custom(format!(
+                    "failed to stage sqlite backup {} into {}: {error}",
+                    backup_path.display(),
+                    restore_candidate.display()
+                ))
+            })?;
+        if !source_matches {
             return Err(SqlError::Custom(format!(
                 "failed to stage sqlite backup {} into {}: source changed identity or bytes before copy",
                 backup_path.display(),
                 restore_candidate.display()
             )));
         }
-        match copy_file_without_overwrite(backup_path, &restore_candidate) {
+        match source_witness.copy_without_overwrite(&restore_candidate) {
             Ok(()) => {
-                let after_source =
-                    SqliteFileWitness::capture_regular(backup_path).map_err(|error| {
-                        cleanup_sqlite_candidate_artifact(&restore_candidate);
-                        SqlError::Custom(format!(
-                            "failed to stage sqlite backup {} into {}: {error}",
-                            backup_path.display(),
-                            restore_candidate.display()
-                        ))
-                    })?;
+                let source_still_matches =
+                    source_witness
+                        .matches_regular_at(backup_path)
+                        .map_err(|error| {
+                            cleanup_sqlite_candidate_artifact(&restore_candidate);
+                            SqlError::Custom(format!(
+                                "failed to stage sqlite backup {} into {}: {error}",
+                                backup_path.display(),
+                                restore_candidate.display()
+                            ))
+                        })?;
                 let staged_witness = SqliteFileWitness::capture_regular(&restore_candidate)
                     .map_err(|error| {
                         cleanup_sqlite_candidate_artifact(&restore_candidate);
@@ -17937,7 +19419,7 @@ where
                             restore_candidate.display()
                         ))
                     })?;
-                if !source_witness.same_generation(&after_source)
+                if !source_still_matches
                     || staged_witness.len != source_witness.len
                     || staged_witness.sha256 != source_witness.sha256
                 {
@@ -18001,32 +19483,27 @@ fn cleanup_sqlite_candidate_artifact(candidate: &Path) {
     if !path_is_occupied(candidate) {
         return;
     }
-    let nonce = format!(
-        "rejected-{}",
-        chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f")
-    );
-    for collision in 0..=9_999 {
-        let quarantine = sqlite_cleanup_quarantine_path(candidate, &nonce, collision);
-        match rename_noreplace_preserving_source(candidate, &quarantine) {
-            Ok(()) => {
-                let _ = sync_recovery_parent(&quarantine);
-                tracing::warn!(
-                    path = %candidate.display(),
-                    quarantine = %quarantine.display(),
-                    "preserved rejected standalone SQLite staging artifact under a quarantine name"
-                );
-                return;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                tracing::warn!(
-                    path = %candidate.display(),
-                    quarantine = %quarantine.display(),
-                    %error,
-                    "failed to quarantine rejected standalone SQLite staging artifact; source remains in place"
-                );
-                return;
-            }
+    let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    match quarantine_reconstruction_candidate_path(
+        candidate,
+        candidate,
+        "cleanup-quarantine-rejected",
+        &timestamp,
+    ) {
+        Ok(Some(quarantine)) => {
+            tracing::warn!(
+                path = %candidate.display(),
+                quarantine = %quarantine.display(),
+                "preserved rejected standalone SQLite staging artifact under a quarantine name"
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                path = %candidate.display(),
+                %error,
+                "could not confirm durable quarantine of rejected SQLite staging artifact"
+            );
         }
     }
 }
@@ -18139,6 +19616,8 @@ where
 
     let parent_anchor =
         AnchoredRecoveryParent::capture(candidate_path, "quarantine reconstruction candidate")?;
+    let destination_anchor =
+        AnchoredRecoveryParent::capture(primary_path, "quarantine reconstruction destination")?;
     let candidate_witness = if is_real_file(candidate_path) {
         Some(
             SqliteFileWitness::capture_regular(candidate_path).map_err(|error| {
@@ -18160,14 +19639,15 @@ where
         }
         before_move(&candidate);
         parent_anchor.verify_unchanged("quarantine reconstruction candidate")?;
+        destination_anchor.verify_parent_only("quarantine reconstruction destination")?;
         if let Some(ref witness) = candidate_witness {
-            let current = SqliteFileWitness::capture_regular(candidate_path).map_err(|error| {
+            let current_matches = witness.matches_regular_at(candidate_path).map_err(|error| {
                 SqlError::Custom(format!(
                     "reconstructed SQLite candidate {} disappeared or became unreadable before quarantine: {error}",
                     candidate_path.display()
                 ))
             })?;
-            if !witness.same_generation(&current) {
+            if !current_matches {
                 return Err(SqlError::Custom(format!(
                     "reconstructed SQLite candidate {} changed identity or bytes before quarantine; refusing to move an unclassified generation",
                     candidate_path.display()
@@ -18177,15 +19657,22 @@ where
         match rename_noreplace_preserving_source(candidate_path, &candidate) {
             Ok(()) => {
                 if let Some(ref witness) = candidate_witness {
-                    let moved_ok = SqliteFileWitness::capture_regular(&candidate)
-                        .is_ok_and(|observed| witness.same_generation(&observed));
+                    let moved_ok = witness.matches_regular_at(&candidate).unwrap_or(false);
                     if !moved_ok {
-                        let _ = rename_noreplace_preserving_source(&candidate, candidate_path);
-                        let _ = sync_recovery_parent(candidate_path);
-                        return Err(SqlError::Custom(format!(
-                            "reconstructed SQLite candidate {} changed identity or bytes during quarantine; restored raced artifact",
-                            candidate_path.display()
-                        )));
+                        let rollback = rollback_quarantined_candidate_moves(&[(
+                            candidate_path.to_path_buf(),
+                            candidate.clone(),
+                        )]);
+                        return Err(SqlError::Custom(match rollback {
+                            Ok(()) => format!(
+                                "reconstructed SQLite candidate {} changed identity or bytes during quarantine; restored raced artifact",
+                                candidate_path.display()
+                            ),
+                            Err(error) => format!(
+                                "reconstructed SQLite candidate {} changed identity or bytes during quarantine; {error}",
+                                candidate_path.display()
+                            ),
+                        }));
                     }
                 }
                 quarantined_primary = Some(candidate);
@@ -18218,6 +19705,17 @@ where
     let mut completed_moves = Vec::with_capacity(planned_moves.len() + 1);
     completed_moves.push((candidate_path.to_path_buf(), quarantined.clone()));
     for (source, target) in planned_moves {
+        parent_anchor
+            .verify_parent_only("quarantine reconstruction candidate")
+            .and_then(|()| {
+                destination_anchor.verify_parent_only("quarantine reconstruction destination")
+            })
+            .map_err(|error| {
+                SqlError::Custom(format!(
+                    "quarantine of reconstructed SQLite family at {} is incomplete because a parent directory changed; prior artifacts are preserved without further moves: {error}",
+                    quarantined.display()
+                ))
+            })?;
         if let Err(error) = rename_noreplace_preserving_source(&source, &target) {
             let rollback = rollback_quarantined_candidate_moves(&completed_moves);
             return Err(SqlError::Custom(match rollback {
@@ -18253,12 +19751,37 @@ where
             ),
         }));
     }
-    sync_recovery_parent(&quarantined).map_err(|error| {
-        SqlError::Custom(format!(
-            "quarantined reconstructed SQLite family at {} but could not sync its parent directory: {error}",
-            quarantined.display()
-        ))
-    })?;
+    #[cfg(unix)]
+    let parent_syncs = [
+        destination_anchor.sync_parent("quarantine reconstruction destination"),
+        if AnchoredRecoveryParent::same_inode(
+            &parent_anchor.parent_stat,
+            &destination_anchor.parent_stat,
+        ) {
+            Ok(())
+        } else {
+            parent_anchor.sync_parent("quarantine reconstruction source")
+        },
+    ];
+    #[cfg(not(unix))]
+    let parent_syncs = [
+        sync_recovery_parent(&quarantined),
+        sync_recovery_parent(candidate_path),
+    ];
+    let sync_errors: Vec<_> = parent_syncs
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| error.to_string())
+        .collect();
+    if !sync_errors.is_empty() {
+        return Err(SqlError::Custom(format!(
+            "quarantined reconstructed SQLite family at {} but could not sync its source and destination parent directories: {}",
+            quarantined.display(),
+            sync_errors.join("; ")
+        )));
+    }
+    parent_anchor.verify_parent_only("quarantine reconstruction candidate")?;
+    destination_anchor.verify_parent_only("quarantine reconstruction destination")?;
     Ok(Some(quarantined))
 }
 
@@ -18377,29 +19900,77 @@ fn sync_recovery_parent(path: &Path) -> Result<(), SqlError> {
 }
 
 #[allow(clippy::result_large_err)]
-fn rollback_recovery_candidate_promotion(
-    primary_path: &Path,
-    candidate_path: &Path,
-    quarantined_source: Option<&Path>,
-    timestamp: &str,
+fn verify_recovery_candidate_identity_at(
+    anchor: &AnchoredRecoveryParent,
+    candidate_identity: &same_file::Handle,
+    context: &str,
 ) -> Result<(), SqlError> {
-    if let Some(quarantined_source) = quarantined_source {
-        // If the candidate was already activated onto the primary path, return
-        // it to its staging path first — exactly like the no-quarantined-source
-        // branch below — so restoring the old generation cannot clobber it and
-        // the caller can still quarantine it for forensics (br-uflow).
-        if path_is_occupied(primary_path) && !path_is_occupied(candidate_path) {
-            rename_noreplace_preserving_source(primary_path, candidate_path).map_err(|error| {
+    anchor.verify_parent_only(context)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, fstat, statat};
+
+        // Never open/close a foreign main inode to identify it: that close
+        // would erase this process's classic POSIX locks on that generation.
+        // The retained candidate descriptor prevents inode recycling.
+        let expected = fstat(candidate_identity.as_file()).map_err(|error| {
+            SqlError::Custom(format!(
+                "{context}: cannot inspect retained candidate identity: {error}"
+            ))
+        })?;
+        let observed = statat(
+            &anchor.parent_dir,
+            &anchor.file_name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| {
+            SqlError::Custom(format!(
+                "{context}: cannot inspect live candidate identity: {error}"
+            ))
+        })?;
+        if FileType::from_raw_mode(observed.st_mode) != FileType::RegularFile
+            || observed.st_nlink != 1
+            || !AnchoredRecoveryParent::same_inode(&expected, &observed)
+        {
+            return Err(SqlError::Custom(format!(
+                "{context}: {} no longer matches the retained recovery candidate identity",
+                anchor.target_path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(&anchor.target_path)
+            .map_err(|error| {
                 SqlError::Custom(format!(
-                    "failed to return promoted candidate {} to staging path {}: {error}",
-                    primary_path.display(),
-                    candidate_path.display()
+                    "{context}: cannot inspect live candidate identity: {error}"
                 ))
             })?;
+        let observed = same_file::Handle::from_file(file).map_err(|error| {
+            SqlError::Custom(format!(
+                "{context}: cannot identify live candidate: {error}"
+            ))
+        })?;
+        if &observed != candidate_identity || recovery_file_link_count(observed.as_file())? != 1 {
+            return Err(SqlError::Custom(format!(
+                "{context}: {} no longer matches the retained recovery candidate identity",
+                anchor.target_path.display()
+            )));
         }
-        return restore_quarantined_primary(primary_path, quarantined_source, timestamp);
     }
+    anchor.verify_parent_only(context)
+}
 
+#[allow(clippy::result_large_err)]
+fn rollback_recovery_candidate_promotion(
+    primary_anchor: &AnchoredRecoveryParent,
+    candidate_anchor: &AnchoredRecoveryParent,
+    candidate_identity: &same_file::Handle,
+    quarantined_moves: &[(PathBuf, PathBuf)],
+    timestamp: &str,
+) -> Result<(), SqlError> {
+    let primary_path = &primary_anchor.target_path;
+    let candidate_path = &candidate_anchor.target_path;
     if path_is_occupied(primary_path) {
         if path_is_occupied(candidate_path) {
             return Err(SqlError::Custom(format!(
@@ -18408,27 +19979,120 @@ fn rollback_recovery_candidate_promotion(
                 candidate_path.display()
             )));
         }
-        rename_noreplace_preserving_source(primary_path, candidate_path).map_err(|error| {
-            SqlError::Custom(format!(
-                "failed to return promoted candidate {} to staging path {}: {error}",
-                primary_path.display(),
-                candidate_path.display()
-            ))
-        })?;
+        let context = "retreat activated recovery candidate";
+        let activated_anchor = AnchoredRecoveryParent::capture(primary_path, context)?;
+        verify_recovery_candidate_identity_at(&activated_anchor, candidate_identity, context)?;
+        primary_anchor.verify_parent_only(context)?;
+        candidate_anchor.verify_parent_only(context)?;
+        #[cfg(unix)]
+        if !AnchoredRecoveryParent::same_inode(
+            &activated_anchor.parent_stat,
+            &primary_anchor.parent_stat,
+        ) {
+            return Err(SqlError::Custom(format!(
+                "{context}: live database parent identity changed during rollback admission"
+            )));
+        }
+        let rename = |from: &AnchoredRecoveryParent,
+                      to: &AnchoredRecoveryParent,
+                      operation: &str|
+         -> Result<(), SqlError> {
+            #[cfg(unix)]
+            {
+                AnchoredRecoveryParent::rename_noreplace_between_parents(
+                    &from.parent_dir,
+                    &from.file_name,
+                    &to.parent_dir,
+                    &to.file_name,
+                    operation,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                rename_noreplace_preserving_source(&from.target_path, &to.target_path)
+                    .map_err(|error| SqlError::Custom(format!("{operation}: {error}")))
+            }
+        };
+        let sync_parents = || -> Result<(), SqlError> {
+            #[cfg(unix)]
+            let synced = [
+                primary_anchor.sync_parent(context),
+                candidate_anchor.sync_parent(context),
+            ];
+            #[cfg(not(unix))]
+            let synced = [
+                sync_recovery_parent(primary_path),
+                sync_recovery_parent(candidate_path),
+            ];
+            let errors: Vec<_> = synced.into_iter().filter_map(Result::err).collect();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(SqlError::Custom(format!(
+                    "{context}: failed to sync rollback parents: {errors:?}"
+                )))
+            }
+        };
+        activated_anchor.verify_unchanged(context)?;
+        rename(&activated_anchor, candidate_anchor, context)?;
+        // NOREPLACE does not pin the source leaf. Verify the actual moved
+        // generation before touching the original family or aborting intent.
+        let verified =
+            verify_recovery_candidate_identity_at(candidate_anchor, candidate_identity, context)
+                .and_then(|()| primary_anchor.verify_parent_only(context));
+        if let Err(error) = verified {
+            let restored = rename(
+                candidate_anchor,
+                &activated_anchor,
+                "restore unverified rollback source",
+            );
+            let synced = sync_parents();
+            return Err(SqlError::Custom(format!(
+                "{error}; restoring unverified rollback source: {restored:?}; parent durability: {synced:?}"
+            )));
+        }
+        // Retreat must be durable before any old family members are restored.
+        sync_parents()?;
     }
-    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+    let quarantined_primary = quarantined_moves
         .iter()
-        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
-    {
-        restore_quarantined_sidecar(primary_path, suffix, "corrupt", timestamp)?;
-    }
-    sync_recovery_parent(primary_path)
+        .find(|(source, _)| source == primary_path)
+        .map(|(_, target)| target.as_path());
+    restore_quarantined_primary(
+        primary_path,
+        quarantined_primary,
+        timestamp,
+        quarantined_moves,
+    )
 }
 
 fn abort_prepared_recovery_after_safe_rollback(
+    primary_anchor: &AnchoredRecoveryParent,
     prepared: &crate::forensics::PreparedRecoveryReceipt,
     error: SqlError,
 ) -> ReconstructionCandidateFailure {
+    // A failed quarantine can restore a raced replacement, or leave it under
+    // quarantine when another file occupies the source. Neither outcome proves
+    // that the original authority is live again. Keep the durable intent until
+    // that identity precondition for aborting it has actually been established.
+    // A previous restoration may also have failed its directory sync; establish
+    // durability here before allowing the receipt's terminal transition.
+    let authority_verified = primary_anchor
+        .verify_unchanged("verify original authority before aborting recovery intent");
+    #[cfg(unix)]
+    let authority_verified = authority_verified
+        .and_then(|()| {
+            primary_anchor.sync_parent("sync original authority before aborting recovery intent")
+        })
+        .and_then(|()| {
+            primary_anchor
+                .verify_unchanged("recheck original authority before aborting recovery intent")
+        });
+    if let Err(authority_error) = authority_verified {
+        return ReconstructionCandidateFailure::before_receipt_commit(SqlError::Custom(format!(
+            "{error}; cannot verify the original database authority after refusal or rollback: {authority_error}; leaving the pending receipt in place so readiness fails closed"
+        )));
+    }
     match crate::forensics::abort_recovery_receipt(prepared) {
         Ok(aborted_path) => {
             tracing::warn!(
@@ -18457,20 +20121,22 @@ fn abort_prepared_recovery_after_safe_rollback(
 
 #[allow(clippy::result_large_err)]
 fn rollback_and_abort_recovery_promotion(
-    primary_path: &Path,
-    candidate_path: &Path,
-    quarantined_source: Option<&Path>,
+    primary_anchor: &AnchoredRecoveryParent,
+    candidate_anchor: &AnchoredRecoveryParent,
+    candidate_identity: &same_file::Handle,
+    quarantined_moves: &[(PathBuf, PathBuf)],
     timestamp: &str,
     prepared: &crate::forensics::PreparedRecoveryReceipt,
     error: SqlError,
 ) -> ReconstructionCandidateFailure {
     match rollback_recovery_candidate_promotion(
-        primary_path,
-        candidate_path,
-        quarantined_source,
+        primary_anchor,
+        candidate_anchor,
+        candidate_identity,
+        quarantined_moves,
         timestamp,
     ) {
-        Ok(()) => abort_prepared_recovery_after_safe_rollback(prepared, error),
+        Ok(()) => abort_prepared_recovery_after_safe_rollback(primary_anchor, prepared, error),
         Err(rollback_error) => {
             ReconstructionCandidateFailure::before_receipt_commit(SqlError::Custom(format!(
                 "{error}; rollback also failed: {rollback_error}; leaving the pending receipt in place so readiness fails closed"
@@ -18707,14 +20373,21 @@ where
     candidate_anchor
         .verify_unchanged("recovery candidate promotion")
         .map_err(ReconstructionCandidateFailure::before_receipt_commit)?;
-    let candidate_file = candidate_anchor
-        .open_regular_read_only("recovery candidate promotion")
-        .map_err(|error| {
-            ReconstructionCandidateFailure::before_receipt_commit(SqlError::Custom(format!(
-                "failed to open recovery candidate {} for secure permission normalization: {error}",
-                candidate_path.display()
-            )))
-        })?;
+    // Windows needs FILE_WRITE_ATTRIBUTES even to clear an already-clear
+    // read-only flag. The candidate may itself be read-only before this step.
+    #[cfg(windows)]
+    let candidate_file =
+        mcp_agent_mail_core::disk::open_regular_file_for_permission_change_no_follow(
+            candidate_path,
+        );
+    #[cfg(not(windows))]
+    let candidate_file = candidate_anchor.open_regular_read_only("recovery candidate promotion");
+    let candidate_file = candidate_file.map_err(|error| {
+        ReconstructionCandidateFailure::before_receipt_commit(SqlError::Custom(format!(
+            "failed to open recovery candidate {} for secure permission normalization: {error}",
+            candidate_path.display()
+        )))
+    })?;
     if source_existed {
         let primary_file = primary_anchor
             .open_regular_read_only("recovery candidate promotion")
@@ -18812,7 +20485,13 @@ where
             )))
         })?
         .len();
-    drop(candidate_sync);
+    // Retain the prepared inode through activation and every rollback branch;
+    // a pathname or an inode number alone is not a live ownership witness.
+    let candidate_identity = same_file::Handle::from_file(candidate_sync).map_err(|error| {
+        ReconstructionCandidateFailure::before_receipt_commit(SqlError::Custom(format!(
+            "failed to retain prepared recovery candidate identity: {error}"
+        )))
+    })?;
     ensure_recovery_disk_headroom(
         primary_path,
         candidate_bytes,
@@ -18866,10 +20545,11 @@ where
         candidate_path,
     )
     .map_err(ReconstructionCandidateFailure::before_receipt_commit)?;
-    if !sqlite_recovery_candidate_passes_full_integrity_check(candidate_path)
-        .map_err(|error| abort_prepared_recovery_after_safe_rollback(&prepared, error))?
-    {
+    if !sqlite_recovery_candidate_passes_full_integrity_check(candidate_path).map_err(|error| {
+        abort_prepared_recovery_after_safe_rollback(&primary_anchor, &prepared, error)
+    })? {
         return Err(abort_prepared_recovery_after_safe_rollback(
+            &primary_anchor,
             &prepared,
             SqlError::Custom(format!(
                 "recovery candidate {} failed full integrity after its durable intent was prepared",
@@ -18882,7 +20562,9 @@ where
         .and_then(|()| candidate_anchor.verify_unchanged("recovery candidate promotion"))
     {
         return Err(abort_prepared_recovery_after_safe_rollback(
-            &prepared, error,
+            &primary_anchor,
+            &prepared,
+            error,
         ));
     }
 
@@ -18892,6 +20574,7 @@ where
         && let Err(error) = primary_anchor.quarantine_self_to(quarantined_source)
     {
         return Err(abort_prepared_recovery_after_safe_rollback(
+            &primary_anchor,
             &prepared,
             SqlError::Custom(format!(
                 "failed to quarantine live database {} as {}: {error}",
@@ -18900,40 +20583,83 @@ where
             )),
         ));
     }
-    let quarantine_path = quarantined_source
-        .clone()
-        .unwrap_or_else(|| unique_recovery_quarantine_path(primary_path, timestamp));
-    if let Err(error) = quarantine_corrupt_sidecars_or_restore_primary(
+    let quarantined_moves = match quarantine_corrupt_sidecars_or_restore_primary(
         primary_path,
-        &quarantine_path,
+        quarantined_source.as_deref(),
         timestamp,
         "recovery candidate promotion",
     ) {
-        return Err(abort_prepared_recovery_after_safe_rollback(
-            &prepared, error,
-        ));
-    }
+        Ok(moved) => moved,
+        Err(RecoverySidecarQuarantineFailure::RolledBack(error)) => {
+            return Err(abort_prepared_recovery_after_safe_rollback(
+                &primary_anchor,
+                &prepared,
+                error,
+            ));
+        }
+        Err(RecoverySidecarQuarantineFailure::IncompleteRollback(error)) => {
+            return Err(ReconstructionCandidateFailure::before_receipt_commit(
+                SqlError::Custom(format!(
+                    "{error}; leaving the pending receipt in place so readiness fails closed"
+                )),
+            ));
+        }
+    };
 
     if let Err(error) =
         candidate_anchor.activate_into(&primary_anchor, candidate_path, primary_path)
     {
         return Err(rollback_and_abort_recovery_promotion(
-            primary_path,
-            candidate_path,
-            quarantined_source.as_deref(),
+            &primary_anchor,
+            &candidate_anchor,
+            &candidate_identity,
+            &quarantined_moves,
             timestamp,
             &prepared,
             error,
         ));
     }
 
-    if let Err(error) = finalize_receipt(&prepared) {
+    let finalization = finalize_receipt(&prepared);
+    let verify_committed_identity = || {
+        verify_recovery_candidate_identity_at(
+            &primary_anchor,
+            &candidate_identity,
+            "verify committed recovery candidate",
+        )
+        .map_err(|error| ReconstructionCandidateFailure {
+            error: SqlError::Custom(format!(
+                "recovery finalized receipt marker was committed for {}, but the live candidate identity cannot be verified: {error}; preserving filesystem state and refusing promotion success",
+                primary_path.display()
+            )),
+            finalized_receipt_committed: true,
+            receipt_durability_proven: false,
+        })
+    };
+    let receipt_committed = match &finalization {
+        Ok(()) => true,
+        Err(error) => {
+            error.publication_stage()
+                != crate::forensics::RecoveryReceiptPublicationStage::BeforeMarkerMove
+        }
+    };
+    if receipt_committed && let Err(mut failure) = verify_committed_identity() {
+        if let Err(error) = &finalization {
+            failure.error = SqlError::Custom(format!(
+                "{}; receipt finalization also failed: {error}",
+                failure.error
+            ));
+        }
+        return Err(failure);
+    }
+    if let Err(error) = finalization {
         let stage_detail = match error.publication_stage() {
             crate::forensics::RecoveryReceiptPublicationStage::BeforeMarkerMove => {
                 return Err(rollback_and_abort_recovery_promotion(
-                    primary_path,
-                    candidate_path,
-                    quarantined_source.as_deref(),
+                    &primary_anchor,
+                    &candidate_anchor,
+                    &candidate_identity,
+                    &quarantined_moves,
                     timestamp,
                     &prepared,
                     SqlError::Custom(error.to_string()),
@@ -18966,7 +20692,9 @@ where
         "durable recovery promotion",
         initializing_owner,
     );
-    if let Err(error) = crate::reconstruct::recreate_atc_sidecar_schema(primary_path) {
+    let atc_result = crate::reconstruct::recreate_atc_sidecar_schema(primary_path);
+    verify_committed_identity()?;
+    if let Err(error) = atc_result {
         return Err(ReconstructionCandidateFailure {
             error: SqlError::Custom(format!(
                 "recovery candidate {} was durably promoted and receipted, but post-promotion ATC sidecar initialization failed: {error}",
@@ -19078,6 +20806,26 @@ where
         }
         None => crate::reconstruct::reconstruct_from_archive(&candidate_path, storage_root),
     };
+    // GH#404: a readable candidate alone does not prove recovery of receipts,
+    // contacts, identities, or issued delivery cursors. Require completed
+    // salvage or a validated checkpoint with a recorded cursor ceiling before
+    // automatic recovery can replace the source generation. Route refusals
+    // through the ordinary failed-candidate preservation path.
+    let reconstruct_result = reconstruct_result.and_then(|stats| {
+        stats.require_recovery_state()?;
+        Ok(stats)
+    });
+
+    if let Ok(stats) = &reconstruct_result
+        && !stats.recovery_state_limitations().is_empty()
+    {
+        tracing::warn!(
+            primary = %primary_path.display(),
+            candidate = %candidate_path.display(),
+            limitations = ?stats.recovery_state_limitations(),
+            "archive checkpoint protects recorded mail state; unarchived database state still requires salvage or a backup"
+        );
+    }
 
     match reconstruct_result {
         Ok(stats) => match sqlite_recovery_candidate_passes_full_integrity_check(&candidate_path) {
@@ -19155,24 +20903,41 @@ fn quarantine_sidecar_with_label(
     suffix: &str,
     label: &str,
     timestamp: &str,
-) -> Result<(), SqlError> {
+) -> Result<bool, SqlError> {
     let mut source_os = primary_path.as_os_str().to_os_string();
     source_os.push(suffix);
     let source = PathBuf::from(source_os);
     if !path_is_occupied(&source) {
-        return Ok(());
+        return Ok(false);
     }
     let target = quarantined_sidecar_path(primary_path, suffix, label, timestamp);
-    rename_noreplace_preserving_source(&source, &target).map_err(|e| {
-        SqlError::Custom(format!(
-            "failed to quarantine sidecar {}: {e}",
+    #[cfg(all(test, unix))]
+    if let Some(error) = run_anchored_recovery_rename_hook(
+        "quarantine recovery sidecar",
+        source.file_name().unwrap_or(source.as_os_str()),
+        target.file_name().unwrap_or(target.as_os_str()),
+    ) {
+        return Err(SqlError::Custom(format!(
+            "failed to quarantine sidecar {}: {error}",
             source.display()
-        ))
-    })
+        )));
+    }
+    rename_noreplace_preserving_source(&source, &target)
+        .map(|()| true)
+        .map_err(|e| {
+            SqlError::Custom(format!(
+                "failed to quarantine sidecar {}: {e}",
+                source.display()
+            ))
+        })
 }
 
 #[allow(clippy::result_large_err)]
-fn quarantine_sidecar(primary_path: &Path, suffix: &str, timestamp: &str) -> Result<(), SqlError> {
+fn quarantine_sidecar(
+    primary_path: &Path,
+    suffix: &str,
+    timestamp: &str,
+) -> Result<bool, SqlError> {
     quarantine_sidecar_with_label(primary_path, suffix, "corrupt", timestamp)
 }
 
@@ -19210,9 +20975,10 @@ fn quarantine_non_regular_sidecar_objects(
 #[allow(clippy::result_large_err)]
 fn restore_quarantined_primary_with_sidecar_label(
     primary_path: &Path,
-    quarantined_path: &Path,
+    quarantined_path: Option<&Path>,
     sidecar_label: &str,
     timestamp: &str,
+    owned_moves: &[(PathBuf, PathBuf)],
 ) -> Result<(), SqlError> {
     let restore_timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f").to_string();
     restore_quarantined_primary_with_sidecar_label_at(
@@ -19221,17 +20987,33 @@ fn restore_quarantined_primary_with_sidecar_label(
         sidecar_label,
         timestamp,
         &restore_timestamp,
+        owned_moves,
     )
 }
 
 #[allow(clippy::result_large_err)]
 fn restore_quarantined_primary_with_sidecar_label_at(
     primary_path: &Path,
-    quarantined_path: &Path,
+    quarantined_path: Option<&Path>,
     sidecar_label: &str,
     timestamp: &str,
     restore_timestamp: &str,
+    owned_moves: &[(PathBuf, PathBuf)],
 ) -> Result<(), SqlError> {
+    // A matching quarantine name is not an ownership witness: a failed
+    // no-replace move may have collided with somebody else's artifact.
+    let owned_suffixes: Vec<_> = SQLITE_RECOVERY_SIDECAR_SUFFIXES
+        .iter()
+        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
+        .filter(|suffix| {
+            owned_moves.iter().any(|(source, target)| {
+                *source == sqlite_sidecar_path(primary_path, suffix)
+                    && *target
+                        == quarantined_sidecar_path(primary_path, suffix, sidecar_label, timestamp)
+            })
+        })
+        .copied()
+        .collect();
     for suffix in FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES {
         if path_is_occupied(&quarantined_sidecar_path(
             primary_path,
@@ -19246,7 +21028,7 @@ fn restore_quarantined_primary_with_sidecar_label_at(
             )));
         }
     }
-    if path_is_occupied(primary_path) {
+    if quarantined_path.is_some() && path_is_occupied(primary_path) {
         quarantine_reconstructed_candidate(
             primary_path,
             restore_timestamp,
@@ -19260,7 +21042,7 @@ fn restore_quarantined_primary_with_sidecar_label_at(
         })?;
     }
 
-    if path_is_occupied(quarantined_path) {
+    if let Some(quarantined_path) = quarantined_path {
         rename_noreplace_preserving_source(quarantined_path, primary_path).map_err(|e| {
             SqlError::Custom(format!(
                 "failed to restore original database {} from {}: {e}",
@@ -19270,16 +21052,12 @@ fn restore_quarantined_primary_with_sidecar_label_at(
         })?;
     }
 
-    // Restore the same complete family that promotion quarantined. Leaving
-    // namespace records behind would strand an otherwise-live old owner after
-    // a pre-commit activation/receipt failure.
-    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
-        .iter()
-        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
-    {
+    // Restore exactly the successfully quarantined family, including owned
+    // namespace records, without adopting unowned collision artifacts.
+    for suffix in owned_suffixes {
         restore_quarantined_sidecar(primary_path, suffix, sidecar_label, timestamp)?;
     }
-    if path_is_occupied(primary_path) {
+    if quarantined_path.is_some() {
         crate::forensics::sync_activated_recovery_database(primary_path).map_err(|error| {
             SqlError::Custom(format!(
                 "restored original database {} but could not make its file/directory activation durable: {error}",
@@ -19300,13 +21078,31 @@ fn restore_quarantined_primary_with_sidecar_label_at(
     }
 }
 
+#[derive(Debug)]
+enum RecoverySidecarQuarantineFailure {
+    RolledBack(SqlError),
+    IncompleteRollback(SqlError),
+}
+
+impl std::fmt::Display for RecoverySidecarQuarantineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RolledBack(error) | Self::IncompleteRollback(error) => error.fmt(f),
+        }
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn quarantine_corrupt_sidecars_or_restore_primary(
     primary_path: &Path,
-    quarantined_path: &Path,
+    quarantined_path: Option<&Path>,
     timestamp: &str,
     context: &str,
-) -> Result<(), SqlError> {
+) -> Result<Vec<(PathBuf, PathBuf)>, RecoverySidecarQuarantineFailure> {
+    let mut moved = Vec::new();
+    if let Some(quarantined_path) = quarantined_path {
+        moved.push((primary_path.to_path_buf(), quarantined_path.to_path_buf()));
+    }
     // The FrankenSQLite namespace records describe the generation that was
     // just quarantined: they bind its file identity, and the engine's strict
     // read-only admission refuses a promoted generation whose records "name a
@@ -19319,24 +21115,35 @@ fn quarantine_corrupt_sidecars_or_restore_primary(
         .iter()
         .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
     {
-        if let Err(e) = quarantine_sidecar(primary_path, suffix, timestamp) {
-            let sidecar_label = sqlite_recovery_sidecar_label(suffix);
-            if let Err(restore_err) =
-                restore_quarantined_primary(primary_path, quarantined_path, timestamp)
-            {
-                return Err(SqlError::Custom(format!(
-                    "failed to quarantine {sidecar_label} sidecar for {context} at {}: {e}; rollback of quarantined database also failed: {restore_err}",
-                    primary_path.display()
-                )));
+        match quarantine_sidecar(primary_path, suffix, timestamp) {
+            Ok(true) => moved.push((
+                sqlite_sidecar_path(primary_path, suffix),
+                quarantined_sidecar_path(primary_path, suffix, "corrupt", timestamp),
+            )),
+            Ok(false) => {}
+            Err(e) => {
+                let sidecar_label = sqlite_recovery_sidecar_label(suffix);
+                let rollback =
+                    restore_quarantined_primary(primary_path, quarantined_path, timestamp, &moved);
+                if let Err(restore_err) = rollback {
+                    return Err(RecoverySidecarQuarantineFailure::IncompleteRollback(
+                        SqlError::Custom(format!(
+                            "failed to quarantine {sidecar_label} sidecar for {context} at {}: {e}; rollback of quarantined database also failed: {restore_err}",
+                            primary_path.display()
+                        )),
+                    ));
+                }
+                return Err(RecoverySidecarQuarantineFailure::RolledBack(
+                    SqlError::Custom(format!(
+                        "failed to quarantine {sidecar_label} sidecar for {context} at {}: {e}",
+                        primary_path.display()
+                    )),
+                ));
             }
-            return Err(SqlError::Custom(format!(
-                "failed to quarantine {sidecar_label} sidecar for {context} at {}: {e}",
-                primary_path.display()
-            )));
         }
     }
 
-    Ok(())
+    Ok(moved)
 }
 
 #[allow(clippy::result_large_err)]
@@ -19355,39 +21162,71 @@ fn quarantine_reconstructed_candidate(
         )));
     }
 
+    let context = "quarantine reconstructed database candidate";
+    let parent_anchor = AnchoredRecoveryParent::capture(primary_path, context)?;
     let quarantined = sqlite_path_with_file_name_suffix(
         primary_path,
         &format!(".{reason}-{timestamp}"),
         &format!("storage.sqlite3.{reason}-{timestamp}"),
     );
-    rename_noreplace_preserving_source(primary_path, &quarantined).map_err(|e| {
-        SqlError::Custom(format!(
-            "failed to quarantine reconstructed database candidate {}: {e}",
-            primary_path.display()
-        ))
-    })?;
+    parent_anchor
+        .quarantine_self_to(&quarantined)
+        .map_err(|e| {
+            SqlError::Custom(format!(
+                "failed to quarantine reconstructed database candidate {} as {}: {e}",
+                primary_path.display(),
+                quarantined.display()
+            ))
+        })?;
 
+    let mut owned_moves = vec![(primary_path.to_path_buf(), quarantined.clone())];
     for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
-        if let Err(e) = quarantine_sidecar_with_label(primary_path, suffix, reason, timestamp) {
-            let sidecar_label = sqlite_recovery_sidecar_label(suffix);
-            if let Err(restore_err) = restore_quarantined_primary_with_sidecar_label(
-                primary_path,
-                &quarantined,
-                reason,
-                timestamp,
-            ) {
+        parent_anchor.verify_parent_only(context)?;
+        match quarantine_sidecar_with_label(primary_path, suffix, reason, timestamp) {
+            Ok(true) => owned_moves.push((
+                sqlite_sidecar_path(primary_path, suffix),
+                quarantined_sidecar_path(primary_path, suffix, reason, timestamp),
+            )),
+            Ok(false) => {}
+            Err(e) => {
+                let sidecar_label = sqlite_recovery_sidecar_label(suffix);
+                parent_anchor.verify_parent_only(context).map_err(|parent_error| {
+                SqlError::Custom(format!(
+                    "failed to quarantine {sidecar_label} sidecar for reconstructed candidate {}: {e}; rollback was not attempted through a changed parent directory: {parent_error}",
+                    primary_path.display()
+                ))
+            })?;
+                if let Err(restore_err) = restore_quarantined_primary_with_sidecar_label(
+                    primary_path,
+                    Some(&quarantined),
+                    reason,
+                    timestamp,
+                    &owned_moves,
+                ) {
+                    return Err(SqlError::Custom(format!(
+                        "failed to quarantine {sidecar_label} sidecar for reconstructed candidate {}: {e}; rollback also failed: {restore_err}",
+                        primary_path.display()
+                    )));
+                }
                 return Err(SqlError::Custom(format!(
-                    "failed to quarantine {sidecar_label} sidecar for reconstructed candidate {}: {e}; rollback also failed: {restore_err}",
+                    "failed to quarantine {sidecar_label} sidecar for reconstructed candidate {}: {e}",
                     primary_path.display()
                 )));
             }
-            return Err(SqlError::Custom(format!(
-                "failed to quarantine {sidecar_label} sidecar for reconstructed candidate {}: {e}",
-                primary_path.display()
-            )));
         }
     }
 
+    #[cfg(unix)]
+    let parent_sync = parent_anchor.sync_parent(context);
+    #[cfg(not(unix))]
+    let parent_sync = sync_recovery_parent(&quarantined);
+    parent_sync.map_err(|error| {
+        SqlError::Custom(format!(
+            "quarantined reconstructed SQLite family at {} but could not sync its parent directory: {error}",
+            quarantined.display()
+        ))
+    })?;
+    parent_anchor.verify_parent_only(context)?;
     Ok(Some(quarantined))
 }
 
@@ -19401,7 +21240,6 @@ fn restore_quarantined_sidecar(
     let quarantined = quarantined_sidecar_path(primary_path, suffix, label, timestamp);
     let metadata = match std::fs::symlink_metadata(&quarantined) {
         Ok(metadata) => metadata,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             return Err(SqlError::Custom(format!(
                 "failed to inspect quarantined sidecar {}: {e}",
@@ -19411,11 +21249,10 @@ fn restore_quarantined_sidecar(
     };
 
     if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
-        tracing::warn!(
-            path = %quarantined.display(),
-            "skipping non-file sqlite sidecar quarantine artifact during restore"
-        );
-        return Ok(());
+        return Err(SqlError::Custom(format!(
+            "owned sidecar quarantine artifact {} is no longer a file or symlink; refusing an incomplete restore",
+            quarantined.display()
+        )));
     }
 
     let mut live_os = primary_path.as_os_str().to_os_string();
@@ -19487,14 +21324,16 @@ fn restore_quarantined_sidecar(
 #[allow(clippy::result_large_err)]
 fn restore_quarantined_primary(
     primary_path: &Path,
-    quarantined_path: &Path,
+    quarantined_path: Option<&Path>,
     timestamp: &str,
+    owned_moves: &[(PathBuf, PathBuf)],
 ) -> Result<(), SqlError> {
     restore_quarantined_primary_with_sidecar_label(
         primary_path,
         quarantined_path,
         "corrupt",
         timestamp,
+        owned_moves,
     )
 }
 
@@ -19624,8 +21463,14 @@ fn recent_reconstruct_lookup(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     cache.retain(|_, entry| {
-        now.saturating_duration_since(entry.completed_at) <= RECONSTRUCT_COALESCE_WINDOW
+        entry.archive_inventory.parse_errors == 0
+            && now.saturating_duration_since(entry.completed_at) <= RECONSTRUCT_COALESCE_WINDOW
     });
+    if archive_inventory.parse_errors > 0 {
+        // Partial counters cannot establish that the archive is unchanged.
+        cache.remove(primary_path);
+        return None;
+    }
     cache
         .get(primary_path)
         .filter(|entry| entry.archive_inventory == *archive_inventory)
@@ -19647,8 +21492,15 @@ fn recent_reconstruct_store(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     cache.retain(|_, entry| {
-        now.saturating_duration_since(entry.completed_at) <= RECONSTRUCT_COALESCE_WINDOW
+        entry.archive_inventory.parse_errors == 0
+            && now.saturating_duration_since(entry.completed_at) <= RECONSTRUCT_COALESCE_WINDOW
     });
+    if archive_inventory.parse_errors > 0 {
+        // A successful rebuild with an incomplete post-scan is not reusable
+        // evidence, and must invalidate any older success for the same path.
+        cache.remove(primary_path);
+        return;
+    }
     cache.insert(
         primary_path.to_path_buf(),
         RecentReconstructEntry {
@@ -20167,14 +22019,23 @@ fn ensure_sqlite_file_healthy_inner_with_timeout(
     )))
 }
 
-/// Like [`ensure_sqlite_file_healthy`], but attempts to reconstruct the
-/// database from the Git archive before falling back to a blank reinitialize.
+/// Like [`ensure_sqlite_file_healthy`], but uses the authoritative Git archive
+/// when recovery cannot restore a healthy backup.
+///
+/// Automatic reconstruction
+/// requires complete readable salvage or a validated recovery checkpoint with
+/// a recorded cursor ceiling. A candidate without this authority is retained
+/// for inspection and refused promotion.
 ///
 /// Recovery priority:
 /// 1. The freshest healthy exact `.bak` or published `.bak.*` backup file
 ///    (never a historical `.backup-*` generation or lone `.recovery` main)
-/// 2. Git archive reconstruction (recovers messages + agents)
-/// 3. Blank reinitialization (empty database)
+/// 2. Git archive reconstruction with complete salvage or checkpoint authority
+///
+/// A missing primary with no recovery evidence and no archived projects may
+/// proceed to normal fresh initialization. Failed archive recovery never falls
+/// through to blank reinitialization; state loss requires an explicit operator
+/// decision through `am doctor reconstruct --allow-state-loss --yes`.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::result_large_err)]
 pub fn ensure_sqlite_file_healthy_with_archive(
@@ -20211,8 +22072,14 @@ pub fn ensure_sqlite_file_healthy_with_archive(
             return reconcile_archive_state_keeping_healthy_primary(primary_path, storage_root);
         }
     } else if find_healthy_backup(primary_path).is_none()
-        && (!is_real_directory(storage_root) || !is_real_directory(&storage_root.join("projects")))
+        && (!is_real_directory(storage_root)
+            || !is_real_directory(&storage_root.join("projects"))
+            || std::fs::read_dir(storage_root.join("projects"))
+                .is_ok_and(|mut projects| projects.next().is_none()))
     {
+        // An absent primary and a provably empty archive still permit normal
+        // first initialization. An unreadable directory cannot prove emptiness.
+        refuse_fresh_initialization_with_recovery_evidence(primary_path, storage_root)?;
         return Ok(());
     }
 
@@ -20305,7 +22172,12 @@ fn ensure_sqlite_file_healthy_with_archive_inner(
                 primary_path.display()
             )));
         }
-        if !is_real_directory(storage_root) || !is_real_directory(&storage_root.join("projects")) {
+        if !is_real_directory(storage_root)
+            || !is_real_directory(&storage_root.join("projects"))
+            || std::fs::read_dir(storage_root.join("projects"))
+                .is_ok_and(|mut projects| projects.next().is_none())
+        {
+            refuse_fresh_initialization_with_recovery_evidence(primary_path, storage_root)?;
             return Ok(());
         }
         let _bundle_dir =
@@ -20366,7 +22238,7 @@ fn ensure_sqlite_file_healthy_with_archive_inner(
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "archive reconstruction failed; falling through to blank reinitialize"
+                "archive reconstruction failed; preserving recovery evidence"
             );
             e
         }
@@ -20391,12 +22263,12 @@ fn ensure_sqlite_file_healthy_with_archive_inner(
         )));
     }
 
-    reinitialize_without_backup(primary_path, storage_root)?;
-    if sqlite_file_is_healthy(primary_path)? {
-        return Ok(());
-    }
+    // A missing primary is not fresh-start authority after an archive
+    // reconstruction was attempted. In particular, a GH#404 state-loss
+    // refusal must not fall through to promotion of an even emptier mailbox.
+    // Fresh initialization is handled before entering archive recovery.
     Err(SqlError::Custom(format!(
-        "all recovery strategies exhausted for {}",
+        "database file {} is missing and archive recovery did not produce an admissible candidate; refusing blank reinitialization to avoid data loss (reconstruction error: {reconstruct_error})",
         primary_path.display()
     )))
 }
@@ -20426,15 +22298,8 @@ fn get_or_create_pool_with_authority(
         config.max_lifetime_ms,
     );
 
-    // Fast path: shared read lock for existing live pool (concurrent readers).
-    {
-        let guard = cache.read();
-        if let Some(pool) = guard.get(&cache_key)
-            && let Some(shared_pool) = pool.upgrade()
-            && !shared_pool.is_closed()
-        {
-            return DbPool::from_shared_pool_with_authority(config, shared_pool, false, authority);
-        }
+    if let Some(pool) = cached_pool_with_authority(config, &authority) {
+        return Ok(pool);
     }
 
     // Slow path: create a new pool (rare), or refresh a dead weak entry left
@@ -20457,14 +22322,17 @@ fn get_or_create_pool_with_authority(
     // Double-check after acquiring the write lock — another thread may have
     // won the race while we were bootstrapping. Prefer the published pool so
     // all callers share one instance; ours (unpublished, unused) drops.
-    if let Some(existing) = guard.get(&cache_key)
-        && let Some(shared_pool) = existing.upgrade()
+    if let Some(existing) = guard.get(&cache_key).cloned()
+        && let Some(shared_pool) = existing.pool.upgrade()
         && !shared_pool.is_closed()
     {
         drop(guard);
-        return DbPool::from_shared_pool_with_authority(config, shared_pool, false, authority);
+        let bound = existing.bind_authority(&authority).ok_or_else(|| {
+            DbError::ResourceBusy("cached pool frozen authority is unavailable or changed".into())
+        })?;
+        return DbPool::from_shared_pool_with_authority(config, shared_pool, false, bound);
     }
-    guard.insert(cache_key, Arc::downgrade(&pool.pool));
+    guard.insert(cache_key, CachedPool::new(&pool));
     drop(guard);
     Ok(pool)
 }
@@ -20481,55 +22349,108 @@ fn get_or_create_pool_with_authority(
 #[must_use]
 pub fn get_cached_pool(config: &DbPoolConfig) -> Option<DbPool> {
     let authority = DbPoolAuthority::resolve(config).ok()?;
+    cached_pool_with_authority(config, &authority)
+}
+
+fn cached_pool_with_authority(
+    config: &DbPoolConfig,
+    authority: &DbPoolAuthority,
+) -> Option<DbPool> {
     let cache_key = pool_cache_key_from_authority(
-        &authority,
+        authority,
         config.min_connections,
         config.max_connections,
         config.acquire_timeout_ms,
         config.max_lifetime_ms,
     );
     let cache = POOL_CACHE.get()?;
-    let guard = cache.read();
-    let shared_pool = guard.get(&cache_key)?.upgrade()?;
-    if shared_pool.is_closed() {
-        return None;
+    // Snapshot weak witnesses only. Descriptor validation must not hold the
+    // process-wide registry lock or pin otherwise dead pools/directories.
+    let candidates = {
+        let guard = cache.read();
+        if let Some(entry) = guard
+            .get(&cache_key)
+            .filter(|entry| entry.pool.strong_count() > 0)
+        {
+            vec![(cache_key.clone(), entry.clone())]
+        } else {
+            guard
+                .iter()
+                .filter(|(key, _)| key.same_pool_shape(&cache_key))
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect()
+        }
+    };
+    for (old_key, entry) in candidates {
+        let Some(shared_pool) = entry.pool.upgrade().filter(|pool| !pool.is_closed()) else {
+            continue;
+        };
+        let Some(bound) = entry.bind_authority(authority) else {
+            continue;
+        };
+        if old_key != cache_key {
+            let mut guard = cache.write();
+            // Recovery may have retired the engine during validation. Never
+            // resurrect its entry or overwrite another published generation.
+            if shared_pool.is_closed()
+                || !(guard
+                    .get(&old_key)
+                    .is_some_and(|current| current.pool.ptr_eq(&entry.pool))
+                    || guard
+                        .get(&cache_key)
+                        .is_some_and(|current| current.pool.ptr_eq(&entry.pool)))
+                || guard.get(&cache_key).is_some_and(|current| {
+                    current.pool.strong_count() > 0 && !current.pool.ptr_eq(&entry.pool)
+                })
+            {
+                continue;
+            }
+            guard.remove(&old_key);
+            guard.insert(cache_key.clone(), entry);
+        }
+        if !shared_pool.is_closed() {
+            return DbPool::from_shared_pool_with_authority(config, shared_pool, false, bound).ok();
+        }
     }
-    drop(guard);
-    DbPool::from_shared_pool_with_authority(config, shared_pool, false, authority).ok()
+    None
 }
 
-fn compatible_cached_memory_pool(authority: &DbPoolAuthority) -> Option<Arc<Pool<DbConn>>> {
+fn compatible_cached_memory_pool(
+    authority: &DbPoolAuthority,
+) -> Option<(Arc<Pool<DbConn>>, DbPoolAuthority)> {
     if authority.sqlite_identity.is_some() {
         return None;
     }
 
     let cache =
         POOL_CACHE.get_or_init(|| OrderedRwLock::new(LockLevel::DbPoolCache, HashMap::new()));
-    let guard = cache.read();
-
-    let expected_chain = authority.storage_root_authority.existing_chain_ids();
-    let mut candidate: Option<Arc<Pool<DbConn>>> = None;
-    for (key, weak) in guard.iter() {
-        if key.sqlite_identity.is_some()
-            || key.storage_root_identity != authority.storage_root
-            || key.storage_root_chain != expected_chain
-        {
-            continue;
-        }
-        let Some(shared_pool) = weak.upgrade() else {
+    let entries = {
+        let guard = cache.read();
+        guard
+            .iter()
+            .filter(|(key, _)| {
+                key.sqlite_identity.is_none() && key.storage_root_identity == authority.storage_root
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut candidate: Option<(Arc<Pool<DbConn>>, DbPoolAuthority)> = None;
+    for entry in entries {
+        let Some(shared_pool) = entry.pool.upgrade() else {
             continue;
         };
         if shared_pool.is_closed() {
             continue;
         }
+        let Some(bound) = entry.bind_authority(authority) else {
+            continue;
+        };
         match &candidate {
-            None => candidate = Some(shared_pool),
-            Some(existing) if Arc::ptr_eq(existing, &shared_pool) => {}
+            None => candidate = Some((shared_pool, bound)),
+            Some((existing, _)) if Arc::ptr_eq(existing, &shared_pool) => {}
             Some(_) => return None,
         }
     }
-    drop(guard);
-
     candidate
 }
 
@@ -20542,8 +22463,8 @@ fn compatible_cached_memory_pool(authority: &DbPoolAuthority) -> Option<Arc<Pool
 /// SQLite file.
 pub fn get_or_reuse_compatible_memory_pool(config: &DbPoolConfig) -> DbResult<DbPool> {
     let authority = DbPoolAuthority::resolve(config)?;
-    if let Some(shared_pool) = compatible_cached_memory_pool(&authority) {
-        return DbPool::from_shared_pool_with_authority(config, shared_pool, false, authority);
+    if let Some((shared_pool, bound)) = compatible_cached_memory_pool(&authority) {
+        return DbPool::from_shared_pool_with_authority(config, shared_pool, false, bound);
     }
     get_or_create_pool_with_authority(config, authority)
 }
@@ -21025,7 +22946,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     type HealthProbe = fn(&Path) -> Result<bool, SqlError>;
 
     /// br-v0ucm: one WAL reset holds the gate at a time, checkouts wait for
@@ -21663,6 +23584,352 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_snapshot_cleanup_survives_owner_termination() {
+        const CHILD_ROOT: &str = "MCP_AGENT_MAIL_EPHEMERAL_SNAPSHOT_CHILD_ROOT";
+        const TEST: &str =
+            "pool_impl::tests::ephemeral_snapshot_cleanup_survives_owner_termination";
+        const KINDS: [EphemeralSnapshotKind; 3] = [
+            EphemeralSnapshotKind::LiveSalvage,
+            EphemeralSnapshotKind::Mailbox,
+            EphemeralSnapshotKind::FullMailbox,
+        ];
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(root);
+            let snapshots = KINDS.map(|kind| {
+                let snapshot = EphemeralSnapshotTempDir::new_in(kind, &root).unwrap();
+                let database = snapshot.path().join(kind.database_name());
+                let conn = crate::DbConn::open_file(database.to_str().unwrap()).unwrap();
+                conn.execute_raw(
+                    "CREATE TABLE witness(value TEXT); INSERT INTO witness VALUES ('preserved');",
+                )
+                .unwrap();
+                crate::close_db_conn(conn, "close ephemeral snapshot fixture writer");
+                std::fs::write(
+                    sqlite_sidecar_path(&database, "-fsqlite-ns-gate.retired-private-salvage"),
+                    b"retired namespace witness",
+                )
+                .unwrap();
+                let rebuild = sqlite_sidecar_path(
+                    &database,
+                    ".fsqlite-vacuum-rebuild-0123456789abcdef0123456789abcdef.tmp",
+                );
+                std::fs::copy(&database, &rebuild).unwrap();
+                std::fs::write(
+                    sqlite_sidecar_path(&rebuild, "-wal"),
+                    b"private rebuild WAL",
+                )
+                .unwrap();
+                std::fs::write(
+                    sqlite_sidecar_path(&rebuild, ".fsqlite-migration-state.tmp.123.1"),
+                    b"interrupted migration marker publication",
+                )
+                .unwrap();
+                if matches!(kind, EphemeralSnapshotKind::FullMailbox) {
+                    std::fs::copy(&database, snapshot.path().join("atc.sqlite3")).unwrap();
+                }
+                snapshot
+            });
+            std::fs::write(root.join("child-ready"), b"ready").unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+            assert!(snapshots.iter().all(|snapshot| snapshot.path().exists()));
+            return;
+        }
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let live = EphemeralSnapshotTempDir::new_in(KINDS[0], root.path()).unwrap();
+        let mut child = ChildGuard(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD_ROOT, root.path())
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("start real snapshot owner"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !root.path().join("child-ready").exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "child exited before creating the leased databases"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "child did not publish its snapshots"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let children: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                EphemeralSnapshotKind::from_directory_name(&entry.file_name()).is_some()
+                    && entry.path() != live.path()
+            })
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(
+            children.len(),
+            KINDS.len(),
+            "child filter must run all three allocations"
+        );
+        let next = EphemeralSnapshotTempDir::new_in(KINDS[1], root.path()).unwrap();
+        assert!(
+            children.iter().all(|path| path.exists()),
+            "live leases must survive a sweep"
+        );
+        assert!(
+            live.path().exists(),
+            "same-process live leases also survive"
+        );
+        drop(next);
+
+        child
+            .0
+            .kill()
+            .expect("terminate only the private snapshot fixture");
+        let status = child.0.wait().unwrap();
+        assert!(
+            !status.success(),
+            "the fixture must bypass normal destructors"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+        }
+        assert!(
+            children.iter().all(|path| path.exists()),
+            "termination must leave actual orphan copies"
+        );
+        let next = EphemeralSnapshotTempDir::new_in(KINDS[1], root.path()).unwrap();
+        assert!(
+            children.iter().all(|path| !path.exists()),
+            "the next allocation must reclaim every abandoned copy and sidecar"
+        );
+        assert!(live.path().exists());
+        let next_path = next.path().to_path_buf();
+        drop(next);
+        assert!(
+            !next_path.exists(),
+            "normal drop must still clean immediately"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_snapshot_directories_are_owner_private_and_reclaimable() {
+        // GH#401: tempfile applies the process umask to directories (usually
+        // 0755), while the sweep reclaims only owner-private ones, so every
+        // abandoned copy used to be refused. Each kind must be allocated 0700
+        // and an abandoned one must go on the next allocation.
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        for kind in [
+            EphemeralSnapshotKind::LiveSalvage,
+            EphemeralSnapshotKind::Mailbox,
+            EphemeralSnapshotKind::FullMailbox,
+        ] {
+            let snapshot = EphemeralSnapshotTempDir::new_in(kind, root.path()).unwrap();
+            let mode = std::fs::metadata(snapshot.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "{kind:?} snapshot directory mode {mode:o}"
+            );
+            drop(snapshot);
+            let abandoned = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+            std::fs::write(abandoned.join(kind.database_name()), b"abandoned copy").unwrap();
+            let next = EphemeralSnapshotTempDir::new_in(kind, root.path()).unwrap();
+            assert!(
+                !abandoned.exists(),
+                "{kind:?}: the next allocation must reclaim an abandoned copy"
+            );
+            drop(next);
+        }
+    }
+
+    fn abandoned_ephemeral_snapshot_fixture(root: &Path, kind: EphemeralSnapshotKind) -> PathBuf {
+        let mut snapshot = EphemeralSnapshotTempDir::new_in(kind, root).unwrap();
+        let path = snapshot.directory.take().unwrap().keep();
+        drop(snapshot);
+        path
+    }
+
+    #[test]
+    fn ephemeral_snapshot_cleanup_keeps_lease_until_payload_removal_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot =
+            EphemeralSnapshotTempDir::new_in(EphemeralSnapshotKind::Mailbox, root.path()).unwrap();
+        let path = snapshot.path().to_path_buf();
+        std::fs::write(path.join("mailbox.sqlite3"), b"private database").unwrap();
+        // A non-file payload makes cleanup fail without permission-dependent
+        // behavior (the regression must also work when tests run as root).
+        let obstruction = path.join("unexpected-directory");
+        std::fs::create_dir(&obstruction).unwrap();
+        std::fs::write(obstruction.join("preserve.txt"), b"unrecognized data").unwrap();
+        drop(snapshot);
+        assert!(path.join(EPHEMERAL_SNAPSHOT_LEASE).exists());
+        assert!(obstruction.join("preserve.txt").exists());
+
+        let retained = root.path().join("retained-directory");
+        std::fs::rename(&obstruction, &retained).unwrap();
+        let _next =
+            EphemeralSnapshotTempDir::new_in(EphemeralSnapshotKind::Mailbox, root.path()).unwrap();
+        assert!(!path.exists(), "an interrupted cleanup remains reclaimable");
+        assert_eq!(
+            std::fs::read(retained.join("preserve.txt")).unwrap(),
+            b"unrecognized data"
+        );
+    }
+
+    #[test]
+    fn ephemeral_snapshot_sweep_refuses_unrecognized_or_foreign_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let kind = EphemeralSnapshotKind::Mailbox;
+        let legacy = CanonicalSnapshotTempDir::new_in(kind.prefix(), root.path())
+            .unwrap()
+            .preserve();
+        std::fs::write(legacy.join(kind.database_name()), b"retained evidence").unwrap();
+        let malformed = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        std::fs::write(malformed.join(EPHEMERAL_SNAPSHOT_LEASE), b"partial").unwrap();
+        let foreign = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        std::fs::write(foreign.join("irreplaceable.txt"), b"not a scratch database").unwrap();
+        let nested = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        std::fs::create_dir(nested.join(kind.database_name())).unwrap();
+        std::fs::write(
+            nested.join(kind.database_name()).join("data"),
+            b"nested data",
+        )
+        .unwrap();
+        let unrecognized = root.path().join("unrelated-directory");
+        std::fs::create_dir(&unrecognized).unwrap();
+        std::fs::write(
+            unrecognized.join(EPHEMERAL_SNAPSHOT_LEASE),
+            EPHEMERAL_SNAPSHOT_LEASE_CONTENT,
+        )
+        .unwrap();
+        let empty_orphan = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+
+        let _next = EphemeralSnapshotTempDir::new_in(kind, root.path()).unwrap();
+        assert!(
+            !empty_orphan.exists(),
+            "an abandoned lease without payload is reclaimable"
+        );
+        for path in [&legacy, &malformed, &foreign, &nested, &unrecognized] {
+            assert!(
+                path.exists(),
+                "unrecognized content must survive: {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read(legacy.join(kind.database_name())).unwrap(),
+            b"retained evidence"
+        );
+        assert_eq!(
+            std::fs::read(foreign.join("irreplaceable.txt")).unwrap(),
+            b"not a scratch database"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_snapshot_sweep_refuses_links_and_shared_directories() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let kind = EphemeralSnapshotKind::LiveSalvage;
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let victim_file = victim.join("precious.sqlite3");
+        std::fs::write(&victim_file, b"unrelated database").unwrap();
+        let directory_link = root.path().join(format!("{}symlink", kind.prefix()));
+        symlink(&victim, &directory_link).unwrap();
+        let payload_link = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        symlink(&victim_file, payload_link.join(kind.database_name())).unwrap();
+        let payload_hardlink = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        std::fs::hard_link(&victim_file, payload_hardlink.join(kind.database_name())).unwrap();
+        let marker_link = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        std::fs::rename(
+            marker_link.join(EPHEMERAL_SNAPSHOT_LEASE),
+            victim.join("lease"),
+        )
+        .unwrap();
+        symlink(
+            victim.join("lease"),
+            marker_link.join(EPHEMERAL_SNAPSHOT_LEASE),
+        )
+        .unwrap();
+        let shared = abandoned_ephemeral_snapshot_fixture(root.path(), kind);
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _next = EphemeralSnapshotTempDir::new_in(kind, root.path()).unwrap();
+        for path in [
+            &directory_link,
+            &payload_link,
+            &payload_hardlink,
+            &marker_link,
+            &shared,
+        ] {
+            assert!(
+                path.exists(),
+                "links and nonprivate directories must survive: {}",
+                path.display()
+            );
+        }
+        assert_eq!(std::fs::read(victim_file).unwrap(), b"unrelated database");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_snapshot_cleanup_uses_canonical_root_after_alias_changes() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let alias = root.path().join("alias");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        symlink(&original, &alias).unwrap();
+        let snapshot =
+            EphemeralSnapshotTempDir::new_in(EphemeralSnapshotKind::Mailbox, &alias).unwrap();
+        let path = snapshot.path().to_path_buf();
+        assert_eq!(
+            path.parent(),
+            Some(original.canonicalize().unwrap().as_path())
+        );
+        std::fs::write(path.join("mailbox.sqlite3"), b"owned copy").unwrap();
+        std::fs::rename(&alias, root.path().join("old-alias")).unwrap();
+        symlink(&replacement, &alias).unwrap();
+        let decoy = replacement.join(path.file_name().unwrap());
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("mailbox.sqlite3"), b"unrelated copy").unwrap();
+
+        drop(snapshot);
+        assert!(
+            !path.exists(),
+            "the original canonical directory must be cleaned"
+        );
+        assert_eq!(
+            std::fs::read(decoy.join("mailbox.sqlite3")).unwrap(),
+            b"unrelated copy"
+        );
+    }
+
+    #[test]
     fn recent_reconstruct_cache_returns_fresh_entry_within_window() {
         // Regression for #105: back-to-back reconstructs with identical
         // counters within a 10s window must coalesce — the second caller
@@ -21685,6 +23952,67 @@ mod tests {
         assert_eq!(hit.1.messages, 342);
         assert!(hit.0 <= Duration::from_millis(10));
         reset_recent_reconstruct_cache_for_test();
+    }
+
+    #[test]
+    fn recent_reconstruct_cache_does_not_store_incomplete_inventory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("incomplete-store.sqlite3");
+        let stats = crate::reconstruct::ReconstructStats::default();
+        let complete = reconstruct_cache_inventory(1, 1, 1, Some(1));
+        let mut incomplete = complete.clone();
+        incomplete.parse_errors = 1;
+        let now = Instant::now();
+
+        recent_reconstruct_store(&path, now, &complete, &stats);
+        recent_reconstruct_store(&path, now, &incomplete, &stats);
+        assert!(
+            recent_reconstruct_lookup(&path, &incomplete, now).is_none(),
+            "a partial post-reconstruct scan must never be cached as a success"
+        );
+        assert!(
+            recent_reconstruct_lookup(&path, &complete, now).is_none(),
+            "an incomplete scan must also invalidate the older success"
+        );
+        assert!(
+            !recent_reconstruct_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&path)
+        );
+    }
+
+    #[test]
+    fn recent_reconstruct_cache_does_not_accept_incomplete_inventory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("incomplete-lookup.sqlite3");
+        let stats = crate::reconstruct::ReconstructStats::default();
+        let complete = reconstruct_cache_inventory(1, 1, 1, Some(1));
+        let mut incomplete = complete.clone();
+        incomplete.parse_errors = 1;
+        let now = Instant::now();
+
+        // Model an entry retained by an earlier implementation: matching
+        // partial counters still cannot authorize reconstruction coalescing.
+        recent_reconstruct_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                path.clone(),
+                RecentReconstructEntry {
+                    completed_at: now,
+                    archive_inventory: incomplete.clone(),
+                    stats: stats.clone(),
+                },
+            );
+        assert!(recent_reconstruct_lookup(&path, &incomplete, now).is_none());
+
+        recent_reconstruct_store(&path, now, &complete, &stats);
+        assert!(recent_reconstruct_lookup(&path, &incomplete, now).is_none());
+        assert!(
+            recent_reconstruct_lookup(&path, &complete, now).is_none(),
+            "an incomplete lookup must invalidate earlier complete evidence"
+        );
     }
 
     #[test]
@@ -21905,6 +24233,216 @@ mod tests {
             ..Default::default()
         };
         assert!(config.sqlite_path().is_err());
+    }
+
+    fn startup_repair_fixture(reject_recount: bool) -> DbConn {
+        let conn = DbConn::open_memory().expect("open startup repair fixture");
+        let constraint = if reject_recount {
+            "CHECK(total_count = 99)"
+        } else {
+            ""
+        };
+        conn.execute_raw(&format!(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts INTEGER, ack_required INTEGER); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER); \
+             CREATE TABLE inbox_stats (agent_id INTEGER PRIMARY KEY, total_count INTEGER {constraint}, \
+                 unread_count INTEGER, ack_pending_count INTEGER, last_message_ts INTEGER); \
+             INSERT INTO messages VALUES (1, 2000000000, 1), (2, 1700000000000, 0), (3, 1800000000000000, 1); \
+             INSERT INTO message_recipients VALUES (1, 1, NULL, NULL), (2, 1, 7, NULL), (3, 1, NULL, 9); \
+             INSERT INTO inbox_stats VALUES (1, 99, 98, 97, 96);"
+        ))
+        .expect("seed mixed-scale messages and previous counters");
+        for (name, event) in [
+            ("trg_inbox_stats_insert", "INSERT"),
+            ("trg_inbox_stats_mark_read", "UPDATE OF read_ts"),
+            ("trg_inbox_stats_ack", "UPDATE OF ack_ts"),
+        ] {
+            conn.execute_raw(&format!(
+                "CREATE TRIGGER {name} AFTER {event} ON message_recipients BEGIN SELECT 1; END"
+            ))
+            .expect("seed legacy trigger rollback witness");
+        }
+        conn
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct StartupRepairSnapshotRow {
+        columns: Vec<String>,
+        values: Vec<sqlmodel_core::Value>,
+    }
+
+    fn startup_repair_snapshot(conn: &DbConn) -> Vec<Vec<StartupRepairSnapshotRow>> {
+        [
+            "SELECT id, created_ts, ack_required FROM messages ORDER BY id",
+            "SELECT agent_id, total_count, unread_count, ack_pending_count, last_message_ts FROM inbox_stats ORDER BY agent_id",
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' ORDER BY name",
+        ]
+        .iter()
+        .map(|sql| {
+            conn.query_sync(sql, &[])
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    // HashMap Debug iteration order is not persisted state.
+                    // Keep ordered metadata and typed cells, checking both
+                    // lookup interfaces before discarding that internal map.
+                    let info = row.column_info();
+                    let columns = info.names().to_vec();
+                    let values: Vec<_> = row.values().cloned().collect();
+                    assert_eq!(columns.len(), values.len());
+                    assert_eq!(row.len(), values.len());
+                    for (index, (name, value)) in columns.iter().zip(&values).enumerate() {
+                        assert_eq!(info.name_at(index), Some(name.as_str()));
+                        assert_eq!(info.index_of(name), Some(index));
+                        assert_eq!(row.get(index), Some(value));
+                        assert_eq!(row.get_by_name(name), Some(value));
+                    }
+                    StartupRepairSnapshotRow { columns, values }
+                })
+                .collect()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn startup_repair_snapshot_is_stable_and_detects_state_changes() {
+        let conn = startup_repair_fixture(false);
+        let original = startup_repair_snapshot(&conn);
+        for _ in 0..8 {
+            assert_eq!(startup_repair_snapshot(&conn), original);
+        }
+        for (description, mutation) in [
+            (
+                "message timestamp",
+                "UPDATE messages SET created_ts=created_ts+1 WHERE id=1",
+            ),
+            (
+                "message acknowledgement",
+                "UPDATE messages SET ack_required=0 WHERE id=1",
+            ),
+            ("message identity", "UPDATE messages SET id=4 WHERE id=1"),
+            (
+                "message cardinality",
+                "INSERT INTO messages VALUES (4, 2000000000, 1)",
+            ),
+            (
+                "inbox identity",
+                "UPDATE inbox_stats SET agent_id=2 WHERE agent_id=1",
+            ),
+            (
+                "total counter",
+                "UPDATE inbox_stats SET total_count=100 WHERE agent_id=1",
+            ),
+            (
+                "unread counter",
+                "UPDATE inbox_stats SET unread_count=99 WHERE agent_id=1",
+            ),
+            (
+                "pending acknowledgement counter",
+                "UPDATE inbox_stats SET ack_pending_count=98 WHERE agent_id=1",
+            ),
+            (
+                "last message timestamp",
+                "UPDATE inbox_stats SET last_message_ts=97 WHERE agent_id=1",
+            ),
+            (
+                "trigger definition",
+                "DROP TRIGGER trg_inbox_stats_insert; \
+                 CREATE TRIGGER trg_inbox_stats_insert AFTER INSERT ON message_recipients BEGIN SELECT 2; END",
+            ),
+            (
+                "trigger identity",
+                "DROP TRIGGER trg_inbox_stats_insert; \
+                 CREATE TRIGGER renamed_inbox_stats_insert AFTER INSERT ON message_recipients BEGIN SELECT 1; END",
+            ),
+        ] {
+            conn.execute_raw("BEGIN").expect("begin snapshot witness");
+            conn.execute_raw(mutation).expect(description);
+            assert_ne!(
+                startup_repair_snapshot(&conn),
+                original,
+                "snapshot must detect changed {description}"
+            );
+            conn.execute_raw("ROLLBACK")
+                .expect("restore snapshot witness");
+            assert_eq!(
+                startup_repair_snapshot(&conn),
+                original,
+                "rollback must restore the exact snapshot after {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_repairs_recount_normalized_timestamps_on_the_first_pass() {
+        let conn = startup_repair_fixture(false);
+        startup_data_repairs(&conn).expect("repair legacy timestamps and counters");
+        let rows = conn
+            .query_sync(
+                "SELECT total_count, unread_count, ack_pending_count, last_message_ts FROM inbox_stats WHERE agent_id=1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.get_named::<i64>("total_count").unwrap(), 3);
+        assert_eq!(row.get_named::<i64>("unread_count").unwrap(), 2);
+        assert_eq!(row.get_named::<i64>("ack_pending_count").unwrap(), 1);
+        assert_eq!(
+            row.get_named::<i64>("last_message_ts").unwrap(),
+            2_000_000_000_000_000,
+            "MAX must use normalized timestamps, including a seconds-based newest message"
+        );
+        assert!(
+            conn.query_sync("SELECT name FROM sqlite_master WHERE type='trigger'", &[])
+                .unwrap()
+                .is_empty()
+        );
+        let repaired = startup_repair_snapshot(&conn);
+        startup_data_repairs(&conn).expect("repeat an already completed repair");
+        assert_eq!(startup_repair_snapshot(&conn), repaired);
+        conn.execute_raw("BEGIN; ROLLBACK")
+            .expect("repair must release its own transaction");
+    }
+
+    #[test]
+    fn startup_repair_failure_preserves_timestamps_counters_triggers_and_parent_writes() {
+        for outer_transaction in [false, true] {
+            let conn = startup_repair_fixture(true);
+            let original = startup_repair_snapshot(&conn);
+            if outer_transaction {
+                conn.execute_raw("BEGIN; INSERT INTO messages VALUES (4, 123, 0)")
+                    .expect("seed a caller-owned transaction");
+            }
+            let before_repair = startup_repair_snapshot(&conn);
+            let error = startup_data_repairs(&conn).expect_err("reject the rebuilt counter");
+            assert!(error.to_string().contains("CHECK"), "{error}");
+            assert_eq!(
+                startup_repair_snapshot(&conn),
+                before_repair,
+                "failed repair must restore its exact prior data and trigger definitions"
+            );
+            if outer_transaction {
+                conn.execute_raw("ROLLBACK")
+                    .expect("repair must leave the caller's transaction open");
+                assert_eq!(startup_repair_snapshot(&conn), original);
+            } else {
+                conn.execute_raw("BEGIN; ROLLBACK")
+                    .expect("failed repair must release its own savepoint");
+            }
+        }
+    }
+
+    #[test]
+    fn successful_startup_repair_does_not_commit_the_callers_transaction() {
+        let conn = startup_repair_fixture(false);
+        let original = startup_repair_snapshot(&conn);
+        conn.execute_raw("BEGIN").unwrap();
+        startup_data_repairs(&conn).expect("repair inside the caller's transaction");
+        assert_ne!(startup_repair_snapshot(&conn), original);
+        conn.execute_raw("ROLLBACK")
+            .expect("caller must retain rollback authority");
+        assert_eq!(startup_repair_snapshot(&conn), original);
     }
 
     #[test]
@@ -23075,6 +25613,293 @@ mod tests {
             exact_diagnostic_parent_snapshot(directory.path()),
             admitted_before
         );
+    }
+
+    #[test]
+    fn guarded_full_copy_binds_headers_and_rows_across_a_wal_commit() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::mpsc;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        const CHILD_SOURCE_ENV: &str = "MCP_AGENT_MAIL_WAL_COPY_WITNESS_CHILD";
+        const SCENARIO_CHILD_ENV: &str = "MCP_AGENT_MAIL_WAL_COPY_SCENARIO_CHILD";
+
+        fn family_witness(path: &Path, test_name: &str) -> [Option<String>; 2] {
+            // Closing a raw source descriptor in this process could erase a
+            // live writer's POSIX locks. The child only returns checksums.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+                .env(CHILD_SOURCE_ENV, path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "WAL witness child failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let json = stdout
+                .lines()
+                .find_map(|line| {
+                    line.split_once("wal_copy_source_witness=")
+                        .map(|(_, value)| value)
+                })
+                .expect("child emits a real WAL witness");
+            let witness: [Option<String>; 2] = serde_json::from_str(json).unwrap();
+            assert!(witness[0].is_some(), "the source main file must exist");
+            witness
+        }
+
+        fn generation(conn: &impl SyncQuery) -> (i64, i64, String, String) {
+            let rows = conn
+                .query_sync(
+                    "SELECT label,hex(payload) AS payload FROM vacuum_generation",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            (
+                conn.query_sync("PRAGMA user_version", &[]).unwrap()[0]
+                    .get_named("user_version")
+                    .unwrap(),
+                conn.query_sync("PRAGMA application_id", &[]).unwrap()[0]
+                    .get_named("application_id")
+                    .unwrap(),
+                rows[0].get_named("label").unwrap(),
+                rows[0].get_named("payload").unwrap(),
+            )
+        }
+
+        struct Scenario(bool);
+        impl Visit for Scenario {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "scenario_id" {
+                    self.0 = value == "memdb_reload";
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "scenario_id" {
+                    self.0 = format!("{value:?}") == "\"memdb_reload\"";
+                }
+            }
+        }
+
+        struct CommitAtReload {
+            copy_active: AtomicBool,
+            fired: AtomicBool,
+            request: mpsc::SyncSender<bool>,
+            response: StdMutex<mpsc::Receiver<()>>,
+            acknowledged: StdMutex<Option<Result<(), String>>>,
+        }
+        impl Subscriber for CommitAtReload {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.is_event() && metadata.target() == "fsqlite.snapshot_publication"
+            }
+            fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+                Some(tracing::level_filters::LevelFilter::TRACE)
+            }
+            fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+                // This observer enables events only, so it creates no spans.
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if event.metadata().target() != "fsqlite.snapshot_publication"
+                    || !self.copy_active.load(AtomicOrdering::SeqCst)
+                {
+                    return;
+                }
+                let mut scenario = Scenario(false);
+                event.record(&mut scenario);
+                if !scenario.0 || self.fired.swap(true, AtomicOrdering::SeqCst) {
+                    return;
+                }
+                let result = self
+                    .request
+                    .send(true)
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| {
+                        self.response
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(30))
+                            .map_err(|error| error.to_string())
+                    });
+                *self.acknowledged.lock().unwrap() = Some(result);
+            }
+        }
+
+        if let Some(source) = std::env::var_os(CHILD_SOURCE_ENV) {
+            use sha2::Digest as _;
+            let source = PathBuf::from(source);
+            let fingerprints = [source.clone(), sqlite_sidecar_path(&source, "-wal")].map(|path| {
+                match std::fs::read(path) {
+                    Ok(bytes) => Some(hex::encode(sha2::Sha256::digest(bytes))),
+                    Err(error) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                        None
+                    }
+                }
+            });
+            println!(
+                "wal_copy_source_witness={}",
+                serde_json::to_string(&fingerprints).unwrap()
+            );
+            return;
+        }
+
+        if std::env::var_os(SCENARIO_CHILD_ENV).is_none() {
+            // The adapter dispatches SQL to a dedicated worker. Run this
+            // real scenario in its own test child so a global observer can
+            // reach that worker without changing other tests' tracing.
+            let test_name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .env(SCENARIO_CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "real WAL scenario child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains("archive_in_copy_wal_commit outcome="),
+                "the real scenario must execute, not merely select zero tests"
+            );
+            eprint!("{stderr}");
+            return;
+        }
+        assert_eq!(std::env::var(SCENARIO_CHILD_ENV).unwrap(), "1");
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("wal-generation.sqlite3");
+        let destination = directory.path().join("private-copy.sqlite3");
+        let first = (231, 4242, "generation-one".into(), "00FF".into());
+        let second = (232, 4343, "generation-two".into(), "0102".into());
+        let seed = DbConn::open_file(source.to_str().unwrap()).unwrap();
+        seed.execute_raw(
+            "PRAGMA journal_mode=WAL; PRAGMA user_version=231; PRAGMA application_id=4242; \
+             CREATE TABLE vacuum_generation(label TEXT NOT NULL,payload BLOB NOT NULL); \
+             INSERT INTO vacuum_generation VALUES('generation-one',X'00FF')",
+        )
+        .unwrap();
+        assert_eq!(generation(&seed), first);
+        seed.close_sync().unwrap();
+
+        let witness_test_name = std::thread::current().name().unwrap().to_owned();
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let (request_tx, request_rx) = mpsc::sync_channel(1);
+            let (response_tx, response_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let writer_path = source.clone();
+            let expected = second.clone();
+            let writer = scope.spawn(move || {
+                let conn = DbConn::open_file(writer_path.to_str().unwrap()).unwrap();
+                conn.execute_raw("PRAGMA wal_autocheckpoint=0").unwrap();
+                let before = family_witness(&writer_path, &witness_test_name);
+                ready_tx.send(()).unwrap();
+                if request_rx.recv_timeout(Duration::from_secs(30)) != Ok(true) {
+                    return;
+                }
+                conn.execute_raw(
+                    "BEGIN IMMEDIATE; PRAGMA user_version=232; PRAGMA application_id=4343; \
+                     UPDATE vacuum_generation SET label='generation-two',payload=X'0102'; COMMIT",
+                )
+                .unwrap();
+                // Validate the input and establish its real WAL read mark.
+                // A main-file rewrite would not exercise the missing horizon.
+                assert_eq!(generation(&conn), expected);
+                let committed = open_guarded_read_only_franken_existing_file(
+                    &writer_path,
+                    "committed generation input",
+                )
+                .unwrap();
+                assert_eq!(generation(&committed), expected);
+                let after = family_witness(&writer_path, &witness_test_name);
+                assert_eq!(after[0], before[0], "the commit must not rewrite main");
+                assert!(after[1].is_some(), "the committed WAL must exist");
+                assert_ne!(after[1], before[1], "the real WAL must advance");
+                response_tx.send(()).unwrap();
+                // Keep both the writer and its verified committed reader alive
+                // through the copy; the runner's per-test limit remains 240s.
+                let _ = release_rx.recv_timeout(Duration::from_secs(240));
+            });
+            ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let reader =
+                open_guarded_read_only_franken_existing_file(&source, "archive generation probe")
+                    .unwrap();
+            assert_eq!(generation(&reader), first);
+            reader.execute_raw("PRAGMA query_only=OFF").unwrap();
+            let observer = Arc::new(CommitAtReload {
+                copy_active: AtomicBool::new(true),
+                fired: AtomicBool::new(false),
+                request: request_tx.clone(),
+                response: StdMutex::new(response_rx),
+                acknowledged: StdMutex::new(None),
+            });
+            // This existing event occurs inside VACUUM before the hydration
+            // transaction opens. Core 0.4.13 read its separate header earlier;
+            // the corrected engine takes both from the hydration transaction.
+            // No sleeps, mocked reads or test-only engine hook is involved.
+            tracing::subscriber::set_global_default(Arc::clone(&observer))
+                .expect("the isolated scenario owns its global observer");
+            let result = reader.execute_raw(&format!(
+                "VACUUM INTO '{}'",
+                destination.to_str().unwrap().replace('\'', "''")
+            ));
+            observer.copy_active.store(false, AtomicOrdering::SeqCst);
+            drop(reader);
+            let _ = request_tx.send(false);
+            let _ = release_tx.send(());
+            writer.join().expect("the real WAL writer must finish");
+            assert!(
+                observer.fired.load(AtomicOrdering::SeqCst),
+                "the engine reload cut must actually fire"
+            );
+            assert_eq!(
+                *observer.acknowledged.lock().unwrap(),
+                Some(Ok(())),
+                "the WAL-only commit must finish before hydration continues"
+            );
+
+            match result {
+                Ok(()) => {
+                    crate::neutralize_private_salvage_artifact(
+                        &destination,
+                        destination.to_str().unwrap(),
+                    )
+                    .unwrap();
+                    let copy =
+                        crate::CanonicalDbConn::open_file(destination.to_str().unwrap()).unwrap();
+                    let copied = generation(&copy);
+                    assert!(
+                        copied == first || copied == second,
+                        "a WAL commit inside VACUUM must never mix header and row generations: {copied:?}"
+                    );
+                    eprintln!("archive_in_copy_wal_commit outcome=consistent_copy");
+                }
+                Err(error) => {
+                    assert!(
+                        is_lock_error(&error.to_string()),
+                        "unexpected generation-race refusal: {error}"
+                    );
+                    assert!(
+                        matches!(std::fs::symlink_metadata(&destination), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                    );
+                    eprintln!("archive_in_copy_wal_commit outcome=busy_refusal");
+                }
+            }
+        });
     }
 
     #[cfg(unix)]
@@ -25608,10 +28433,36 @@ mod tests {
     fn pool_warmup_opens_connections() {
         use asupersync::runtime::RuntimeBuilder;
 
+        const CHILD_ENV: &str = "AM_TEST_POOL_WARMUP_ISOLATED_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let unrelated_dir = tempfile::tempdir().unwrap();
+            let unrelated_archive = unrelated_dir.path().join("unrelated-archive-file");
+            let sentinel = b"unrelated operator archive authority\n";
+            std::fs::write(&unrelated_archive, sentinel).unwrap();
+            // Configure only the child: process-wide overrides would also be
+            // visible to unrelated tests running concurrently in this binary.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pool_impl::tests::pool_warmup_opens_connections",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("STORAGE_ROOT", &unrelated_archive)
+                .output()
+                .expect("run warmup with an unrelated inherited archive");
+            assert!(child.status.success(), "isolated warmup failed: {child:?}");
+            assert_eq!(std::fs::read(&unrelated_archive).unwrap(), sentinel);
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("warmup_test.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            // A fresh database fixture must own its archive too. Custom
+            // inherited roots are intentionally not ephemeral-rerouted.
+            storage_root: Some(dir.path().join("archive")),
             min_connections: 10,
             max_connections: 20,
             warmup_connections: 5,
@@ -25632,6 +28483,67 @@ mod tests {
             stats.total_connections >= 5,
             "pool should have at least 5 total connections after warmup, got {}",
             stats.total_connections
+        );
+    }
+
+    #[test]
+    fn pool_warmup_deadline_bounds_exhausted_pool_wait_and_preserves_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("warmup_deadline.sqlite3");
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: sqlite_url_from_path(&database),
+            storage_root: Some(dir.path().join("archive")),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("create real single-connection pool");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let held = runtime
+            .block_on(pool.acquire(&cx))
+            .into_result()
+            .expect("occupy sole connection before timing warmup");
+        held.execute_raw("CREATE TABLE warmup_budget_probe(value INTEGER); INSERT INTO warmup_budget_probe VALUES (42);")
+            .expect("commit reuse witness");
+
+        let started = Instant::now();
+        let opened = runtime.block_on(pool.warmup(&cx, 1, Duration::from_millis(100)));
+        let elapsed = started.elapsed();
+        let occupied = pool.pool.stats();
+        let caller_cancelled = cx.is_cancel_requested();
+        // Release the real lease and prove reuse before any timing assertion,
+        // including when the old implementation exceeds the warmup budget.
+        drop(held);
+        let reused = runtime
+            .block_on(pool.acquire(&cx))
+            .into_result()
+            .expect("reuse slot after warmup stops waiting");
+        let rows = reused
+            .query_sync("SELECT value FROM warmup_budget_probe", &[])
+            .expect("read committed witness after reuse");
+        let value = rows[0].get_named::<i64>("value").unwrap();
+        drop(reused);
+        eprintln!(
+            "warmup budget: elapsed={elapsed:?}, opened={opened}, occupied={occupied:?}, witness={value}"
+        );
+
+        assert_eq!(opened, 0);
+        assert_eq!(occupied.pending_requests, 0, "warmup leaked a waiter");
+        assert_eq!(occupied.total_connections, 1);
+        assert_eq!(
+            occupied.active_connections, 1,
+            "warmup released a foreign lease"
+        );
+        assert_eq!(occupied.idle_connections, 0);
+        assert!(!caller_cancelled, "warmup cancelled its caller context");
+        assert_eq!(value, 42);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "100ms warmup waited for the pool's full acquire timeout: {elapsed:?}"
         );
     }
 
@@ -25809,6 +28721,63 @@ mod tests {
                     );
                     drop(recycled_original);
                     drop(newly_opened);
+
+                    // Retune with real idle inventory too: the earlier change
+                    // only exercised repair of a handle that was checked out.
+                    let witness = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("acquire committed retirement witness");
+                    witness
+                        .execute_raw(
+                            "CREATE TABLE retirement_witness (value INTEGER); \
+                             INSERT INTO retirement_witness VALUES (42);",
+                        )
+                        .expect("commit witness before idle retirement");
+                    drop(witness);
+                    let before_retirement = pool.pool.stats();
+                    assert_eq!(before_retirement.idle_connections, 2);
+                    pool.set_journal_size_limit(CONFIGURED_LIMIT.unsigned_abs())
+                        .expect("retune and retire both idle connections");
+                    let retired = pool.pool.stats();
+                    assert_eq!(
+                        retired.connections_closed - before_retirement.connections_closed,
+                        2
+                    );
+                    assert_eq!(
+                        (
+                            retired.total_connections,
+                            retired.active_connections,
+                            retired.idle_connections
+                        ),
+                        (0, 0, 0)
+                    );
+                    let reopened = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("reopen after synchronous idle retirement");
+                    let rows = reopened
+                        .query_sync("SELECT value FROM retirement_witness", &[])
+                        .expect("read committed witness after retirement");
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_named::<i64>("value").unwrap(), 42);
+                    assert_eq!(
+                        read_pragma_i64(
+                            &reopened,
+                            "PRAGMA journal_size_limit;",
+                            "journal_size_limit"
+                        )
+                        .expect("read limit after reopening"),
+                        CONFIGURED_LIMIT
+                    );
+                    drop(reopened);
+                    pool.pool
+                        .close_and_drain(&cx)
+                        .await
+                        .into_result()
+                        .expect("idle retirement must not leave a sticky close failure");
                 });
             },
         );
@@ -27201,6 +30170,1254 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn recovery_promotion_refuses_a_foreign_generation_after_receipt_success() {
+        check_post_commit_foreign_generation(crate::forensics::finalize_recovery_receipt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_preserves_a_foreign_generation_after_committed_receipt_errors() {
+        for finalize in [
+            crate::forensics::finalize_recovery_receipt_with_injected_post_rename_failure,
+            crate::forensics::finalize_recovery_receipt_with_injected_directory_sync_failure,
+        ] {
+            check_post_commit_foreign_generation(finalize);
+        }
+    }
+
+    #[cfg(unix)]
+    type RecoveryReceiptTestFinalizer =
+        fn(
+            &crate::forensics::PreparedRecoveryReceipt,
+        ) -> Result<(), crate::forensics::RecoveryReceiptFinalizeError>;
+
+    #[cfg(unix)]
+    fn check_post_commit_foreign_generation(finalize: RecoveryReceiptTestFinalizer) {
+        use std::rc::Rc;
+
+        for source_existed in [false, true] {
+            for atc_existed in [false, true] {
+                let directory = tempfile::tempdir()
+                    .expect("post-commit identity fixture")
+                    .keep();
+                let primary = directory.join("storage.sqlite3");
+                let candidate = directory.join("candidate.sqlite3");
+                let displaced = directory.join("activated.sqlite3");
+                let foreign = directory.join("foreign.sqlite3");
+                let atc = directory.join(ATC_SIDECAR_FILE_NAME);
+                if source_existed {
+                    write_marker_db(&primary, "original-generation");
+                }
+                let original = source_existed
+                    .then(|| (std::fs::read(&primary).unwrap(), primary_identity(&primary)));
+                if atc_existed {
+                    write_marker_db(&atc, "foreign-atc-generation");
+                }
+                let atc_before =
+                    atc_existed.then(|| (std::fs::read(&atc).unwrap(), primary_identity(&atc)));
+                write_marker_db(&candidate, "candidate-generation");
+                write_marker_db(&foreign, "foreign-generation");
+                let candidate_inode = primary_identity(&candidate);
+                let foreign_bytes = std::fs::read(&foreign).unwrap();
+                let foreign_inode = primary_identity(&foreign);
+                let witness = Rc::new(RefCell::new(None));
+                let quarantine = Rc::new(RefCell::new(None));
+                let hook_witness = Rc::clone(&witness);
+                let hook_quarantine = Rc::clone(&quarantine);
+                let hook_directory = directory.clone();
+                let hook_candidate = candidate.clone();
+                let outcome = with_anchored_recovery_rename_hook(
+                    move |context, _from_name, to_name| {
+                        if context == "quarantine live database" {
+                            *hook_quarantine.borrow_mut() = Some(hook_directory.join(to_name));
+                        }
+                        if (source_existed && context == "quarantine live database")
+                            || (!source_existed && context == "activate reconstructed candidate")
+                        {
+                            *hook_witness.borrow_mut() =
+                                Some(capture_recovery_promotion_rename_witness(
+                                    &hook_directory,
+                                    &hook_candidate,
+                                ));
+                        }
+                        None
+                    },
+                    || {
+                        promote_recovery_candidate_with_finalizer(
+                            &primary,
+                            &candidate,
+                            &directory,
+                            "20261115_130000_000",
+                            |prepared| {
+                                let result = finalize(prepared);
+                                if let Err(error) = &result {
+                                    assert_ne!(error.publication_stage(), crate::forensics::RecoveryReceiptPublicationStage::BeforeMarkerMove);
+                                }
+                                std::fs::rename(&primary, &displaced).unwrap();
+                                std::fs::rename(&foreign, &primary).unwrap();
+                                result
+                            },
+                        )
+                    },
+                );
+                assert_eq!(std::fs::read(&primary).unwrap(), foreign_bytes);
+                assert_eq!(primary_identity(&primary), foreign_inode);
+                assert_eq!(
+                    sqlite_marker_value(&primary).as_deref(),
+                    Some("foreign-generation")
+                );
+                if let Some((bytes, inode)) = atc_before {
+                    assert_eq!(
+                        std::fs::read(&atc).unwrap(),
+                        bytes,
+                        "foreign ATC state must remain untouched"
+                    );
+                    assert_eq!(primary_identity(&atc), inode);
+                } else {
+                    assert!(
+                        std::fs::symlink_metadata(&atc)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                        "a foreign live generation must not receive ATC follow-up artifacts"
+                    );
+                }
+                let failure = outcome
+                    .expect_err("a displaced committed candidate cannot report promotion success");
+                assert!(failure.finalized_receipt_committed);
+                assert!(!failure.receipt_durability_proven);
+                let witness = witness
+                    .borrow_mut()
+                    .take()
+                    .expect("prepared intent reached");
+                assert_eq!(std::fs::read(&displaced).unwrap(), witness.candidate_bytes);
+                assert_eq!(primary_identity(&displaced), candidate_inode);
+                assert!(
+                    std::fs::symlink_metadata(&candidate)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                );
+                if let Some((bytes, inode)) = original {
+                    let quarantine = quarantine
+                        .borrow_mut()
+                        .take()
+                        .expect("original quarantined");
+                    assert_eq!(std::fs::read(&quarantine).unwrap(), bytes);
+                    assert_eq!(primary_identity(&quarantine), inode);
+                }
+                let receipts = recovery_promotion_receipt_artifacts(&directory);
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[0].extension(), Some(OsStr::new("json")));
+                assert_eq!(std::fs::read(&receipts[0]).unwrap(), witness.intent_bytes);
+                crate::forensics::verify_recovery_receipt_state(&directory, &primary)
+                    .expect_err("foreign live generation must fail committed-receipt verification");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_initializes_atc_for_its_committed_generation() {
+        for source_existed in [false, true] {
+            for (expect_success, finalize) in [
+                (
+                    true,
+                    crate::forensics::finalize_recovery_receipt as RecoveryReceiptTestFinalizer,
+                ),
+                (
+                    false,
+                    crate::forensics::finalize_recovery_receipt_with_injected_post_rename_failure,
+                ),
+                (
+                    false,
+                    crate::forensics::finalize_recovery_receipt_with_injected_directory_sync_failure,
+                ),
+            ] {
+                let directory = tempfile::tempdir().expect("committed ATC fixture").keep();
+                let primary = directory.join("storage.sqlite3");
+                let candidate = directory.join("candidate.sqlite3");
+                if source_existed {
+                    write_marker_db(&primary, "original-generation");
+                }
+                write_marker_db(&candidate, "candidate-generation");
+                let candidate_inode = primary_identity(&candidate);
+                let outcome = promote_recovery_candidate_with_finalizer(
+                    &primary,
+                    &candidate,
+                    &directory,
+                    "20261115_130100_000",
+                    finalize,
+                );
+                assert_eq!(outcome.is_ok(), expect_success);
+                if let Err(failure) = outcome {
+                    assert!(failure.finalized_receipt_committed);
+                }
+                assert_eq!(primary_identity(&primary), candidate_inode);
+                assert_eq!(
+                    sqlite_marker_value(&primary).as_deref(),
+                    Some("candidate-generation")
+                );
+                crate::forensics::verify_recovery_receipt_state(&directory, &primary)
+                    .expect("committed candidate must remain the verified live authority");
+                let atc = directory.join(ATC_SIDECAR_FILE_NAME);
+                assert!(atc.is_file());
+                let connection = open_immutable_canonical_sqlite(&atc).unwrap();
+                let rows = connection.query_sync(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('atc_experiences', 'atc_leader_lease', 'atc_rollup_snapshots') ORDER BY name", &[],
+                ).unwrap();
+                let names: Vec<String> = rows
+                    .iter()
+                    .map(|row| row.get_named("name").unwrap())
+                    .collect();
+                assert_eq!(
+                    names,
+                    [
+                        "atc_experiences",
+                        "atc_leader_lease",
+                        "atc_rollup_snapshots"
+                    ]
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_rollback_identity_refusal_preserves_foreign_posix_locks() {
+        const CHILD_PATH_ENV: &str = "AM_RECOVERY_ROLLBACK_IDENTITY_LOCK_PATH";
+        const CHILD_TEST: &str =
+            "pool_impl::tests::recovery_rollback_identity_refusal_preserves_foreign_posix_locks";
+        const WITNESS: &str = "rollback-identity-lock-conflict=";
+        if let Some(path) = std::env::var_os(CHILD_PATH_ENV) {
+            println!(
+                "{WITNESS}{}",
+                fd_close_lock_probe_reports_foreign_conflict(Path::new(&path), 0, 1)
+            );
+            return;
+        }
+        let probe = |path: &Path| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(CHILD_TEST)
+                .arg("--exact")
+                .arg("--nocapture")
+                .env(CHILD_PATH_ENV, path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let observed = stdout
+                .lines()
+                .find_map(|line| line.split_once(WITNESS).map(|(_, value)| value))
+                .unwrap_or_else(|| panic!("child ran no lock probe: {stdout}"));
+            match observed.split_whitespace().next() {
+                Some("true") => true,
+                Some("false") => false,
+                other => panic!("invalid lock witness: {other:?}"),
+            }
+        };
+        let directory = tempfile::tempdir().expect("rollback lock fixture").keep();
+        let primary = directory.join("storage.sqlite3");
+        let candidate = directory.join("candidate.sqlite3");
+        let displaced = directory.join("displaced.sqlite3");
+        let foreign = directory.join("foreign.sqlite3");
+        let primary_anchor = AnchoredRecoveryParent::capture(&primary, "fixture primary").unwrap();
+        write_marker_db(&candidate, "candidate-generation");
+        write_marker_db(&foreign, "foreign-generation");
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+        let candidate_anchor =
+            AnchoredRecoveryParent::capture(&candidate, "fixture candidate").unwrap();
+        let candidate_identity = same_file::Handle::from_file(
+            candidate_anchor
+                .open_regular_read_only("retain candidate")
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&candidate, &displaced).unwrap();
+        std::fs::rename(&foreign, &primary).unwrap();
+        let foreign_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&primary)
+            .unwrap();
+        let mut lock = nix::libc::flock {
+            l_type: i16::try_from(nix::libc::F_WRLCK).unwrap(),
+            l_whence: i16::try_from(nix::libc::SEEK_SET).unwrap(),
+            l_start: 0,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(
+            probe(&primary),
+            "precondition: the independent child observes the live lock"
+        );
+        let error = rollback_recovery_candidate_promotion(
+            &primary_anchor,
+            &candidate_anchor,
+            &candidate_identity,
+            &[],
+            "20261115_130500_000",
+        )
+        .expect_err("a foreign live generation must refuse rollback");
+        assert!(error.to_string().contains("identity"), "{error}");
+        assert!(
+            probe(&primary),
+            "identity refusal must not erase the foreign generation's POSIX lock"
+        );
+        lock.l_type = i16::try_from(nix::libc::F_UNLCK).unwrap();
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(
+            !probe(&primary),
+            "negative control: explicit unlock is observed"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), foreign_bytes);
+        assert_eq!(
+            sqlite_marker_value(&displaced).as_deref(),
+            Some("candidate-generation")
+        );
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_rollback_preserves_a_foreign_live_generation() {
+        for source_existed in [false, true] {
+            check_recovery_rollback_foreign_generation(source_existed, false, false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn backup_lock_child_observes_conflict(path: &Path) -> bool {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "pool_impl::tests::recovery_rollback_identity_refusal_preserves_foreign_posix_locks",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("AM_RECOVERY_ROLLBACK_IDENTITY_LOCK_PATH", path)
+                .output()
+                .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "lock child must execute: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if stdout.contains("rollback-identity-lock-conflict=true") {
+            true
+        } else {
+            assert!(stdout.contains("rollback-identity-lock-conflict=false"));
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_staging_identity_refusal_preserves_foreign_posix_locks() {
+        let probe = backup_lock_child_observes_conflict;
+        let directory = tempfile::tempdir().unwrap().keep();
+        let primary = directory.join("storage.sqlite3");
+        let backup = directory.join("storage.sqlite3.bak");
+        let displaced = directory.join("original-backup.sqlite3");
+        let foreign = directory.join("foreign.sqlite3");
+        write_marker_db(&backup, "original-backup");
+        write_marker_db(&foreign, "foreign-generation");
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+        let original_bytes = std::fs::read(&backup).unwrap();
+        let foreign_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&foreign)
+            .unwrap();
+        let mut lock = nix::libc::flock {
+            l_type: i16::try_from(nix::libc::F_WRLCK).unwrap(),
+            l_whence: i16::try_from(nix::libc::SEEK_SET).unwrap(),
+            l_start: 0,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(probe(&foreign), "child must observe the held foreign lock");
+        let timestamp = "20261115_143600_000";
+        let staged = restore_candidate_path(&primary, timestamp);
+        let error = stage_backup_restore_candidate_with_hook(&backup, &primary, timestamp, |_| {
+            std::fs::rename(&backup, &displaced).unwrap();
+            std::fs::rename(&foreign, &backup).unwrap();
+        })
+        .expect_err("a substituted backup must refuse staging");
+        assert!(
+            error
+                .to_string()
+                .contains("source changed identity or bytes")
+        );
+        assert!(
+            probe(&backup),
+            "staging refusal must not erase the foreign generation's POSIX lock"
+        );
+        lock.l_type = i16::try_from(nix::libc::F_UNLCK).unwrap();
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(!probe(&backup), "explicit unlock must be observed");
+        assert_eq!(std::fs::read(&backup).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&displaced).unwrap(), original_bytes);
+        assert!(
+            std::fs::symlink_metadata(&staged)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        );
+    }
+
+    #[test]
+    fn backup_witness_retains_content_and_refuses_same_length_rewrite() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let backup = directory.join("storage.sqlite3.bak");
+        let displaced = directory.join("original.sqlite3");
+        let foreign = directory.join("foreign.sqlite3");
+        let staged = directory.join("staged.sqlite3");
+        write_marker_db(&backup, "original-backup");
+        write_marker_db(&foreign, "foreign-generation");
+        let original_bytes = std::fs::read(&backup).unwrap();
+        let witness = SqliteFileWitness::capture_regular(&backup).unwrap();
+        std::fs::rename(&backup, &displaced).unwrap();
+        std::fs::rename(&foreign, &backup).unwrap();
+        assert!(!witness.matches_regular_at(&backup).unwrap());
+        assert!(
+            witness.matches_regular_at(&displaced).unwrap(),
+            "a rename changes ctime without changing the witnessed generation"
+        );
+        witness.copy_without_overwrite(&staged).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), original_bytes);
+        let foreign_bytes = std::fs::read(&backup).unwrap();
+        let occupied = directory.join("occupied.sqlite3");
+        std::fs::write(&occupied, b"collision sentinel").unwrap();
+        assert_eq!(
+            witness
+                .copy_without_overwrite(&occupied)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"collision sentinel");
+
+        let before = std::fs::metadata(&displaced).unwrap();
+        let conn = crate::CanonicalDbConn::open_file(displaced.to_str().unwrap()).unwrap();
+        conn.execute_raw("UPDATE marker SET value = 'rewritten-backup'")
+            .unwrap();
+        drop(conn);
+        std::fs::File::options()
+            .write(true)
+            .open(&displaced)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&displaced).unwrap().len(), before.len());
+        assert_eq!(
+            std::fs::metadata(&displaced).unwrap().modified().unwrap(),
+            before.modified().unwrap()
+        );
+        assert!(
+            !witness.matches_regular_at(&displaced).unwrap(),
+            "retained identity, length and restored mtime cannot admit changed bytes"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&staged).unwrap(), original_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_health_copy_identity_refusal_preserves_foreign_posix_locks() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let primary = directory.join("storage.sqlite3");
+        let displaced = directory.join("original.sqlite3");
+        let foreign = directory.join("foreign.sqlite3");
+        let staging_root = directory.join("staging");
+        std::fs::create_dir_all(&staging_root).unwrap();
+        write_marker_db(&primary, "original-generation");
+        write_marker_db(&foreign, "foreign-generation");
+        let original_bytes = std::fs::read(&primary).unwrap();
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+        let foreign_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&foreign)
+            .unwrap();
+        let mut lock = nix::libc::flock {
+            l_type: i16::try_from(nix::libc::F_WRLCK).unwrap(),
+            l_whence: i16::try_from(nix::libc::SEEK_SET).unwrap(),
+            l_start: 0,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(backup_lock_child_observes_conflict(&foreign));
+        let result = stage_sqlite_family_for_health_probe_with_copy_hook(
+            &primary,
+            Some(&staging_root),
+            || {
+                std::fs::rename(&primary, &displaced).unwrap();
+                std::fs::rename(&foreign, &primary).unwrap();
+            },
+        );
+        let Err(error) = result else {
+            panic!("a replaced health-copy source must refuse its family seal");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            backup_lock_child_observes_conflict(&primary),
+            "health-copy refusal must not erase the foreign generation's POSIX lock"
+        );
+        lock.l_type = i16::try_from(nix::libc::F_UNLCK).unwrap();
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(!backup_lock_child_observes_conflict(&primary));
+        assert_eq!(std::fs::read(&primary).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&displaced).unwrap(), original_bytes);
+    }
+
+    struct HealthProbeCopyHookGuard;
+
+    impl Drop for HealthProbeCopyHookGuard {
+        fn drop(&mut self) {
+            HEALTH_PROBE_COPY_HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    fn install_health_probe_copy_hook(hook: impl FnMut() + 'static) -> HealthProbeCopyHookGuard {
+        HEALTH_PROBE_COPY_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(
+                slot.is_none(),
+                "health-copy hook must not replace another hook"
+            );
+            *slot = Some(Box::new(hook));
+        });
+        HealthProbeCopyHookGuard
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_health_probe_retry_preserves_foreign_lock(suffix: &str) {
+        let directory = tempfile::tempdir().unwrap().keep();
+        // A refusal must not become a live-read fallback because of a path's
+        // spelling rather than actual lock contention or database damage.
+        let primary = directory.join("database is locked malformed.sqlite3");
+        let selected = sqlite_sidecar_path(&primary, suffix);
+        let displaced = directory.join("original.sqlite3");
+        let foreign = directory.join("foreign.sqlite3");
+        write_marker_db(&primary, "original-generation");
+        if !suffix.is_empty() {
+            std::fs::write(&selected, b"original sidecar").unwrap();
+        }
+        write_marker_db(&foreign, "foreign-generation");
+        let original_bytes = std::fs::read(&selected).unwrap();
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+        let foreign_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&foreign)
+            .unwrap();
+        let mut lock = nix::libc::flock {
+            l_type: i16::try_from(nix::libc::F_WRLCK).unwrap(),
+            l_whence: i16::try_from(nix::libc::SEEK_SET).unwrap(),
+            l_start: 0,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(backup_lock_child_observes_conflict(&foreign));
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed_attempts = std::rc::Rc::clone(&attempts);
+        let raced_selected = selected.clone();
+        let raced_foreign = foreign.clone();
+        let raced_displaced = displaced.clone();
+        let hook = install_health_probe_copy_hook(move || {
+            let count = observed_attempts.get() + 1;
+            observed_attempts.set(count);
+            if count == 1 {
+                std::fs::rename(&raced_selected, &raced_displaced).unwrap();
+                std::fs::rename(&raced_foreign, &raced_selected).unwrap();
+            }
+        });
+        let result = stage_sqlite_family_for_health_probe(&primary);
+        drop(hook);
+        assert!(
+            backup_lock_child_observes_conflict(&selected),
+            "public health-copy retries must not reopen and unlock a substituted source"
+        );
+        let error = result
+            .err()
+            .expect("a replaced source must refuse the probe");
+        assert!(
+            matches!(&error, SqlError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(attempts.get(), 1, "a known replacement must not be retried");
+        assert!(!is_lock_error(&error.to_string()), "{error}");
+        assert!(!is_corruption_error_message(&error.to_string()), "{error}");
+        lock.l_type = i16::try_from(nix::libc::F_UNLCK).unwrap();
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(!backup_lock_child_observes_conflict(&selected));
+        assert_eq!(std::fs::read(&selected).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&displaced).unwrap(), original_bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn health_probe_retry_preserves_replaced_main_posix_lock() {
+        check_health_probe_retry_preserves_foreign_lock("");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn health_probe_retry_preserves_replaced_sidecar_posix_lock() {
+        check_health_probe_retry_preserves_foreign_lock("-wal");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_health_probe_retry_parent_swap(rewrite_wal: bool) {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let source_parent = directory.join("source");
+        let foreign_parent = directory.join("foreign");
+        let retained_parent = directory.join("retained-source");
+        std::fs::create_dir_all(&source_parent).unwrap();
+        std::fs::create_dir_all(&foreign_parent).unwrap();
+        let name = "database is locked malformed.sqlite3";
+        let primary = source_parent.join(name);
+        let foreign = foreign_parent.join(name);
+        let wal = sqlite_sidecar_path(&primary, "-wal");
+        write_marker_db(&primary, "original-generation");
+        write_marker_db(&foreign, "foreign-generation");
+        if rewrite_wal {
+            std::fs::write(&wal, b"old-wal-payload!").unwrap();
+        }
+        let original_bytes = std::fs::read(&primary).unwrap();
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+        let foreign_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&foreign)
+            .unwrap();
+        let mut lock = nix::libc::flock {
+            l_type: i16::try_from(nix::libc::F_WRLCK).unwrap(),
+            l_whence: i16::try_from(nix::libc::SEEK_SET).unwrap(),
+            l_start: 0,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(backup_lock_child_observes_conflict(&foreign));
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed_attempts = std::rc::Rc::clone(&attempts);
+        let raced_source_parent = source_parent.clone();
+        let raced_foreign_parent = foreign_parent.clone();
+        let raced_retained_parent = retained_parent.clone();
+        let raced_wal = wal.clone();
+        let hook = install_health_probe_copy_hook(move || {
+            let count = observed_attempts.get() + 1;
+            observed_attempts.set(count);
+            if count == 1 {
+                if rewrite_wal {
+                    std::fs::write(&raced_wal, b"new-wal-payload!").unwrap();
+                }
+                std::fs::rename(&raced_source_parent, &raced_retained_parent).unwrap();
+                std::os::unix::fs::symlink(&raced_foreign_parent, &raced_source_parent).unwrap();
+            }
+        });
+        let result = stage_sqlite_family_for_health_probe(&primary);
+        drop(hook);
+        assert!(
+            backup_lock_child_observes_conflict(&foreign),
+            "a failed parent revalidation must not retry through its replacement"
+        );
+        let error = result.err().expect("the parent swap must refuse the probe");
+        assert!(
+            matches!(&error, SqlError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(attempts.get(), 1);
+        assert!(!is_lock_error(&error.to_string()), "{error}");
+        assert!(!is_corruption_error_message(&error.to_string()), "{error}");
+        lock.l_type = i16::try_from(nix::libc::F_UNLCK).unwrap();
+        nix::fcntl::fcntl(&foreign_file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        assert!(!backup_lock_child_observes_conflict(&foreign));
+        assert_eq!(std::fs::read(&foreign).unwrap(), foreign_bytes);
+        assert_eq!(
+            std::fs::read(retained_parent.join(name)).unwrap(),
+            original_bytes
+        );
+        if rewrite_wal {
+            assert_eq!(
+                std::fs::read(sqlite_sidecar_path(&retained_parent.join(name), "-wal")).unwrap(),
+                b"new-wal-payload!"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn health_probe_retry_preserves_foreign_lock_after_parent_swap() {
+        check_health_probe_retry_parent_swap(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn health_probe_retry_preserves_foreign_lock_after_stage_drift_and_parent_swap() {
+        check_health_probe_retry_parent_swap(true);
+    }
+
+    #[test]
+    fn health_probe_retries_transient_family_churn_without_replacing_source() {
+        for shape in ["appear-wal", "disappear-wal", "rewrite-main"] {
+            let directory = tempfile::tempdir().unwrap().keep();
+            let primary = directory.join("storage.sqlite3");
+            let wal = sqlite_sidecar_path(&primary, "-wal");
+            write_marker_db(&primary, "before-rewrite");
+            if shape == "disappear-wal" {
+                std::fs::write(&wal, b"original sidecar").unwrap();
+            }
+            let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed_attempts = std::rc::Rc::clone(&attempts);
+            let raced_primary = primary.clone();
+            let raced_wal = wal.clone();
+            let retained_wal = directory.join("retained-wal");
+            let hook = install_health_probe_copy_hook(move || {
+                let count = observed_attempts.get() + 1;
+                observed_attempts.set(count);
+                if count != 1 {
+                    return;
+                }
+                match shape {
+                    "appear-wal" => std::fs::write(&raced_wal, b"new sidecar").unwrap(),
+                    "disappear-wal" => {
+                        std::fs::rename(&raced_wal, &retained_wal).unwrap();
+                    }
+                    "rewrite-main" => {
+                        let conn =
+                            crate::CanonicalDbConn::open_file(raced_primary.to_str().unwrap())
+                                .unwrap();
+                        conn.execute_raw("UPDATE marker SET value = 'after-rewrite'")
+                            .unwrap();
+                    }
+                    _ => unreachable!("fixed transient shapes"),
+                }
+            });
+            let staged = stage_sqlite_family_for_health_probe(&primary)
+                .unwrap()
+                .expect("a settled family remains stageable after transient churn");
+            drop(hook);
+            assert_eq!(attempts.get(), 2, "{shape} must retry once");
+            assert_eq!(
+                std::fs::read(staged.path()).unwrap(),
+                std::fs::read(&primary).unwrap(),
+                "{shape}: the successful copy must contain the current main bytes"
+            );
+            if shape == "appear-wal" {
+                assert_eq!(
+                    std::fs::read(sqlite_sidecar_path(staged.path(), "-wal")).unwrap(),
+                    b"new sidecar"
+                );
+            } else {
+                assert!(!path_is_occupied(&sqlite_sidecar_path(
+                    staged.path(),
+                    "-wal"
+                )));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_rollback_preserves_a_source_swapped_at_the_rename_boundary() {
+        for source_existed in [false, true] {
+            for rollback_collision in [false, true] {
+                check_recovery_rollback_foreign_generation(
+                    source_existed,
+                    true,
+                    rollback_collision,
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_recovery_rollback_foreign_generation(
+        source_existed: bool,
+        swap_at_boundary: bool,
+        rollback_collision: bool,
+    ) {
+        use std::rc::Rc;
+
+        let directory = tempfile::tempdir()
+            .expect("rollback identity fixture")
+            .keep();
+        let primary = directory.join("storage.sqlite3");
+        let candidate = directory.join("storage.sqlite3.candidate");
+        let displaced = directory.join("activated-candidate.sqlite3");
+        let foreign = directory.join("foreign.sqlite3");
+        if source_existed {
+            write_marker_db(&primary, "original-generation");
+        }
+        let original =
+            source_existed.then(|| (std::fs::read(&primary).unwrap(), primary_identity(&primary)));
+        write_marker_db(&candidate, "candidate-generation");
+        write_marker_db(&foreign, "foreign-generation");
+        let candidate_inode = primary_identity(&candidate);
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+        let foreign_inode = primary_identity(&foreign);
+        let witness = Rc::new(RefCell::new(None));
+        let quarantine = Rc::new(RefCell::new(None));
+        let collision_inode = Rc::new(RefCell::new(None));
+        let hook_witness = Rc::clone(&witness);
+        let hook_quarantine = Rc::clone(&quarantine);
+        let hook_collision_inode = Rc::clone(&collision_inode);
+        let hook_directory = directory.clone();
+        let hook_candidate = candidate.clone();
+        let hook_primary = primary.clone();
+        let hook_displaced = displaced.clone();
+        let hook_foreign = foreign.clone();
+        let error = with_anchored_recovery_rename_hook(
+                move |context, _from_name, to_name| {
+                    if context == "quarantine live database" {
+                        *hook_quarantine.borrow_mut() = Some(hook_directory.join(to_name));
+                    }
+                    if (source_existed && context == "quarantine live database")
+                        || (!source_existed && context == "activate reconstructed candidate")
+                    {
+                        *hook_witness.borrow_mut() = Some(capture_recovery_promotion_rename_witness(
+                            &hook_directory,
+                            &hook_candidate,
+                        ));
+                    }
+                    if swap_at_boundary && context == "retreat activated recovery candidate" {
+                        std::fs::rename(&hook_primary, &hook_displaced).unwrap();
+                        std::fs::rename(&hook_foreign, &hook_primary).unwrap();
+                    } else if rollback_collision && context == "restore unverified rollback source" {
+                        std::fs::write(&hook_primary, b"newer rollback collision").unwrap();
+                        *hook_collision_inode.borrow_mut() = Some(primary_identity(&hook_primary));
+                    }
+                    None
+                },
+                || {
+                    promote_recovery_candidate_with_finalizer(
+                        &primary,
+                        &candidate,
+                        &directory,
+                        "20261115_122000_000",
+                        |prepared| {
+                            if !swap_at_boundary {
+                                std::fs::rename(&primary, &displaced).unwrap();
+                                std::fs::rename(&foreign, &primary).unwrap();
+                            }
+                            crate::forensics::finalize_recovery_receipt_with_injected_pre_rename_failure(prepared)
+                        },
+                    )
+                },
+            )
+            .expect_err("an uncommitted receipt must refuse a foreign-generation rollback");
+        let foreign_location = if rollback_collision {
+            assert_eq!(
+                std::fs::read(&primary).unwrap(),
+                b"newer rollback collision"
+            );
+            assert_eq!(
+                primary_identity(&primary),
+                collision_inode
+                    .borrow_mut()
+                    .take()
+                    .expect("collision reached")
+            );
+            &candidate
+        } else {
+            &primary
+        };
+        assert_eq!(
+            std::fs::read(foreign_location).unwrap(),
+            foreign_bytes,
+            "{error}"
+        );
+        assert_eq!(primary_identity(foreign_location), foreign_inode);
+        assert_eq!(
+            sqlite_marker_value(foreign_location).as_deref(),
+            Some("foreign-generation")
+        );
+        let witness = witness
+            .borrow_mut()
+            .take()
+            .expect("prepared intent reached");
+        assert_eq!(std::fs::read(&displaced).unwrap(), witness.candidate_bytes);
+        assert_eq!(primary_identity(&displaced), candidate_inode);
+        if !rollback_collision {
+            assert!(
+                std::fs::symlink_metadata(&candidate)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            );
+        }
+        if let Some((original_bytes, original_inode)) = original {
+            let quarantine = quarantine
+                .borrow_mut()
+                .take()
+                .expect("original quarantined");
+            assert_eq!(std::fs::read(&quarantine).unwrap(), original_bytes);
+            assert_eq!(primary_identity(&quarantine), original_inode);
+        }
+        let receipts = recovery_promotion_receipt_artifacts(&directory);
+        assert_eq!(receipts.len(), 1, "one retained intent: {receipts:?}");
+        assert_eq!(receipts[0].extension(), Some(OsStr::new("pending")));
+        assert_eq!(std::fs::read(&receipts[0]).unwrap(), witness.intent_bytes);
+        crate::forensics::verify_recovery_receipt_state(&directory, &primary)
+            .expect_err("unresolved candidate ownership must keep readiness fail-closed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_rollback_restores_initial_absence() {
+        use std::rc::Rc;
+
+        let directory = tempfile::tempdir().expect("absent primary fixture").keep();
+        let primary = directory.join("storage.sqlite3");
+        let candidate = directory.join("storage.sqlite3.candidate");
+        write_marker_db(&candidate, "candidate-generation");
+        let candidate_inode = primary_identity(&candidate);
+        let witness = Rc::new(RefCell::new(None));
+        let hook_witness = Rc::clone(&witness);
+        let hook_directory = directory.clone();
+        let hook_candidate = candidate.clone();
+        with_anchored_recovery_rename_hook(
+            move |context, _from_name, _to_name| {
+                if context == "activate reconstructed candidate" {
+                    *hook_witness.borrow_mut() = Some(capture_recovery_promotion_rename_witness(
+                        &hook_directory,
+                        &hook_candidate,
+                    ));
+                }
+                None
+            },
+            || {
+                promote_recovery_candidate_with_finalizer(
+                    &primary,
+                    &candidate,
+                    &directory,
+                    "20261115_123000_000",
+                    crate::forensics::finalize_recovery_receipt_with_injected_pre_rename_failure,
+                )
+            },
+        )
+        .expect_err("injected pre-commit failure must roll activation back");
+        assert!(
+            std::fs::symlink_metadata(&primary)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert_eq!(primary_identity(&candidate), candidate_inode);
+        assert_eq!(
+            sqlite_marker_value(&candidate).as_deref(),
+            Some("candidate-generation")
+        );
+        let witness = witness
+            .borrow_mut()
+            .take()
+            .expect("prepared intent reached");
+        assert_recovery_promotion_aborted(&directory, &primary, &candidate, &witness);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_rollback_preserves_late_unowned_sidecars() {
+        use std::rc::Rc;
+
+        for fail_finalization in [false, true] {
+            let directory = tempfile::tempdir().expect("late sidecar fixture").keep();
+            let primary = directory.join("storage.sqlite3");
+            let candidate = directory.join("storage.sqlite3.candidate");
+            let timestamp = "20261115_111000_000";
+            write_marker_db(&primary, "original-generation");
+            write_marker_db(&candidate, "candidate-generation");
+            let primary_bytes = std::fs::read(&primary).unwrap();
+            let primary_inode = primary_identity(&primary);
+            let candidate_inode = primary_identity(&candidate);
+            let cert = sqlite_sidecar_path(&primary, "-wal-cert");
+            let head = sqlite_sidecar_path(&primary, "-wal-cert-head");
+            std::fs::write(&cert, b"original certificate").unwrap();
+            let cert_inode = primary_identity(&cert);
+            let foreign =
+                quarantined_sidecar_path(&primary, "-wal-cert-head", "corrupt", timestamp);
+            let witness = Rc::new(RefCell::new(None));
+            let foreign_identity = Rc::new(RefCell::new(None));
+            let hook_witness = Rc::clone(&witness);
+            let hook_foreign_identity = Rc::clone(&foreign_identity);
+            let hook_foreign = foreign.clone();
+            let hook_directory = directory.clone();
+            let hook_candidate = candidate.clone();
+            with_anchored_recovery_rename_hook(
+                move |context, _from_name, _to_name| {
+                    if context == "quarantine live database" {
+                        *hook_witness.borrow_mut() = Some(capture_recovery_promotion_rename_witness(
+                            &hook_directory,
+                            &hook_candidate,
+                        ));
+                    } else if !fail_finalization && context == "activate reconstructed candidate" {
+                        std::fs::write(&hook_foreign, b"late foreign evidence").unwrap();
+                        *hook_foreign_identity.borrow_mut() = Some(primary_identity(&hook_foreign));
+                        return Some(rustix::io::Errno::INVAL);
+                    }
+                    None
+                },
+                || {
+                    promote_recovery_candidate_with_finalizer(
+                        &primary,
+                        &candidate,
+                        &directory,
+                        timestamp,
+                        |prepared| {
+                            if fail_finalization {
+                                std::fs::write(&foreign, b"late foreign evidence").unwrap();
+                                *foreign_identity.borrow_mut() = Some(primary_identity(&foreign));
+                                crate::forensics::finalize_recovery_receipt_with_injected_pre_rename_failure(prepared)
+                            } else {
+                                crate::forensics::finalize_recovery_receipt(prepared)
+                            }
+                        },
+                    )
+                },
+            )
+            .expect_err("injected activation or pre-commit receipt failure");
+            assert_eq!(std::fs::read(&primary).unwrap(), primary_bytes);
+            assert_eq!(primary_identity(&primary), primary_inode);
+            assert_eq!(primary_identity(&candidate), candidate_inode);
+            assert_eq!(std::fs::read(&cert).unwrap(), b"original certificate");
+            assert_eq!(primary_identity(&cert), cert_inode);
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"late foreign evidence");
+            assert_eq!(
+                primary_identity(&foreign),
+                foreign_identity.borrow_mut().take().unwrap()
+            );
+            assert!(
+                std::fs::symlink_metadata(&head)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            );
+            let witness = witness
+                .borrow_mut()
+                .take()
+                .expect("prepared intent reached");
+            assert_recovery_promotion_aborted(&directory, &primary, &candidate, &witness);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_preserves_unowned_sidecar_quarantine_collisions() {
+        for blocked_suffix in ["-wal-cert", "-wal-cert-head"] {
+            check_recovery_sidecar_quarantine_collision(blocked_suffix, false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_keeps_pending_intent_after_incomplete_sidecar_rollback() {
+        check_recovery_sidecar_quarantine_collision("-wal-cert-head", true);
+    }
+
+    #[cfg(unix)]
+    fn check_recovery_sidecar_quarantine_collision(blocked_suffix: &str, rollback_collision: bool) {
+        use std::rc::Rc;
+
+        let directory = tempfile::tempdir()
+            .expect("sidecar promotion fixture")
+            .keep();
+        let primary = directory.join("storage.sqlite3");
+        let candidate = directory.join("storage.sqlite3.candidate");
+        let timestamp = "20261115_110000_000";
+        write_marker_db(&primary, "original-generation");
+        write_marker_db(&candidate, "candidate-generation");
+        let primary_bytes = std::fs::read(&primary).unwrap();
+        let primary_inode = primary_identity(&primary);
+        let candidate_inode = primary_identity(&candidate);
+        let cert = sqlite_sidecar_path(&primary, "-wal-cert");
+        let head = sqlite_sidecar_path(&primary, "-wal-cert-head");
+        std::fs::write(&cert, b"original certificate").unwrap();
+        std::fs::write(&head, b"original certificate head").unwrap();
+        let cert_inode = primary_identity(&cert);
+        let head_inode = primary_identity(&head);
+        let collision = quarantined_sidecar_path(&primary, blocked_suffix, "corrupt", timestamp);
+        std::fs::write(&collision, b"foreign quarantine evidence").unwrap();
+        let collision_inode = primary_identity(&collision);
+        let witness = Rc::new(RefCell::new(None));
+        let hook_witness = Rc::clone(&witness);
+        let hook_directory = directory.clone();
+        let hook_candidate = candidate.clone();
+        let hook_cert = cert.clone();
+        let error = with_anchored_recovery_rename_hook(
+            move |context, from_name, _to_name| {
+                if context == "quarantine live database" {
+                    *hook_witness.borrow_mut() = Some(capture_recovery_promotion_rename_witness(
+                        &hook_directory,
+                        &hook_candidate,
+                    ));
+                } else if rollback_collision
+                    && context == "quarantine recovery sidecar"
+                    && from_name == OsStr::new("storage.sqlite3-wal-cert-head")
+                {
+                    assert!(
+                        std::fs::symlink_metadata(&hook_cert)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    );
+                    std::fs::create_dir(&hook_cert).unwrap();
+                    std::fs::write(hook_cert.join("sentinel"), b"new rollback collision").unwrap();
+                }
+                None
+            },
+            || {
+                promote_recovery_candidate_with_finalizer(
+                    &primary,
+                    &candidate,
+                    &directory,
+                    timestamp,
+                    crate::forensics::finalize_recovery_receipt,
+                )
+            },
+        )
+        .expect_err("occupied sidecar quarantine must refuse promotion");
+        assert!(
+            error.to_string().contains("failed to quarantine"),
+            "{error}"
+        );
+        let witness = witness
+            .borrow_mut()
+            .take()
+            .expect("prepared intent reached");
+        assert_eq!(std::fs::read(&primary).unwrap(), primary_bytes);
+        assert_eq!(primary_identity(&primary), primary_inode);
+        assert_eq!(std::fs::read(&candidate).unwrap(), witness.candidate_bytes);
+        assert_eq!(primary_identity(&candidate), candidate_inode);
+        assert_eq!(
+            std::fs::read(&collision).unwrap(),
+            b"foreign quarantine evidence"
+        );
+        assert_eq!(primary_identity(&collision), collision_inode);
+        if rollback_collision {
+            let receipts = recovery_promotion_receipt_artifacts(&directory);
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(
+                receipts[0].extension(),
+                Some(OsStr::new("pending")),
+                "restoring only the primary cannot justify aborting an incomplete family rollback"
+            );
+            assert_eq!(std::fs::read(&receipts[0]).unwrap(), witness.intent_bytes);
+            crate::forensics::verify_recovery_receipt_state(&directory, &primary)
+                .expect_err("an incomplete family rollback must retain the readiness barrier");
+            assert_eq!(
+                std::fs::read(cert.join("sentinel")).unwrap(),
+                b"new rollback collision"
+            );
+            let retained = quarantined_sidecar_path(&primary, "-wal-cert", "corrupt", timestamp);
+            assert_eq!(std::fs::read(&retained).unwrap(), b"original certificate");
+            assert_eq!(primary_identity(&retained), cert_inode);
+        } else {
+            assert_eq!(std::fs::read(&cert).unwrap(), b"original certificate");
+            assert_eq!(primary_identity(&cert), cert_inode);
+            assert_recovery_promotion_aborted(&directory, &primary, &candidate, &witness);
+        }
+        assert_eq!(std::fs::read(&head).unwrap(), b"original certificate head");
+        assert_eq!(primary_identity(&head), head_inode);
+        assert_eq!(
+            sqlite_marker_value(&primary).as_deref(),
+            Some("original-generation")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_promotion_keeps_pending_intent_when_quarantine_restores_another_generation() {
+        use std::rc::Rc;
+
+        for rollback_collision in [false, true] {
+            let directory = tempfile::tempdir()
+                .expect("recovery receipt fixture")
+                .keep();
+            let primary = directory.join("storage.sqlite3");
+            let candidate = directory.join("storage.sqlite3.candidate");
+            let displaced = directory.join("original.sqlite3");
+            let replacement = directory.join("replacement.sqlite3");
+            write_marker_db(&primary, "original-generation");
+            write_marker_db(&candidate, "candidate-generation");
+            write_marker_db(&replacement, "foreign-generation");
+            let primary_bytes = std::fs::read(&primary).unwrap();
+            let primary_inode = primary_identity(&primary);
+            let replacement_bytes = std::fs::read(&replacement).unwrap();
+            let replacement_inode = primary_identity(&replacement);
+            let candidate_inode = primary_identity(&candidate);
+            let witness = Rc::new(RefCell::new(None));
+            let quarantine = Rc::new(RefCell::new(None));
+            let hook_witness = Rc::clone(&witness);
+            let hook_quarantine = Rc::clone(&quarantine);
+            let hook_directory = directory.clone();
+            let hook_primary = primary.clone();
+            let hook_candidate = candidate.clone();
+            let hook_displaced = displaced.clone();
+            let hook_replacement = replacement.clone();
+            let error = with_anchored_recovery_rename_hook(
+                move |context, _from_name, to_name| {
+                    if context == "quarantine live database" {
+                        *hook_witness.borrow_mut() =
+                            Some(capture_recovery_promotion_rename_witness(
+                                &hook_directory,
+                                &hook_candidate,
+                            ));
+                        *hook_quarantine.borrow_mut() = Some(hook_directory.join(to_name));
+                        std::fs::rename(&hook_primary, &hook_displaced).unwrap();
+                        std::fs::rename(&hook_replacement, &hook_primary).unwrap();
+                    } else if rollback_collision
+                        && context == "restore unverified quarantine source"
+                    {
+                        std::fs::write(&hook_primary, b"newer rollback collision").unwrap();
+                    }
+                    None
+                },
+                || promote_recovery_candidate(&primary, &candidate, &directory),
+            )
+            .expect_err("a different live generation must refuse promotion");
+            assert!(error.to_string().contains("identity"), "{error}");
+            assert_eq!(std::fs::read(&displaced).unwrap(), primary_bytes);
+            assert_eq!(primary_identity(&displaced), primary_inode);
+            let quarantine = quarantine.borrow_mut().take().expect("quarantine reached");
+            if rollback_collision {
+                assert_eq!(
+                    std::fs::read(&primary).unwrap(),
+                    b"newer rollback collision"
+                );
+                assert_eq!(std::fs::read(&quarantine).unwrap(), replacement_bytes);
+                assert_eq!(primary_identity(&quarantine), replacement_inode);
+            } else {
+                assert_eq!(std::fs::read(&primary).unwrap(), replacement_bytes);
+                assert_eq!(primary_identity(&primary), replacement_inode);
+                assert!(
+                    std::fs::symlink_metadata(&quarantine)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                );
+                assert_eq!(
+                    sqlite_marker_value(&primary).as_deref(),
+                    Some("foreign-generation")
+                );
+            }
+            let witness = witness
+                .borrow_mut()
+                .take()
+                .expect("prepared receipt reached");
+            assert_eq!(std::fs::read(&candidate).unwrap(), witness.candidate_bytes);
+            assert_eq!(primary_identity(&candidate), candidate_inode);
+            let receipts = recovery_promotion_receipt_artifacts(&directory);
+            assert_eq!(receipts.len(), 1, "one retained intent: {receipts:?}");
+            assert_eq!(
+                receipts[0].extension(),
+                Some(OsStr::new("pending")),
+                "restoring a foreign generation cannot justify aborting the durable intent"
+            );
+            assert_eq!(std::fs::read(&receipts[0]).unwrap(), witness.intent_bytes);
+            crate::forensics::verify_recovery_receipt_state(&directory, &primary)
+                .expect_err("an unresolved promotion must keep readiness fail-closed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn recovery_promotion_refuses_unsupported_anchored_noreplace_without_losing_generations() {
         use std::rc::Rc;
 
@@ -27507,6 +31724,29 @@ mod tests {
             quarantined_certs >= 2,
             "cert sidecars must be quarantined aside, not deleted"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_promotion_clears_readonly_attribute_on_the_verified_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("storage.sqlite3");
+        let candidate = dir.path().join("storage.sqlite3.candidate");
+        write_marker_db(&primary, "old-generation");
+        write_marker_db(&candidate, "restored-generation");
+        let mut permissions = candidate.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&candidate, permissions).unwrap();
+        assert!(candidate.metadata().unwrap().permissions().readonly());
+
+        promote_recovery_candidate(&primary, &candidate, dir.path()).expect("promote candidate");
+
+        assert!(!primary.metadata().unwrap().permissions().readonly());
+        assert_eq!(
+            sqlite_marker_value(&primary).as_deref(),
+            Some("restored-generation")
+        );
+        crate::forensics::verify_recovery_receipt_state(dir.path(), &primary).unwrap();
     }
 
     #[test]
@@ -27973,6 +32213,81 @@ mod tests {
         assert_eq!(std::fs::read(&destination).unwrap(), b"new generation");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn anchored_quarantine_preserves_a_source_swapped_at_the_rename_boundary() {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        for rollback_collision in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = dir.path().join("source.sqlite3");
+            let quarantine = dir.path().join("source.sqlite3.corrupt");
+            let displaced = dir.path().join("source.sqlite3.original");
+            std::fs::write(&primary, b"locked original generation").unwrap();
+            let anchor = AnchoredRecoveryParent::capture(&primary, "source swap fixture").unwrap();
+            let mut locked = anchor
+                .open_regular_read_write("source swap fixture")
+                .unwrap();
+            fs2::FileExt::try_lock_exclusive(&locked).unwrap();
+            let original = locked.metadata().unwrap();
+            let hook_primary = primary.clone();
+            let hook_displaced = displaced.clone();
+            let mut swapped = false;
+            let error = with_anchored_recovery_rename_hook(
+                move |_context, from, to| {
+                    if !swapped
+                        && from == std::ffi::OsStr::new("source.sqlite3")
+                        && to == std::ffi::OsStr::new("source.sqlite3.corrupt")
+                    {
+                        std::fs::rename(&hook_primary, &hook_displaced).unwrap();
+                        std::fs::write(&hook_primary, b"raced replacement generation").unwrap();
+                        swapped = true;
+                    } else if rollback_collision
+                        && from == std::ffi::OsStr::new("source.sqlite3.corrupt")
+                        && to == std::ffi::OsStr::new("source.sqlite3")
+                    {
+                        std::fs::write(&hook_primary, b"newer rollback collision").unwrap();
+                    }
+                    None
+                },
+                || anchor.quarantine_self_to(&quarantine),
+            )
+            .expect_err("quarantine must not accept an inode other than the locked source");
+            assert!(error.to_string().contains("identity"), "{error}");
+            let mut held_bytes = Vec::new();
+            locked.read_to_end(&mut held_bytes).unwrap();
+            assert_eq!(held_bytes, b"locked original generation");
+            assert_eq!(std::fs::read(&displaced).unwrap(), held_bytes);
+            let retained = std::fs::metadata(&displaced).unwrap();
+            assert_eq!(
+                (retained.dev(), retained.ino()),
+                (original.dev(), original.ino())
+            );
+            if rollback_collision {
+                assert_eq!(
+                    std::fs::read(&primary).unwrap(),
+                    b"newer rollback collision"
+                );
+                assert_eq!(
+                    std::fs::read(&quarantine).unwrap(),
+                    b"raced replacement generation"
+                );
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+            } else {
+                assert_eq!(
+                    std::fs::read(&primary).unwrap(),
+                    b"raced replacement generation"
+                );
+                assert!(matches!(
+                    std::fs::symlink_metadata(&quarantine),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ));
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            }
+        }
+    }
+
     #[test]
     fn quarantine_rollback_preserves_collision_and_syncs_independent_restores() {
         let dir = tempfile::tempdir().unwrap();
@@ -28198,6 +32513,33 @@ mod tests {
             })
             .expect("rejected staged bytes must remain under a quarantine name");
         assert_eq!(std::fs::read(preserved).unwrap(), b"partial staged bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_stage_cleanup_refuses_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        let staged = foreign.join("storage.sqlite3.restoring");
+        std::fs::write(&staged, b"foreign staged bytes").unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&foreign, &linked).unwrap();
+
+        cleanup_sqlite_candidate_artifact(&linked.join("storage.sqlite3.restoring"));
+
+        assert_eq!(
+            std::fs::read(&staged).expect("foreign stage must remain at its original path"),
+            b"foreign staged bytes"
+        );
+        assert_eq!(
+            std::fs::read_dir(&foreign).unwrap().count(),
+            1,
+            "cleanup through a symlinked ancestor must not publish quarantine files"
+        );
+        assert_eq!(std::fs::read_link(&linked).unwrap(), foreign);
     }
 
     #[test]
@@ -29861,6 +34203,91 @@ mod tests {
         assert!(!pool2.pool.is_closed(), "replacement pool should be live");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cached_pool_preserves_materialized_directory_authority_and_rejects_replacement() {
+        for memory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = dir.path().join("archive/later");
+            let database = dir.path().join("cached-authority.sqlite3");
+            let config = DbPoolConfig {
+                database_url: if memory {
+                    "sqlite:///:memory:".to_string()
+                } else {
+                    mcp_agent_mail_core::disk::sqlite_url_from_path(&database)
+                },
+                storage_root: Some(storage.clone()),
+                min_connections: 0,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            let pool = get_or_create_pool(&config).expect("lazy original pool");
+            assert!(!storage.exists(), "cache construction must stay lazy");
+            assert!(!pool.is_initialized());
+            let cold = get_cached_pool(&config).expect("cached lazy pool");
+            assert!(Arc::ptr_eq(&pool.pool, &cold.pool));
+            assert!(!cold.is_initialized(), "lookup cannot invent a checkout");
+
+            std::fs::create_dir_all(&storage).unwrap();
+            let materialized = get_cached_pool(&config)
+                .expect("creating the frozen suffix must not lose the pool");
+            assert!(Arc::ptr_eq(&pool.pool, &materialized.pool));
+            assert_eq!(
+                pool.engine_identity_key(),
+                materialized.engine_identity_key()
+            );
+            assert!(!materialized.is_initialized());
+            if memory {
+                let resized = DbPoolConfig {
+                    max_connections: 2,
+                    ..config.clone()
+                };
+                let compatible = get_or_reuse_compatible_memory_pool(&resized).unwrap();
+                assert!(Arc::ptr_eq(&pool.pool, &compatible.pool));
+            }
+
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            runtime.block_on(async {
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("real checkout");
+                conn.query_sync("SELECT id FROM messages LIMIT 1", &[])
+                    .unwrap();
+            });
+            let ready = get_cached_pool(&config).expect("initialized pool stays discoverable");
+            assert!(ready.is_initialized());
+            assert_eq!(pool.engine_identity_key(), ready.engine_identity_key());
+
+            let retained = dir.path().join("retained-archive");
+            std::fs::rename(&storage, &retained).unwrap();
+            std::fs::create_dir(&storage).unwrap();
+            let sentinel = storage.join("operator-evidence");
+            std::fs::write(&sentinel, b"replacement archive").unwrap();
+            assert!(
+                get_cached_pool(&config).is_none(),
+                "replacement cannot inherit readiness"
+            );
+            if memory {
+                assert!(
+                    compatible_cached_memory_pool(&DbPoolAuthority::resolve(&config).unwrap())
+                        .is_none()
+                );
+            }
+            runtime.block_on(async {
+                assert!(pool.acquire(&cx).await.into_result().is_err());
+                assert!(materialized.acquire(&cx).await.into_result().is_err());
+            });
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"replacement archive");
+            assert!(retained.is_dir(), "the original archive remains intact");
+        }
+    }
+
     /// GH#333 / br-8r6dl: request-path reads must share one strict query-only
     /// pool per mailbox. A per-call pool opened and closed an engine connection
     /// on every read, and wherever the engine cannot reuse the retained
@@ -30383,9 +34810,20 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(&wrong_storage_root).unwrap();
+        // An empty but readable mailbox provides provable DB-only state.
+        // Disable the incremental path below so acquire performs a real full
+        // reconstruction; a missing source now correctly refuses under GH#404.
+        let seed = crate::CanonicalDbConn::open_file(db_path.to_string_lossy().as_ref())
+            .expect("create readable initial mailbox");
+        seed.execute_raw(&crate::schema::init_schema_sql_base())
+            .expect("create complete empty mailbox schema");
+        drop(seed);
 
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[("STORAGE_ROOT", wrong_storage_root.to_str().unwrap())],
+            &[
+                ("STORAGE_ROOT", wrong_storage_root.to_str().unwrap()),
+                ("AM_ARCHIVE_DELTA_APPLY_MAX_MESSAGES", "0"),
+            ],
             || {
                 let config = DbPoolConfig {
                     database_url: format!("sqlite:///{}", db_path.display()),
@@ -30400,8 +34838,8 @@ mod tests {
                     &competing.message_id_allocator()
                 ));
                 assert!(
-                    !db_path.exists(),
-                    "first acquire must perform recovery itself"
+                    db_path.exists(),
+                    "first acquire must salvage the existing empty mailbox"
                 );
                 let rt = RuntimeBuilder::current_thread().build().unwrap();
                 let cx = Cx::for_testing();
@@ -31507,8 +35945,12 @@ mod tests {
     fn health_probe_file_stamp_tracks_identity_and_rejects_nonfiles() {
         let dir = tempfile::tempdir().expect("stamp fixture");
         let path = dir.path().join("main.db");
-        assert!(health_probe_file_stamp(&path).is_none());
-        assert!(health_probe_file_stamp(dir.path()).is_none());
+        assert!(
+            health_probe_file_stamp(&path)
+                .expect("missing path")
+                .is_none()
+        );
+        assert!(health_probe_file_stamp(dir.path()).is_err());
 
         let replacement = dir.path().join("replacement.db");
         let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -31521,20 +35963,182 @@ mod tests {
             file.set_times(std::fs::FileTimes::new().set_modified(modified))
                 .expect("set identical modification times");
         }
-        let before = health_probe_file_stamp(&path).expect("regular file identity");
-        assert_eq!(health_probe_file_stamp(&path), Some(before));
+        let before = health_probe_file_stamp(&path)
+            .expect("regular file metadata")
+            .expect("regular file identity");
+        assert_eq!(health_probe_file_stamp(&path).unwrap(), Some(before));
         std::fs::rename(&path, dir.path().join("preserved.db")).expect("preserve original");
         std::fs::rename(&replacement, &path).expect("install replacement");
-        let after = health_probe_file_stamp(&path).expect("replacement identity");
-        assert_eq!((before.2, before.3), (after.2, after.3));
-        assert_ne!((before.0, before.1), (after.0, after.1));
+        let after = health_probe_file_stamp(&path)
+            .expect("replacement metadata")
+            .expect("replacement identity");
+        assert_eq!(
+            (before.len, before.modified_ns),
+            (after.len, after.modified_ns)
+        );
+        assert_ne!(before.identity, after.identity);
 
         #[cfg(unix)]
         {
             let link = dir.path().join("link.db");
             std::os::unix::fs::symlink(&path, &link).expect("create symlink");
-            assert!(health_probe_file_stamp(&link).is_none());
+            assert!(health_probe_file_stamp(&link).is_err());
         }
+    }
+
+    fn staged_rejection_test_witness(digest_byte: u8, row: &str) -> StagedRejectionWitness {
+        StagedRejectionWitness {
+            family_digest: [digest_byte; 32],
+            details: vec![row.to_string()],
+        }
+    }
+
+    #[test]
+    fn staged_rejection_is_confirmed_only_by_an_unchanged_copy_after_the_span() {
+        let dir = tempfile::tempdir().expect("registry key fixture");
+        let path = dir.path().join("standing.sqlite3");
+        let kind = integrity::CheckKind::Quick;
+        let span = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let first = || staged_rejection_test_witness(1, "NULL value in t.x");
+
+        assert_eq!(
+            staged_rejection_confirmed(&path, kind, first(), t0, span),
+            None
+        );
+        assert_eq!(
+            staged_rejection_confirmed(&path, kind, first(), t0 + Duration::from_secs(5), span),
+            None,
+            "an unchanged rejection inside the span is still unconfirmed"
+        );
+        assert_eq!(
+            staged_rejection_confirmed(&path, kind, first(), t0 + Duration::from_secs(11), span),
+            Some(Duration::from_secs(11))
+        );
+        assert_eq!(
+            staged_rejection_confirmed(
+                &path,
+                integrity::CheckKind::Full,
+                first(),
+                t0 + Duration::from_secs(12),
+                span
+            ),
+            None,
+            "each check kind keeps its own observation"
+        );
+
+        // A copy whose bytes or rows changed (a writer was active) restarts it.
+        let changed = staged_rejection_test_witness(2, "NULL value in t.x");
+        assert_eq!(
+            staged_rejection_confirmed(
+                &path,
+                kind,
+                changed.clone(),
+                t0 + Duration::from_secs(20),
+                span
+            ),
+            None
+        );
+        assert_eq!(
+            staged_rejection_confirmed(
+                &path,
+                kind,
+                changed.clone(),
+                t0 + Duration::from_secs(25),
+                span
+            ),
+            None
+        );
+        let other_rows = staged_rejection_test_witness(2, "row 2 missing from index i");
+        assert_eq!(
+            staged_rejection_confirmed(&path, kind, other_rows, t0 + Duration::from_secs(40), span),
+            None
+        );
+
+        // An acceptance in between forgets the earlier rejection.
+        forget_staged_rejection(&path, kind);
+        assert_eq!(
+            staged_rejection_confirmed(&path, kind, changed, t0 + Duration::from_secs(60), span),
+            None
+        );
+    }
+
+    /// A Franken-admitted family whose only row breaks its `NOT NULL`
+    /// constraint, the defect GH#392 was reported with. Canonical SQLite can
+    /// only inspect such a family through a staged copy.
+    fn seed_staged_not_null_violation(path: &Path) {
+        let conn = crate::CanonicalDbConn::open_file(path.to_string_lossy().as_ref())
+            .expect("open fixture");
+        conn.execute_raw("PRAGMA journal_mode = DELETE;")
+            .expect("settle fixture journal mode");
+        conn.execute_raw("CREATE TABLE diagnostic_fixture (value INTEGER NOT NULL);")
+            .expect("create fixture table");
+        conn.execute_raw("INSERT INTO diagnostic_fixture (value) VALUES (0);")
+            .expect("populate fixture table");
+        let root_page = conn
+            .query_sync(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'diagnostic_fixture'",
+                &[],
+            )
+            .expect("read fixture root page")[0]
+            .get_named::<i64>("rootpage")
+            .expect("decode fixture root page");
+        drop(conn);
+
+        // The row's record is [payload len, rowid, header len, serial type]:
+        // serial type 8 is the integer 0, serial type 0 is NULL.
+        let mut bytes = std::fs::read(path).expect("read fixture");
+        let page_size = match u16::from_be_bytes([bytes[16], bytes[17]]) {
+            1 => 65_536,
+            size => usize::from(size),
+        };
+        let page = (usize::try_from(root_page).unwrap() - 1) * page_size;
+        assert_eq!(bytes[page], 13, "fixture root page must be a table leaf");
+        let cell = page + usize::from(u16::from_be_bytes([bytes[page + 8], bytes[page + 9]]));
+        assert_eq!(
+            &bytes[cell..cell + 4],
+            &[2, 1, 2, 8],
+            "unexpected fixture record"
+        );
+        bytes[cell + 3] = 0;
+        std::fs::write(path, bytes).expect("write fixture");
+        admit_diagnostic_database_with_franken(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_staged_canonical_rejection_is_confirmed_on_a_later_cycle() {
+        // GH#392: canonical SQLite rejected every staged copy of this family,
+        // and the reconcile deferred on each one forever because a staged
+        // rejection might come from a torn copy.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("standing-defect.sqlite3");
+        seed_staged_not_null_violation(&path);
+        let kind = integrity::CheckKind::Quick;
+        let proven_orphans = RefCell::new(None);
+
+        let first = sqlite_canonical_file_check_proving_orphans(&path, kind, &proven_orphans);
+        assert!(
+            matches!(&first, Err(error) if is_canonical_second_opinion_inconclusive(&error.to_string())),
+            "one staged rejection stays inconclusive: {first:?}"
+        );
+
+        // The next integrity cycle comes after the confirmation span.
+        let remembered = STAGED_CANONICAL_REJECTIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&staged_rejection_key(&path, kind))
+            .map(|(_, seen)| {
+                *seen = seen
+                    .checked_sub(STAGED_REJECTION_CONFIRMATION_SPAN)
+                    .expect("backdate the first rejection");
+            });
+        assert!(remembered.is_some(), "the first rejection is remembered");
+        let second = sqlite_canonical_file_check_proving_orphans(&path, kind, &proven_orphans);
+        assert!(
+            matches!(second, Ok(false)),
+            "an unchanged staged rejection must become a canonical rejection: {second:?}"
+        );
     }
 
     /// br-eru3j: back-to-back probes of an unchanged family stage and check
@@ -31559,6 +36163,211 @@ mod tests {
         assert_eq!(health_probe_stagings_for_test(&path), before + 2);
         assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup reuse"));
         assert_eq!(health_probe_stagings_for_test(&path), before + 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_staged_verdict_rejects_new_unsafe_sidecars() {
+        let probes: [HealthProbe; 2] = [
+            sqlite_file_is_healthy,
+            sqlite_file_is_healthy_without_family_cleanup,
+        ];
+        for probe in probes {
+            for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+                .into_iter()
+                .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES)
+            {
+                for directory in [false, true] {
+                    let dir = tempfile::tempdir().expect("unsafe sidecar fixture");
+                    let path = dir.path().join("cached.sqlite3");
+                    seed_settled_diagnostic_database(&path);
+                    assert!(probe(&path).expect("cache healthy source"));
+                    let staged = health_probe_stagings_for_test(&path);
+                    assert!(probe(&path).expect("reuse healthy source"));
+                    assert_eq!(health_probe_stagings_for_test(&path), staged);
+                    let sidecar = sqlite_sidecar_path(&path, suffix);
+                    if directory {
+                        std::fs::create_dir(&sidecar).expect("install directory sidecar");
+                    } else {
+                        std::os::unix::fs::symlink(dir.path().join("absent"), &sidecar)
+                            .expect("install dangling sidecar symlink");
+                    }
+                    let before = exact_diagnostic_parent_snapshot(dir.path());
+                    assert!(
+                        !matches!(probe(&path), Ok(true)),
+                        "cached health must refuse unsafe {suffix}, directory={directory}"
+                    );
+                    assert_eq!(exact_diagnostic_parent_snapshot(dir.path()), before);
+                    if !directory {
+                        assert_eq!(
+                            std::fs::read_link(&sidecar).unwrap(),
+                            dir.path().join("absent")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_staged_verdict_rejects_a_new_primary_hard_link() {
+        let probes: [HealthProbe; 2] = [
+            sqlite_file_is_healthy,
+            sqlite_file_is_healthy_without_family_cleanup,
+        ];
+        for probe in probes {
+            let dir = tempfile::tempdir().expect("hard link fixture");
+            let path = dir.path().join("cached.sqlite3");
+            seed_settled_diagnostic_database(&path);
+            assert!(probe(&path).expect("cache healthy source"));
+            std::fs::hard_link(&path, dir.path().join("second-authority.sqlite3"))
+                .expect("introduce a second primary pathname");
+            let before = exact_diagnostic_parent_snapshot(dir.path());
+            assert!(
+                !matches!(probe(&path), Ok(true)),
+                "cached health cannot bypass the staging hard-link refusal"
+            );
+            assert_eq!(exact_diagnostic_parent_snapshot(dir.path()), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_staged_verdict_never_bypasses_parent_path_admission() {
+        let probes: [HealthProbe; 2] = [
+            sqlite_file_is_healthy,
+            sqlite_file_is_healthy_without_family_cleanup,
+        ];
+        for probe in probes {
+            let directory = tempfile::tempdir().expect("parent alias fixture");
+            let authority = directory.path().join("authority");
+            std::fs::create_dir(&authority).expect("create real parent");
+            let primary = authority.join("mailbox.sqlite3");
+            seed_settled_diagnostic_database(&primary);
+            assert!(probe(&primary).expect("cache canonical healthy family"));
+            let staged = health_probe_stagings_for_test(&primary);
+            let alias = directory.path().join("alias");
+            std::os::unix::fs::symlink(&authority, &alias).expect("create parent alias");
+            let before = std::fs::read(&primary).expect("retain source bytes");
+            let error = probe(&alias.join("mailbox.sqlite3"))
+                .expect_err("cached health must not bypass parent path admission");
+            assert!(error.to_string().contains("symlinked path"), "{error}");
+            assert_eq!(std::fs::read(&primary).unwrap(), before);
+            assert_eq!(std::fs::read_link(&alias).unwrap(), authority);
+            assert!(probe(&primary).expect("canonical family remains healthy"));
+            assert_eq!(health_probe_stagings_for_test(&primary), staged);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_staged_verdict_rejects_a_rewrite_with_restored_mtime() {
+        use std::io::Write as _;
+        let probes: [HealthProbe; 2] = [
+            sqlite_file_is_healthy,
+            sqlite_file_is_healthy_without_family_cleanup,
+        ];
+        for probe in probes {
+            let dir = tempfile::tempdir().expect("rewrite fixture");
+            let path = dir.path().join("cached.sqlite3");
+            seed_settled_diagnostic_database(&path);
+            assert!(probe(&path).expect("cache healthy source"));
+            let metadata = std::fs::metadata(&path).expect("original metadata");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open source for deliberate corruption");
+            file.write_all(b"not a SQLite DB!").expect("corrupt header");
+            file.sync_all().expect("settle deliberate corruption");
+            file.set_times(std::fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
+                .expect("restore original mtime");
+            drop(file);
+            let after = std::fs::metadata(&path).expect("rewritten metadata");
+            assert_eq!(after.len(), metadata.len());
+            assert_eq!(after.modified().unwrap(), metadata.modified().unwrap());
+            let before = exact_diagnostic_parent_snapshot(dir.path());
+            assert!(
+                !matches!(probe(&path), Ok(true)),
+                "same-length corruption must not inherit the cached healthy verdict"
+            );
+            assert_eq!(exact_diagnostic_parent_snapshot(dir.path()), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_verdict_fingerprint_tracks_sidecar_generation_identity() {
+        for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+            .into_iter()
+            .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES)
+        {
+            let dir = tempfile::tempdir().expect("sidecar generation fixture");
+            let path = dir.path().join("source.sqlite3");
+            seed_settled_diagnostic_database(&path);
+            let sidecar = sqlite_sidecar_path(&path, suffix);
+            let replacement = dir.path().join("replacement");
+            let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            for (file_path, bytes) in [(&sidecar, b"old!"), (&replacement, b"new!")] {
+                std::fs::write(file_path, bytes).expect("write sidecar generation");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(file_path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))
+                    .expect("match sidecar mtimes");
+            }
+            let before = health_verdict_fingerprint(&path).expect("original fingerprint");
+            std::fs::rename(&sidecar, dir.path().join("preserved-sidecar"))
+                .expect("retain original generation");
+            std::fs::rename(&replacement, &sidecar).expect("install replacement generation");
+            assert_ne!(
+                health_verdict_fingerprint(&path).expect("replacement fingerprint"),
+                before,
+                "same-size, same-mtime replacement of {suffix} changes family identity"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_probe_replaces_stale_failure_reasons_after_recovery() {
+        let probes: [HealthProbe; 2] = [
+            sqlite_file_is_healthy,
+            sqlite_file_is_healthy_without_family_cleanup,
+        ];
+        for probe in probes {
+            let dir = tempfile::tempdir().expect("probe reason fixture");
+            let path = dir.path().join("source.sqlite3");
+            seed_settled_diagnostic_database(&path);
+            assert!(probe(&path).expect("cache healthy source"));
+            let healthy = std::fs::read(&path).expect("retain healthy source bytes");
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let damaged = vec![b'x'; 4096];
+            std::fs::write(&path, &damaged).expect("damage private source");
+            assert!(!probe(&path).expect("observe unhealthy source"));
+            assert!(
+                unhealthy_probe_reasons()
+                    .lock()
+                    .unwrap()
+                    .contains_key(&path),
+                "both health variants must retain the failure under the live path"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            std::fs::write(&path, &healthy).expect("restore private source");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .expect("restore original modification time");
+            assert!(probe(&path).expect("observe restored healthy source"));
+            assert!(
+                take_last_unhealthy_reason(&path).is_none(),
+                "a healthy result must not expose a previous failure reason"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), healthy);
+        }
     }
 
     #[test]
@@ -32275,7 +37084,7 @@ mod tests {
         std::fs::write(&primary, b"db").expect("write primary");
         std::fs::write(&wal, b"wal-content").expect("write wal");
 
-        quarantine_sidecar(&primary, "-wal", "20260218_120000_000").expect("quarantine");
+        assert!(quarantine_sidecar(&primary, "-wal", "20260218_120000_000").expect("quarantine"));
 
         assert!(!wal.exists(), "original WAL should be gone");
         let quarantined = dir.path().join("test.db-wal.corrupt-20260218_120000_000");
@@ -32290,7 +37099,9 @@ mod tests {
         std::fs::write(&primary, b"db").expect("write primary");
 
         // Should not error when WAL doesn't exist.
-        quarantine_sidecar(&primary, "-wal", "20260218_120000_000").expect("quarantine noop");
+        assert!(
+            !quarantine_sidecar(&primary, "-wal", "20260218_120000_000").expect("quarantine noop")
+        );
     }
 
     #[test]
@@ -32346,8 +37157,23 @@ mod tests {
         quarantine_sidecar(&primary, "-wal", "20260218_120000_000").expect("quarantine wal");
         quarantine_sidecar(&primary, "-shm", "20260218_120000_000").expect("quarantine shm");
 
-        restore_quarantined_primary(&primary, &quarantined, "20260218_120000_000")
-            .expect("restore");
+        let mut owned_moves = vec![(primary.clone(), quarantined.clone())];
+        for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES
+            .iter()
+            .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
+        {
+            owned_moves.push((
+                sqlite_sidecar_path(&primary, suffix),
+                quarantined_sidecar_path(&primary, suffix, "corrupt", "20260218_120000_000"),
+            ));
+        }
+        restore_quarantined_primary(
+            &primary,
+            Some(&quarantined),
+            "20260218_120000_000",
+            &owned_moves,
+        )
+        .expect("restore");
 
         assert!(primary.exists(), "primary should be restored");
         assert_eq!(std::fs::read(&journal).unwrap(), b"journal");
@@ -32419,10 +37245,11 @@ mod tests {
 
         let err = restore_quarantined_primary_with_sidecar_label_at(
             &primary,
-            &original,
+            Some(&original),
             "archive-reconcile",
             "20260218_120000_000",
             restore_timestamp,
+            &[(primary.clone(), original.clone())],
         )
         .expect_err("live candidate quarantine failure should stop restore");
 
@@ -32461,17 +37288,56 @@ mod tests {
         )
         .expect("write quarantined shm");
 
-        restore_quarantined_primary(
-            &primary,
-            &dir.path().join("missing.db"),
-            "20260218_120000_000",
-        )
-        .expect("restore sidecars without primary");
+        let owned_moves: Vec<_> = ["-journal", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| {
+                (
+                    sqlite_sidecar_path(&primary, suffix),
+                    quarantined_sidecar_path(&primary, suffix, "corrupt", "20260218_120000_000"),
+                )
+            })
+            .collect();
+        restore_quarantined_primary(&primary, None, "20260218_120000_000", &owned_moves)
+            .expect("restore sidecars without primary");
 
         assert!(!primary.exists(), "missing primary should stay absent");
         assert_eq!(std::fs::read(&journal).unwrap(), b"journal");
         assert_eq!(std::fs::read(&wal).unwrap(), b"wal");
         assert_eq!(std::fs::read(&shm).unwrap(), b"shm");
+    }
+
+    #[test]
+    fn restore_quarantined_primary_refuses_a_displaced_owned_sidecar() {
+        let directory = tempfile::tempdir().expect("owned sidecar fixture").keep();
+        let primary = directory.join("test.db");
+        let original = directory.join("original.db");
+        let sidecar = sqlite_sidecar_path(&primary, "-wal-cert");
+        let timestamp = "20261115_112000_000";
+        let retained = quarantined_sidecar_path(&primary, "-wal-cert", "corrupt", timestamp);
+        let displaced = directory.join("displaced-certificate");
+        std::fs::write(&original, b"original database").unwrap();
+        std::fs::write(&retained, b"original certificate").unwrap();
+        let certificate_inode = primary_identity(&retained);
+        let owned = vec![
+            (primary.clone(), original.clone()),
+            (sidecar.clone(), retained.clone()),
+        ];
+        std::fs::rename(&retained, &displaced).unwrap();
+        let error = restore_quarantined_primary(&primary, Some(&original), timestamp, &owned)
+            .expect_err("a missing owned artifact cannot be treated as a successful restore");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to inspect quarantined sidecar"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), b"original database");
+        assert!(
+            std::fs::symlink_metadata(&sidecar)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert_eq!(std::fs::read(&displaced).unwrap(), b"original certificate");
+        assert_eq!(primary_identity(&displaced), certificate_inode);
     }
 
     #[test]
@@ -32536,35 +37402,47 @@ mod tests {
 
     #[test]
     fn quarantine_reconstructed_candidate_rolls_back_on_sidecar_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let primary = dir.path().join("test.db");
-        let wal = dir.path().join("test.db-wal");
-        let quarantine_target = dir
-            .path()
-            .join("test.db-wal.reconstruct-failed-20260218_120000_000");
-        std::fs::write(&primary, b"db").expect("write primary");
-        std::fs::write(&wal, b"wal").expect("write wal");
-        std::fs::create_dir(&quarantine_target).expect("create blocking target directory");
+        for regular_collision in [false, true] {
+            let directory = tempfile::tempdir().unwrap().keep();
+            let dir = directory.as_path();
+            let primary = dir.join("test.db");
+            let wal = dir.join("test.db-wal");
+            let quarantine_target = dir.join("test.db-wal.reconstruct-failed-20260218_120000_000");
+            std::fs::write(&primary, b"db").expect("write primary");
+            std::fs::write(&wal, b"wal").expect("write wal");
+            if regular_collision {
+                std::fs::write(&quarantine_target, b"foreign quarantine evidence").unwrap();
+            } else {
+                std::fs::create_dir(&quarantine_target).expect("create blocking target directory");
+            }
 
-        let err = quarantine_reconstructed_candidate(
-            &primary,
-            "20260218_120000_000",
-            "reconstruct-failed",
-        )
-        .expect_err("sidecar quarantine failure should roll back");
-        let err_text = err.to_string();
-        assert!(
-            err_text.contains("failed to quarantine WAL sidecar"),
-            "unexpected error: {err_text}"
-        );
-        assert_eq!(std::fs::read(&primary).unwrap(), b"db");
-        assert_eq!(std::fs::read(&wal).unwrap(), b"wal");
-        assert!(
-            !dir.path()
-                .join("test.db.reconstruct-failed-20260218_120000_000")
-                .exists(),
-            "quarantined primary should be rolled back on failure"
-        );
+            let err = quarantine_reconstructed_candidate(
+                &primary,
+                "20260218_120000_000",
+                "reconstruct-failed",
+            )
+            .expect_err("sidecar quarantine failure should roll back");
+            let err_text = err.to_string();
+            assert!(
+                err_text.contains("failed to quarantine WAL sidecar"),
+                "unexpected error: {err_text}"
+            );
+            assert_eq!(std::fs::read(&primary).unwrap(), b"db");
+            assert_eq!(std::fs::read(&wal).unwrap(), b"wal");
+            assert!(
+                !dir.join("test.db.reconstruct-failed-20260218_120000_000")
+                    .exists(),
+                "quarantined primary should be rolled back on failure"
+            );
+            if regular_collision {
+                assert_eq!(
+                    std::fs::read(&quarantine_target).unwrap(),
+                    b"foreign quarantine evidence"
+                );
+            } else {
+                assert!(quarantine_target.is_dir());
+            }
+        }
     }
 
     #[test]
@@ -32586,6 +37464,46 @@ mod tests {
             b"older failed generation",
             "an older failed generation is evidence, not a replaceable temp file"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_reconstructed_candidate_refuses_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("foreign");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("mail.sqlite3"), b"foreign-primary").unwrap();
+        std::fs::write(foreign.join("mail.sqlite3-wal"), b"foreign-wal").unwrap();
+        std::fs::write(foreign.join("sentinel"), b"foreign-evidence").unwrap();
+        symlink(&foreign, &linked).unwrap();
+
+        let result = quarantine_reconstructed_candidate(
+            &linked.join("mail.sqlite3"),
+            "20261114_170000_000",
+            "archive-reconcile-restore",
+        );
+
+        assert!(
+            result.is_err(),
+            "symlinked parent must be refused: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(foreign.join("mail.sqlite3")).unwrap(),
+            b"foreign-primary"
+        );
+        assert_eq!(
+            std::fs::read(foreign.join("mail.sqlite3-wal")).unwrap(),
+            b"foreign-wal"
+        );
+        assert_eq!(
+            std::fs::read(foreign.join("sentinel")).unwrap(),
+            b"foreign-evidence"
+        );
+        assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 3);
+        assert_eq!(std::fs::read_link(&linked).unwrap(), foreign);
     }
 
     #[test]
@@ -32725,6 +37643,121 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_reconstruction_candidate_moves_family_between_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let candidate = source.join("candidate.sqlite3");
+        let certificate = sqlite_sidecar_path(&candidate, "-wal-cert");
+        let primary = destination.join("live.sqlite3");
+        std::fs::write(&candidate, b"candidate-main").unwrap();
+        std::fs::write(&certificate, b"candidate-certificate").unwrap();
+        std::fs::write(&primary, b"live-main").unwrap();
+
+        let quarantined = quarantine_reconstruction_candidate_path(
+            &candidate,
+            &primary,
+            "reconstruct-failed",
+            "20261114_160000_000",
+        )
+        .unwrap()
+        .expect("quarantine family across directories");
+
+        assert_eq!(
+            quarantined,
+            destination.join("live.sqlite3.reconstruct-failed-20261114_160000_000")
+        );
+        assert_eq!(std::fs::read(&quarantined).unwrap(), b"candidate-main");
+        assert_eq!(
+            std::fs::read(sqlite_sidecar_path(&quarantined, "-wal-cert")).unwrap(),
+            b"candidate-certificate"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), b"live-main");
+        assert!(!path_is_occupied(&candidate));
+        assert!(!path_is_occupied(&certificate));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_reconstruction_candidate_refuses_symlinked_destination_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("candidate.sqlite3");
+        let foreign = dir.path().join("foreign");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(&candidate, b"candidate-main").unwrap();
+        std::fs::write(foreign.join("sentinel"), b"foreign-evidence").unwrap();
+        symlink(&foreign, &linked).unwrap();
+
+        let result = quarantine_reconstruction_candidate_path(
+            &candidate,
+            &linked.join("live.sqlite3"),
+            "reconstruct-failed",
+            "20261114_160000_000",
+        );
+
+        assert!(
+            result.is_err(),
+            "destination symlink must be refused: {result:?}"
+        );
+        assert_eq!(std::fs::read(&candidate).unwrap(), b"candidate-main");
+        assert_eq!(
+            std::fs::read(foreign.join("sentinel")).unwrap(),
+            b"foreign-evidence"
+        );
+        assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 1);
+        assert_eq!(std::fs::read_link(&linked).unwrap(), foreign);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_reconstruction_candidate_refuses_destination_parent_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        let foreign = dir.path().join("foreign");
+        let parked = dir.path().join("parked");
+        for parent in [&source, &destination, &foreign] {
+            std::fs::create_dir(parent).unwrap();
+        }
+        let candidate = source.join("candidate.sqlite3");
+        let primary = destination.join("live.sqlite3");
+        std::fs::write(&candidate, b"candidate-main").unwrap();
+        std::fs::write(&primary, b"live-main").unwrap();
+        std::fs::write(foreign.join("sentinel"), b"foreign-evidence").unwrap();
+
+        let result = quarantine_reconstruction_candidate_path_with_hook(
+            &candidate,
+            &primary,
+            "reconstruct-failed",
+            "20261114_160000_000",
+            |_| {
+                std::fs::rename(&destination, &parked).unwrap();
+                std::fs::rename(&foreign, &destination).unwrap();
+            },
+        );
+
+        assert!(
+            result.is_err(),
+            "destination swap must be refused: {result:?}"
+        );
+        assert_eq!(std::fs::read(&candidate).unwrap(), b"candidate-main");
+        assert_eq!(
+            std::fs::read(parked.join("live.sqlite3")).unwrap(),
+            b"live-main"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("sentinel")).unwrap(),
+            b"foreign-evidence"
+        );
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+    }
+
+    #[test]
     fn quarantine_reconstruction_candidate_preserves_namespaced_generation_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("test.db");
@@ -32798,31 +37831,30 @@ mod tests {
     fn reconstruct_archive_into_candidate_preserves_existing_primary_on_activation_failure() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("test.db");
-        std::fs::write(&primary, b"live").expect("write primary");
 
         let storage_root = dir.path().join("storage");
         std::fs::create_dir_all(storage_root.join("projects/demo-project"))
             .expect("create project archive");
+        crate::reconstruct::reconstruct_from_archive(&primary, &storage_root)
+            .expect("seed a readable source for state-preserving recovery");
+        let source_before = std::fs::read(&primary).expect("read source generation");
 
-        // GH#208 re-scoped the promotion guard to refuse on identity loss
-        // only, so an unreadable primary no longer blocks activation by
-        // itself. The preservation contract under test needs a real
-        // activation failure, injected at the receipt boundary (br-uflow).
+        // The source is mergeable, so the candidate passes the GH#404
+        // state-loss guard and reaches the injected receipt failure.
         let err = reconstruct_archive_into_candidate_with_finalizer(
             &primary,
             &storage_root,
-            None,
+            Some(&primary),
             "20260218_120000_000",
             crate::forensics::finalize_recovery_receipt_with_injected_pre_rename_failure,
         )
         .expect_err("injected activation failure must preserve the existing primary");
 
         assert!(
-            err.to_string()
-                .contains("archive reconstruction failed for"),
+            err.to_string().contains("candidate promotion failed"),
             "unexpected error: {err}"
         );
-        assert_eq!(std::fs::read(&primary).unwrap(), b"live");
+        assert_eq!(std::fs::read(&primary).unwrap(), source_before);
         assert!(
             dir.path()
                 .join("test.db.reconstruct-failed-20260218_120000_000")
@@ -32855,11 +37887,13 @@ mod tests {
             r#"{"agent_name":"BlueFox","program":"codex","model":"gpt-5","registered_ts":"2026-07-17T00:00:00Z"}"#,
         )
         .expect("write agent profile");
+        crate::reconstruct::reconstruct_from_archive(&primary, &storage_root)
+            .expect("seed a readable source for state-preserving recovery");
 
         let failure = reconstruct_archive_into_candidate_with_finalizer(
             &primary,
             &storage_root,
-            None,
+            Some(&primary),
             "20260717_120000_000",
             crate::forensics::finalize_recovery_receipt_with_injected_post_rename_failure,
         )
@@ -32892,11 +37926,15 @@ mod tests {
 
         let err = quarantine_corrupt_sidecars_or_restore_primary(
             &primary,
-            &quarantined,
+            Some(&quarantined),
             "20260218_120000_000",
             "unit test",
         )
         .expect_err("sidecar quarantine failure should roll back");
+        assert!(matches!(
+            &err,
+            RecoverySidecarQuarantineFailure::RolledBack(_)
+        ));
         let err_text = err.to_string();
         assert!(
             err_text.contains("failed to quarantine WAL sidecar"),
@@ -32923,11 +37961,15 @@ mod tests {
 
         let err = quarantine_corrupt_sidecars_or_restore_primary(
             &primary,
-            &dir.path().join("missing.db"),
+            None,
             "20260218_120000_000",
             "unit test without primary",
         )
         .expect_err("sidecar quarantine failure should roll back sidecars");
+        assert!(matches!(
+            &err,
+            RecoverySidecarQuarantineFailure::RolledBack(_)
+        ));
         let err_text = err.to_string();
         assert!(
             err_text.contains("failed to quarantine SHM sidecar"),
@@ -33073,15 +38115,11 @@ mod tests {
         matches
     }
 
-    /// br-eudur (68f14df5): when the quarantined source is so damaged it
-    /// cannot even be probed as a SQLite database, there is no readable
-    /// DB-only coordination state to protect, and automatic recovery DEGRADES
-    /// to an archive-only rebuild instead of refusing and leaving the mailbox
-    /// dead (ts1 incident). The damaged source must survive as a quarantined
-    /// artifact for operator review. Probe failures that are NOT clearly
-    /// corruption (locks, permissions) still refuse fail-closed.
+    /// GH#404: corruption does not prove the absence of DB-only coordination
+    /// state. Preserve the source and candidate for an explicit operator
+    /// decision instead of automatically promoting an archive-only rebuild.
     #[test]
-    fn archive_recovery_degrades_to_archive_only_rebuild_without_readable_salvage() {
+    fn archive_recovery_refuses_archive_only_rebuild_without_readable_salvage() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("storage.sqlite3");
         let storage_root = dir.path().join("storage");
@@ -33105,11 +38143,45 @@ mod tests {
             "---json\n{\n  \"id\": 1,\n  \"subject\": \"Test\",\n  \"from_agent\": \"SwiftFox\",\n  \"importance\": \"normal\",\n  \"to\": [\"CalmLake\"],\n  \"cc\": [],\n  \"bcc\": [],\n  \"thread_id\": \"t1\",\n  \"in_reply_to\": null,\n  \"created_ts\": \"2026-01-15T10:05:00\"\n}\n---\n\nTest body\n",
         ).unwrap();
 
-        ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
-            .expect("unprobeable salvage source must degrade to an archive-only rebuild");
+        let error = ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
+            .expect_err("unprobeable salvage must not silently reset coordination state");
+        assert!(
+            error.to_string().contains("--allow-state-loss"),
+            "refusal must explain the explicit operator recovery path: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&primary).expect("read original primary"),
+            b"corrupted-data",
+            "the source must remain at its original path"
+        );
+        assert!(
+            !dir.path()
+                .join(".mcp-agent-mail-recovery-receipts")
+                .exists(),
+            "state-loss refusal must precede promotion receipt creation"
+        );
 
-        let conn = DbConn::open_file(primary.to_string_lossy().as_ref())
-            .expect("rebuilt primary must be a healthy SQLite database");
+        let candidate = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .starts_with("storage.sqlite3.reconstruct-failed-")
+                })
+            })
+            .expect("refused candidate must be retained for inspection");
+        assert!(
+            !sqlite_backup_candidates(&primary).contains(&candidate),
+            "an unpromoted archive candidate must never become a backup authority"
+        );
+        assert!(
+            !sqlite_salvage_read_candidates(&primary).contains(&candidate),
+            "an unpromoted archive candidate must never become a salvage authority"
+        );
+        let conn = DbConn::open_file(candidate.to_string_lossy().as_ref())
+            .expect("retained candidate must be a readable SQLite database");
         let rows = conn
             .query_sync(
                 "SELECT (SELECT COUNT(*) FROM projects) AS projects, \
@@ -33121,23 +38193,18 @@ mod tests {
         assert_eq!(
             row.get_named::<i64>("projects").unwrap_or(0),
             1,
-            "archive project must be recovered into the rebuilt primary"
+            "archive project must remain inspectable in the refused candidate"
         );
         assert_eq!(
             row.get_named::<i64>("messages").unwrap_or(0),
             1,
-            "archive message must be recovered into the rebuilt primary"
+            "archive message must remain inspectable in the refused candidate"
         );
         drop(conn);
 
-        assert_ne!(
-            std::fs::read(&primary).expect("read rebuilt primary"),
-            b"corrupted-data",
-            "the live path must hold the rebuilt database, not the damaged source"
-        );
         assert!(
             !find_files_with_content(dir.path(), b"corrupted-data").is_empty(),
-            "the damaged source must be preserved as a quarantined artifact for operator review"
+            "source evidence must remain available for operator review"
         );
     }
 
@@ -33333,7 +38400,108 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_archive_state_before_init_reconstructs_missing_db() {
+    fn reconcile_archive_state_refuses_incomplete_inventory_without_changing_primary() {
+        for existing_primary in [false, true] {
+            for projects_obstructed in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let primary = dir.path().join("storage.sqlite3");
+                let storage_root = dir.path().join("storage");
+                std::fs::create_dir_all(&storage_root).expect("create archive root");
+                let obstruction = if projects_obstructed {
+                    storage_root.join("projects")
+                } else {
+                    let project = storage_root.join("projects").join("test-proj");
+                    std::fs::create_dir_all(&project).expect("create project directory");
+                    std::fs::write(
+                        project.join("project.json"),
+                        r#"{"slug":"test-proj","human_key":"/tmp/test-proj"}"#,
+                    )
+                    .expect("write project metadata");
+                    project.join("messages")
+                };
+                std::fs::write(&obstruction, b"retained directory obstruction")
+                    .expect("obstruct archive directory");
+
+                let before = if existing_primary {
+                    let conn =
+                        crate::CanonicalDbConn::open_file(primary.to_string_lossy().as_ref())
+                            .expect("create healthy primary");
+                    conn.execute_raw(&crate::schema::init_schema_sql_base())
+                        .expect("initialize primary schema");
+                    drop(conn);
+                    record_pending_archive_drift(&primary);
+                    Some(std::fs::read(&primary).expect("read primary before reconcile"))
+                } else {
+                    None
+                };
+                let inventory = crate::reconstruct::scan_archive_message_inventory(&storage_root);
+                assert_eq!(inventory.parse_errors, 1);
+
+                let error = reconcile_archive_state_before_init(&primary, &storage_root)
+                    .expect_err("a partial inventory must not authorize reconciliation");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("archive inventory is incomplete")
+                );
+                assert!(
+                    has_pending_archive_drift(&primary),
+                    "incomplete observations must preserve drift for a later retry"
+                );
+                if let Some(before) = before {
+                    assert_eq!(
+                        std::fs::read(&primary).expect("read primary after refusal"),
+                        before
+                    );
+                } else {
+                    assert!(
+                        !primary.exists(),
+                        "partial archive must not create a primary"
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(&obstruction).expect("read retained obstruction"),
+                    b"retained directory obstruction"
+                );
+                clear_pending_archive_drift(&primary);
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_archive_state_ignores_incomplete_unrelated_default_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary = dir.path().join("custom.sqlite3");
+        mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(
+            |_isolated_default_root| {
+                let storage_root = mcp_agent_mail_core::Config::from_env().storage_root;
+                std::fs::create_dir_all(&storage_root).expect("create unrelated archive root");
+                let obstruction = storage_root.join("projects");
+                std::fs::write(&obstruction, b"unrelated directory obstruction")
+                    .expect("obstruct unrelated archive");
+                assert_eq!(
+                    crate::reconstruct::scan_archive_message_inventory(&storage_root).parse_errors,
+                    1
+                );
+
+                record_pending_archive_drift(&primary);
+                assert!(
+                    !reconcile_archive_state_before_init(&primary, &storage_root)
+                        .expect("unrelated default archive cannot govern the custom database")
+                );
+                assert!(has_pending_archive_drift(&primary));
+                assert!(!primary.exists());
+                assert_eq!(
+                    std::fs::read(&obstruction).expect("retained unrelated obstruction"),
+                    b"unrelated directory obstruction"
+                );
+                clear_pending_archive_drift(&primary);
+            },
+        );
+    }
+
+    #[test]
+    fn reconcile_archive_state_before_init_refuses_missing_db_without_salvage() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("storage.sqlite3");
         let storage_root = dir.path().join("storage");
@@ -33359,21 +38527,16 @@ mod tests {
         )
         .unwrap();
 
+        let error = reconcile_archive_state_before_init(&primary, &storage_root)
+            .expect_err("archive state alone cannot authorize a fresh mailbox generation");
         assert!(
-            reconcile_archive_state_before_init(&primary, &storage_root).unwrap(),
-            "missing db with archive state should reconstruct before init"
+            error.to_string().contains("--allow-state-loss"),
+            "unexpected refusal: {error}"
         );
-
-        let conn = DbConn::open_file(primary.to_string_lossy().as_ref()).unwrap();
-        let rows = conn
-            .query_sync(
-                "SELECT COUNT(*) AS count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-                &[],
-            )
-            .unwrap();
-        let row = rows.first().unwrap();
-        assert_eq!(row.get_named::<i64>("count").unwrap_or(0), 1);
-        assert_eq!(row.get_named::<i64>("max_id").unwrap_or(0), 7);
+        assert!(
+            !primary.exists(),
+            "pre-init reconciliation must not promote an archive-only candidate"
+        );
     }
 
     // ── #126 part (a): read-only intent guard ───────────────────────────
@@ -33440,9 +38603,9 @@ mod tests {
         )
         .unwrap();
 
-        // Without the guard this would reconstruct the primary db from the
-        // archive (mutation). With the guard it must return Ok(false) and
-        // leave the file untouched.
+        // Without the guard this would attempt reconstruction and refuse
+        // promotion without salvage. Read intent must return Ok(false)
+        // before constructing any candidate or recovery evidence.
         let _guard = ReadOnlyIntentGuard::enter();
         assert!(
             !reconcile_archive_state_before_init(&primary, &storage_root).unwrap(),
@@ -33475,7 +38638,7 @@ mod tests {
     }
 
     #[test]
-    fn reconstruct_cache_hit_does_not_skip_missing_primary_activation() {
+    fn reconstruct_cache_hit_does_not_bypass_missing_primary_state_loss_refusal() {
         reset_recent_reconstruct_cache_for_test();
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("storage.sqlite3");
@@ -33493,14 +38656,17 @@ mod tests {
         stats.projects = 1;
         recent_reconstruct_store(&primary, Instant::now(), &inventory, &stats);
 
-        let rebuilt_stats =
-            reconstruct_sqlite_file_with_archive_salvage(&primary, &storage_root).unwrap();
+        let error = reconstruct_sqlite_file_with_archive_salvage(&primary, &storage_root)
+            .expect_err("a cached success cannot authorize a new archive-only generation");
 
         assert!(
-            primary.exists(),
-            "a cache hit must not report success while leaving a missing live sqlite file absent"
+            !primary.exists(),
+            "a missing source must remain absent when state-preserving recovery is unavailable"
         );
-        assert_eq!(rebuilt_stats.projects, 1);
+        assert!(
+            error.to_string().contains("--allow-state-loss"),
+            "unexpected refusal: {error}"
+        );
         reset_recent_reconstruct_cache_for_test();
     }
 
@@ -34010,7 +39176,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_recovery_rebuilds_project_only_archive_without_readable_salvage() {
+    fn archive_recovery_refuses_project_only_archive_without_readable_salvage() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("storage.sqlite3");
         let storage_root = dir.path().join("storage");
@@ -34024,38 +39190,24 @@ mod tests {
         .unwrap();
         std::fs::write(&primary, b"corrupted-data").unwrap();
 
-        // br-eudur: an unprobeable salvage source degrades to an archive-only
-        // rebuild even when the archive holds only project identity (no
-        // messages) — the candidate is non-empty, so promotion proceeds and
-        // the damaged source is preserved in quarantine.
-        ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
-            .expect("project-only archive must rebuild when the salvage source is unprobeable");
-
-        let conn = DbConn::open_file(primary.to_string_lossy().as_ref())
-            .expect("rebuilt primary must be a healthy SQLite database");
-        let rows = conn
-            .query_sync(
-                "SELECT (SELECT COUNT(*) FROM projects) AS projects, \
-                        (SELECT COUNT(*) FROM messages) AS messages",
-                &[],
-            )
-            .expect("query rebuilt project-only state");
-        let row = rows.first().expect("rebuilt count row");
+        // A project-only archive cannot establish that the unreadable DB
+        // had no contacts, products, receipts, or issued cursors.
+        let error = ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
+            .expect_err("project metadata cannot authorize silent loss of DB-only state");
         assert_eq!(
-            row.get_named::<i64>("projects").unwrap_or(0),
-            1,
-            "archive project identity must be recovered"
+            std::fs::read(&primary).expect("read preserved primary"),
+            b"corrupted-data",
+            "the source must remain at its original path"
         );
-        assert_eq!(
-            row.get_named::<i64>("messages").unwrap_or(-1),
-            0,
-            "a project-only archive rebuilds with no messages"
-        );
-        drop(conn);
-
         assert!(
-            !find_files_with_content(dir.path(), b"corrupted-data").is_empty(),
-            "the damaged source must be preserved as a quarantined artifact for operator review"
+            error.to_string().contains("--allow-state-loss"),
+            "unexpected refusal: {error}"
+        );
+        assert!(
+            !dir.path()
+                .join(".mcp-agent-mail-recovery-receipts")
+                .exists(),
+            "no promotion receipt may be created for the refused candidate"
         );
     }
 
@@ -34197,6 +39349,230 @@ mod tests {
             std::fs::symlink_metadata(&election_path).is_ok_and(|metadata| metadata.is_file()),
             "an allowed attempt must still use the durable cross-process election"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_breaker_election_replacement_preserves_armed_state() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        for terminal in ["success", "failure", "storage", "panic"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("storage.sqlite3");
+            std::fs::write(&db, b"recoverable-content").unwrap();
+            let state_path = crate::recovery_breaker::breaker_sidecar_path(&db);
+            let election_path = crate::recovery_breaker::breaker_lock_path(&db);
+            let mut replacement_owner = None;
+            let mut armed_bytes = None;
+            let clock = std::cell::Cell::new(100_i64);
+
+            recovery_admission().reset();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_recovery_admission_using_clock(
+                    &db,
+                    "recovery with replaced election",
+                    || {
+                        let armed = crate::recovery_breaker::load(&db).unwrap().unwrap();
+                        assert!(armed.attempt_in_progress);
+                        assert_eq!(armed.consecutive_failures, 1);
+                        armed_bytes = Some(std::fs::read(&state_path).unwrap());
+                        std::fs::rename(&election_path, dir.path().join("retired.lock")).unwrap();
+                        let replacement = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&election_path)
+                            .unwrap();
+                        fs2::FileExt::try_lock_exclusive(&replacement)
+                            .expect("replacement inode admits a separate election owner");
+                        replacement_owner = Some(replacement);
+                        match terminal {
+                            "success" => Ok(()),
+                            "failure" => Err(SqlError::Custom("repair failed".to_string())),
+                            "storage" => Err(SqlError::Custom(
+                                "Quota exceeded (os error 122)".to_string(),
+                            )),
+                            "panic" => std::panic::panic_any("interrupted repair"),
+                            _ => unreachable!(),
+                        }
+                    },
+                    || {
+                        let now = clock.get();
+                        clock.set(now + 1);
+                        now
+                    },
+                )
+            }));
+            if terminal == "panic" {
+                assert_eq!(
+                    outcome.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"interrupted repair"),
+                    "retargeting must preserve the original panic"
+                );
+            } else {
+                let error = outcome
+                    .unwrap()
+                    .expect_err("an obsolete election must not publish a terminal outcome");
+                if terminal == "storage" {
+                    assert!(error.to_string().contains("Quota exceeded"));
+                } else {
+                    assert!(
+                        error.to_string().contains("election authority changed"),
+                        "unexpected {terminal} refusal: {error}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(&state_path).unwrap(),
+                armed_bytes.expect("operation observed its durable attempt marker"),
+                "{terminal} must leave the unfinished marker under lost election authority"
+            );
+            assert_eq!(std::fs::read(&db).unwrap(), b"recoverable-content");
+            assert!(
+                crate::recovery_breaker::try_acquire_file_lock(&db).is_err(),
+                "terminal handling must not release the replacement owner's lock"
+            );
+
+            drop(replacement_owner);
+            recovery_admission().reset();
+            let _bypass = crate::recovery_breaker::RecoveryBreakerBypassGuard::enter();
+            with_recovery_admission_using_clock(
+                &db,
+                "repair under replacement election",
+                || Ok(()),
+                || 101,
+            )
+            .expect("a newly acquired valid election can persist an operator recovery outcome");
+            let cleared = crate::recovery_breaker::load(&db).unwrap().unwrap();
+            assert!(!cleared.attempt_in_progress);
+            assert_eq!(cleared.consecutive_failures, 0);
+            recovery_admission().reset();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_breaker_operator_bypass_still_requires_current_election() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("storage.sqlite3");
+        std::fs::write(&db, b"recoverable-content").unwrap();
+        let state_path = crate::recovery_breaker::breaker_sidecar_path(&db);
+        std::fs::write(&state_path, b"malformed history requiring operator bypass").unwrap();
+        let election_path = crate::recovery_breaker::breaker_lock_path(&db);
+        let operation_called = std::cell::Cell::new(false);
+        let mut replacement_owner = None;
+        let _bypass = crate::recovery_breaker::RecoveryBreakerBypassGuard::enter();
+
+        recovery_admission().reset();
+        let error = with_recovery_admission_using_clock(
+            &db,
+            "operator recovery with replaced election",
+            || {
+                operation_called.set(true);
+                Ok(())
+            },
+            || {
+                // Bypass obtains its start time after the guarded reload. Its
+                // permission to disregard corrupt JSON must not permit it to
+                // execute under an election inode that has since been replaced.
+                assert!(replacement_owner.is_none());
+                std::fs::rename(&election_path, dir.path().join("retired.lock")).unwrap();
+                let replacement = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&election_path)
+                    .unwrap();
+                fs2::FileExt::try_lock_exclusive(&replacement).unwrap();
+                replacement_owner = Some(replacement);
+                100
+            },
+        )
+        .expect_err("operator bypass cannot bypass lost election authority");
+        assert!(
+            error.to_string().contains("election authority changed"),
+            "unexpected bypass refusal: {error}"
+        );
+        assert!(!operation_called.get());
+        assert_eq!(
+            std::fs::read(&state_path).unwrap(),
+            b"malformed history requiring operator bypass"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), b"recoverable-content");
+        assert!(crate::recovery_breaker::try_acquire_file_lock(&db).is_err());
+
+        drop(replacement_owner);
+        recovery_admission().reset();
+        with_recovery_admission_using_clock(
+            &db,
+            "operator recovery with current election",
+            || Ok(()),
+            || 101,
+        )
+        .expect("valid election still permits operator recovery from malformed history");
+        assert_eq!(
+            crate::recovery_breaker::load(&db)
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0
+        );
+        recovery_admission().reset();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_breaker_operator_outcomes_refuse_lost_election() {
+        for operation_fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("storage.sqlite3");
+            std::fs::write(&db, b"recoverable-content").unwrap();
+            let state = crate::recovery_breaker::record_attempt(
+                None,
+                &crate::recovery_breaker::fingerprint_db(&db),
+                crate::recovery_breaker::config_from_env(),
+                100,
+            );
+            crate::recovery_breaker::store(&db, &state).unwrap();
+            let state_path = crate::recovery_breaker::breaker_sidecar_path(&db);
+            let state_bytes = std::fs::read(&state_path).unwrap();
+            let election_path = crate::recovery_breaker::breaker_lock_path(&db);
+            let mut replacement_owner = None;
+            let _bypass = crate::recovery_breaker::RecoveryBreakerBypassGuard::enter();
+
+            recovery_admission().reset();
+            let error = with_recovery_admission_using_clock(
+                &db,
+                "operator recovery losing election",
+                || {
+                    std::fs::rename(&election_path, dir.path().join("retired.lock")).unwrap();
+                    replacement_owner =
+                        Some(crate::recovery_breaker::try_acquire_file_lock(&db).unwrap());
+                    if operation_fails {
+                        Err(SqlError::Custom("supervised recovery failed".to_string()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || 101,
+            )
+            .expect_err("operator best-effort persistence cannot hide election loss");
+            assert!(error.to_string().contains("election authority changed"));
+            if operation_fails {
+                assert!(error.to_string().contains("supervised recovery failed"));
+            }
+            assert_eq!(std::fs::read(&state_path).unwrap(), state_bytes);
+            assert_eq!(std::fs::read(&db).unwrap(), b"recoverable-content");
+            assert!(crate::recovery_breaker::try_acquire_file_lock(&db).is_err());
+            drop(replacement_owner);
+            let current = crate::recovery_breaker::try_acquire_file_lock(&db).unwrap();
+            assert_eq!(current.load().unwrap(), Some(state));
+            recovery_admission().reset();
+        }
     }
 
     #[test]
@@ -34976,6 +40352,158 @@ mod tests {
     }
 
     #[test]
+    fn process_table_rows_keep_spaces_in_values_and_drop_unparseable_lines() {
+        let table = parse_ps_table(
+            b"    1 /sbin/launchd\n\
+              23744 /Users/me/.local/bin/am serve-http --port 8765\n\
+              57477 /System/Applications/Utilities/Screen Sharing.app/Contents/MacOS/Screen Sharing\n\
+              not-a-pid am\n\
+              99001   \n",
+        );
+        assert_eq!(
+            table,
+            vec![
+                (1, "/sbin/launchd".to_string()),
+                (
+                    23_744,
+                    "/Users/me/.local/bin/am serve-http --port 8765".to_string()
+                ),
+                (
+                    57_477,
+                    "/System/Applications/Utilities/Screen Sharing.app/Contents/MacOS/Screen Sharing"
+                        .to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn process_table_candidates_match_pid_is_agent_mail_tests() {
+        let row = |pid: u32, value: &str| (pid, value.to_string());
+        let commands = [
+            row(10, "/Users/me/.local/bin/am serve-http --port 8765"),
+            row(11, "am check-inbox --agent BlueLake"),
+            row(12, "/opt/homebrew/bin/python3 -m mcp_agent_mail.http"),
+            row(13, "renamed-argv0 serve-http"),
+            row(14, "/usr/bin/python3 -m unrelated_tool"),
+            row(15, "/Users/me/bin/amber --serve"),
+            row(16, "(am)"),
+        ];
+        let executables = [
+            row(10, "/Users/me/.local/bin/am"),
+            row(11, "/Users/me/.local/bin/am"),
+            row(12, "/opt/homebrew/bin/python3"),
+            row(13, "/Users/me/.cargo/bin/mcp-agent-mail"),
+            row(14, "/usr/bin/python3"),
+            row(15, "/Users/me/bin/amber"),
+            row(16, "am"),
+        ];
+        let candidates = agent_mail_pids_in_process_table(&commands, &executables);
+        // 10/11: argv0 basename; 12: Python shadow; 13: executable basename
+        // only; 16: an unreadable command line but a readable executable.
+        assert_eq!(candidates, vec![10, 11, 12, 13, 16]);
+        for (pid, command) in &commands {
+            let executable = &executables.iter().find(|(p, _)| p == pid).unwrap().1;
+            let accepted = command_line_is_agent_mail_process(command)
+                || executable_path_has_agent_mail_signature(Path::new(executable));
+            assert_eq!(
+                candidates.contains(pid),
+                accepted,
+                "pid {pid}: the table filter must apply pid_is_agent_mail's tests"
+            );
+        }
+    }
+
+    #[test]
+    fn lsof_holder_args_restrict_to_candidates_only_when_given() {
+        assert_eq!(lsof_holder_args(None), ["-t", "-w", "--"]);
+        assert_eq!(
+            lsof_holder_args(Some(&[23_744, 90_055])),
+            ["-t", "-w", "-a", "-p", "23744,90055", "--"]
+        );
+    }
+
+    // Needs lsof, which Windows lacks.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn non_linux_lsof_among_candidates_finds_only_listed_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.lock");
+        let _held = std::fs::File::create(&path).unwrap();
+        let me = std::process::id();
+        // Above macOS's PID limit (99,999), so no process has it.
+        let no_such_pid = 99_999_999;
+
+        assert_eq!(pids_holding_file_via_lsof(&path, Some(&[me])), vec![me]);
+        // The full scan agrees with the restricted one about this holder.
+        assert!(pids_holding_file_via_lsof(&path, None).contains(&me));
+        // A listed PID that does not hold the file, a PID with no process,
+        // and an empty list report no holder.
+        let none: Vec<u32> = Vec::new();
+        assert_eq!(pids_holding_file_via_lsof(&path, Some(&[1])), none);
+        assert_eq!(
+            pids_holding_file_via_lsof(&path, Some(&[1, no_such_pid])),
+            none
+        );
+        assert_eq!(pids_holding_file_via_lsof(&path, Some(&[])), none);
+        // A missing file has no holder, with or without a PID list.
+        let missing = dir.path().join("missing.lock");
+        assert_eq!(pids_holding_file_via_lsof(&missing, Some(&[me])), none);
+        assert_eq!(pids_holding_file_via_lsof(&missing, None), none);
+        // lsof exits 1 when a listed PID has no process; the live holder it
+        // printed must still be reported.
+        assert_eq!(
+            pids_holding_file_via_lsof(&path, Some(&[me, no_such_pid])),
+            vec![me]
+        );
+    }
+
+    // Needs ps, which Windows lacks.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn non_linux_process_table_lists_this_process() {
+        let commands = spawn_ps_table("command=")
+            .and_then(collect_ps_table)
+            .expect("ps command table");
+        let executables = spawn_ps_table("comm=")
+            .and_then(collect_ps_table)
+            .expect("ps comm table");
+        let me = std::process::id();
+        assert!(commands.iter().any(|(pid, _)| *pid == me));
+        assert!(executables.iter().any(|(pid, _)| *pid == me));
+        assert!(agent_mail_pids_from_process_table().is_some());
+    }
+
+    // Needs lsof and ps, which Windows lacks.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn non_linux_mailbox_holders_list_processes_only_for_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let holders = MailboxFileHolders::probe();
+
+        assert_eq!(
+            holders.open_holders(&dir.path().join("missing.lock")),
+            Vec::<u32>::new()
+        );
+        assert!(
+            holders.candidates.get().is_none(),
+            "a missing file must not list the process table"
+        );
+
+        let path = dir.path().join("present.lock");
+        let _held = std::fs::File::create(&path).unwrap();
+        let found = holders.open_holders(&path);
+        match holders.candidates.get() {
+            // This test binary is not an Agent Mail process, so lsof skips it.
+            Some(Some(_)) => assert!(!found.contains(&me)),
+            // Without a process table every process is read.
+            Some(None) => assert!(found.contains(&me)),
+            None => panic!("an existing file must list the process table"),
+        }
+    }
+
+    #[test]
     fn classify_mailbox_ownership_accepts_current_process_owner() {
         let current_pid = std::process::id();
         let processes = vec![MailboxOwnershipProcess {
@@ -35339,6 +40867,193 @@ mod tests {
     }
 
     #[test]
+    fn archive_recovery_missing_primary_with_empty_archive_allows_fresh_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("storage");
+        std::fs::create_dir_all(storage_root.join("projects")).unwrap();
+
+        ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
+            .expect("a provably empty archive must not block a new mailbox");
+        ensure_sqlite_file_healthy_with_archive_inner(&primary, &storage_root)
+            .expect("admitted recovery must also recognize an empty fresh mailbox");
+        assert!(!reconcile_archive_state_before_init(&primary, &storage_root).unwrap());
+        assert!(!primary.exists(), "normal initialization owns creation");
+        assert!(!has_quarantined_primary_artifact(&primary));
+        assert!(
+            !crate::recovery_breaker::breaker_sidecar_path(&primary).exists(),
+            "a fresh mailbox does not need a recovery attempt"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn archive_recovery_missing_primary_preserves_checkpoint_without_project_archives() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        fn snapshot(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
+            let mut result = Vec::new();
+            let mut pending = vec![root.to_path_buf()];
+            while let Some(directory) = pending.pop() {
+                for entry in std::fs::read_dir(directory).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    let is_file = entry.file_type().unwrap().is_file();
+                    let bytes = if is_file {
+                        std::fs::read(&path).unwrap()
+                    } else {
+                        pending.push(path.clone());
+                        Vec::new()
+                    };
+                    result.push((
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        is_file,
+                        bytes,
+                    ));
+                }
+            }
+            result.sort();
+            result
+        }
+
+        for projects_present in [false, true] {
+            for evidence in ["checkpoint", "malformed", "orphan", "cursor-only"] {
+                let dir = tempfile::tempdir().unwrap();
+                let primary = dir.path().join("storage.sqlite3");
+                let storage_root = dir.path().join("storage");
+                let recovery_state = storage_root.join("recovery-state");
+                std::fs::create_dir_all(&recovery_state).unwrap();
+                if projects_present {
+                    std::fs::create_dir_all(storage_root.join("projects")).unwrap();
+                }
+                match evidence {
+                    "checkpoint" => {
+                        let source = crate::CanonicalDbConn::open_memory().unwrap();
+                        source.execute_raw(&schema::init_schema_sql_base()).unwrap();
+                        source
+                            .execute_sync(
+                                "INSERT INTO projects(id,slug,human_key,created_at) VALUES(41,'lost-project',?,1)",
+                                &[Value::Text(dir.path().join("lost-project").display().to_string())],
+                            )
+                            .unwrap();
+                        let manifest =
+                            crate::recovery_state::ensure_checkpoint(&source, &storage_root)
+                                .unwrap();
+                        assert_eq!(manifest.projects, 1);
+                        crate::reconstruct_state::record_issued_cursor(&storage_root, 70_000)
+                            .unwrap();
+                    }
+                    "malformed" => {
+                        std::fs::write(
+                            recovery_state.join("active.json"),
+                            b"incomplete checkpoint",
+                        )
+                        .unwrap();
+                    }
+                    "orphan" => {
+                        let generation = recovery_state.join("gorphan");
+                        std::fs::create_dir(&generation).unwrap();
+                        std::fs::write(generation.join("baseline.jsonl"), b"orphan baseline")
+                            .unwrap();
+                    }
+                    "cursor-only" => {
+                        crate::reconstruct_state::record_issued_cursor(&storage_root, 70_000)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let before = snapshot(&storage_root);
+
+                for refusal in [
+                    ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
+                        .expect_err("recovery evidence must block direct blank initialization"),
+                    ensure_sqlite_file_healthy_with_archive_inner(&primary, &storage_root)
+                        .expect_err("admitted recovery must preserve the existing checkpoint"),
+                    reconcile_archive_state_before_init(&primary, &storage_root).expect_err(
+                        "pool reconciliation must not classify recovery evidence as fresh",
+                    ),
+                ] {
+                    assert!(
+                        refusal
+                            .to_string()
+                            .contains("archive recovery-state evidence"),
+                        "{refusal}"
+                    );
+                }
+
+                let pool = DbPool::new(&DbPoolConfig {
+                    database_url: format!("sqlite:///{}", primary.display()),
+                    storage_root: Some(storage_root.clone()),
+                    min_connections: 1,
+                    max_connections: 1,
+                    warmup_connections: 0,
+                    ..Default::default()
+                })
+                .unwrap();
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                match runtime.block_on(pool.acquire(&Cx::for_testing())) {
+                    Outcome::Err(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("archive recovery-state evidence"),
+                        "{error}"
+                    ),
+                    _ => panic!("pool initialization must refuse {evidence} recovery evidence"),
+                }
+                assert!(
+                    !path_is_occupied(&primary),
+                    "a refused startup must not create the primary"
+                );
+                assert_eq!(
+                    snapshot(&storage_root),
+                    before,
+                    "{evidence} evidence must remain exact"
+                );
+                assert!(!crate::recovery_breaker::breaker_sidecar_path(&primary).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn archive_recovery_missing_primary_refuses_archive_only_and_blank_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("storage");
+        let seed = dir.path().join("separate-evidence.sqlite3");
+        let message_dir = seed_reconstructed_primary_from_archive(&seed, &storage_root);
+        let message_path = message_dir.join("2026-03-22T12-00-00Z__first__1.md");
+        let archive_before = std::fs::read(&message_path).unwrap();
+        let seed_before = std::fs::read(&seed).unwrap();
+
+        let error = ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
+            .expect_err("missing source must not authorize archive-only or blank recovery");
+        let detail = error.to_string();
+        assert!(detail.contains("--allow-state-loss"), "{detail}");
+        assert!(
+            detail.contains("refusing blank reinitialization"),
+            "the refusal must retain the state-loss reason instead of initializing an empty database: {detail}"
+        );
+        assert!(!primary.exists(), "no replacement may be promoted");
+        assert_eq!(std::fs::read(&message_path).unwrap(), archive_before);
+        assert_eq!(std::fs::read(&seed).unwrap(), seed_before);
+        assert!(
+            !dir.path()
+                .join(".mcp-agent-mail-recovery-receipts")
+                .exists(),
+            "neither archive nor blank promotion may create a receipt"
+        );
+        assert!(
+            sqlite_backup_candidates(&primary).is_empty(),
+            "the refused candidate must not become a backup for the next startup"
+        );
+
+        let retry = ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
+            .expect_err("a second startup must not turn the rejected candidate into authority");
+        assert!(retry.to_string().contains("quarantined recovery artifact"));
+        assert!(!primary.exists(), "retry must leave the primary absent");
+    }
+
+    #[test]
     fn archive_recovery_missing_primary_with_quarantined_artifact_is_not_treated_as_fresh_start() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("storage.sqlite3");
@@ -35349,6 +41064,7 @@ mod tests {
             b"quarantined-corrupt-db",
         )
         .unwrap();
+        crate::reconstruct_state::record_issued_cursor(&storage_root, 70_000).unwrap();
 
         let err = ensure_sqlite_file_healthy_with_archive(&primary, &storage_root)
             .expect_err("quarantined corrupt artifacts should block blank reinit");
@@ -40030,6 +45746,418 @@ mod tests {
         );
     }
 
+    fn inventory_recovery_busy_for_test(path: &Path) -> SqlError {
+        SqlError::Custom(format!(
+            "mailbox database inventory: cannot open {} read-only: Connection error: database is busy (recovery in progress)",
+            path.display()
+        ))
+    }
+
+    fn with_sqlite_inventory_faults<T>(faults: Vec<SqlError>, body: impl FnOnce() -> T) -> T {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                SQLITE_INVENTORY_FAULTS.with(|faults| faults.borrow_mut().clear());
+                SQLITE_INVENTORY_BUSY_RETRIES.with(|retries| retries.set(0));
+            }
+        }
+        SQLITE_INVENTORY_FAULTS.with(|queue| {
+            assert!(
+                queue.borrow().is_empty(),
+                "an earlier test leaked inventory faults"
+            );
+            *queue.borrow_mut() = faults.into();
+        });
+        SQLITE_INVENTORY_BUSY_RETRIES.with(|retries| retries.set(0));
+        let _reset = ResetGuard;
+        body()
+    }
+
+    /// GH#400, R3: inventory error injection forces the startup retry branch
+    /// against a real mailbox. It does not reproduce the engine's recovery
+    /// race; mailbox_inventory_retry_reads_after_real_namespace_contention_clears
+    /// supplies compensating real-engine admission/read coverage.
+    #[test]
+    fn sqlite_init_retries_recovery_busy_inventory_before_migration() {
+        let directory = tempfile::tempdir().expect("temporary mailbox");
+        let primary = directory.path().join("storage.sqlite3");
+        let storage_root = directory.path().join("archive");
+        seed_reconstructed_primary_from_archive(&primary, &storage_root);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let cx = Cx::for_testing();
+        let initialize = || {
+            runtime.block_on(initialize_sqlite_file_once(
+                &cx,
+                primary.to_str().expect("UTF-8 mailbox path"),
+                true,
+                &storage_root,
+            ))
+        };
+        initialize()
+            .into_result()
+            .expect("normalize fixture schema");
+        let writer = DbConn::open_file(primary.to_str().expect("UTF-8 mailbox path"))
+            .expect("open fixture writer");
+        writer
+            .execute_raw(
+                "INSERT OR IGNORE INTO db_identity (singleton, generation_id) VALUES (0, 'inventory-retry-generation');",
+            )
+            .expect("seed a generation identity retained across inventory retries");
+        crate::close_db_conn(writer, "seed inventory retry generation");
+        let inventory_before = inspect_mailbox_db_inventory(&primary).expect("real seed inventory");
+        assert_eq!(inventory_before.messages, 1);
+        assert_eq!(inventory_before.max_message_id, 1);
+        let generation_before = read_db_generation_id_for_path(&primary).expect("seed generation");
+        let files_before = exact_diagnostic_parent_snapshot(directory.path())
+            .into_keys()
+            .collect::<Vec<_>>();
+
+        with_sqlite_inventory_faults(
+            (0..3)
+                .map(|_| inventory_recovery_busy_for_test(&primary))
+                .collect(),
+            || {
+                initialize()
+                    .into_result()
+                    .expect("startup waits for inventory before migrating");
+                SQLITE_INVENTORY_FAULTS.with(|faults| {
+                    assert!(
+                        faults.borrow().is_empty(),
+                        "startup must reach the inventory seam"
+                    );
+                });
+                assert_eq!(SQLITE_INVENTORY_BUSY_RETRIES.with(std::cell::Cell::get), 3);
+            },
+        );
+
+        assert_eq!(
+            inspect_mailbox_db_inventory(&primary).expect("real inventory after retries"),
+            inventory_before,
+            "contention must preserve live identities and durable message IDs"
+        );
+        assert_eq!(
+            read_db_generation_id_for_path(&primary),
+            Some(generation_before),
+            "contention must not replace the database generation"
+        );
+        assert_eq!(
+            exact_diagnostic_parent_snapshot(directory.path())
+                .into_keys()
+                .collect::<Vec<_>>(),
+            files_before,
+            "contention must not publish recovery or quarantine artifacts"
+        );
+        let conn = open_guarded_read_only_sqlite_file(&primary, "verify inventory retry")
+            .expect("read retained message through its actual engine");
+        let rows = conn
+            .query_sync("SELECT id, subject, body_md FROM messages", &[])
+            .expect("read retained message");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 1);
+        assert_eq!(rows[0].get_named::<String>("subject").unwrap(), "First");
+        assert!(
+            rows[0]
+                .get_named::<String>("body_md")
+                .unwrap()
+                .contains("first body")
+        );
+    }
+
+    /// R3: injected inventory failures prove startup refuses before mutation;
+    /// the real namespace test below compensates for actual engine admission.
+    #[test]
+    fn sqlite_init_inventory_fatal_errors_preserve_the_mailbox() {
+        let directory = tempfile::tempdir().expect("temporary mailbox");
+        let primary = directory.path().join("storage.sqlite3");
+        let storage_root = directory.path().join("archive");
+        seed_reconstructed_primary_from_archive(&primary, &storage_root);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let cx = Cx::for_testing();
+        let initialize = || {
+            runtime.block_on(initialize_sqlite_file_once(
+                &cx,
+                primary.to_str().expect("UTF-8 mailbox path"),
+                true,
+                &storage_root,
+            ))
+        };
+        initialize()
+            .into_result()
+            .expect("normalize fixture schema");
+        let before = exact_diagnostic_parent_snapshot(directory.path());
+
+        for busy_first in [false, true] {
+            let mut faults = Vec::new();
+            if busy_first {
+                faults.push(inventory_recovery_busy_for_test(&primary));
+            }
+            faults.push(SqlError::Custom(
+                "mailbox database inventory: permission denied".into(),
+            ));
+            with_sqlite_inventory_faults(faults, || {
+                let outcome = initialize();
+                assert!(
+                    matches!(outcome, Outcome::Err(ref error) if error.to_string().contains("permission denied")),
+                    "an unreadable inventory must fail closed before migrations: {outcome:?}"
+                );
+                assert_eq!(
+                    SQLITE_INVENTORY_BUSY_RETRIES.with(std::cell::Cell::get),
+                    u32::from(busy_first)
+                );
+            });
+            assert_eq!(
+                exact_diagnostic_parent_snapshot(directory.path()),
+                before,
+                "inventory refusal must preserve every mailbox file and byte"
+            );
+        }
+    }
+
+    /// R3: fake time and busy results prove the wait budget deterministically,
+    /// not real engine recovery. The namespace contention test below supplies
+    /// compensating real-engine admission/read coverage.
+    #[test]
+    fn mailbox_inventory_retry_exhausts_its_budget_without_an_extra_probe() {
+        let primary = Path::new("inventory-retry.sqlite3");
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let attempts = std::cell::Cell::new(0_u32);
+        let error = retry_mailbox_db_inventory(
+            primary,
+            || {
+                assert!(
+                    clock.get() < start + SQLITE_INIT_BUSY_RETRY_BUDGET,
+                    "an expired budget must not admit another engine probe"
+                );
+                attempts.set(attempts.get() + 1);
+                Err(SqlError::Custom(format!(
+                    "database is busy (recovery in progress), attempt {}",
+                    attempts.get()
+                )))
+            },
+            || clock.get(),
+            |delay| {
+                assert!(!delay.is_zero());
+                assert!(delay <= SQLITE_INIT_BUSY_RETRY_MAX_DELAY);
+                clock.set(clock.get() + delay);
+            },
+        )
+        .expect_err("persistent contention must terminate");
+        assert_eq!(
+            clock.get().duration_since(start),
+            SQLITE_INIT_BUSY_RETRY_BUDGET
+        );
+        assert!(attempts.get() > 3, "the short opener retry is insufficient");
+        let message = error.to_string();
+        assert!(message.contains(SQLITE_INVENTORY_BUSY_RETRY_EXHAUSTED));
+        assert!(message.contains(&format!(
+            "database is busy (recovery in progress), attempt {}",
+            attempts.get()
+        )));
+    }
+
+    /// R3: fabricated errors isolate classification and immediate stop behavior.
+    /// Real engine reads are covered by the namespace contention test below.
+    #[test]
+    fn mailbox_inventory_retry_stops_on_non_contention_errors() {
+        for fatal in [
+            "mailbox database inventory: permission denied",
+            "mailbox database inventory: unable to open database file",
+            "mailbox database inventory: disk I/O error",
+            "mailbox database inventory: database disk image is malformed",
+            "mailbox database inventory: namespace authority is malformed or unsafe",
+        ] {
+            for busy_first in [false, true] {
+                let primary = Path::new("inventory-retry.sqlite3");
+                let start = Instant::now();
+                let clock = std::cell::Cell::new(start);
+                let attempts = std::cell::Cell::new(0_u32);
+                let error = retry_mailbox_db_inventory(
+                    primary,
+                    || {
+                        attempts.set(attempts.get() + 1);
+                        if busy_first && attempts.get() == 1 {
+                            Err(inventory_recovery_busy_for_test(primary))
+                        } else {
+                            Err(SqlError::Custom(fatal.into()))
+                        }
+                    },
+                    || clock.get(),
+                    |delay| clock.set(clock.get() + delay),
+                )
+                .expect_err("non-contention must terminate retries");
+                assert_eq!(
+                    error.to_string(),
+                    SqlError::Custom(fatal.into()).to_string()
+                );
+                assert_eq!(attempts.get(), 1 + u32::from(busy_first));
+                assert_eq!(
+                    clock.get().duration_since(start),
+                    if busy_first {
+                        Duration::from_millis(25)
+                    } else {
+                        Duration::ZERO
+                    }
+                );
+            }
+        }
+    }
+
+    /// R1: real engine reads and namespace locks prove admission after a
+    /// competing lease clears. The sleeper only controls owner release;
+    /// the virtual-clock test above separately proves the retry budget.
+    #[cfg(all(not(target_arch = "wasm32"), any(unix, windows)))]
+    #[test]
+    fn mailbox_inventory_retry_reads_after_real_namespace_contention_clears() {
+        use fsqlite::fsqlite_vfs::namespace::{NamespaceOpenIntent, PendingNamespaceOpen};
+
+        let directory = tempfile::tempdir().expect("temporary mailbox");
+        let primary = directory.path().join("storage.sqlite3");
+        let storage_root = directory.path().join("archive");
+        seed_reconstructed_primary_from_archive(&primary, &storage_root);
+        let admitted = DbConn::open_file(primary.to_str().expect("UTF-8 mailbox path"))
+            .expect("admit fixture through the runtime engine");
+        admitted
+            .query_sync("SELECT id FROM messages", &[])
+            .expect("read fixture through the runtime engine");
+        crate::close_db_conn(admitted, "admit inventory contention fixture");
+        let stable_path = primary.canonicalize().expect("canonical mailbox path");
+        let before = exact_diagnostic_parent_snapshot(directory.path());
+        let mut exclusive = Some(
+            PendingNamespaceOpen::begin(&stable_path, NamespaceOpenIntent::ReservedExclusive)
+                .expect("reserve namespace until inventory observes contention"),
+        );
+        let clock = std::cell::Cell::new(Instant::now());
+        let attempts = std::cell::Cell::new(0_u32);
+        let waits = std::cell::Cell::new(0_u32);
+        let inventory = retry_mailbox_db_inventory(
+            &primary,
+            || {
+                attempts.set(attempts.get() + 1);
+                let result = inspect_mailbox_db_inventory(&primary);
+                if attempts.get() == 1 {
+                    assert!(
+                        matches!(&result, Err(error) if is_mailbox_inventory_busy_error(error)),
+                        "the real namespace owner must prevent the first read: {result:?}"
+                    );
+                }
+                result
+            },
+            || clock.get(),
+            |delay| {
+                waits.set(waits.get() + 1);
+                drop(
+                    exclusive
+                        .take()
+                        .expect("release namespace after the first refusal"),
+                );
+                clock.set(clock.get() + delay);
+            },
+        )
+        .expect("real read-only inventory succeeds after namespace release");
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(waits.get(), 1);
+        assert_eq!(inventory.messages, 1);
+        assert_eq!(inventory.max_message_id, 1);
+        assert_eq!(
+            exact_diagnostic_parent_snapshot(directory.path()),
+            before,
+            "waiting and reading must not rewrite namespace or mailbox bytes"
+        );
+    }
+
+    /// R3: injected inventory errors make a diagnostic retry observable. The
+    /// namespace test above and the existing read-intent reconciliation test
+    /// compensate for actual database/archive behavior.
+    #[test]
+    fn diagnostic_inventory_and_read_intent_keep_their_existing_read_only_paths() {
+        let directory = tempfile::tempdir().expect("temporary mailbox");
+        let primary = directory.path().join("storage.sqlite3");
+        let storage_root = directory.path().join("archive");
+        seed_reconstructed_primary_from_archive(&primary, &storage_root);
+        let before = exact_diagnostic_parent_snapshot(directory.path());
+        with_sqlite_inventory_faults(
+            vec![
+                inventory_recovery_busy_for_test(&primary),
+                inventory_recovery_busy_for_test(&primary),
+            ],
+            || {
+                let error = inspect_mailbox_db_inventory(&primary)
+                    .expect_err("standalone diagnostics keep their existing bounded opener");
+                assert!(error.to_string().contains("recovery in progress"));
+                assert_eq!(SQLITE_INVENTORY_BUSY_RETRIES.with(std::cell::Cell::get), 0);
+                SQLITE_INVENTORY_FAULTS.with(|faults| assert_eq!(faults.borrow().len(), 1));
+
+                let _read_intent = ReadOnlyIntentGuard::enter();
+                assert!(
+                    !reconcile_archive_state_before_init(&primary, &storage_root)
+                        .expect("read intent skips mutable startup reconciliation")
+                );
+                SQLITE_INVENTORY_FAULTS.with(|faults| assert_eq!(faults.borrow().len(), 1));
+                assert_eq!(SQLITE_INVENTORY_BUSY_RETRIES.with(std::cell::Cell::get), 0);
+            },
+        );
+        assert_eq!(exact_diagnostic_parent_snapshot(directory.path()), before);
+    }
+
+    /// R3: an injected exhausted error forces the outer pool retry boundary
+    /// without a 30-second delay. The real namespace test above covers
+    /// admission; this test proves acquire does not restart the spent budget.
+    #[test]
+    fn pool_acquire_does_not_restart_an_exhausted_inventory_retry_budget() {
+        let directory = tempfile::tempdir().expect("temporary mailbox");
+        let primary = directory.path().join("storage.sqlite3");
+        let storage_root = directory.path().join("archive");
+        seed_reconstructed_primary_from_archive(&primary, &storage_root);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let cx = Cx::for_testing();
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: sqlite_url_from_path(&primary),
+            storage_root: Some(storage_root),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("construct pool without initializing it");
+        with_sqlite_inventory_faults(
+            vec![
+                SqlError::Custom(format!(
+                    "{SQLITE_INVENTORY_BUSY_RETRY_EXHAUSTED} after 30000 ms for {}: database is busy (recovery in progress)",
+                    primary.display()
+                )),
+                SqlError::Custom("unexpected second inventory attempt".into()),
+            ],
+            || {
+                let error = match runtime.block_on(pool.acquire(&cx)) {
+                    Outcome::Err(error) => error,
+                    Outcome::Ok(_) => panic!("exhausted inventory must fail the acquire"),
+                    Outcome::Cancelled(reason) => panic!("acquire cancelled: {reason:?}"),
+                    Outcome::Panicked(payload) => std::panic::panic_any(payload),
+                };
+                assert!(is_mailbox_inventory_retry_exhausted(&error.to_string()));
+                assert_eq!(SQLITE_INVENTORY_BUSY_RETRIES.with(std::cell::Cell::get), 0);
+                SQLITE_INVENTORY_FAULTS.with(|faults| {
+                    let faults = faults.borrow();
+                    assert_eq!(faults.len(), 1, "acquire retried the spent budget");
+                    assert!(
+                        faults
+                            .front()
+                            .unwrap()
+                            .to_string()
+                            .contains("unexpected second inventory attempt")
+                    );
+                });
+            },
+        );
+    }
+
     /// br-wp4am: a second process migrating the same fresh file makes init
     /// fail with 'database is busy' for as long as that migration runs. Three
     /// consecutive busy failures (one more than the old single immediate
@@ -40099,6 +46227,44 @@ mod tests {
             "a non-busy failure during the retries ends them: {out:?}"
         );
         assert_eq!(retries, 1);
+    }
+
+    #[test]
+    fn failed_startup_repair_prevents_successful_file_initialization() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let directory = tempfile::tempdir().expect("temporary mailbox");
+        let path = directory.path().join("rejected-repair.sqlite3");
+        let path_str = path.to_str().expect("UTF-8 fixture path");
+        let conn = DbConn::open_file(path_str).expect("open fixture");
+        conn.execute_raw(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts INTEGER, ack_required INTEGER); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER); \
+             CREATE TABLE inbox_stats (agent_id INTEGER PRIMARY KEY, total_count INTEGER CHECK(total_count = 99), \
+                 unread_count INTEGER, ack_pending_count INTEGER, last_message_ts INTEGER); \
+             INSERT INTO messages VALUES (1, 2000000000, 1); \
+             INSERT INTO message_recipients VALUES (1, 1, NULL, NULL); \
+             INSERT INTO inbox_stats VALUES (1, 99, 98, 97, 96);",
+        )
+        .expect("seed repair that must roll back");
+        let before = startup_repair_snapshot(&conn);
+        drop(conn);
+
+        let outcome = runtime.block_on(run_sqlite_init_once(&Cx::for_testing(), path_str, false));
+        assert!(
+            matches!(outcome, Outcome::Err(ref error)
+                if error.to_string().contains("stage=startup_data_repairs")
+                    && error.to_string().contains("CHECK")),
+            "a failed data repair must not publish successful initialization: {outcome:?}"
+        );
+
+        let conn = DbConn::open_file(path_str).expect("inspect rejected mailbox");
+        assert_eq!(
+            startup_repair_snapshot(&conn),
+            before,
+            "failed admission must preserve the original messages and counters"
+        );
     }
 
     #[test]
@@ -40495,6 +46661,41 @@ mod tests {
     }
 
     // ── DbPoolConfig::from_env ──────────────────────────────────────────
+
+    #[test]
+    fn pool_config_from_resolved_config_preserves_the_serving_authority_and_shape() {
+        let directory = tempfile::tempdir().expect("serving storage root");
+        let resolved = mcp_agent_mail_core::Config {
+            database_url: "sqlite:///:memory:".to_string(),
+            storage_root: directory.path().to_path_buf(),
+            database_pool_size: Some(1),
+            database_max_overflow: Some(0),
+            database_pool_timeout: Some(3),
+            database_cache_budget_kb: 16 * 1024,
+            ..Default::default()
+        };
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", "sqlite:///unrelated-mailbox.sqlite3"),
+                ("DATABASE_POOL_SIZE", "31"),
+                ("DATABASE_MAX_OVERFLOW", "7"),
+                ("DATABASE_POOL_TIMEOUT", "9"),
+            ],
+            || {
+                let config = DbPoolConfig::from_config(&resolved);
+                assert_eq!(config.database_url, resolved.database_url);
+                assert_eq!(config.storage_root.as_deref(), Some(directory.path()));
+                assert_eq!(config.min_connections, 1);
+                assert_eq!(config.max_connections, 1);
+                assert_eq!(config.acquire_timeout_ms, 3_000);
+                assert_eq!(config.cache_budget_kb, 16 * 1024);
+                let pool = get_or_create_pool(&config).expect("serving pool");
+                let same = get_cached_pool(&DbPoolConfig::from_config(&resolved))
+                    .expect("warmup must resolve the serving pool");
+                assert!(Arc::ptr_eq(&pool.pool, &same.pool));
+            },
+        );
+    }
 
     #[test]
     fn pool_config_from_env_has_defaults() {

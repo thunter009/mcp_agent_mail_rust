@@ -10,14 +10,20 @@
 //! - **Messages** — from `messages/{YYYY}/{MM}/*.md` files (JSON frontmatter)
 //! - **Message recipients** — from the `to`, `cc`, `bcc` arrays in frontmatter
 //!
-//! Archive-only reconstruction will be missing:
-//! - `read_ts` / `ack_ts` on `message_recipients` (no archive artifact for these)
-//! - `agent_links` / contacts (handshake state not archived)
-//! - `products` / `product_project_links` (not archived)
+//! A versioned recovery-state checkpoint and subsequent per-key records restore
+//! direct/shared read/ack receipts, contact decisions and numeric identities.
+//! A durable issued-cursor ceiling makes an archive-only ledger reset explicit
+//! to watchers instead of reusing their old delivery sequence numbers (GH#404).
+//! Legacy archives without that state report the loss prominently. Products
+//! and product-project links still require a readable salvage database.
 //!
 //! Recovery flows that have a readable salvage database merge those DB-only rows
 //! back into the reconstructed mailbox so contact and product-bus state is
 //! preserved alongside the canonical archive-backed data.
+//! Building a valid candidate is not permission to replace a mailbox: promotion
+//! callers must check [`ReconstructStats::require_recovery_state`]. A validated
+//! archive checkpoint also needs a durable cursor witness before promotion;
+//! otherwise an explicit operator decision must accept the unprotected state.
 
 use crate::error::{DbError, DbResult};
 use crate::schema;
@@ -89,13 +95,24 @@ const DB_MESSAGE_ID_BATCH_ROWS: usize = 4096;
 /// all numeric counters remain exact.
 const MAX_ITEMIZED_WARNINGS: usize = 10_000;
 
+const LEGACY_RECOVERY_STATE_WARNING: &str = "Archive has no completed recovery-state checkpoint: historical read/ack receipts and contact links cannot be recovered from these files. Restore a healthy backup to retain that state; old delivery cursors may also require resynchronization.";
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Read an archive text artifact with a bounded-memory cap (see
 /// [`MAX_ARCHIVE_ARTIFACT_BYTES`]). Returns an `InvalidData` error if the file
 /// exceeds the cap, which each call site already handles as a skippable read
 /// failure (so an oversized artifact is logged/counted rather than OOMing).
 fn read_archive_text_capped(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path)?;
+    // A prior directory-entry check cannot exclude a leaf swapped to a link
+    // or FIFO before open. Verify the opened handle and refuse without waiting
+    // for a writer on a non-regular archive artifact.
+    let mut file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
     let mut buf = String::new();
     let read = file
         .by_ref()
@@ -111,6 +128,66 @@ fn read_archive_text_capped(path: &Path) -> std::io::Result<String> {
         ));
     }
     Ok(buf)
+}
+
+/// Read only the metadata prefix needed by archive inventories. Message bodies
+/// can dominate mailbox size, but neither ID enumeration nor drift inspection
+/// consumes them. Full reconstruction still uses `read_archive_text_capped`.
+/// Keep the existing artifact limit and frontmatter grammar, including legacy
+/// preambles, CRLF and a closing marker at EOF. This best-effort inventory is
+/// not the descriptor-bound, authoritative allocator scan in `id_floor`.
+fn read_archive_frontmatter_capped(path: &Path) -> std::io::Result<Option<String>> {
+    let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
+    if file.metadata()?.len() > MAX_ARCHIVE_ARTIFACT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "archive artifact exceeds {MAX_ARCHIVE_ARTIFACT_BYTES} byte cap: {}",
+                path.display()
+            ),
+        ));
+    }
+    read_archive_frontmatter_prefix(file)
+}
+
+fn read_archive_frontmatter_prefix(reader: impl std::io::Read) -> std::io::Result<Option<String>> {
+    use std::io::BufRead as _;
+
+    let mut reader = std::io::BufReader::new(reader.take(MAX_ARCHIVE_ARTIFACT_BYTES + 1));
+    let mut prefix = Vec::with_capacity(8 * 1024);
+    let mut found_header = false;
+    loop {
+        let line_start = prefix.len();
+        let read = reader.read_until(b'\n', &mut prefix)?;
+        if prefix.len() as u64 > MAX_ARCHIVE_ARTIFACT_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("archive frontmatter exceeds {MAX_ARCHIVE_ARTIFACT_BYTES} byte cap"),
+            ));
+        }
+        if read == 0 {
+            return Ok(None);
+        }
+        let line = &prefix[line_start..];
+        // Decode the consumed prefix, never arbitrary body bytes that a
+        // BufReader may have prefetched after the closing marker.
+        let text = std::str::from_utf8(line)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if !found_header {
+            if let Some(start) = text.find("---json") {
+                // Match frontmatter_bounds: its first header candidate is
+                // decisive, even if a later line contains a valid header.
+                if !matches!(&text[start..], "---json\n" | "---json\r\n") {
+                    return Ok(None);
+                }
+                found_header = true;
+            }
+        } else if matches!(line, b"---\n" | b"---\r\n" | b"---") {
+            return String::from_utf8(prefix)
+                .map(Some)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +213,46 @@ fn is_real_directory(path: &Path) -> bool {
 
 fn is_real_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+/// Inventory callers must distinguish an absent optional directory from a
+/// failed walk. Otherwise unreadable archive state looks like an empty, fully
+/// inspected archive and can authorize a partial read or incremental replay.
+fn inventory_directory_entries(
+    path: &Path,
+    required: bool,
+    errors: &mut usize,
+) -> Option<std::fs::ReadDir> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        // Preexisting symlinks are outside the canonical archive traversal.
+        // A discovered directory that becomes a symlink is an incomplete walk.
+        Ok(metadata) if !required && metadata.file_type().is_symlink() => return None,
+        Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(_) | Err(_) => {
+            *errors += 1;
+            return None;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        Some(entries)
+    } else {
+        *errors += 1;
+        None
+    }
+}
+
+fn inventory_entry(
+    entry: std::io::Result<std::fs::DirEntry>,
+    errors: &mut usize,
+) -> Option<(PathBuf, std::fs::FileType)> {
+    let result = entry.and_then(|entry| entry.file_type().map(|kind| (entry.path(), kind)));
+    if let Ok(entry) = result {
+        Some(entry)
+    } else {
+        *errors += 1;
+        None
+    }
 }
 
 const DUPLICATE_CANONICAL_WARNING_SAMPLE_LIMIT: usize = 5;
@@ -236,7 +353,7 @@ fn apply_snapshot_migrations(
                     let rows = conn
                         .query_sync(schema::PROJECT_EVENT_SCHEMA_SQL, &[])
                         .map_err(|error| DbError::Sqlite(error.to_string()))?;
-                    schema::validate_project_event_rebuild_schema(&migration, &rows)
+                    schema::validate_multi_statement_migration_schema(&migration, &rows)
                         .map_err(|error| DbError::Sqlite(error.to_string()))?;
                 }
                 for sql in statements {
@@ -458,9 +575,30 @@ fn apply_atc_sidecar_schema(sidecar_path: &str) -> DbResult<()> {
     )
 }
 
+/// Provenance of readable database salvage in a completed candidate (GH#404).
+///
+/// A successful archive replay or a supplied salvage path is not evidence that
+/// receipts, contacts or issued delivery cursors survived. `Merged` records a
+/// committed merge from a recognized mailbox schema; it does not promise that
+/// numeric project/agent IDs are unchanged. Validated archive checkpoints are
+/// a separate source of authority for their supported coordination state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconstructionSalvage {
+    /// No source was merged, including a corruption-triggered fallback.
+    #[default]
+    ArchiveOnly,
+    /// The recognized source's merge transaction committed without row skips.
+    Merged,
+    /// Some source state was merged, but required schema or identities were missing.
+    Incomplete,
+}
+
 /// Statistics returned after a reconstruction attempt.
 #[derive(Debug, Clone, Default)]
 pub struct ReconstructStats {
+    /// Actual salvage outcome, assessed after the merge transaction completes.
+    pub salvage: ReconstructionSalvage,
     /// Number of projects discovered and inserted.
     pub projects: usize,
     /// Number of agents discovered and inserted.
@@ -474,6 +612,19 @@ pub struct ReconstructStats {
     /// Number of shared-mailbox read/ack receipts restored from a salvaged
     /// database (GH#282).
     pub salvaged_project_mailbox_receipts: usize,
+    /// Read/ack records restored from the durable recovery archive.
+    pub archived_receipts: usize,
+    /// Contact records restored from the durable recovery archive.
+    pub archived_contacts: usize,
+    /// Whether a complete coordination-state baseline was validated.
+    pub recovery_checkpoint_present: bool,
+    /// Whether the baseline and incremental records were replayed under one
+    /// unchanged, completed publication witness.
+    pub recovery_checkpoint_complete: bool,
+    /// Whether a readable database supplied the authoritative mutable state.
+    pub recovery_state_from_salvage: bool,
+    /// Archive-only recovery expires prior issued cursors below this floor.
+    pub delivery_cursor_reset_floor: Option<i64>,
     /// Number of duplicate canonical archive files skipped because their
     /// positive frontmatter `id` had already been recovered within the same
     /// project.
@@ -533,6 +684,10 @@ pub struct ReconstructStats {
     // evidence that an original parent retained its ID.
     generated_archive_message_ids: HashSet<i64>,
     ambiguous_canonical_parent_ids: HashSet<(i64, i64)>,
+    // Only archived profiles can authorize a cross-project name lookup. A
+    // placeholder inferred from an earlier message must never become evidence
+    // that another project's same-named sender or recipient was that agent.
+    archived_profile_agent_ids: HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -609,7 +764,8 @@ pub struct ArchiveMessageInventory {
     pub duplicate_canonical_message_ids: usize,
     /// Largest positive canonical message id observed in the archive.
     pub latest_message_id: Option<i64>,
-    /// Number of canonical message files that failed JSON frontmatter parsing.
+    /// Number of canonical artifacts or directory entries that could not be
+    /// read or parsed. A nonzero value means this inventory is incomplete.
     pub parse_errors: usize,
 }
 
@@ -628,6 +784,111 @@ impl ArchiveMessageInventory {
 }
 
 impl ReconstructStats {
+    /// Whether promotion needs explicit acceptance of unprotected coordination
+    /// state. Checkpoint admission covers its recorded mail state, not every
+    /// database table; see [`Self::recovery_state_limitations`].
+    #[must_use]
+    pub const fn requires_lossy_recovery(&self) -> bool {
+        if self.parse_errors != 0
+            || self.salvaged_rows_skipped_unmapped != 0
+            || self.salvaged_placeholder_senders != 0
+        {
+            return true;
+        }
+        match self.salvage {
+            ReconstructionSalvage::Merged => false,
+            ReconstructionSalvage::ArchiveOnly => {
+                !self.recovery_checkpoint_present
+                    || !self.recovery_checkpoint_complete
+                    || self.delivery_cursor_reset_floor.is_none()
+            }
+            ReconstructionSalvage::Incomplete => true,
+        }
+    }
+
+    /// Whether receipt-filtered snapshots have validated receipt authority.
+    /// They do not issue delivery cursors, so a completed archive publication can
+    /// support these reads even when promotion lacks a cursor witness.
+    #[must_use]
+    pub const fn has_receipt_state(&self) -> bool {
+        if self.parse_errors != 0
+            || self.salvaged_rows_skipped_unmapped != 0
+            || self.salvaged_placeholder_senders != 0
+        {
+            return false;
+        }
+        matches!(self.salvage, ReconstructionSalvage::Merged)
+            || (matches!(self.salvage, ReconstructionSalvage::ArchiveOnly)
+                && self.recovery_checkpoint_present
+                && self.recovery_checkpoint_complete)
+    }
+
+    /// State whose continuity cannot be established from the completed result.
+    /// These are risks, not counts: an unreadable source cannot prove zero loss.
+    #[must_use]
+    pub fn recovery_state_loss_risks(&self) -> Vec<&'static str> {
+        if !self.requires_lossy_recovery() {
+            return Vec::new();
+        }
+        let mut risks = Vec::new();
+        if self.parse_errors != 0 {
+            risks.push("canonical archive messages or identities skipped after parse failures");
+        }
+        if self.salvaged_rows_skipped_unmapped == 0 && self.salvaged_placeholder_senders == 0 {
+            if matches!(self.salvage, ReconstructionSalvage::Merged) {
+                return risks;
+            }
+            if matches!(self.salvage, ReconstructionSalvage::ArchiveOnly)
+                && self.recovery_checkpoint_present
+                && self.recovery_checkpoint_complete
+            {
+                if self.delivery_cursor_reset_floor.is_none() {
+                    risks.push("issued inbox delivery cursors and sequence continuity (no archived cursor ceiling)");
+                }
+                return risks;
+            }
+        }
+        risks.extend([
+            "recipient and shared-mailbox read/ack state",
+            "contact links and product associations",
+            "issued inbox delivery cursors and sequence continuity",
+            "project and agent numeric identities",
+            "cross-project sender identities (unknown placeholder agents may be created)",
+        ]);
+        risks
+    }
+
+    /// Nonblocking limits of checkpoint-based mail-state recovery. A valid
+    /// checkpoint is not a complete database backup.
+    #[must_use]
+    pub const fn recovery_state_limitations(&self) -> &'static [&'static str] {
+        if !matches!(self.salvage, ReconstructionSalvage::Merged)
+            && self.recovery_checkpoint_present
+        {
+            return &[
+                "archive checkpoints do not cover product/project associations or other unarchived database-only state",
+            ];
+        }
+        &[]
+    }
+
+    /// Refuse promotion without complete salvage or supported checkpoint authority.
+    /// Raw builders remain usable for read-only inspection and explicit manual
+    /// recovery; `--yes` is not authorization to discard this state.
+    pub fn require_recovery_state(&self) -> DbResult<()> {
+        if self.requires_lossy_recovery() {
+            return Err(DbError::Sqlite(format!(
+                "archive recovery requires explicit state-loss acceptance: {:?} salvage (checkpoint={}, publication_complete={}, cursor_reset_floor={:?}) cannot establish continuity of {}; refusing to promote this candidate. Restore a verified backup or inspect `am doctor reconstruct --dry-run`; only an operator may accept these losses with `am doctor reconstruct --allow-state-loss --yes`",
+                self.salvage,
+                self.recovery_checkpoint_present,
+                self.recovery_checkpoint_complete,
+                self.delivery_cursor_reset_floor,
+                self.recovery_state_loss_risks().join("; ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Push an itemized warning, or count it as suppressed once the
     /// [`MAX_ITEMIZED_WARNINGS`] cap is reached (br-5mnkl). Every unbounded
     /// per-artifact/per-row warning site must route through this so the
@@ -735,6 +996,17 @@ impl std::fmt::Display for ReconstructStats {
             "reconstructed {} projects, {} agents, {} messages ({} recipients), {} parse errors",
             self.projects, self.agents, self.messages, self.recipients, self.parse_errors
         )?;
+        if self.requires_lossy_recovery() {
+            write!(
+                f,
+                "; {:?} salvage requires explicit state-loss acceptance ({})",
+                self.salvage,
+                self.recovery_state_loss_risks().join("; ")
+            )?;
+        }
+        for limitation in self.recovery_state_limitations() {
+            write!(f, "; {limitation}")?;
+        }
         if self.duplicate_canonical_message_files > 0 {
             write!(
                 f,
@@ -761,6 +1033,25 @@ impl std::fmt::Display for ReconstructStats {
                 f,
                 "; restored {} project mailbox deliveries ({} salvaged receipts)",
                 self.project_mailbox_deliveries, self.salvaged_project_mailbox_receipts
+            )?;
+        }
+        if self.recovery_checkpoint_present {
+            write!(
+                f,
+                "; restored {} archived receipt records and {} contact records (publication {})",
+                self.archived_receipts,
+                self.archived_contacts,
+                if self.recovery_checkpoint_complete {
+                    "complete"
+                } else {
+                    "incomplete"
+                }
+            )?;
+        }
+        if let Some(floor) = self.delivery_cursor_reset_floor {
+            write!(
+                f,
+                "; delivery cursors below {floor} explicitly expired after archive-only recovery"
             )?;
         }
         if self.suppressed_warnings > 0 {
@@ -977,22 +1268,21 @@ impl ArchiveDriftReport {
 ///
 /// This is a heavier variant of [`scan_archive_message_inventory`] that retains
 /// the actual ID set instead of only counting unique entries.
+/// The second result counts both file parse failures and incomplete directory
+/// traversal; a nonzero count must not authorize a partial incremental apply.
 #[must_use]
 pub fn scan_archive_message_ids(storage_root: &Path) -> (BTreeSet<i64>, usize) {
     let mut ids = BTreeSet::new();
     let mut parse_errors: usize = 0;
     let projects_dir = storage_root.join("projects");
-    if !is_real_directory(&projects_dir) {
-        return (ids, parse_errors);
-    }
-
-    let Ok(project_entries) = std::fs::read_dir(&projects_dir) else {
+    let Some(project_entries) =
+        inventory_directory_entries(&projects_dir, false, &mut parse_errors)
+    else {
         return (ids, parse_errors);
     };
 
-    for entry in project_entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+    for entry in project_entries {
+        let Some((path, file_type)) = inventory_entry(entry, &mut parse_errors) else {
             continue;
         };
         if !file_type.is_dir() || file_type.is_symlink() {
@@ -1009,20 +1299,15 @@ fn collect_project_archive_message_ids(
     ids: &mut BTreeSet<i64>,
     parse_errors: &mut usize,
 ) {
-    if !is_real_directory(messages_dir) {
-        return;
-    }
-
-    let Ok(year_entries) = std::fs::read_dir(messages_dir) else {
+    let Some(year_entries) = inventory_directory_entries(messages_dir, false, parse_errors) else {
         return;
     };
 
-    for year_entry in year_entries.flatten() {
-        let year_path = year_entry.path();
-        let Ok(year_type) = year_entry.file_type() else {
+    for year_entry in year_entries {
+        let Some((year_path, year_type)) = inventory_entry(year_entry, parse_errors) else {
             continue;
         };
-        if !year_type.is_dir() || year_type.is_symlink() {
+        if year_type.is_symlink() {
             continue;
         }
         let Some(year_name) = year_path.file_name().and_then(|name| name.to_str()) else {
@@ -1032,15 +1317,15 @@ fn collect_project_archive_message_ids(
             continue;
         }
 
-        let Ok(month_entries) = std::fs::read_dir(&year_path) else {
+        let Some(month_entries) = inventory_directory_entries(&year_path, true, parse_errors)
+        else {
             continue;
         };
-        for month_entry in month_entries.flatten() {
-            let month_path = month_entry.path();
-            let Ok(month_type) = month_entry.file_type() else {
+        for month_entry in month_entries {
+            let Some((month_path, month_type)) = inventory_entry(month_entry, parse_errors) else {
                 continue;
             };
-            if !month_type.is_dir() || month_type.is_symlink() {
+            if month_type.is_symlink() {
                 continue;
             }
             let Some(month_name) = month_path.file_name().and_then(|name| name.to_str()) else {
@@ -1050,12 +1335,12 @@ fn collect_project_archive_message_ids(
                 continue;
             }
 
-            let Ok(file_entries) = std::fs::read_dir(&month_path) else {
+            let Some(file_entries) = inventory_directory_entries(&month_path, true, parse_errors)
+            else {
                 continue;
             };
-            for file_entry in file_entries.flatten() {
-                let file_path = file_entry.path();
-                let Ok(file_type) = file_entry.file_type() else {
+            for file_entry in file_entries {
+                let Some((file_path, file_type)) = inventory_entry(file_entry, parse_errors) else {
                     continue;
                 };
                 if !file_type.is_file()
@@ -1229,12 +1514,18 @@ pub fn compute_archive_drift_report(
     let (archive_ids, archive_parse_errors) = scan_archive_message_ids(storage_root);
     if archive_parse_errors > 0 {
         warnings.push(format!(
-            "{archive_parse_errors} archive message file(s) failed to parse"
+            "{archive_parse_errors} archive message file(s) or directory entries could not be read or parsed"
         ));
     }
 
     // Scan archive for inventory counts (projects, agents, identities).
     let archive_inventory = scan_archive_message_inventory(storage_root);
+    if archive_inventory.parse_errors > 0 {
+        warnings.push(format!(
+            "Archive inventory is incomplete: {} unreadable or malformed artifacts or directory entries",
+            archive_inventory.parse_errors
+        ));
+    }
 
     if db_path.as_os_str() == ":memory:" {
         warnings.push("DB-side drift comparison skipped for in-memory database".to_string());
@@ -1330,20 +1621,17 @@ pub fn collect_db_project_identities(
 pub fn scan_archive_message_inventory(storage_root: &Path) -> ArchiveMessageInventory {
     let mut inventory = ArchiveMessageInventory::default();
     let projects_dir = storage_root.join("projects");
-    if !is_real_directory(&projects_dir) {
-        return inventory;
-    }
-
-    let Ok(project_entries) = std::fs::read_dir(&projects_dir) else {
+    let Some(project_entries) =
+        inventory_directory_entries(&projects_dir, false, &mut inventory.parse_errors)
+    else {
         return inventory;
     };
 
     let mut seen_ids = BTreeSet::new();
     let mut duplicate_ids = BTreeSet::new();
 
-    for entry in project_entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+    for entry in project_entries {
+        let Some((path, file_type)) = inventory_entry(entry, &mut inventory.parse_errors) else {
             continue;
         };
         if !file_type.is_dir() || file_type.is_symlink() {
@@ -1353,7 +1641,7 @@ pub fn scan_archive_message_inventory(storage_root: &Path) -> ArchiveMessageInve
         if let Some(identity) = scan_archive_project_identity(&path) {
             inventory.project_identities.insert(identity);
         }
-        inventory.agents += count_project_archive_agents(&path);
+        inventory.agents += count_project_archive_agents(&path, &mut inventory.parse_errors);
         scan_project_archive_message_inventory(
             &path.join("messages"),
             &mut inventory,
@@ -1391,28 +1679,27 @@ fn scan_archive_project_identity(project_path: &Path) -> Option<MailboxProjectId
     MailboxProjectIdentity::from_parts(fallback_slug, None, None)
 }
 
-fn count_project_archive_agents(project_dir: &Path) -> usize {
+fn count_project_archive_agents(project_dir: &Path, errors: &mut usize) -> usize {
     let agents_dir = project_dir.join("agents");
-    if !is_real_directory(&agents_dir) {
-        return 0;
-    }
-
-    let Ok(agent_entries) = std::fs::read_dir(&agents_dir) else {
+    let Some(agent_entries) = inventory_directory_entries(&agents_dir, false, errors) else {
         return 0;
     };
 
-    agent_entries
-        .flatten()
-        .filter_map(|entry| {
-            let Ok(file_type) = entry.file_type() else {
-                return None;
-            };
-            if !file_type.is_dir() || file_type.is_symlink() {
-                return None;
-            }
-            is_real_file(&entry.path().join("profile.json")).then_some(())
-        })
-        .count()
+    let mut agents = 0;
+    for entry in agent_entries {
+        let Some((path, file_type)) = inventory_entry(entry, errors) else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        match std::fs::symlink_metadata(path.join("profile.json")) {
+            Ok(metadata) => agents += usize::from(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => *errors += 1,
+        }
+    }
+    agents
 }
 
 fn scan_project_archive_message_inventory(
@@ -1421,20 +1708,18 @@ fn scan_project_archive_message_inventory(
     seen_ids: &mut BTreeSet<i64>,
     duplicate_ids: &mut BTreeSet<i64>,
 ) {
-    if !is_real_directory(messages_dir) {
-        return;
-    }
-
-    let Ok(year_entries) = std::fs::read_dir(messages_dir) else {
+    let Some(year_entries) =
+        inventory_directory_entries(messages_dir, false, &mut inventory.parse_errors)
+    else {
         return;
     };
 
-    for year_entry in year_entries.flatten() {
-        let year_path = year_entry.path();
-        let Ok(year_type) = year_entry.file_type() else {
+    for year_entry in year_entries {
+        let Some((year_path, year_type)) = inventory_entry(year_entry, &mut inventory.parse_errors)
+        else {
             continue;
         };
-        if !year_type.is_dir() || year_type.is_symlink() {
+        if year_type.is_symlink() {
             continue;
         }
         let Some(year_name) = year_path.file_name().and_then(|name| name.to_str()) else {
@@ -1444,15 +1729,18 @@ fn scan_project_archive_message_inventory(
             continue;
         }
 
-        let Ok(month_entries) = std::fs::read_dir(&year_path) else {
+        let Some(month_entries) =
+            inventory_directory_entries(&year_path, true, &mut inventory.parse_errors)
+        else {
             continue;
         };
-        for month_entry in month_entries.flatten() {
-            let month_path = month_entry.path();
-            let Ok(month_type) = month_entry.file_type() else {
+        for month_entry in month_entries {
+            let Some((month_path, month_type)) =
+                inventory_entry(month_entry, &mut inventory.parse_errors)
+            else {
                 continue;
             };
-            if !month_type.is_dir() || month_type.is_symlink() {
+            if month_type.is_symlink() {
                 continue;
             }
             let Some(month_name) = month_path.file_name().and_then(|name| name.to_str()) else {
@@ -1462,12 +1750,15 @@ fn scan_project_archive_message_inventory(
                 continue;
             }
 
-            let Ok(file_entries) = std::fs::read_dir(&month_path) else {
+            let Some(file_entries) =
+                inventory_directory_entries(&month_path, true, &mut inventory.parse_errors)
+            else {
                 continue;
             };
-            for file_entry in file_entries.flatten() {
-                let file_path = file_entry.path();
-                let Ok(file_type) = file_entry.file_type() else {
+            for file_entry in file_entries {
+                let Some((file_path, file_type)) =
+                    inventory_entry(file_entry, &mut inventory.parse_errors)
+                else {
                     continue;
                 };
                 if !file_type.is_file()
@@ -1495,8 +1786,11 @@ fn scan_project_archive_message_inventory(
 }
 
 fn scan_archive_message_id(file_path: &Path) -> DbResult<Option<i64>> {
-    let content = read_archive_text_capped(file_path)
-        .map_err(|e| DbError::Sqlite(format!("read {}: {e}", file_path.display())))?;
+    let Some(content) = read_archive_frontmatter_capped(file_path)
+        .map_err(|e| DbError::Sqlite(format!("read {}: {e}", file_path.display())))?
+    else {
+        return Ok(None);
+    };
     let Some(frontmatter) = extract_json_frontmatter(&content) else {
         return Ok(None);
     };
@@ -1518,14 +1812,18 @@ fn scan_archive_message_id(file_path: &Path) -> DbResult<Option<i64>> {
 ///
 /// Returns an error if the database cannot be opened or if schema creation
 /// fails. Individual archive files that fail to parse are skipped (counted
-/// in `parse_errors`).
+/// in `parse_errors`); contradictory reservation identity or revision evidence
+/// refuses reconstruction so an older lease cannot silently become authority.
 pub fn reconstruct_from_archive(db_path: &Path, storage_root: &Path) -> DbResult<ReconstructStats> {
-    reconstruct_from_archive_impl(db_path, storage_root, false).map(|result| result.stats)
-}
-
-struct ArchiveRebuildResult {
-    stats: ReconstructStats,
-    message_id_map: HashMap<(i64, i64), i64>,
+    reconstruct_from_archive_impl(
+        db_path,
+        storage_root,
+        false,
+        true,
+        &mut ReservationReplayProvenance::default(),
+        &mut None,
+    )
+    .map(|result| result.stats)
 }
 
 fn ensure_unoccupied_reconstruction_target_family(db_path: &Path) -> DbResult<()> {
@@ -1586,11 +1884,21 @@ fn claim_fresh_reconstruction_target(db_path: &Path) -> DbResult<()> {
     Ok(())
 }
 
+/// Archive rebuild output: stats plus the `(project_id, source_message_id) -> message_id`
+/// map, so salvage can resolve reply parents that fell out of a snapshot.
+struct ArchiveRebuildResult {
+    stats: ReconstructStats,
+    message_id_map: HashMap<(i64, i64), i64>,
+}
+
 #[allow(clippy::too_many_lines)]
 fn reconstruct_from_archive_impl(
     db_path: &Path,
     storage_root: &Path,
     create_empty_target: bool,
+    replay_recovery_state: bool,
+    reservation_provenance: &mut ReservationReplayProvenance,
+    checkpoint_manifest: &mut Option<crate::recovery_state::Manifest>,
 ) -> DbResult<ArchiveRebuildResult> {
     let mut stats = ReconstructStats::default();
     crate::pool::validate_sqlite_target_path(db_path, "reconstruct sqlite target")
@@ -1771,11 +2079,9 @@ fn reconstruct_from_archive_impl(
         // earlier reservation. `used_reservation_ids` tracks which archived ids we
         // have already preserved verbatim; a later artifact whose id is already taken
         // is re-inserted under a fresh id instead of collapsing via INSERT OR REPLACE.
-        // `seen_reservations` dedups the two on-disk artifacts of one reservation (the
-        // `id-<id>[-g<gen>].json` file and its `sha1(pattern).json` mirror) plus exact
-        // re-scans, keyed by (project, generation, archived id).
+        // Same-generation snapshots are selected by revision before insertion,
+        // so a stale digest mirror cannot hide a later canonical intent change.
         let mut used_reservation_ids: HashSet<i64> = HashSet::new();
-        let mut seen_reservations: HashSet<(i64, String, i64)> = HashSet::new();
         // Stable-identity dedup, GLOBAL: one reservation can surface under legacy
         // and generation-stamped names, and later generations can carry renewed or
         // released lifecycle state for that same lease. Track the imported row by
@@ -1783,17 +2089,50 @@ fn reconstruct_from_archive_impl(
         // phantom fresh-id rows that collide after live-DB salvage.
         let mut seen_reservation_identities: HashMap<ReservationIdentity, i64> = HashMap::new();
 
-        // Phase 1: Replay projects discovered before opening the target DB.
+        // Reserve recorded IDs before allocating any legacy ID-less identity.
+        // Otherwise a lexically earlier legacy project/profile could consume
+        // the explicit ID of a later artifact (GH#404).
+        let identity_ids = ArchivedIdentityIds::read(storage_root)?;
+        checkpoint_manifest.clone_from(&identity_ids.checkpoint_manifest);
+        #[cfg(test)]
+        {
+            let hook = AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let recorded_project_ids =
+            reserve_archived_identity_ids(&conn, &project_dirs, &identity_ids)?;
+
+        // Phase 1: Replay every project's identity and profiles before any
+        // message. Cross-project senders may sort after their delivery project.
         for (slug, project_path) in &project_dirs {
-            let now = crate::now_micros();
-            let human_key = read_project_human_key(project_path, slug, &mut stats);
+            let mut human_key = read_project_human_key(project_path, slug, &mut stats);
+            let metadata = read_optional_identity_metadata(&project_path.join("project.json"));
+            let mut archived_id = recorded_project_ids.get(slug).copied();
+            if let Some(identity) = identity_ids.projects.get(slug) {
+                if !is_synthetic_project_placeholder(slug, &human_key)
+                    && human_key != identity.human_key
+                {
+                    return Err(DbError::Sqlite(format!(
+                        "reconstruct: project {slug} conflicts with its recovery identity"
+                    )));
+                }
+                human_key.clone_from(&identity.human_key);
+                archived_id = reconcile_archived_identity_id(archived_id, identity.id, "project")?;
+            }
+            let created_at = metadata
+                .as_ref()
+                .and_then(|metadata| parse_ts_from_json(metadata, "created_at"))
+                .unwrap_or_else(crate::now_micros);
 
             conn.execute_sync(
-                "INSERT OR IGNORE INTO projects (slug, human_key, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
                 &[
+                    archived_id.map_or(Value::Null, Value::BigInt),
                     Value::Text(slug.clone()),
                     Value::Text(human_key.clone()),
-                    Value::BigInt(now),
+                    Value::BigInt(created_at),
                 ],
             )
             .map_err(|e| DbError::Sqlite(format!("reconstruct: insert project {slug}: {e}")))?;
@@ -1801,13 +2140,24 @@ fn reconstruct_from_archive_impl(
             let pid = query_last_insert_or_existing_id(&conn, "projects", "slug", slug)?;
             stats.projects += 1;
 
-            // Phase 2: Discover agents for this project
+            // Profiles carry the only reliable legacy cross-project identity
+            // evidence. Discover them globally before creating placeholders.
             let agents_dir = project_path.join("agents");
             if is_real_directory(&agents_dir) {
-                discover_agents(&conn, &agents_dir, pid, &mut agent_ids, &mut stats)?;
+                discover_agents(
+                    &conn,
+                    &agents_dir,
+                    pid,
+                    Some(&identity_ids),
+                    &mut agent_ids,
+                    &mut stats,
+                )?;
             }
+        }
 
-            // Phase 2b: Recover archived file reservations so robot/status reads can
+        for (slug, project_path) in &project_dirs {
+            let pid = query_last_insert_or_existing_id(&conn, "projects", "slug", slug)?;
+            // Phase 2: Recover archived file reservations so robot/status reads can
             // rebuild the same project-scoped lease view from the archive alone.
             let reservations_dir = project_path.join("file_reservations");
             if is_real_directory(&reservations_dir) {
@@ -1817,7 +2167,7 @@ fn reconstruct_from_archive_impl(
                     pid,
                     &mut agent_ids,
                     &mut used_reservation_ids,
-                    &mut seen_reservations,
+                    reservation_provenance,
                     &mut seen_reservation_identities,
                     &mut stats,
                 )?;
@@ -1883,6 +2233,16 @@ fn reconstruct_from_archive_impl(
         // before any reconstructed metadata becomes durable authority.
         invalidate_unresolved_archive_reply_parents(&conn, &mut stats)?;
 
+        if replay_recovery_state {
+            restore_archived_coordination_state(
+                &conn,
+                storage_root,
+                true,
+                checkpoint_manifest.as_ref(),
+                &mut stats,
+            )?;
+        }
+
         // ATC telemetry now lives in a dedicated sidecar DB (atc.sqlite3) that
         // is NOT part of the Git archive (br-bvq1x.11.7). Reconstruct rebuilds
         // the primary mailbox DB from the archive and intentionally materializes
@@ -1917,6 +2277,44 @@ fn reconstruct_from_archive_impl(
     })
 }
 
+fn restore_archived_coordination_state(
+    conn: &DbConn,
+    storage_root: &Path,
+    reset_cursors: bool,
+    expected_manifest: Option<&crate::recovery_state::Manifest>,
+    stats: &mut ReconstructStats,
+) -> DbResult<()> {
+    let recovered_state =
+        crate::reconstruct_state::restore(conn, storage_root, reset_cursors, expected_manifest)?;
+    // Recovery candidates intentionally omit the legacy receipt triggers.
+    // Recount after both salvage and archive receipts so direct readers of the
+    // reconstructed file see the restored unread/ACK state before pool startup.
+    conn.execute_raw(
+        "DELETE FROM inbox_stats; \
+         INSERT INTO inbox_stats(agent_id,total_count,unread_count,ack_pending_count,last_message_ts) \
+         SELECT r.agent_id, COUNT(*), \
+                SUM(CASE WHEN r.read_ts IS NULL THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN m.ack_required = 1 AND r.ack_ts IS NULL THEN 1 ELSE 0 END), \
+                MAX(m.created_ts) \
+         FROM message_recipients r JOIN messages m ON m.id = r.message_id GROUP BY r.agent_id",
+    )
+    .map_err(|error| DbError::Sqlite(format!("reconstruct recovery inbox counts: {error}")))?;
+    stats.archived_receipts = recovered_state.receipts;
+    stats.archived_contacts = recovered_state.contacts;
+    stats.recovery_checkpoint_present = recovered_state.checkpoint_present;
+    stats.recovery_checkpoint_complete = recovered_state.checkpoint_complete;
+    stats.delivery_cursor_reset_floor = recovered_state.cursor_reset_floor;
+    if !recovered_state.checkpoint_present && !stats.recovery_state_from_salvage {
+        stats.push_warning(LEGACY_RECOVERY_STATE_WARNING.to_string());
+    } else if !recovered_state.checkpoint_complete && !stats.recovery_state_from_salvage {
+        stats.push_warning(
+            "Archive recovery baseline is present, but receipt/contact publication is incomplete, unavailable, or changed during replay; receipt-filtered reads and automatic promotion remain unavailable."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Compact only the privately owned candidate, after its writes have committed
 /// and before callers can fingerprint it for promotion. Rebuilding the file
 /// reclaims both freelist pages and unreachable pages left by an index rebuild;
@@ -1935,17 +2333,18 @@ fn finalize_reconstruction_candidate(conn: DbConn, db_path: &Path, context: &str
 }
 
 struct MaterializedLiveSalvage {
-    _directory: crate::pool::CanonicalSnapshotTempDir,
+    _directory: crate::pool::EphemeralSnapshotTempDir,
     path: PathBuf,
 }
 
 fn materialize_live_salvage(path: &Path) -> DbResult<MaterializedLiveSalvage> {
-    let directory = crate::pool::CanonicalSnapshotTempDir::new("reconstruct-live-salvage-")
-        .map_err(|error| {
-            DbError::Sqlite(format!(
-                "reconstruct live salvage: cannot allocate private snapshot directory: {error}"
-            ))
-        })?;
+    let directory =
+        crate::pool::EphemeralSnapshotTempDir::new(crate::pool::EphemeralSnapshotKind::LiveSalvage)
+            .map_err(|error| {
+                DbError::Sqlite(format!(
+                    "reconstruct live salvage: cannot allocate private snapshot directory: {error}"
+                ))
+            })?;
     let snapshot_path = directory.path().join("salvage.sqlite3");
     let snapshot_text = snapshot_path.to_str().ok_or_else(|| {
         DbError::Sqlite(format!(
@@ -2158,7 +2557,15 @@ pub fn reconstruct_from_archive_with_live_salvage(
         Err(error) => {
             let message = error.to_string();
             if crate::pool::is_corruption_error_message(&message) {
-                let mut stats = reconstruct_from_archive_impl(db_path, storage_root, true)?.stats;
+                let mut stats = reconstruct_from_archive_impl(
+                    db_path,
+                    storage_root,
+                    true,
+                    true,
+                    &mut ReservationReplayProvenance::default(),
+                    &mut None,
+                )?
+                .stats;
                 stats.push_warning(format!(
                     "live salvage source {} could not be materialized because it is corrupt ({message}); rebuilt archive-only candidate",
                     live_salvage_db_path.display()
@@ -2186,7 +2593,9 @@ pub fn reconstruct_from_archive_with_live_salvage(
 /// - missing, symlink, lock, and other non-corruption probe failures still
 ///   refuse so we cannot silently drop DB-only coordination state
 /// - a present file that is not readable SQLite, or that fails full
-///   `integrity_check`, degrades to archive-only (warned, still promotable)
+///   `integrity_check`, produces an archive-only candidate for inspection;
+///   promotion requires validated checkpoint authority or explicit acceptance
+///   of unprotected state
 /// - a merge that fails with a corruption-class error also degrades; the
 ///   merge transaction is rolled back first
 /// - candidate compaction/checkpoint failures always refuse promotion, including
@@ -2203,8 +2612,10 @@ fn reconstruct_from_archive_with_salvage(
     // Salvage is mandatory when the source is a *healthy* readable SQLite
     // file: missing/symlink/lock failures still refuse so we cannot silently
     // drop DB-only coordination state. A source that is present but not a
-    // readable SQLite image — or that fails full integrity_check — must not
-    // block the archive rebuild. Merging a btree-desynced live mailbox is
+    // readable SQLite image — or that fails full integrity_check — can still
+    // produce a candidate for inspection. A skipped source cannot authorize
+    // promotion; that needs independent checkpoint authority or explicit consent.
+    // Merging a btree-desynced live mailbox is
     // how reconstruct injected phantom identities and then refused
     // promotion (br-r6awv / br-eudur).
     let mut salvage_for_merge: Option<&Path> = None;
@@ -2219,20 +2630,30 @@ fn reconstruct_from_archive_with_salvage(
         }
     }
 
+    let mut reservation_provenance = ReservationReplayProvenance::default();
+    let mut checkpoint_manifest = None;
     let ArchiveRebuildResult {
         mut stats,
         message_id_map: archived_message_id_map,
-    } = reconstruct_from_archive_impl(db_path, storage_root, salvage_db_path.is_some())?;
+    } = reconstruct_from_archive_impl(
+        db_path,
+        storage_root,
+        salvage_db_path.is_some(),
+        salvage_for_merge.is_none(),
+        &mut reservation_provenance,
+        &mut checkpoint_manifest,
+    )?;
     if let Some(message) = unreadable_salvage {
         stats.push_warning(format!(
             "salvage source skipped ({message}); \
-             rebuilt archive-only candidate so doctor can promote a heal"
+             rebuilt archive-only candidate whose checkpoint authority must be checked before promotion"
         ));
     }
     if let Some(salvage_db_path) = salvage_for_merge {
         match merge_salvaged_database(
             db_path,
             salvage_db_path,
+            &reservation_provenance,
             &archived_message_id_map,
             &mut stats,
         ) {
@@ -2240,19 +2661,63 @@ fn reconstruct_from_archive_with_salvage(
                 // The merge is committed. A finalization failure must never be
                 // treated as source corruption with a rolled-back transaction:
                 // this candidate already carries DB-only coordination state.
+                stats.recovery_state_from_salvage = true;
+                conn.execute_raw("BEGIN IMMEDIATE").map_err(|error| {
+                    DbError::Sqlite(format!("reconstruct salvage recovery state: {error}"))
+                })?;
+                if let Err(error) = restore_archived_coordination_state(
+                    &conn,
+                    storage_root,
+                    false,
+                    checkpoint_manifest.as_ref(),
+                    &mut stats,
+                ) {
+                    let _ = conn.execute_raw("ROLLBACK");
+                    return Err(error);
+                }
+                conn.execute_raw("COMMIT").map_err(|error| {
+                    DbError::Sqlite(format!(
+                        "reconstruct salvage recovery state commit: {error}"
+                    ))
+                })?;
                 finalize_reconstruction_candidate(conn, db_path, "reconstruct salvage")?;
             }
             Err(error) => {
                 let message = error.to_string();
                 if crate::pool::is_corruption_error_message(&message) {
-                    // Merge rolled back. Keep the archive-only candidate so
-                    // `am doctor reconstruct` can promote a heal instead of
-                    // leaving the mailbox wedged on a corrupt-but-openable source.
+                    // Merge rolled back, including the salvage provenance.
+                    // Keep the candidate for inspection, then evaluate its
+                    // restored checkpoint authority before any promotion.
                     stats.push_warning(format!(
                         "salvage merge from {} failed with corruption ({message}); \
-                         keeping archive-only candidate so doctor can promote a heal",
+                         keeping archive-only candidate whose checkpoint authority must be checked before promotion",
                         salvage_db_path.display()
                     ));
+                    let conn = DbConn::open_file(db_path.to_str().ok_or_else(|| {
+                        DbError::Sqlite("reconstruct candidate path is not UTF-8".to_string())
+                    })?)
+                    .map_err(|error| {
+                        DbError::Sqlite(format!("reconstruct candidate recovery state: {error}"))
+                    })?;
+                    conn.execute_raw("BEGIN IMMEDIATE")
+                        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                    if let Err(error) = restore_archived_coordination_state(
+                        &conn,
+                        storage_root,
+                        true,
+                        checkpoint_manifest.as_ref(),
+                        &mut stats,
+                    ) {
+                        let _ = conn.execute_raw("ROLLBACK");
+                        return Err(error);
+                    }
+                    conn.execute_raw("COMMIT")
+                        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                    finalize_reconstruction_candidate(
+                        conn,
+                        db_path,
+                        "reconstruct archive-only recovery state",
+                    )?;
                 } else {
                     return Err(DbError::Sqlite(format!(
                         "reconstruct salvage merge from {} failed; refusing to promote the archive-only candidate because DB-only coordination state could be lost: {error}",
@@ -2275,7 +2740,8 @@ pub enum SalvageSourceVerdict {
     /// The source validates; its DB-only rows will be merged into the rebuild.
     Mergeable,
     /// The source is unreadable or corrupt. The rebuild proceeds archive-only
-    /// and records this reason as a warning on the promotable candidate.
+    /// and records this reason as a warning; promotion needs validated
+    /// checkpoint authority or explicit acceptance of unprotected state.
     DegradesToArchiveOnly(String),
     /// The source could not be validated for a non-corruption reason, so the
     /// rebuild refuses rather than silently dropping DB-only coordination
@@ -2355,6 +2821,7 @@ fn discover_agents(
     conn: &DbConn,
     agents_dir: &Path,
     project_id: i64,
+    identity_ids: Option<&ArchivedIdentityIds>,
     agent_ids: &mut HashMap<(i64, String), i64>,
     stats: &mut ReconstructStats,
 ) -> DbResult<()> {
@@ -2465,7 +2932,13 @@ fn discover_agents(
         let last_active_ts = parse_ts_from_json(&profile, "last_active_ts")
             .unwrap_or_else(|| inception_ts.unwrap_or_else(crate::now_micros));
         let inception_ts = inception_ts.unwrap_or(last_active_ts);
-        let retired_at = parse_ts_from_json(&profile, "retired_at");
+        let retired_at = parse_reconstructed_agent_lifecycle_timestamp(
+            &profile,
+            "retired_at",
+            last_active_ts,
+            &profile_source,
+            stats,
+        );
         // Exempt agents must remain exempt after rebuilding from the archive;
         // otherwise the inactivity reaper can retire an identity that the
         // operator explicitly protected. Older profiles omit this field.
@@ -2482,14 +2955,60 @@ fn discover_agents(
             crate::models::deregistered_task_timestamp_micros(task_description)
                 .unwrap_or(last_active_ts)
         });
-        let deregistered_at =
-            parse_ts_from_json(&profile, "deregistered_at").or(legacy_deregistered_at);
+        let deregistered_at = parse_reconstructed_agent_lifecycle_timestamp(
+            &profile,
+            "deregistered_at",
+            legacy_deregistered_at.unwrap_or(last_active_ts),
+            &profile_source,
+            stats,
+        )
+        .or(legacy_deregistered_at);
 
+        let archived_id = if let Some(identity_ids) = identity_ids {
+            if archived_identity_field(Some(&profile), "project_id", "agent project")?
+                .is_some_and(|id| id != project_id)
+            {
+                return Err(DbError::Sqlite(format!(
+                    "reconstruct: archived agent {agent_name} belongs to a conflicting project id"
+                )));
+            }
+            let archived_id = archived_identity_id(Some(&profile), "agent")?;
+            identity_ids
+                .agents
+                .get(&(project_id, agent_name.to_ascii_lowercase()))
+                .map_or(Ok(archived_id), |id| {
+                    reconcile_archived_identity_id(archived_id, *id, "agent")
+                })?
+        } else {
+            None
+        };
+        // A duplicate recorded ID is contradictory evidence, not permission to
+        // collapse unrelated profiles through INSERT OR IGNORE. The normal
+        // name deduplication remains for legacy case aliases.
+        if let Some(id) = archived_id {
+            let occupied = conn
+                .query_sync(
+                    "SELECT project_id, name FROM agents WHERE id = ?",
+                    &[Value::BigInt(id)],
+                )
+                .map_err(|error| DbError::Sqlite(format!("inspect archived agent id: {error}")))?;
+            if let Some(row) = occupied.first()
+                && (row.get_named::<i64>("project_id").ok() != Some(project_id)
+                    || row
+                        .get_named::<String>("name")
+                        .is_ok_and(|name| !name.eq_ignore_ascii_case(&agent_name)))
+            {
+                return Err(DbError::Sqlite(format!(
+                    "reconstruct: archived agent id {id} is claimed by conflicting identities"
+                )));
+            }
+        }
         conn.execute_sync(
             "INSERT OR IGNORE INTO agents \
-             (project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy, retired_at, reaper_exempt) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy, retired_at, reaper_exempt) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
+                archived_id.map_or(Value::Null, Value::BigInt),
                 Value::BigInt(project_id),
                 Value::Text(agent_name.clone()),
                 Value::Text(program),
@@ -2513,6 +3032,11 @@ fn discover_agents(
             "name",
             &agent_name,
         )?;
+        if archived_id.is_some_and(|id| id != aid) {
+            return Err(DbError::Sqlite(format!(
+                "reconstruct: archived agent {agent_name} has conflicting numeric ids"
+            )));
+        }
         if let Some(deregistered_at) = deregistered_at {
             conn.execute_sync(
                 "INSERT OR IGNORE INTO agent_deregistrations (agent_id, deregistered_at) \
@@ -2526,6 +3050,7 @@ fn discover_agents(
             })?;
         }
         agent_ids.insert((project_id, agent_name), aid);
+        stats.archived_profile_agent_ids.insert(aid);
         stats.agents += 1;
     }
 
@@ -2819,8 +3344,14 @@ fn parse_and_insert_message(
         stats,
     );
 
-    // Ensure sender agent exists
-    let sender_id = ensure_agent_exists(conn, project_id, &sender_name, agent_ids)?;
+    let sender_id = resolve_archive_message_agent(
+        conn,
+        project_id,
+        &sender_name,
+        json_str(&msg, "sender_project").or_else(|| json_str(&msg, "sender_project_slug")),
+        agent_ids,
+        stats,
+    )?;
 
     let (recipients_json, to_names, cc_names, bcc_names) =
         normalize_archive_recipients_json(&msg, &file_path.display().to_string(), stats);
@@ -3045,7 +3576,8 @@ fn parse_and_insert_message(
             )? {
                 continue;
             }
-            let aid = ensure_agent_exists(conn, project_id, name, agent_ids)?;
+            let aid =
+                resolve_archive_message_agent(conn, project_id, name, None, agent_ids, stats)?;
             insert_recipient(conn, message_id, aid, kind)?;
             stats.recipients += 1;
         }
@@ -3244,7 +3776,83 @@ fn validated_recovered_archive_metadata(
     )
 }
 
+/// Resolve an archived message participant using project-qualified evidence,
+/// then local identity, then one unambiguous archived profile elsewhere.
+/// Legacy envelopes omit sender project information, but a global profile pass
+/// still recovers the common cross-project case without inventing an agent.
+fn resolve_archive_message_agent(
+    conn: &DbConn,
+    project_id: i64,
+    raw_name: &str,
+    explicit_project: Option<&str>,
+    agent_ids: &mut HashMap<(i64, String), i64>,
+    stats: &mut ReconstructStats,
+) -> DbResult<i64> {
+    let qualified = raw_name
+        .strip_prefix("project:")
+        .and_then(|rest| rest.rsplit_once('#').map(|(project, name)| (name, project)))
+        .or_else(|| raw_name.split_once('@'));
+    let (name, qualified_project) = qualified.map_or((raw_name, None), |(name, project)| {
+        (name.trim(), Some(project.trim()))
+    });
+    let explicit_project = explicit_project.or(qualified_project);
+    if name.is_empty() || explicit_project.is_some_and(|project| project.trim().is_empty()) {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: empty project-qualified agent identity {raw_name:?}"
+        )));
+    }
+    if let Some(project) = explicit_project {
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM projects WHERE slug = ? OR human_key = ?",
+                &[
+                    Value::Text(project.to_string()),
+                    Value::Text(project.to_string()),
+                ],
+            )
+            .map_err(|error| DbError::Sqlite(format!("resolve archived agent project: {error}")))?;
+        let [row] = rows.as_slice() else {
+            return Err(DbError::Sqlite(format!(
+                "reconstruct: agent {name:?} names missing or ambiguous project {project:?}"
+            )));
+        };
+        let explicit_id = row
+            .get_named::<i64>("id")
+            .map_err(|error| DbError::Sqlite(format!("decode archived agent project: {error}")))?;
+        return ensure_agent_exists(conn, explicit_id, name, agent_ids);
+    }
+
+    if let Some((_, id)) = agent_ids
+        .iter()
+        .find(|((pid, candidate), _)| *pid == project_id && candidate.eq_ignore_ascii_case(name))
+    {
+        return Ok(*id);
+    }
+    let candidates: BTreeSet<i64> = agent_ids
+        .iter()
+        .filter(|((_, candidate), id)| {
+            candidate.eq_ignore_ascii_case(name) && stats.archived_profile_agent_ids.contains(*id)
+        })
+        .map(|(_, id)| *id)
+        .collect();
+    if candidates.len() == 1 {
+        return Ok(*candidates.first().expect("one archived profile"));
+    }
+    if candidates.len() > 1 {
+        stats.push_warning(format!(
+            "Archive participant {name:?} is ambiguous across {} other projects; \
+             retained a local placeholder instead of assigning another agent's identity",
+            candidates.len()
+        ));
+    }
+    ensure_agent_exists(conn, project_id, name, agent_ids)
+}
+
 /// Ensure an agent row exists, creating a placeholder if needed.
+///
+/// Reservations are project-local and use this directly. Message identities
+/// must first use `resolve_archive_message_agent` because a real cross-project
+/// participant must never be replaced by a same-named local placeholder.
 fn ensure_agent_exists(
     conn: &DbConn,
     project_id: i64,
@@ -3613,6 +4221,7 @@ fn sync_reconstructed_message_recipients_json(conn: &DbConn, message_id: i64) ->
     })
 }
 
+#[derive(Clone)]
 struct ArchivedFileReservation {
     reservation_id: Option<i64>,
     /// DB generation token this artifact was written by (br-n8qh6), from the
@@ -3627,6 +4236,19 @@ struct ArchivedFileReservation {
     created_ts: i64,
     expires_ts: i64,
     released_ts: Option<i64>,
+    revision: i64,
+}
+
+/// The source generation and row id are the only evidence that permits a
+/// mutable intent comparison during salvage. Target row ids may be remapped,
+/// and stable lease identities can merge across unrelated DB generations.
+#[derive(Default)]
+struct ReservationReplayProvenance {
+    snapshots: HashMap<(i64, String, i64), (i64, ArchivedFileReservation)>,
+    /// Stable-identity merges may combine evidence from different generations
+    /// or unstamped legacy artifacts. One source cannot later replace their
+    /// combined intent just because its own revision advanced.
+    coalesced_targets: HashSet<i64>,
 }
 
 fn reservation_artifact_paths(reservations_dir: &Path) -> Vec<PathBuf> {
@@ -3654,7 +4276,7 @@ fn reservation_artifact_paths(reservations_dir: &Path) -> Vec<PathBuf> {
 fn parse_archived_file_reservation(
     file_path: &Path,
     stats: &mut ReconstructStats,
-) -> Option<ArchivedFileReservation> {
+) -> DbResult<Option<ArchivedFileReservation>> {
     let reservation_data = match read_archive_text_capped(file_path) {
         Ok(data) => data,
         Err(e) => {
@@ -3663,7 +4285,7 @@ fn parse_archived_file_reservation(
                 "Cannot read reservation artifact {}: {e}",
                 file_path.display()
             ));
-            return None;
+            return Ok(None);
         }
     };
 
@@ -3675,7 +4297,7 @@ fn parse_archived_file_reservation(
                 "Cannot parse reservation artifact {}: {e}",
                 file_path.display()
             ));
-            return None;
+            return Ok(None);
         }
     };
 
@@ -3690,7 +4312,19 @@ fn parse_archived_file_reservation(
             "Reservation artifact {} is missing path_pattern/path",
             file_path.display()
         ));
-        return None;
+        return Ok(None);
+    };
+
+    // An explicit but invalid revision is contradictory ordering evidence.
+    // Skipping it would allow an older shared snapshot to become authority.
+    let revision = match reservation.get("revision") {
+        None => 0,
+        Some(value) => value.as_i64().filter(|revision| *revision >= 0).ok_or_else(|| {
+            DbError::Sqlite(format!(
+                "reconstruct: invalid reservation revision in {}; refusing an ambiguous lease snapshot",
+                file_path.display()
+            ))
+        })?,
     };
 
     let agent_name = normalized_archive_agent_name(json_str(&reservation, "agent"))
@@ -3709,23 +4343,50 @@ fn parse_archived_file_reservation(
         .or_else(|| parse_ts_from_json(&reservation, "created"))
         .unwrap_or(0);
     let expires_ts = parse_ts_from_json(&reservation, "expires_ts").unwrap_or(created_ts);
-    let released_ts = parse_ts_from_json(&reservation, "released_ts");
-    let reservation_id = reservation
+    let released_ts =
+        parse_ts_from_json(&reservation, "released_ts").filter(|timestamp| *timestamp > 0);
+    let payload_id = reservation
         .get("id")
         .and_then(serde_json::Value::as_i64)
         .filter(|id| *id > 0);
 
-    // Generation token: prefer the filename (`id-<id>-g<generation>.json`), then
-    // fall back to the artifact's own `db_generation` field so a mirror
-    // (`sha1(pattern).json`) or a legacy-named-but-stamped file still attributes.
-    let generation = file_path
+    let filename_identity = file_path
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(mcp_agent_mail_core::reservation_artifact::parse_reservation_artifact_filename)
-        .and_then(|parsed| parsed.generation)
-        .or_else(|| json_str(&reservation, "db_generation").map(str::to_string));
+        .and_then(mcp_agent_mail_core::reservation_artifact::parse_reservation_artifact_filename);
+    let content_generation = match reservation.get("db_generation") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) if value.is_empty() => None,
+        Some(serde_json::Value::String(value))
+            if value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(DbError::Sqlite(format!(
+                "reconstruct: invalid reservation generation in {}",
+                file_path.display()
+            )));
+        }
+    };
+    if let Some(identity) = &filename_identity
+        && (payload_id.is_some_and(|id| id != identity.id)
+            || matches!(
+                (&identity.generation, &content_generation),
+                (Some(filename), Some(content)) if filename != content
+            ))
+    {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: reservation filename and payload identity disagree in {}; refusing to order unrelated snapshots",
+            file_path.display()
+        )));
+    }
+    let reservation_id = payload_id.or_else(|| filename_identity.as_ref().map(|value| value.id));
+    let generation = filename_identity
+        .and_then(|value| value.generation)
+        .or(content_generation);
 
-    Some(ArchivedFileReservation {
+    Ok(Some(ArchivedFileReservation {
         reservation_id,
         generation,
         agent_name,
@@ -3735,7 +4396,75 @@ fn parse_archived_file_reservation(
         created_ts,
         expires_ts,
         released_ts,
-    })
+        revision,
+    }))
+}
+
+/// Merge snapshots only after their source generation and row id match.
+/// Release is terminal independently of revision; the largest revision owns
+/// mutable intent even when an older terminal snapshot is encountered later.
+fn merge_same_generation_reservation(
+    current: &mut ArchivedFileReservation,
+    incoming: &ArchivedFileReservation,
+    evidence: &str,
+) -> DbResult<()> {
+    if current.agent_name != incoming.agent_name
+        || current.path_pattern != incoming.path_pattern
+        || current.created_ts != incoming.created_ts
+    {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: conflicting immutable reservation identity in {evidence}"
+        )));
+    }
+    let intent_differs = current.exclusive != incoming.exclusive
+        || current.reason != incoming.reason
+        || current.expires_ts != incoming.expires_ts;
+    if current.revision > 0 && current.revision == incoming.revision && intent_differs {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: conflicting reservation snapshots at revision {} in {evidence}; refusing to guess intent",
+            current.revision
+        )));
+    }
+    // Committed active mutations never shorten expiry. A larger revision with
+    // a shorter active lease is contradictory evidence, not permission to
+    // discard the longer protection. Check both encounter orders; a terminal
+    // snapshot remains authoritative independently of its captured expiry.
+    let both_active = current.released_ts.is_none_or(|timestamp| timestamp <= 0)
+        && incoming.released_ts.is_none_or(|timestamp| timestamp <= 0);
+    if both_active
+        && ((incoming.revision > current.revision && incoming.expires_ts < current.expires_ts)
+            || (incoming.revision < current.revision && incoming.expires_ts > current.expires_ts))
+    {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: a newer reservation revision has a shorter active expiry in {evidence}; refusing to weaken lease protection"
+        )));
+    }
+
+    if incoming.revision > current.revision {
+        current.exclusive = incoming.exclusive;
+        current.reason.clone_from(&incoming.reason);
+        current.expires_ts = incoming.expires_ts;
+        current.revision = incoming.revision;
+    } else if current.revision == 0 && incoming.revision == 0 {
+        // Legacy snapshots have no intent clock. Preserve the longest lease
+        // and strongest exclusion; never choose a shared downgrade by filename.
+        if (incoming.expires_ts, incoming.reason.as_str())
+            > (current.expires_ts, current.reason.as_str())
+        {
+            current.reason.clone_from(&incoming.reason);
+        }
+        current.expires_ts = current.expires_ts.max(incoming.expires_ts);
+        current.exclusive |= incoming.exclusive;
+    }
+    current.released_ts = match (
+        current.released_ts.filter(|timestamp| *timestamp > 0),
+        incoming.released_ts.filter(|timestamp| *timestamp > 0),
+    ) {
+        (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
+        (Some(existing), None) => Some(existing),
+        (None, incoming) => incoming,
+    };
+    Ok(())
 }
 
 fn insert_archived_file_reservation(
@@ -3745,19 +4474,9 @@ fn insert_archived_file_reservation(
     file_path: &Path,
     agent_ids: &mut HashMap<(i64, String), i64>,
     used_reservation_ids: &mut HashSet<i64>,
-    seen_reservations: &mut HashSet<(i64, String, i64)>,
     seen_reservation_identities: &mut HashMap<ReservationIdentity, i64>,
-) -> DbResult<()> {
+) -> DbResult<(i64, bool)> {
     let agent_id = ensure_agent_exists(conn, project_id, &reservation.agent_name, agent_ids)?;
-
-    // Dedup the two on-disk artifacts of one reservation (id file + sha1 mirror)
-    // and exact re-scans before interpreting lifecycle variants across generations.
-    if let Some(id) = reservation.reservation_id {
-        let generation_key = reservation.generation.clone().unwrap_or_default();
-        if !seen_reservations.insert((project_id, generation_key, id)) {
-            return Ok(());
-        }
-    }
 
     let stable_identity = (
         project_id,
@@ -3772,10 +4491,10 @@ fn insert_archived_file_reservation(
     // already-imported row instead of minting a fresh phantom id.
     if let Some(existing_id) = seen_reservation_identities.get(&stable_identity).copied() {
         merge_archived_file_reservation_lifecycle(conn, existing_id, reservation)?;
-        return Ok(());
+        return Ok((existing_id, true));
     }
 
-    let columns_no_id = "project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts";
+    let columns_no_id = "project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts, revision";
     let values_no_id = [
         Value::BigInt(project_id),
         Value::BigInt(agent_id),
@@ -3785,6 +4504,7 @@ fn insert_archived_file_reservation(
         Value::BigInt(reservation.created_ts),
         Value::BigInt(reservation.expires_ts),
         reservation.released_ts.map_or(Value::Null, Value::BigInt),
+        Value::BigInt(reservation.revision),
     ];
 
     // A fresh-id insert (no explicit id) — used for legacy no-id artifacts and for
@@ -3792,7 +4512,7 @@ fn insert_archived_file_reservation(
     let insert_fresh = |conn: &DbConn| -> DbResult<i64> {
         conn.execute_sync(
             &format!(
-                "INSERT INTO file_reservations ({columns_no_id}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO file_reservations ({columns_no_id}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             &values_no_id,
         )
@@ -3807,16 +4527,17 @@ fn insert_archived_file_reservation(
 
     let Some(id) = reservation.reservation_id else {
         let inserted_id = insert_fresh(conn)?;
+        used_reservation_ids.insert(inserted_id);
         seen_reservation_identities.insert(stable_identity, inserted_id);
-        return Ok(());
+        return Ok((inserted_id, false));
     };
 
     let inserted_id = if used_reservation_ids.insert(id) {
         // First artifact to claim this id — preserve it verbatim.
         conn.execute_sync(
             &format!(
-                "INSERT OR REPLACE INTO file_reservations (id, {columns_no_id}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO file_reservations (id, {columns_no_id}) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             &[
                 Value::BigInt(id),
@@ -3828,6 +4549,7 @@ fn insert_archived_file_reservation(
                 Value::BigInt(reservation.created_ts),
                 Value::BigInt(reservation.expires_ts),
                 reservation.released_ts.map_or(Value::Null, Value::BigInt),
+                Value::BigInt(reservation.revision),
             ],
         )
         .map_err(|e| {
@@ -3843,8 +4565,9 @@ fn insert_archived_file_reservation(
         // preserved instead of overwriting the earlier one (br-n8qh6).
         insert_fresh(conn)?
     };
+    used_reservation_ids.insert(inserted_id);
     seen_reservation_identities.insert(stable_identity, inserted_id);
-    Ok(())
+    Ok((inserted_id, false))
 }
 
 fn merge_archived_file_reservation_lifecycle(
@@ -3854,7 +4577,7 @@ fn merge_archived_file_reservation_lifecycle(
 ) -> DbResult<()> {
     let rows = conn
         .query_sync(
-            "SELECT reason, expires_ts, released_ts FROM file_reservations WHERE id = ? LIMIT 1",
+            "SELECT reason, expires_ts, released_ts, revision FROM file_reservations WHERE id = ? LIMIT 1",
             &[Value::BigInt(existing_id)],
         )
         .map_err(|e| {
@@ -3873,9 +4596,17 @@ fn merge_archived_file_reservation_lifecycle(
             "reconstruct: decode expires_ts for file reservation {existing_id}: {e}"
         ))
     })?;
-    let existing_released = row.get_named::<Option<i64>>("released_ts").map_err(|e| {
+    let existing_released = row
+        .get_named::<Option<i64>>("released_ts")
+        .map_err(|e| {
+            DbError::Sqlite(format!(
+                "reconstruct: decode released_ts for file reservation {existing_id}: {e}"
+            ))
+        })?
+        .filter(|timestamp| *timestamp > 0);
+    let existing_revision = row.get_named::<i64>("revision").map_err(|e| {
         DbError::Sqlite(format!(
-            "reconstruct: decode released_ts for file reservation {existing_id}: {e}"
+            "reconstruct: decode revision for file reservation {existing_id}: {e}"
         ))
     })?;
 
@@ -3906,11 +4637,14 @@ fn merge_archived_file_reservation_lifecycle(
     };
 
     conn.execute_sync(
-        "UPDATE file_reservations SET reason = ?, expires_ts = ?, released_ts = ? WHERE id = ?",
+        "UPDATE file_reservations SET reason = ?, expires_ts = ?, released_ts = ?, revision = ? WHERE id = ?",
         &[
             Value::Text(merged_reason),
             Value::BigInt(merged_expires),
             merged_released.map_or(Value::Null, Value::BigInt),
+            // Counters from unrelated generations do not order their intent.
+            // Carry their maximum only as a floor for the new DB generation.
+            Value::BigInt(existing_revision.max(incoming.revision)),
             Value::BigInt(existing_id),
         ],
     )
@@ -3933,24 +4667,52 @@ fn discover_file_reservations(
     project_id: i64,
     agent_ids: &mut HashMap<(i64, String), i64>,
     used_reservation_ids: &mut HashSet<i64>,
-    seen_reservations: &mut HashSet<(i64, String, i64)>,
+    provenance: &mut ReservationReplayProvenance,
     seen_reservation_identities: &mut HashMap<ReservationIdentity, i64>,
     stats: &mut ReconstructStats,
 ) -> DbResult<()> {
+    let mut selected: Vec<(PathBuf, ArchivedFileReservation)> = Vec::new();
+    let mut by_generation: HashMap<(String, i64), usize> = HashMap::new();
     for file_path in reservation_artifact_paths(reservations_dir) {
-        let Some(reservation) = parse_archived_file_reservation(&file_path, stats) else {
+        let Some(reservation) = parse_archived_file_reservation(&file_path, stats)? else {
             continue;
         };
-        insert_archived_file_reservation(
+        if let (Some(generation), Some(id)) = (&reservation.generation, reservation.reservation_id)
+        {
+            let key = (generation.clone(), id);
+            if let Some(index) = by_generation.get(&key).copied() {
+                merge_same_generation_reservation(
+                    &mut selected[index].1,
+                    &reservation,
+                    &file_path.display().to_string(),
+                )?;
+                continue;
+            }
+            by_generation.insert(key, selected.len());
+        }
+        selected.push((file_path, reservation));
+    }
+
+    for (file_path, reservation) in selected {
+        let (target_id, coalesced) = insert_archived_file_reservation(
             conn,
             project_id,
             &reservation,
             &file_path,
             agent_ids,
             used_reservation_ids,
-            seen_reservations,
             seen_reservation_identities,
         )?;
+        if coalesced {
+            provenance.coalesced_targets.insert(target_id);
+        }
+        if let (Some(generation), Some(id)) = (&reservation.generation, reservation.reservation_id)
+        {
+            provenance.snapshots.insert(
+                (project_id, generation.clone(), id),
+                (target_id, reservation),
+            );
+        }
     }
 
     Ok(())
@@ -4048,6 +4810,24 @@ fn message_identity_already_present(
     subject: &str,
 ) -> DbResult<bool> {
     Ok(message_identity_existing_id(conn, project_id, created_ts, subject)?.is_some())
+}
+
+fn restore_salvaged_sender_identity(
+    conn: &DbConn,
+    message_id: i64,
+    mapped_sender: Option<i64>,
+) -> DbResult<()> {
+    // A matching message's readable source can disambiguate legacy envelopes
+    // that stored only a bare sender name. Missing source identities still
+    // leave the archive sender untouched; never fabricate a dedup placeholder.
+    if let Some(sender_id) = mapped_sender {
+        conn.execute_sync(
+            "UPDATE messages SET sender_id = ? WHERE id = ?",
+            &[Value::BigInt(sender_id), Value::BigInt(message_id)],
+        )
+        .map_err(|error| DbError::Sqlite(format!("restore salvaged sender: {error}")))?;
+    }
+    Ok(())
 }
 
 fn message_project_id(conn: &DbConn, message_id: i64) -> DbResult<Option<i64>> {
@@ -4250,6 +5030,36 @@ fn merge_salvaged_created_at(current_created_at: i64, salvaged_created_at: i64) 
 /// identity on every recovery and refused promotion (br-r6awv).
 fn salvage_ts_or_zero<E>(value: Result<i64, E>) -> i64 {
     value.unwrap_or(0)
+}
+
+/// A non-NULL receipt or expiry must never silently become NULL on a decode
+/// failure. Missing legacy columns are disclosed by the schema provenance gate;
+/// present values must be integers or unambiguous legacy timestamp text.
+fn salvage_optional_timestamp(
+    row: &sqlmodel_core::Row,
+    column: &str,
+    present: bool,
+) -> DbResult<Option<i64>> {
+    if !present {
+        return Ok(None);
+    }
+    match row.get_named::<Option<i64>>(column) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let parsed = row.get_named::<String>(column).ok().and_then(|value| {
+                let value = value.trim();
+                value
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| crate::iso_to_micros(&value.replacen(' ', "T", 1)))
+            });
+            parsed.map(Some).ok_or_else(|| {
+                DbError::Sqlite(format!(
+                    "reconstruct salvage: cannot decode non-null {column}; refusing to erase receipt/contact state: {error}"
+                ))
+            })
+        }
+    }
 }
 
 fn merge_salvaged_inception_ts(current_inception_ts: i64, salvaged_inception_ts: i64) -> i64 {
@@ -4645,10 +5455,65 @@ fn enrich_existing_agent_from_salvage(
     Ok(())
 }
 
+/// Missing tables and optional-column defaults are useful for inspecting old or
+/// damaged images, but cannot prove that database-only state was recovered.
+/// Keep that distinction separate from SQLite integrity and merge success.
+fn salvage_has_required_state_schema(
+    conn: &DbConn,
+    source: &Path,
+    stats: &mut ReconstructStats,
+) -> DbResult<bool> {
+    let required: &[(&str, &[&str])] = &[
+        ("projects", &["id", "slug", "human_key"]),
+        ("agents", &["id", "project_id", "name"]),
+        ("messages", &["id", "project_id", "sender_id"]),
+        (
+            "message_recipients",
+            &["message_id", "agent_id", "kind", "read_ts", "ack_ts"],
+        ),
+        (
+            "project_mailbox_receipts",
+            &["message_id", "agent_id", "read_ts", "ack_ts"],
+        ),
+        ("agent_links", &["status", "expires_ts"]),
+        ("products", &["id", "product_uid", "name"]),
+        ("product_project_links", &["product_id", "project_id"]),
+    ];
+    let mut complete = true;
+    for (table, required_columns) in required {
+        if !table_exists(conn, table)? {
+            complete = false;
+            stats.push_warning(format!(
+                "salvage source {} lacks required state table {table}; candidate inspection is allowed but promotion requires explicit state-loss acceptance",
+                source.display()
+            ));
+            continue;
+        }
+        let columns = table_columns(conn, table)?;
+        let missing = required_columns
+            .iter()
+            .copied()
+            .filter(|column| !columns.contains(*column))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            complete = false;
+            stats.push_warning(format!(
+                "salvage source {} lacks required state schema {table}.{{{}}}; candidate inspection is allowed but promotion requires explicit state-loss acceptance",
+                source.display(),
+                missing.join(", ")
+            ));
+        }
+    }
+    // The delivery-history merger separately checks migration, trigger and
+    // sequence authority, including legacy sources predating delivery cursors.
+    Ok(complete)
+}
+
 #[allow(clippy::too_many_lines)]
 fn merge_salvaged_database(
     target_db_path: &Path,
     salvage_db_path: &Path,
+    reservation_provenance: &ReservationReplayProvenance,
     archived_message_id_map: &HashMap<(i64, i64), i64>,
     stats: &mut ReconstructStats,
 ) -> DbResult<DbConn> {
@@ -4677,6 +5542,24 @@ fn merge_salvaged_database(
     let has_products = table_exists(&salvage_conn, "products")?;
     let has_product_project_links = table_exists(&salvage_conn, "product_project_links")?;
     let has_proof_gate_consumed_nonces = table_exists(&salvage_conn, "proof_gate_consumed_nonces")?;
+    let salvage_generation = if has_file_reservations && table_exists(&salvage_conn, "db_identity")?
+    {
+        salvage_conn
+            .query_sync(
+                "SELECT generation_id FROM db_identity WHERE singleton = 0",
+                &[],
+            )
+            .map_err(|error| {
+                DbError::Sqlite(format!(
+                    "reconstruct salvage: read reservation source generation: {error}"
+                ))
+            })?
+            .first()
+            .and_then(|row| row.get_named::<String>("generation_id").ok())
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    } else {
+        None
+    };
 
     if !(has_projects
         || has_agents
@@ -4694,9 +5577,12 @@ fn merge_salvaged_database(
             "Salvage database {} contained none of the expected mail/product tables",
             salvage_db_path.display()
         ));
+        stats.salvage = ReconstructionSalvage::Incomplete;
         return Ok(target_conn);
     }
 
+    let complete_state_schema =
+        salvage_has_required_state_schema(&salvage_conn, salvage_db_path, stats)?;
     target_conn
         .execute_raw("BEGIN IMMEDIATE;")
         .map_err(|e| DbError::Sqlite(format!("reconstruct salvage: begin transaction: {e}")))?;
@@ -4709,6 +5595,7 @@ fn merge_salvaged_database(
         let mut salvage_reply_message_id_map: HashMap<(i64, i64), i64> = HashMap::new();
         let mut pending_salvage_reply_edges: Vec<PendingReplyEdge> = Vec::new();
         let mut reservation_id_map: HashMap<i64, i64> = HashMap::new();
+        let mut coalesced_reservation_targets = reservation_provenance.coalesced_targets.clone();
         let mut product_id_map: HashMap<i64, i64> = HashMap::new();
         // `None` means the source explicitly records a deregistration but its
         // timestamp is absent or unreadable. The state itself remains
@@ -5147,7 +6034,10 @@ fn merge_salvaged_database(
 
         if has_file_reservations {
             let reservation_columns = table_columns(&salvage_conn, "file_reservations")?;
-            let reservation_select = build_salvage_select(
+            let has_reservation_revision = reservation_columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case("revision"));
+            let mut reservation_select = build_salvage_select(
                 "file_reservations",
                 &reservation_columns,
                 &["id", "project_id", "agent_id", "path_pattern"],
@@ -5167,6 +6057,12 @@ fn merge_salvaged_database(
                     salvage_db_path.display()
                 ))
             })?;
+            if has_reservation_revision {
+                // SQLite column names are case-insensitive, while decoded row
+                // labels need a stable spelling. A present `Revision` column
+                // must never be mistaken for legacy absence or decoded as zero.
+                reservation_select.push_str(", revision AS revision");
+            }
             let reservation_rows = salvage_conn
                 .query_sync(
                     &format!("SELECT {reservation_select} FROM file_reservations ORDER BY id"),
@@ -5263,28 +6159,53 @@ fn merge_salvaged_database(
                 // wedge doctor (br-r6awv).
                 let created_ts = salvage_ts_or_zero(row.get_named::<i64>("created_ts"));
                 let expires_ts = row.get_named::<i64>("expires_ts").unwrap_or(created_ts);
-                let released_ts = row.get_named::<i64>("released_ts").ok();
+                let released_ts = row
+                    .get_named::<i64>("released_ts")
+                    .ok()
+                    .filter(|timestamp| *timestamp > 0);
+                let revision = if has_reservation_revision {
+                    row.get_named::<i64>("revision").map_err(|error| {
+                        DbError::Sqlite(format!(
+                            "reconstruct salvage: invalid revision for reservation {source_reservation_id}: {error}"
+                        ))
+                    })?
+                } else {
+                    0
+                };
+                if revision < 0 {
+                    return Err(DbError::Sqlite(format!(
+                        "reconstruct salvage: negative revision for reservation {source_reservation_id}"
+                    )));
+                }
 
                 // Numeric ids are local to the source database. Resolve the
-                // logical reservation through remapped stable project/agent
-                // identities plus the promotion identity key (path, exclusive,
-                // created_ts). Exclusive belongs in the lookup: it is part of
-                // reservation identity, and a mismatch must insert a second
-                // lease rather than fail the whole salvage merge (that error
-                // is not corruption-class and would refuse the archive-only
-                // candidate, br-r6awv).
+                // exact replayed row only when its generation/id provenance is
+                // proven. Otherwise retain the conservative stable-identity
+                // lookup, including exclusive: counters in unrelated generations
+                // cannot justify overwriting another lease's intent.
+                let replayed = salvage_generation.as_ref().and_then(|generation| {
+                    reservation_provenance.snapshots.get(&(
+                        target_project_id,
+                        generation.clone(),
+                        source_reservation_id,
+                    ))
+                });
+                let (identity_column, identity_value) = replayed
+                    .map_or(("exclusive", exclusive), |(target_id, _)| {
+                        ("id", *target_id)
+                    });
                 let existing_rows = target_conn
                     .query_sync(
-                        "SELECT id, exclusive, reason, expires_ts, released_ts \
+                        &format!("SELECT id, exclusive, reason, expires_ts, released_ts, revision \
                          FROM file_reservations \
                          WHERE project_id = ? AND agent_id = ? AND path_pattern = ? \
-                           AND exclusive = ? AND created_ts = ? \
-                         ORDER BY id",
+                           AND {identity_column} = ? AND created_ts = ? \
+                         ORDER BY id"),
                         &[
                             Value::BigInt(target_project_id),
                             Value::BigInt(target_agent_id),
                             Value::Text(path_pattern.clone()),
-                            Value::BigInt(exclusive),
+                            Value::BigInt(identity_value),
                             Value::BigInt(created_ts),
                         ],
                     )
@@ -5293,6 +6214,11 @@ fn merge_salvaged_database(
                             "reconstruct salvage: resolve reservation {source_reservation_id} by stable identity: {e}"
                         ))
                     })?;
+                if replayed.is_some() && existing_rows.is_empty() {
+                    return Err(DbError::Sqlite(format!(
+                        "reconstruct salvage: conflicting immutable identity for reservation {source_reservation_id} in its archived generation"
+                    )));
+                }
                 if existing_rows.len() > 1 {
                     stats.push_warning(format!(
                         "salvaged reservation {source_reservation_id} matched {} target rows for the same identity; using the earliest id and keeping the archive candidate",
@@ -5306,29 +6232,97 @@ fn merge_salvaged_database(
                             "reconstruct salvage: decode target reservation id: {e}"
                         ))
                     })?;
+                    if replayed.is_none() {
+                        // Another source row can coalesce into this target
+                        // before its proven generation/id is processed later
+                        // in the salvage scan. Protect that evidence too.
+                        coalesced_reservation_targets.insert(target_reservation_id);
+                    }
+                    let current_exclusive = existing.get_named::<i64>("exclusive").unwrap_or(1);
                     let current_reason = existing.get_named::<String>("reason").unwrap_or_default();
                     let current_expires_ts = existing
                         .get_named::<i64>("expires_ts")
                         .unwrap_or(expires_ts);
-                    let current_released_ts = existing.get_named::<i64>("released_ts").ok();
-                    let merged_reason = if current_reason.is_empty() {
-                        reason.clone()
-                    } else {
-                        current_reason.clone()
-                    };
-                    let merged_expires_ts = current_expires_ts.max(expires_ts);
-                    let merged_released_ts = current_released_ts.or(released_ts);
-                    if merged_reason != current_reason
+                    let current_released_ts = existing
+                        .get_named::<i64>("released_ts")
+                        .ok()
+                        .filter(|timestamp| *timestamp > 0);
+                    let current_revision =
+                        existing.get_named::<i64>("revision").map_err(|error| {
+                            DbError::Sqlite(format!(
+                                "reconstruct salvage: decode target reservation revision: {error}"
+                            ))
+                        })?;
+                    let (merged_exclusive, merged_reason, merged_expires_ts, merged_released_ts) =
+                        if let Some((_, archived)) = replayed {
+                            let mut selected = archived.clone();
+                            let mut incoming = archived.clone();
+                            incoming.exclusive = exclusive != 0;
+                            incoming.reason.clone_from(&reason);
+                            incoming.expires_ts = expires_ts;
+                            incoming.released_ts = released_ts;
+                            incoming.revision = revision;
+                            merge_same_generation_reservation(
+                                &mut selected,
+                                &incoming,
+                                &format!("salvaged reservation {source_reservation_id}"),
+                            )?;
+                            if coalesced_reservation_targets.contains(&target_reservation_id) {
+                                let source_intent_changed = selected.exclusive
+                                    != archived.exclusive
+                                    || selected.reason != archived.reason
+                                    || selected.expires_ts != archived.expires_ts;
+                                let target_intent_differs = i64::from(selected.exclusive)
+                                    != current_exclusive
+                                    || selected.reason != current_reason
+                                    || selected.expires_ts != current_expires_ts;
+                                if source_intent_changed && target_intent_differs {
+                                    return Err(DbError::Sqlite(format!(
+                                        "reconstruct salvage: reservation {source_reservation_id} has newer mutable intent but its target combines different archive identities; refusing to overwrite unrelated reservation evidence"
+                                    )));
+                                }
+                                (
+                                    current_exclusive,
+                                    current_reason.clone(),
+                                    current_expires_ts,
+                                    current_released_ts.or(selected.released_ts),
+                                )
+                            } else {
+                                (
+                                    i64::from(selected.exclusive),
+                                    selected.reason,
+                                    selected.expires_ts,
+                                    current_released_ts.or(selected.released_ts),
+                                )
+                            }
+                        } else {
+                            (
+                                current_exclusive,
+                                if current_reason.is_empty() {
+                                    reason.clone()
+                                } else {
+                                    current_reason.clone()
+                                },
+                                current_expires_ts.max(expires_ts),
+                                current_released_ts.or(released_ts),
+                            )
+                        };
+                    let merged_revision = current_revision.max(revision);
+                    if merged_exclusive != current_exclusive
+                        || merged_reason != current_reason
                         || merged_expires_ts != current_expires_ts
                         || merged_released_ts != current_released_ts
+                        || merged_revision != current_revision
                     {
                         target_conn
                             .execute_sync(
-                                "UPDATE file_reservations SET reason = ?, expires_ts = ?, released_ts = ? WHERE id = ?",
+                                "UPDATE file_reservations SET exclusive = ?, reason = ?, expires_ts = ?, released_ts = ?, revision = ? WHERE id = ?",
                                 &[
+                                    Value::BigInt(merged_exclusive),
                                     Value::Text(merged_reason),
                                     Value::BigInt(merged_expires_ts),
                                     merged_released_ts.map_or(Value::Null, Value::BigInt),
+                                    Value::BigInt(merged_revision),
                                     Value::BigInt(target_reservation_id),
                                 ],
                             )
@@ -5344,8 +6338,8 @@ fn merge_salvaged_database(
                     target_conn
                         .execute_sync(
                             "INSERT INTO file_reservations \
-                             (project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts) \
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts, revision) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             &[
                                 Value::BigInt(target_project_id),
                                 Value::BigInt(target_agent_id),
@@ -5355,6 +6349,7 @@ fn merge_salvaged_database(
                                 Value::BigInt(created_ts),
                                 Value::BigInt(expires_ts),
                                 released_ts.map_or(Value::Null, Value::BigInt),
+                                Value::BigInt(revision),
                             ],
                         )
                         .map_err(|e| {
@@ -5416,6 +6411,13 @@ fn merge_salvaged_database(
                         "reconstruct salvage: decode release timestamp for reservation {source_reservation_id}: {e}"
                     ))
                 })?;
+                if released_ts <= 0 {
+                    stats.push_warning(format!(
+                        "skipped salvaged reservation release for reservation {source_reservation_id}: nonpositive release timestamp is not terminal evidence"
+                    ));
+                    stats.salvaged_rows_skipped_unmapped += 1;
+                    continue;
+                }
                 // #219: a release ledger row for a reservation that was not
                 // carried into the candidate (e.g. its owner was a dangling
                 // cross-generation identity) has nothing to release — skip.
@@ -5468,6 +6470,7 @@ fn merge_salvaged_database(
                 if let Some(legacy_release) = legacy_release_rows
                     .first()
                     .and_then(|existing| existing.get_named::<i64>("released_ts").ok())
+                    .filter(|timestamp| *timestamp > 0)
                     && legacy_release != released_ts
                 {
                     stats.push_warning(format!(
@@ -5514,9 +6517,9 @@ fn merge_salvaged_database(
                     DbError::Sqlite(format!("reconstruct salvage: query agent_links: {e}"))
                 })?;
             // #219: without identity maps every link is unmappable by
-            // definition. The per-row skip logic below handles each one
-            // (regenerable handshake state must never refuse a recovery);
-            // this blanket note just makes the cause obvious in the log.
+            // definition. The per-row skip logic below keeps an inspectable
+            // candidate; those skips require explicit state-loss acceptance
+            // before promotion. This note makes the cause obvious in the log.
             if !agent_link_rows.is_empty() && (project_id_map.is_empty() || agent_id_map.is_empty())
             {
                 stats.push_warning(format!(
@@ -5552,9 +6555,8 @@ fn merge_salvaged_database(
                 // dangling cross-generation artifact (a write that raced a
                 // recovery promotion referenced identities the salvage
                 // source never held). Auto-handshake links regenerate on the
-                // next send; skipping one row is strictly better than
-                // refusing the entire recovery with "unmapped origin agent"
-                // forever. Skips are itemized and counted.
+                // next send. Skips are itemized and counted so an operator
+                // can inspect the candidate and explicitly accept the loss.
                 let link_label = format!(
                     "{source_origin_project_id}/{source_origin_agent_id}->{source_peer_project_id}/{source_peer_agent_id}"
                 );
@@ -5589,9 +6591,15 @@ fn merge_salvaged_database(
                     continue;
                 }
 
-                let link_status = row
-                    .get_named::<String>("status")
-                    .unwrap_or_else(|_| "pending".to_string());
+                let link_status = if agent_link_columns.contains("status") {
+                    row.get_named::<String>("status").map_err(|error| {
+                        DbError::Sqlite(format!(
+                            "reconstruct salvage: cannot decode contact status for {link_label}; refusing to replace it with pending: {error}"
+                        ))
+                    })?
+                } else {
+                    "pending".to_string()
+                };
                 let reason = row.get_named::<String>("reason").unwrap_or_default();
                 // created_ts is optional on legacy agent_links. A missing
                 // column must stay deterministic (0), not `now_micros()`, but
@@ -5600,13 +6608,26 @@ fn merge_salvaged_database(
                 let decoded_created_ts = row.get_named::<i64>("created_ts").ok();
                 let created_ts = decoded_created_ts.unwrap_or(0);
                 let updated_ts = row.get_named::<i64>("updated_ts").unwrap_or(created_ts);
-                let expires_ts = row.get_named::<i64>("expires_ts").ok();
-                if decoded_created_ts.is_some_and(|ts| ts <= 0) || updated_ts < created_ts {
+                let expires_ts = salvage_optional_timestamp(
+                    row,
+                    "expires_ts",
+                    agent_link_columns.contains("expires_ts"),
+                )?;
+                if decoded_created_ts.is_some_and(|ts| ts <= 0) {
                     stats.push_warning(format!(
-                        "skipped salvaged agent_link {link_label}: invalid timestamp ordering ({created_ts}, {updated_ts})"
+                        "skipped salvaged agent_link {link_label}: invalid creation timestamp {created_ts}"
                     ));
                     stats.salvaged_rows_skipped_unmapped += 1;
                     continue;
+                }
+                if updated_ts < created_ts {
+                    // Contact decisions come from the readable source, not
+                    // wall-clock ordering. A clock correction can put a later
+                    // block before its creation timestamp; dropping it would
+                    // let an older archived approval replace that decision.
+                    stats.push_warning(format!(
+                        "salvaged agent_link {link_label} update timestamp {updated_ts} precedes creation timestamp {created_ts}; preserving the readable source contact decision and exact timestamps"
+                    ));
                 }
 
                 let existing_links = target_conn
@@ -6141,12 +7162,22 @@ fn merge_salvaged_database(
                     // same salvage row a new identity on every recovery and
                     // prevent matching the archive copy (br-r6awv).
                     let source_created_ts = row.get_named::<i64>("created_ts").unwrap_or(0);
+                    let source_sender_id = row.get_named::<i64>("sender_id").map_err(|e| {
+                        DbError::Sqlite(format!(
+                            "reconstruct salvage: decode sender_id for message {source_message_id}: {e}"
+                        ))
+                    })?;
                     if let Some((existing_pid, existing_created_ts, existing_subject)) =
                         message_row_identity(&target_conn, source_message_id)?
                         && existing_pid == target_project_id
                         && existing_created_ts == source_created_ts
                         && existing_subject == source_subject
                     {
+                        restore_salvaged_sender_identity(
+                            &target_conn,
+                            source_message_id,
+                            agent_id_map.get(&source_sender_id).copied(),
+                        )?;
                         message_id_map.insert(source_message_id, source_message_id);
                         salvage_reply_message_id_map
                             .insert((source_project_id, source_message_id), source_message_id);
@@ -6173,6 +7204,11 @@ fn merge_salvaged_database(
                         source_created_ts,
                         &source_subject,
                     )? {
+                        restore_salvaged_sender_identity(
+                            &target_conn,
+                            existing_id,
+                            agent_id_map.get(&source_sender_id).copied(),
+                        )?;
                         message_id_map.insert(source_message_id, existing_id);
                         salvage_reply_message_id_map
                             .insert((source_project_id, source_message_id), existing_id);
@@ -6188,11 +7224,6 @@ fn merge_salvaged_database(
                         continue;
                     }
 
-                    let source_sender_id = row.get_named::<i64>("sender_id").map_err(|e| {
-                    DbError::Sqlite(format!(
-                        "reconstruct salvage: decode sender_id for message {source_message_id}: {e}"
-                    ))
-                })?;
                     // #219: a sender identity missing from the salvage source
                     // must not drop the message (that is real content) and
                     // must not wedge the recovery. Substitute a placeholder
@@ -6201,13 +7232,9 @@ fn merge_salvaged_database(
                     let target_sender_id = if let Some(mapped) =
                         agent_id_map.get(&source_sender_id).copied()
                     {
-                        if agent_project_id(&target_conn, mapped)? != Some(target_project_id) {
-                            stats.push_warning(format!(
-                                "skipped salvaged message {source_message_id}: sender {source_sender_id} maps outside project {source_project_id} (cross-generation artifact); the canonical archive copy is authoritative"
-                            ));
-                            stats.salvaged_rows_skipped_unmapped += 1;
-                            continue;
-                        }
+                        // Cross-project sends retain the sender's real home
+                        // project. Its presence in agent_id_map, not equality
+                        // with the delivery project, establishes identity.
                         mapped
                     } else {
                         let placeholder_name = format!("unknown-agent-{source_sender_id}");
@@ -6476,8 +7503,9 @@ fn merge_salvaged_database(
                 })?;
                     // #219: recipient rows carry per-recipient read/ack
                     // state. A dangling agent or message reference is a
-                    // cross-generation artifact; losing one recipient's read
-                    // state is trivial next to refusing the whole recovery.
+                    // cross-generation artifact. Preserve the remaining rows
+                    // for inspection, but the skip makes promotion require
+                    // explicit state-loss acceptance (GH#404).
                     let Some(target_agent_id) = agent_id_map.get(&source_agent_id).copied() else {
                         stats.push_warning(format!(
                             "skipped salvaged recipient state for message {source_message_id}: agent id {source_agent_id} is absent from the salvage source"
@@ -6485,12 +7513,6 @@ fn merge_salvaged_database(
                         stats.salvaged_rows_skipped_unmapped += 1;
                         continue;
                     };
-                    let target_agent_project_id = agent_project_id(&target_conn, target_agent_id)?
-                    .ok_or_else(|| {
-                        DbError::Sqlite(format!(
-                            "reconstruct salvage: mapped target agent {target_agent_id} is missing"
-                        ))
-                    })?;
                     let Some(target_message_id) = message_id_map.get(&source_message_id).copied()
                     else {
                         stats.push_warning(format!(
@@ -6499,30 +7521,25 @@ fn merge_salvaged_database(
                         stats.salvaged_rows_skipped_unmapped += 1;
                         continue;
                     };
-                    let target_message_project_id = message_project_id(
-                    &target_conn,
-                    target_message_id,
-                )?
-                .ok_or_else(|| {
-                    DbError::Sqlite(format!(
-                        "reconstruct salvage: mapped target message {target_message_id} is missing"
-                    ))
-                })?;
-                    if target_agent_project_id != target_message_project_id {
-                        stats.push_warning(format!(
-                            "skipped salvaged recipient state for message {source_message_id}: agent {source_agent_id} maps outside the message project (cross-generation artifact)"
-                        ));
-                        stats.salvaged_rows_skipped_unmapped += 1;
-                        continue;
-                    }
+                    // Contact-handshake threads can retain recipients from
+                    // another project (GH#251). Both stable identity mappings
+                    // must exist, but their home projects need not be equal.
                     let raw_kind = row.get_named::<String>("kind").ok();
                     let kind = normalize_salvaged_recipient_kind(
                         raw_kind.as_deref(),
                         target_message_id,
                         stats,
                     );
-                    let read_ts = row.get_named::<i64>("read_ts").ok();
-                    let ack_ts = row.get_named::<i64>("ack_ts").ok();
+                    let read_ts = salvage_optional_timestamp(
+                        row,
+                        "read_ts",
+                        recipient_columns.contains("read_ts"),
+                    )?;
+                    let ack_ts = salvage_optional_timestamp(
+                        row,
+                        "ack_ts",
+                        recipient_columns.contains("ack_ts"),
+                    )?;
                     recipient_json_updates.insert(target_message_id);
 
                     let existing_rows = target_conn
@@ -6586,12 +7603,9 @@ fn merge_salvaged_database(
                             "salvaged recipient ({target_message_id}, {target_agent_id}) has conflicting kinds {current_kind:?} (candidate) and {kind:?} (salvage); adopted the salvage kind to preserve DB coordination-state continuity"
                         ));
                     }
-                    let current_read_ts = existing_row
-                        .get_named::<Option<i64>>("read_ts")
-                        .unwrap_or_default();
-                    let current_ack_ts = existing_row
-                        .get_named::<Option<i64>>("ack_ts")
-                        .unwrap_or_default();
+                    let current_read_ts =
+                        salvage_optional_timestamp(existing_row, "read_ts", true)?;
+                    let current_ack_ts = salvage_optional_timestamp(existing_row, "ack_ts", true)?;
                     if current_read_ts != read_ts
                         || current_ack_ts != ack_ts
                         || current_kind != kind
@@ -6700,8 +7714,8 @@ fn merge_salvaged_database(
                         stats.salvaged_rows_skipped_unmapped += 1;
                         continue;
                     }
-                    let read_ts = row.get_named::<i64>("read_ts").ok();
-                    let ack_ts = row.get_named::<i64>("ack_ts").ok();
+                    let read_ts = salvage_optional_timestamp(row, "read_ts", true)?;
+                    let ack_ts = salvage_optional_timestamp(row, "ack_ts", true)?;
                     for (sql, params) in [
                         (
                             "INSERT OR IGNORE INTO project_mailbox_receipts \
@@ -6768,28 +7782,8 @@ fn merge_salvaged_database(
             )));
         }
 
-        let cross_project_recipients = target_conn
-            .query_sync(
-                "SELECT mr.message_id AS message_id, mr.agent_id AS agent_id \
-                 FROM message_recipients mr \
-                 JOIN messages m ON m.id = mr.message_id \
-                 JOIN agents a ON a.id = mr.agent_id \
-                 WHERE m.project_id <> a.project_id LIMIT 1",
-                &[],
-            )
-            .map_err(|e| {
-                DbError::Sqlite(format!(
-                    "reconstruct salvage: verify recipient ownership: {e}"
-                ))
-            })?;
-        if let Some(row) = cross_project_recipients.first() {
-            let message_id = row.get_named::<i64>("message_id").unwrap_or_default();
-            let agent_id = row.get_named::<i64>("agent_id").unwrap_or_default();
-            return Err(DbError::Sqlite(format!(
-                "reconstruct salvage: recipient agent {agent_id} is attached to message {message_id} from another project; refusing promotion"
-            )));
-        }
-
+        // Foreign keys check existence without rejecting legal cross-project
+        // senders/recipients merely because their home differs from delivery.
         let foreign_key_failures = target_conn
             .query_sync("PRAGMA foreign_key_check", &[])
             .map_err(|e| {
@@ -6825,12 +7819,212 @@ fn merge_salvaged_database(
             "reconstruct salvage: commit transaction: {e}"
         )));
     }
+    stats.salvage = if complete_state_schema
+        && stats.salvaged_rows_skipped_unmapped == 0
+        && stats.salvaged_placeholder_senders == 0
+    {
+        ReconstructionSalvage::Merged
+    } else {
+        ReconstructionSalvage::Incomplete
+    };
     Ok(target_conn)
 }
 
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ArchivedIdentityIds {
+    /// The exact checkpoint used for identity discovery; absence is evidence too.
+    checkpoint_manifest: Option<crate::recovery_state::Manifest>,
+    projects: HashMap<String, crate::recovery_state::ProjectIdentity>,
+    agents: HashMap<(i64, String), i64>,
+    project_owners: HashMap<i64, String>,
+    agent_owners: HashMap<i64, (i64, String)>,
+}
+
+impl ArchivedIdentityIds {
+    fn read(storage_root: &Path) -> DbResult<Self> {
+        use crate::recovery_state::RecoveryRecord;
+        let mut ids = Self::default();
+        let manifest = crate::recovery_state::visit_records(storage_root, |record| {
+            match record {
+                RecoveryRecord::Project(project) => ids.project(project)?,
+                RecoveryRecord::Agent(agent) => ids.agent(agent)?,
+                RecoveryRecord::Receipt(receipt) => {
+                    ids.project(receipt.message_project)?;
+                    ids.agent(receipt.agent)?;
+                }
+                RecoveryRecord::Contact(contact) => {
+                    ids.agent(contact.from)?;
+                    ids.agent(contact.to)?;
+                }
+            }
+            Ok(())
+        })?;
+        ids.checkpoint_manifest = manifest;
+        Ok(ids)
+    }
+
+    fn project(&mut self, project: crate::recovery_state::ProjectIdentity) -> DbResult<()> {
+        if project.id <= 0
+            || project.slug.is_empty()
+            || !Path::new(&project.human_key).is_absolute()
+            || self
+                .projects
+                .get(&project.slug)
+                .is_some_and(|old| *old != project)
+            || self
+                .project_owners
+                .get(&project.id)
+                .is_some_and(|slug| *slug != project.slug)
+        {
+            return Err(DbError::Sqlite(
+                "reconstruct: invalid or conflicting recovery project identity".to_string(),
+            ));
+        }
+        self.project_owners.insert(project.id, project.slug.clone());
+        self.projects.insert(project.slug.clone(), project);
+        Ok(())
+    }
+
+    fn agent(&mut self, agent: crate::recovery_state::AgentIdentity) -> DbResult<()> {
+        self.project(agent.project.clone())?;
+        let key = (agent.project.id, agent.name.to_ascii_lowercase());
+        if agent.id <= 0
+            || agent.name.trim().is_empty()
+            || self.agents.get(&key).is_some_and(|id| *id != agent.id)
+            || self
+                .agent_owners
+                .get(&agent.id)
+                .is_some_and(|owner| *owner != key)
+        {
+            return Err(DbError::Sqlite(
+                "reconstruct: invalid or conflicting recovery agent identity".to_string(),
+            ));
+        }
+        self.agent_owners.insert(agent.id, key.clone());
+        self.agents.insert(key, agent.id);
+        Ok(())
+    }
+}
+
+fn reconcile_archived_identity_id(
+    metadata_id: Option<i64>,
+    checkpoint_id: i64,
+    kind: &str,
+) -> DbResult<Option<i64>> {
+    if metadata_id.is_some_and(|id| id != checkpoint_id) {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: archived {kind} id conflicts with its recovery identity"
+        )));
+    }
+    Ok(Some(checkpoint_id))
+}
+
+fn read_optional_identity_metadata(path: &Path) -> Option<serde_json::Value> {
+    read_archive_text_capped(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+}
+
+fn archived_identity_id(metadata: Option<&serde_json::Value>, kind: &str) -> DbResult<Option<i64>> {
+    archived_identity_field(metadata, "id", kind)
+}
+
+fn archived_identity_field(
+    metadata: Option<&serde_json::Value>,
+    field: &str,
+    kind: &str,
+) -> DbResult<Option<i64>> {
+    let Some(id) = metadata.and_then(|metadata| metadata.get(field)) else {
+        return Ok(None);
+    };
+    if id.is_null() {
+        return Ok(None);
+    }
+    id.as_i64().filter(|id| *id > 0).map(Some).ok_or_else(|| {
+        DbError::Sqlite(format!(
+            "reconstruct: archived {kind} id must be a positive integer"
+        ))
+    })
+}
+
+fn reserve_archived_identity_ids(
+    conn: &DbConn,
+    projects: &[(String, PathBuf)],
+    identities: &ArchivedIdentityIds,
+) -> DbResult<HashMap<String, i64>> {
+    let mut project_floor = identities
+        .projects
+        .values()
+        .map(|project| project.id)
+        .max()
+        .unwrap_or(0);
+    let mut agent_floor = identities.agents.values().copied().max().unwrap_or(0);
+    let mut project_ids = HashMap::new();
+    let mut project_owners = identities.project_owners.clone();
+    for (slug, path) in projects {
+        let metadata = read_optional_identity_metadata(&path.join("project.json"));
+        let mut project_id = archived_identity_id(metadata.as_ref(), "project")?;
+        if let Some(identity) = identities.projects.get(slug) {
+            project_id = reconcile_archived_identity_id(project_id, identity.id, "project")?;
+        }
+        let agents = path.join("agents");
+        if is_real_directory(&agents)
+            && let Ok(entries) = std::fs::read_dir(agents)
+        {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let profile = read_optional_identity_metadata(&entry.path().join("profile.json"));
+                agent_floor =
+                    agent_floor.max(archived_identity_id(profile.as_ref(), "agent")?.unwrap_or(0));
+                // An updated profile may outlive older/missing project.json.
+                // Its foreign key is useful numeric evidence, but every
+                // profile and the completed checkpoint must agree on it.
+                if let Some(id) =
+                    archived_identity_field(profile.as_ref(), "project_id", "agent project")?
+                {
+                    project_id = reconcile_archived_identity_id(project_id, id, "project")?;
+                }
+            }
+        }
+        if let Some(id) = project_id {
+            if project_owners.get(&id).is_some_and(|owner| owner != slug) {
+                return Err(DbError::Sqlite(format!(
+                    "reconstruct: archived project id {id} is claimed by conflicting identities"
+                )));
+            }
+            project_owners.insert(id, slug.clone());
+            project_ids.insert(slug.clone(), id);
+            project_floor = project_floor.max(id);
+        }
+    }
+    for (table, floor) in [("projects", project_floor), ("agents", agent_floor)] {
+        if floor == 0 {
+            continue;
+        }
+        conn.execute_sync(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?",
+            &[Value::BigInt(floor), Value::Text(table.to_string())],
+        )
+        .map_err(|error| DbError::Sqlite(format!("reserve archived {table} ids: {error}")))?;
+        conn.execute_sync(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? \
+             WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
+            &[
+                Value::Text(table.to_string()),
+                Value::BigInt(floor),
+                Value::Text(table.to_string()),
+            ],
+        )
+        .map_err(|error| DbError::Sqlite(format!("reserve archived {table} ids: {error}")))?;
+    }
+    Ok(project_ids)
+}
 
 /// Load canonical `human_key` from `project.json` when available.
 ///
@@ -7097,6 +8291,31 @@ fn parse_ts_from_json(value: &serde_json::Value, key: &str) -> Option<i64> {
     }
 }
 
+/// An unreadable lifecycle timestamp still records an inactive identity.
+/// Archive-only recovery must preserve that evidence just as live-DB salvage
+/// does: treating a malformed non-null marker as absence would silently
+/// restore permission to send, receive, and acquire new reservations. Keep
+/// valid timestamps unchanged and allow absent/null fields from active or
+/// older profiles; substitute an observed profile timestamp only when the
+/// marker is present but cannot be decoded, and report the uncertainty.
+fn parse_reconstructed_agent_lifecycle_timestamp(
+    profile: &serde_json::Value,
+    field: &str,
+    fallback: i64,
+    source: &str,
+    stats: &mut ReconstructStats,
+) -> Option<i64> {
+    if profile.get(field).is_none_or(serde_json::Value::is_null) {
+        return None;
+    }
+    parse_ts_from_json(profile, field).or_else(|| {
+        stats.push_warning(format!(
+            "{source} has an unparseable {field} value; preserving the inactive state with fallback timestamp {fallback}"
+        ));
+        Some(fallback)
+    })
+}
+
 /// Query the ID of a row by a unique text column, or the last inserted row.
 fn query_last_insert_or_existing_id(
     conn: &DbConn,
@@ -7236,7 +8455,7 @@ pub fn apply_archive_ahead_delta(
     let (archive_ids, archive_parse_errors) = scan_archive_message_ids(storage_root);
     if archive_parse_errors > 0 {
         return Ok(ArchiveDeltaApplyOutcome::NotApplicable(format!(
-            "{archive_parse_errors} archive message file(s) failed to parse; a partial delta must not be applied"
+            "{archive_parse_errors} archive message file(s) or directory entries could not be read or parsed; a partial delta must not be applied"
         )));
     }
     let db_ids = collect_db_message_ids(db_path)
@@ -7375,6 +8594,26 @@ fn apply_delta_in_transaction(
     let mut projects_added = 0usize;
     let mut candidate_files: Vec<(i64, PathBuf, i64, String)> = Vec::new();
 
+    // Existing live identities are authoritative during an incremental apply;
+    // they need not have missing messages of their own to resolve a foreign
+    // sender. Placeholders created later in this apply never enter this set.
+    for row in conn
+        .query_sync("SELECT id, project_id, name FROM agents", &[])
+        .map_err(|error| DbError::Sqlite(format!("incremental apply: inspect agents: {error}")))?
+    {
+        let id = row.get_named::<i64>("id").map_err(|error| {
+            DbError::Sqlite(format!("incremental apply: decode agent id: {error}"))
+        })?;
+        let project_id = row.get_named::<i64>("project_id").map_err(|error| {
+            DbError::Sqlite(format!("incremental apply: decode agent project: {error}"))
+        })?;
+        let name = row.get_named::<String>("name").map_err(|error| {
+            DbError::Sqlite(format!("incremental apply: decode agent name: {error}"))
+        })?;
+        agent_ids.insert((project_id, name), id);
+        stats.archived_profile_agent_ids.insert(id);
+    }
+
     for (slug, project_path) in project_dirs {
         let messages_dir = project_path.join("messages");
         let mut project_files = Vec::new();
@@ -7427,7 +8666,7 @@ fn apply_delta_in_transaction(
         let pid = query_last_insert_or_existing_id(conn, "projects", "slug", slug)?;
         let agents_dir = project_path.join("agents");
         if is_real_directory(&agents_dir) {
-            discover_agents(conn, &agents_dir, pid, &mut agent_ids, &mut stats)?;
+            discover_agents(conn, &agents_dir, pid, None, &mut agent_ids, &mut stats)?;
         }
         for (id, file) in project_files {
             candidate_files.push((id, file, pid, slug.clone()));
@@ -7589,6 +8828,642 @@ fn collect_message_files_with_ids(
 mod tests {
     use super::*;
 
+    fn write_recovery_identity_fixture(
+        storage: &Path,
+        slug: &str,
+        project_id: Option<i64>,
+        agents: &[(&str, Option<i64>)],
+    ) {
+        let project = storage.join("projects").join(slug);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": project_id, "slug": slug, "human_key": format!("/{slug}"),
+                "created_at": 17,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (name, id) in agents {
+            let directory = project.join("agents").join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("profile.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id, "project_id": project_id, "name": name,
+                    "program": "codex-cli", "model": "test-model",
+                    "inception_ts": 20, "last_active_ts": 30,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn write_recovery_identity_message(
+        storage: &Path,
+        slug: &str,
+        id: i64,
+        sender: &str,
+        recipients: &[&str],
+        sender_project: Option<&str>,
+    ) {
+        let directory = storage.join("projects").join(slug).join("messages/2026/11");
+        std::fs::create_dir_all(&directory).unwrap();
+        let message = serde_json::json!({
+            "id": id, "from": sender, "sender_project": sender_project,
+            "to": recipients, "cc": [], "bcc": [], "created_ts": 100 + id,
+            "subject": format!("identity message {id}"), "attachments": [],
+        });
+        std::fs::write(
+            directory.join(format!("2026-11-22T00-00-00Z__identity__{id}.md")),
+            format!("---json\n{message}\n---\n\nidentity body {id}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gh404_archive_preserves_ids_and_cross_project_participants() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        // Legacy identity sorts first; its generated IDs must not consume a
+        // later project's explicit IDs, regardless of profile walk order.
+        write_recovery_identity_fixture(&storage, "a-legacy", None, &[("Legacy", None)]);
+        write_recovery_identity_fixture(
+            &storage,
+            "b-delivery",
+            Some(7),
+            &[("Recipient", Some(98)), ("Duplicate", Some(101))],
+        );
+        write_recovery_identity_fixture(
+            &storage,
+            "z-sender",
+            Some(42),
+            &[("Sender", Some(99)), ("Duplicate", Some(102))],
+        );
+        write_recovery_identity_message(&storage, "b-delivery", 1, "Sender", &["Recipient"], None);
+        write_recovery_identity_message(&storage, "b-delivery", 2, "Recipient", &["Sender"], None);
+        write_recovery_identity_message(
+            &storage,
+            "b-delivery",
+            3,
+            "Duplicate",
+            &["Recipient"],
+            Some("/z-sender"),
+        );
+        write_recovery_identity_message(
+            &storage,
+            "b-delivery",
+            4,
+            "Recipient",
+            &["Duplicate@z-sender", "project:b-delivery#Recipient"],
+            None,
+        );
+        write_recovery_identity_message(&storage, "b-delivery", 5, "sender", &["Recipient"], None);
+        let target = directory.path().join("reconstructed.db");
+        let stats = reconstruct_from_archive(&target, &storage).unwrap();
+        assert_eq!(
+            (
+                stats.projects,
+                stats.agents,
+                stats.messages,
+                stats.parse_errors
+            ),
+            (3, 5, 5, 0)
+        );
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT id, created_at FROM projects WHERE slug='z-sender'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 42);
+        assert_eq!(rows[0].get_named::<i64>("created_at").unwrap(), 17);
+        assert!(
+            conn.query_sync("SELECT id FROM projects WHERE slug='a-legacy'", &[])
+                .unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap()
+                > 42
+        );
+        assert!(
+            conn.query_sync("SELECT id FROM agents WHERE name='Legacy'", &[])
+                .unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap()
+                > 102
+        );
+        let rows = conn
+            .query_sync(
+                "SELECT m.id, m.project_id, m.sender_id, mr.agent_id FROM messages m \
+             JOIN message_recipients mr ON mr.message_id=m.id ORDER BY m.id, mr.agent_id",
+                &[],
+            )
+            .unwrap();
+        let recovered: Vec<(i64, i64, i64, i64)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("id").unwrap(),
+                    row.get_named("project_id").unwrap(),
+                    row.get_named("sender_id").unwrap(),
+                    row.get_named("agent_id").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            recovered,
+            [
+                (1, 7, 99, 98),
+                (2, 7, 98, 99),
+                (3, 7, 102, 98),
+                (4, 7, 98, 98),
+                (4, 7, 98, 102),
+                (5, 7, 99, 98)
+            ]
+        );
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM agents", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            5
+        );
+        assert!(
+            conn.query_sync("SELECT id FROM agents WHERE program='unknown'", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gh404_archive_does_not_guess_an_ambiguous_foreign_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-delivery", Some(1), &[("Local", Some(10))]);
+        write_recovery_identity_fixture(&storage, "b-peer", Some(2), &[("Shared", Some(20))]);
+        write_recovery_identity_fixture(&storage, "c-peer", Some(3), &[("Shared", Some(30))]);
+        write_recovery_identity_message(&storage, "a-delivery", 1, "Shared", &["Local"], None);
+        let target = directory.path().join("reconstructed.db");
+        let stats = reconstruct_from_archive(&target, &storage).unwrap();
+        assert_eq!(stats.messages, 1, "retain content despite uncertain sender");
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ambiguous across 2"))
+        );
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn.query_sync(
+            "SELECT a.id, a.project_id, a.program FROM messages m JOIN agents a ON a.id=m.sender_id", &[],
+        ).unwrap();
+        assert!(rows[0].get_named::<i64>("id").unwrap() > 30);
+        assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), 1);
+        assert_eq!(rows[0].get_named::<String>("program").unwrap(), "unknown");
+    }
+
+    #[test]
+    fn gh404_archive_rejects_conflicting_recorded_agent_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "first", Some(1), &[("Alice", Some(7))]);
+        write_recovery_identity_fixture(&storage, "second", Some(2), &[("Bob", Some(7))]);
+        let error = reconstruct_from_archive(&directory.path().join("candidate.db"), &storage)
+            .expect_err("two different agents cannot silently collapse onto one numeric ID");
+        assert!(
+            error.to_string().contains("conflicting identities"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gh404_archive_preserves_profile_project_ids_and_rejects_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-legacy", None, &[("Legacy", None)]);
+        write_recovery_identity_fixture(&storage, "z-project", Some(42), &[("Sender", Some(99))]);
+        let project_metadata = storage.join("projects/z-project/project.json");
+        std::fs::write(
+            &project_metadata,
+            r#"{"slug":"z-project","human_key":"/z-project"}"#,
+        )
+        .unwrap();
+        let target = directory.path().join("candidate.db");
+        reconstruct_from_archive(&target, &storage).unwrap();
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let projects = conn
+            .query_sync("SELECT id FROM projects ORDER BY slug", &[])
+            .unwrap();
+        assert!(projects[0].get_named::<i64>("id").unwrap() > 42);
+        assert_eq!(projects[1].get_named::<i64>("id").unwrap(), 42);
+        let agents = conn
+            .query_sync("SELECT id, project_id FROM agents WHERE name='Sender'", &[])
+            .unwrap();
+        assert_eq!(agents[0].get_named::<i64>("id").unwrap(), 99);
+        assert_eq!(agents[0].get_named::<i64>("project_id").unwrap(), 42);
+        drop(conn);
+
+        std::fs::write(
+            project_metadata,
+            r#"{"id":43,"slug":"z-project","human_key":"/z-project"}"#,
+        )
+        .unwrap();
+        let error = reconstruct_from_archive(&directory.path().join("conflicting.db"), &storage)
+            .expect_err("project metadata and profile foreign keys must agree");
+        assert!(
+            error.to_string().contains("project id conflicts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gh404_checkpoint_restores_ids_missing_from_legacy_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-delivery", None, &[("Recipient", None)]);
+        write_recovery_identity_fixture(&storage, "z-sender", None, &[("Sender", None)]);
+        write_recovery_identity_message(&storage, "a-delivery", 1, "Sender", &["Recipient"], None);
+        let source =
+            DbConn::open_file(directory.path().join("source.db").to_str().unwrap()).unwrap();
+        source.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        source.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+             (73,'a-delivery','/a-delivery',17),(42,'z-sender','/z-sender',17); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (88,73,'Recipient','codex-cli','test-model',20,30),(19,42,'Sender','codex-cli','test-model',20,30);",
+        ).unwrap();
+        crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        drop(source);
+        let target = directory.path().join("reconstructed.db");
+        reconstruct_from_archive(&target, &storage).unwrap();
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT m.project_id, m.sender_id, mr.agent_id FROM messages m \
+             JOIN message_recipients mr ON mr.message_id=m.id WHERE m.id=1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), 73);
+        assert_eq!(rows[0].get_named::<i64>("sender_id").unwrap(), 19);
+        assert_eq!(rows[0].get_named::<i64>("agent_id").unwrap(), 88);
+        drop(conn);
+
+        std::fs::write(
+            storage.join("projects/a-delivery/agents/Recipient/profile.json"),
+            r#"{"id":88,"project_id":74,"name":"Recipient"}"#,
+        )
+        .unwrap();
+        let error = reconstruct_from_archive(&directory.path().join("conflicting.db"), &storage)
+            .expect_err("profile project IDs must agree with the completed checkpoint");
+        assert!(
+            error.to_string().contains("project id conflicts"),
+            "{error}"
+        );
+    }
+
+    struct CheckpointIdentityReadHookGuard;
+
+    impl Drop for CheckpointIdentityReadHookGuard {
+        fn drop(&mut self) {
+            AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    fn after_checkpoint_identity_read(
+        callback: impl FnOnce() + 'static,
+    ) -> CheckpointIdentityReadHookGuard {
+        AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK.with(|hook| {
+            assert!(hook.borrow().is_none());
+            *hook.borrow_mut() = Some(Box::new(callback));
+        });
+        CheckpointIdentityReadHookGuard
+    }
+
+    fn checkpoint_drift_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(
+            &storage,
+            "project",
+            Some(7),
+            &[("Sender", Some(17)), ("Recipient", Some(29))],
+        );
+        write_recovery_identity_message(&storage, "project", 1, "Sender", &["Recipient"], None);
+        let source = directory.path().join("source.db");
+        let replacement = directory.path().join("replacement.db");
+        reconstruct_from_archive(&source, &storage).unwrap();
+        reconstruct_from_archive(&replacement, &storage).unwrap();
+        let conn = DbConn::open_file(replacement.to_str().unwrap()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET read_ts = 222, ack_ts = 333")
+            .unwrap();
+        drop(conn);
+        (directory, storage, source, replacement)
+    }
+
+    #[test]
+    fn gh404_checkpoint_generation_drift_rolls_back_and_fresh_retry_restores_state() {
+        for (use_salvage, corrupt_salvage) in [(false, false), (true, false), (true, true)] {
+            let (directory, storage, source_path, replacement_path) = checkpoint_drift_fixture();
+            let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
+            let first = crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+            crate::reconstruct_state::checkpoint_cursor(&source, &storage).unwrap();
+            drop(source);
+            let changed_storage = storage.clone();
+            let changed_source = source_path.clone();
+            let _hook = after_checkpoint_identity_read(move || {
+                let replacement = DbConn::open_file(replacement_path.to_str().unwrap()).unwrap();
+                let next = crate::recovery_state::ensure_checkpoint(&replacement, &changed_storage)
+                    .unwrap();
+                assert_ne!(first.generation, next.generation);
+                assert_eq!(next.receipts, 1);
+                if corrupt_salvage {
+                    std::fs::rename(
+                        &changed_source,
+                        changed_source.with_extension("retained.db"),
+                    )
+                    .unwrap();
+                    std::fs::write(&changed_source, b"not a SQLite database").unwrap();
+                }
+            });
+            let target = directory.path().join("refused.db");
+            let result = if use_salvage {
+                reconstruct_from_archive_with_private_salvage(&target, &storage, &source_path)
+            } else {
+                reconstruct_from_archive(&target, &storage)
+            };
+            let error = result.expect_err("two valid but different checkpoints must not be mixed");
+            assert!(
+                error.to_string().contains(
+                    "active checkpoint changed between identity discovery and state replay"
+                ),
+                "salvage={use_salvage}, corruption={corrupt_salvage}: {error}"
+            );
+            let refused = DbConn::open_file(target.to_str().unwrap()).unwrap();
+            if use_salvage {
+                let receipts = refused
+                    .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                    .unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(
+                    receipts[0].get_named::<Option<i64>>("read_ts").unwrap(),
+                    None
+                );
+                assert_eq!(
+                    receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+                    None
+                );
+            } else {
+                let tables = refused
+                    .query_sync(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='message_recipients'",
+                        &[],
+                    )
+                    .unwrap();
+                assert!(tables.is_empty(), "archive-only transaction must roll back");
+            }
+            drop(refused);
+
+            let retry = directory.path().join("fresh-retry.db");
+            let stats = reconstruct_from_archive(&retry, &storage).unwrap();
+            stats.require_recovery_state().unwrap();
+            let recovered = DbConn::open_file(retry.to_str().unwrap()).unwrap();
+            let receipts = recovered
+                .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                .unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 222);
+            assert_eq!(receipts[0].get_named::<i64>("ack_ts").unwrap(), 333);
+        }
+    }
+
+    #[test]
+    fn gh404_checkpoint_presence_drift_is_refused() {
+        for checkpoint_disappears in [false, true] {
+            let (directory, storage, source_path, replacement_path) = checkpoint_drift_fixture();
+            if checkpoint_disappears {
+                let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
+                crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+            }
+            let changed_storage = storage.clone();
+            let retained_checkpoint = directory.path().join("retained-recovery-state");
+            let _hook = after_checkpoint_identity_read(move || {
+                if checkpoint_disappears {
+                    std::fs::rename(
+                        changed_storage.join(crate::recovery_state::DIRECTORY),
+                        retained_checkpoint,
+                    )
+                    .unwrap();
+                } else {
+                    let replacement =
+                        DbConn::open_file(replacement_path.to_str().unwrap()).unwrap();
+                    crate::recovery_state::ensure_checkpoint(&replacement, &changed_storage)
+                        .unwrap();
+                }
+            });
+            let target = directory.path().join("refused.db");
+            let error = reconstruct_from_archive(&target, &storage)
+                .expect_err("checkpoint presence must match the identity pass, including absence");
+            assert!(
+                error.to_string().contains(
+                    "active checkpoint changed between identity discovery and state replay"
+                ),
+                "{error}"
+            );
+            let refused = DbConn::open_file(target.to_str().unwrap()).unwrap();
+            assert!(
+                refused
+                    .query_sync(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='message_recipients'",
+                        &[],
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            let retry = directory.path().join("fresh-retry.db");
+            let stats = reconstruct_from_archive(&retry, &storage).unwrap();
+            assert_eq!(stats.recovery_checkpoint_present, !checkpoint_disappears);
+        }
+    }
+
+    #[test]
+    fn gh404_salvage_preserves_cross_project_sender_and_recipient_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        // Bare-name legacy archive is ambiguous between a local and foreign
+        // sender. A readable salvage source supplies exact original identity.
+        write_recovery_identity_fixture(&storage, "a-delivery", None, &[("Shared", None)]);
+        write_recovery_identity_fixture(&storage, "z-peer", None, &[("Shared", None)]);
+        write_recovery_identity_message(&storage, "a-delivery", 1, "Shared", &[], None);
+        let source_path = directory.path().join("source.db");
+        let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        source.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        source.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+             (73,'a-delivery','/a-delivery',17),(42,'z-peer','/z-peer',17); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (88,73,'Shared','codex-cli','test-model',20,30),(19,42,'Shared','codex-cli','test-model',20,30); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) VALUES \
+             (1,73,19,'identity message 1','identity body 1',101), \
+             (2,73,19,'salvage-only cross-project message','salvage body',102); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES \
+             (1,19,'to',300,400),(2,19,'cc',500,600);",
+        ).unwrap();
+        drop(source);
+        let target = directory.path().join("reconstructed.db");
+        let stats =
+            reconstruct_from_archive_with_private_salvage(&target, &storage, &source_path).unwrap();
+        assert_eq!(stats.salvaged_messages, 1);
+        assert_eq!(stats.salvaged_rows_skipped_unmapped, 0);
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn.query_sync(
+            "SELECT m.id, sp.slug AS sender_project, rp.slug AS recipient_project, mr.read_ts, mr.ack_ts \
+             FROM messages m JOIN agents s ON s.id=m.sender_id JOIN projects sp ON sp.id=s.project_id \
+             JOIN message_recipients mr ON mr.message_id=m.id \
+             JOIN agents r ON r.id=mr.agent_id JOIN projects rp ON rp.id=r.project_id ORDER BY m.id", &[],
+        ).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, (id, read, ack)) in rows.iter().zip([(1, 300, 400), (2, 500, 600)]) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), id);
+            assert_eq!(row.get_named::<String>("sender_project").unwrap(), "z-peer");
+            assert_eq!(
+                row.get_named::<String>("recipient_project").unwrap(),
+                "z-peer"
+            );
+            assert_eq!(row.get_named::<i64>("read_ts").unwrap(), read);
+            assert_eq!(row.get_named::<i64>("ack_ts").unwrap(), ack);
+        }
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn capped_archive_reader_preserves_regular_text_and_missing_file_errors() {
+        let dir = tempfile::tempdir().expect("private archive reader fixture");
+        let path = dir.path().join("artifact.md");
+        for contents in ["", "---json\n{\"id\":7}\n---\n\nhéllo 📨\n"] {
+            std::fs::write(&path, contents).expect("write regular archive artifact");
+            assert_eq!(read_archive_text_capped(&path).unwrap(), contents);
+        }
+        let error = read_archive_text_capped(&dir.path().join("missing.md"))
+            .expect_err("missing archive artifact must remain an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn capped_archive_reader_preserves_byte_cap_and_utf8_errors() {
+        let dir = tempfile::tempdir().expect("private bounded reader fixture");
+        let invalid = dir.path().join("invalid.md");
+        std::fs::write(&invalid, [0xf0, 0x28, 0x8c, 0x28]).expect("write invalid UTF-8");
+        assert_eq!(
+            read_archive_text_capped(&invalid).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let path = dir.path().join("bounded.md");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_ARCHIVE_ARTIFACT_BYTES)
+            .expect("extend sparse regular artifact to the inclusive cap");
+        let contents = read_archive_text_capped(&path).expect("exact cap is accepted");
+        assert_eq!(
+            u64::try_from(contents.len()).unwrap(),
+            MAX_ARCHIVE_ARTIFACT_BYTES
+        );
+        drop(contents);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_ARCHIVE_ARTIFACT_BYTES + 1)
+            .expect("extend artifact one byte beyond cap");
+        let error = read_archive_text_capped(&path).expect_err("oversized artifact must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("byte cap"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capped_archive_reader_rejects_linked_project_identity() {
+        let dir = tempfile::tempdir().expect("private linked identity fixture");
+        let archive = dir.path().join("archive");
+        let project = archive.join("projects/inside");
+        std::fs::create_dir_all(&project).unwrap();
+        let outside = dir.path().join("outside.json");
+        let contents = r#"{"slug":"foreign","human_key":"/foreign"}"#;
+        std::fs::write(&outside, contents).unwrap();
+        let link = project.join("project.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        // The previous plain File::open reader follows this valid leaf link.
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), contents);
+        assert!(read_archive_text_capped(&link).is_err());
+        let inventory = scan_archive_message_inventory(&archive);
+        let expected = MailboxProjectIdentity::from_parts(Some("inside".into()), None, None)
+            .expect("directory identity fallback");
+        assert_eq!(inventory.projects, 1);
+        assert_eq!(inventory.project_identities, BTreeSet::from([expected]));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), contents);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capped_archive_reader_rejects_fifo_without_waiting_for_a_writer() {
+        const CHILD_PATH_ENV: &str = "MCP_AGENT_MAIL_CAPPED_ARCHIVE_FIFO_PATH";
+        const TEST: &str =
+            "reconstruct::tests::capped_archive_reader_rejects_fifo_without_waiting_for_a_writer";
+        const WITNESS: &str = "capped-archive-fifo-refused";
+
+        if let Some(path) = std::env::var_os(CHILD_PATH_ENV) {
+            // Bound the regression itself: plain File::open blocks forever on
+            // this writerless FIFO. Only this private child is terminated.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                eprintln!("capped archive FIFO reader did not refuse within 5 seconds");
+                std::process::exit(3);
+            });
+            let error = read_archive_text_capped(Path::new(&path))
+                .expect_err("writerless FIFO must be refused at open");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            println!("{WITNESS}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("private FIFO fixture");
+        let fifo = dir.path().join("artifact.md");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("create real writerless FIFO");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_PATH_ENV, &fifo)
+            .current_dir(dir.path())
+            .output()
+            .expect("execute private bounded reader child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains(WITNESS)
+                && stdout.contains("test result: ok. 1 passed;"),
+            "FIFO reader child must execute and pass exactly one test: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        print!("{stdout}");
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+
     fn assert_compact_reconstruction_candidate(conn: &DbConn) {
         assert_eq!(
             conn.query_sync("PRAGMA freelist_count", &[]).unwrap()[0]
@@ -7620,9 +9495,12 @@ mod tests {
         // pages unreachable from both b-trees and the freelist. Merely checking
         // freelist_count would accept the latter without reclaiming anything.
         for orphan_pages in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("candidate.sqlite3");
-            let atc_path = directory.path().join("atc.sqlite3");
+            let directory = tempfile::tempdir().unwrap().keep();
+            let path = directory.join("candidate.sqlite3");
+            let atc_path = directory.join("atc.sqlite3");
+            let promotion_root = directory.join("promoted");
+            std::fs::create_dir_all(&promotion_root).unwrap();
+            let primary = promotion_root.join("storage.sqlite3");
             std::fs::write(&atc_path, b"live telemetry must remain untouched").unwrap();
             let conn = DbConn::open_file(path.to_str().unwrap()).unwrap();
             conn.execute_raw(schema::PRAGMA_DB_INIT_BASE_SQL).unwrap();
@@ -7712,6 +9590,28 @@ mod tests {
                 );
             }
 
+            drop(conn);
+            assert!(crate::pool::sqlite_recovery_candidate_is_standalone(&path));
+            if orphan_pages {
+                // A refused promotion intentionally activates backoff for its
+                // target. Keep that negative control independent of the later
+                // successful promotion without resetting production state.
+                let rejected_primary = promotion_root.join("rejected.sqlite3");
+                let before_refusal = std::fs::read(&path).unwrap();
+                let error = crate::pool::promote_recovery_candidate(
+                    &rejected_primary,
+                    &path,
+                    &promotion_root,
+                )
+                .expect_err("unreachable pages must refuse promotion before compaction");
+                assert!(error.to_string().contains("integrity"), "{error}");
+                assert!(
+                    std::fs::symlink_metadata(&rejected_primary)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before_refusal);
+            }
+            let conn = DbConn::open_file(path.to_str().unwrap()).unwrap();
             finalize_reconstruction_candidate(conn, &path, "reconstruct test").unwrap();
 
             assert!(std::fs::metadata(&path).unwrap().len() < bytes_before / 2);
@@ -7738,6 +9638,40 @@ mod tests {
                 129,
                 "deleted message IDs must never be reused after compaction"
             );
+            assert_eq!(
+                std::fs::read(&atc_path).unwrap(),
+                b"live telemetry must remain untouched"
+            );
+            let expected_promoted_state = snapshot(&conn);
+            drop(conn);
+            crate::pool::promote_recovery_candidate(&primary, &path, &promotion_root)
+                .expect("compact candidate must survive the real receipt/promotion boundary");
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            );
+            assert!(std::fs::metadata(&primary).unwrap().len() < bytes_before / 2);
+            let promoted = open_read_only_salvage_db(&primary).unwrap();
+            assert_compact_reconstruction_candidate(&promoted);
+            let promoted_state = snapshot(&promoted);
+            // Receipt preparation legitimately adds its own schema. Preserve
+            // every application row and both SQLite metadata values instead.
+            assert_eq!(promoted_state[1..5], expected_promoted_state[1..5]);
+            assert_eq!(promoted_state[6..], expected_promoted_state[6..]);
+            assert_eq!(
+                promoted
+                    .query_sync(
+                        "SELECT seq FROM sqlite_sequence WHERE name = 'messages'",
+                        &[]
+                    )
+                    .unwrap()[0]
+                    .get_named::<i64>("seq")
+                    .unwrap(),
+                129,
+                "promotion must preserve the post-compaction message-ID high-water mark"
+            );
+            crate::forensics::verify_recovery_receipt_state(&promotion_root, &primary)
+                .expect("the compact live generation must match its durable promotion receipt");
             assert_eq!(
                 std::fs::read(&atc_path).unwrap(),
                 b"live telemetry must remain untouched"
@@ -7778,10 +9712,10 @@ mod tests {
             .position(|migration| migration.id == "v33_project_scoped_inbox_delivery_events")
             .unwrap();
         let migration = legacy.remove(index);
-        // This fixture predates the v33 event representation. Installing v34
-        // first creates a mixed-epoch schema that the ownership guard refuses
-        // before the intended ledger-write rollback control can be reached.
-        legacy.retain(|migration| !migration.id.starts_with("v34_"));
+        // This fixture predates v33. Keep only its actual predecessors: later
+        // cursor migrations depend on each other and must not run before the
+        // intended ledger-write rollback control can be reached.
+        legacy.truncate(index);
         apply_snapshot_migrations(&conn, legacy, "legacy fixture").unwrap();
         conn.execute_raw(
             "PRAGMA foreign_keys = OFF; \
@@ -8461,6 +10395,125 @@ mod tests {
     }
 
     #[test]
+    fn reconstructed_deregistration_excludes_shared_delivery_and_retains_direct_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = tmp.path().join("archive");
+        let project = storage.join("projects/lifecycle");
+        let messages = project.join("messages/2026/10");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"lifecycle","human_key":"/lifecycle","created_at":1}"#,
+        )
+        .unwrap();
+        for name in ["Sender", "Active", "Ended", "Retired"] {
+            let dir = project.join("agents").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let profile = serde_json::json!({
+                "name": name, "program": "test", "model": "test",
+                "inception_ts": 1, "last_active_ts": 2, "contact_policy": "auto",
+                "retired_at": (name == "Retired").then_some(100),
+                "deregistered_at": (name == "Ended").then_some(100),
+            });
+            std::fs::write(
+                dir.join("profile.json"),
+                serde_json::to_vec(&profile).unwrap(),
+            )
+            .unwrap();
+        }
+        for (id, recipient) in [(1, "project:lifecycle"), (2, "Ended")] {
+            let message = serde_json::json!({
+                "id": id, "from": "Sender", "to": [recipient], "cc": [], "bcc": [],
+                "subject": format!("lifecycle {id}"), "created": "2026-10-01T00:00:00Z",
+                "attachments": [], "importance": "high", "ack_required": true,
+            });
+            std::fs::write(
+                messages.join(format!("2026-10-01T00-00-00Z__lifecycle__{id}.md")),
+                format!("---json\n{message}\n---\n\nretained body {id}\n"),
+            )
+            .unwrap();
+        }
+        let db = tmp.path().join("restored.sqlite3");
+        let stats = reconstruct_from_archive(&db, &storage).unwrap();
+        assert_eq!(
+            (
+                stats.agents,
+                stats.messages,
+                stats.recipients,
+                stats.project_mailbox_deliveries
+            ),
+            (4, 2, 1, 1)
+        );
+        assert_eq!(stats.parse_errors, 0);
+        let conn = crate::guard_db_conn(
+            crate::DbConn::open_file(db.to_str().unwrap()).unwrap(),
+            "reconstructed lifecycle shared mailbox",
+        );
+        conn.execute_raw("PRAGMA query_only=ON").unwrap();
+        let identities = conn
+            .query_sync("SELECT id, project_id, name FROM agents", &[])
+            .unwrap();
+        let ids: HashMap<String, i64> = identities
+            .iter()
+            .map(|row| (row.get_named("name").unwrap(), row.get_named("id").unwrap()))
+            .collect();
+        let project_id = identities[0].get_named::<i64>("project_id").unwrap();
+        let lifecycle = conn
+            .query_sync(
+                "SELECT a.retired_at, a.contact_policy, d.deregistered_at FROM agents a \
+             JOIN agent_deregistrations d ON d.agent_id=a.id WHERE a.name='Ended'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            lifecycle[0].get_named::<Option<i64>>("retired_at").unwrap(),
+            None
+        );
+        assert_eq!(
+            lifecycle[0].get_named::<String>("contact_policy").unwrap(),
+            "auto"
+        );
+        assert_eq!(
+            lifecycle[0].get_named::<i64>("deregistered_at").unwrap(),
+            100
+        );
+        for (name, expected) in [("Active", vec![1]), ("Ended", vec![2]), ("Retired", vec![])] {
+            let inbox = crate::sync::fetch_inbox_rows_from_conn(
+                &*conn, project_id, ids[name], false, false, false, None, 50,
+            )
+            .unwrap();
+            assert_eq!(
+                inbox
+                    .iter()
+                    .map(|row| row.message.id.unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{name}"
+            );
+            if name == "Ended" {
+                assert_eq!(inbox[0].kind, "to");
+                assert_eq!(inbox[0].message.body_md, "retained body 2\n");
+            }
+        }
+        let delivery = crate::project_mailbox::project_mailbox_delivery_from_conn(&*conn, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delivery
+                .agents
+                .iter()
+                .map(|agent| agent.agent_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Active"]
+        );
+        assert!(
+            conn.query_sync("SELECT * FROM project_mailbox_receipts", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn salvage_preserves_known_reply_metadata_and_legacy_uncertainty() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let storage = tmp.path().join("archive");
@@ -8999,12 +11052,19 @@ mod tests {
     #[test]
     fn reconstruct_stats_display() {
         let stats = ReconstructStats {
+            salvage: ReconstructionSalvage::ArchiveOnly,
             projects: 2,
             agents: 5,
             messages: 100,
             recipients: 200,
             project_mailbox_deliveries: 0,
             salvaged_project_mailbox_receipts: 0,
+            archived_receipts: 0,
+            archived_contacts: 0,
+            recovery_checkpoint_present: false,
+            recovery_checkpoint_complete: false,
+            recovery_state_from_salvage: false,
+            delivery_cursor_reset_floor: None,
             duplicate_canonical_message_files: 0,
             duplicate_canonical_message_ids: 0,
             cross_project_canonical_collisions: 0,
@@ -9024,12 +11084,309 @@ mod tests {
             duplicate_canonical_id_set: BTreeSet::new(),
             generated_archive_message_ids: HashSet::new(),
             ambiguous_canonical_parent_ids: HashSet::new(),
+            archived_profile_agent_ids: HashSet::new(),
         };
         let display = stats.to_string();
         assert!(display.contains("2 projects"));
         assert!(display.contains("5 agents"));
         assert!(display.contains("100 messages"));
         assert!(display.contains("3 parse errors"));
+        assert!(display.contains("explicit state-loss acceptance"));
+    }
+
+    #[test]
+    fn reconstruct_stats_distinguish_receipt_authority_from_promotion_authority() {
+        for (salvage, checkpoint, complete, floor, receipt_authority, promotion_authority) in [
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                false,
+                false,
+                None,
+                false,
+                false,
+            ),
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                true,
+                false,
+                Some(0),
+                false,
+                false,
+            ),
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                true,
+                true,
+                None,
+                true,
+                false,
+            ),
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                true,
+                true,
+                Some(0),
+                true,
+                true,
+            ),
+            (
+                ReconstructionSalvage::Merged,
+                false,
+                false,
+                None,
+                true,
+                true,
+            ),
+            (
+                ReconstructionSalvage::Merged,
+                true,
+                false,
+                Some(0),
+                true,
+                true,
+            ),
+            (
+                ReconstructionSalvage::Incomplete,
+                true,
+                true,
+                Some(0),
+                false,
+                false,
+            ),
+        ] {
+            let stats = ReconstructStats {
+                salvage,
+                recovery_checkpoint_present: checkpoint,
+                recovery_checkpoint_complete: complete,
+                delivery_cursor_reset_floor: floor,
+                ..ReconstructStats::default()
+            };
+            assert_eq!(stats.has_receipt_state(), receipt_authority);
+            assert_eq!(stats.require_recovery_state().is_ok(), promotion_authority);
+            assert_eq!(
+                stats.recovery_state_loss_risks().is_empty(),
+                promotion_authority
+            );
+            if receipt_authority && !promotion_authority {
+                assert_eq!(stats.recovery_state_loss_risks().len(), 1);
+                assert!(stats.recovery_state_loss_risks()[0].contains("cursor"));
+            }
+            if checkpoint && salvage == ReconstructionSalvage::ArchiveOnly {
+                assert!(stats.to_string().contains("product/project associations"));
+            }
+        }
+
+        // Even a claimed complete merge or checkpoint must not hide known row
+        // loss or a substituted identity in the completed candidate.
+        for salvage in [
+            ReconstructionSalvage::Merged,
+            ReconstructionSalvage::ArchiveOnly,
+        ] {
+            for (skipped, placeholders) in [(1, 0), (0, 1)] {
+                let stats = ReconstructStats {
+                    salvage,
+                    recovery_checkpoint_present: true,
+                    recovery_checkpoint_complete: true,
+                    delivery_cursor_reset_floor: Some(0),
+                    salvaged_rows_skipped_unmapped: skipped,
+                    salvaged_placeholder_senders: placeholders,
+                    ..ReconstructStats::default()
+                };
+                assert!(!stats.has_receipt_state());
+                assert!(stats.require_recovery_state().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn archive_candidate_discloses_state_loss_without_blocking_inspection() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        let candidate = tmp.path().join("candidate.sqlite3");
+        write_archive_message(&archive, "test-project", 77);
+
+        let stats = reconstruct_from_archive(&candidate, &archive).expect("build archive snapshot");
+        assert_eq!(stats.messages, 1);
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        let error = stats
+            .require_recovery_state()
+            .expect_err("messages alone cannot authorize promotion")
+            .to_string();
+        for required in [
+            "read/ack",
+            "contact links",
+            "delivery cursors",
+            "numeric identities",
+            "placeholder agents",
+            "--allow-state-loss",
+        ] {
+            assert!(
+                error.contains(required),
+                "missing loss disclosure {required}: {error}"
+            );
+        }
+        assert_eq!(serde_json::to_value(stats.salvage).unwrap(), "archive_only");
+        let conn = SqliteDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+        assert_eq!(
+            conn.query_sync("SELECT id FROM messages", &[]).unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap(),
+            77
+        );
+    }
+
+    #[test]
+    fn salvage_provenance_distinguishes_empty_mailbox_from_unrelated_database() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+
+        for (name, complete) in [("empty-mailbox", true), ("unrelated", false)] {
+            let source = tmp.path().join(format!("{name}.sqlite3"));
+            let candidate = tmp.path().join(format!("{name}-candidate.sqlite3"));
+            let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+            if complete {
+                conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+            } else {
+                conn.execute_raw("CREATE TABLE unrelated(value INTEGER);")
+                    .unwrap();
+            }
+            drop(conn);
+            let source_before = std::fs::read(&source).unwrap();
+            let stats =
+                reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source)
+                    .unwrap();
+            assert_eq!(stats.salvaged_messages, 0);
+            assert_eq!(
+                stats.salvage,
+                if complete {
+                    ReconstructionSalvage::Merged
+                } else {
+                    ReconstructionSalvage::Incomplete
+                }
+            );
+            assert_eq!(stats.require_recovery_state().is_ok(), complete);
+            assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
+    }
+
+    #[test]
+    fn salvage_without_receipt_column_requires_explicit_state_loss_acceptance() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+        let source = tmp.path().join("missing-ack.sqlite3");
+        let candidate = tmp.path().join("candidate.sqlite3");
+        let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+        conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        conn.execute_raw("DROP INDEX idx_mr_agent_ack; DROP INDEX idx_mr_ack_message; ALTER TABLE message_recipients DROP COLUMN ack_ts;").unwrap();
+        drop(conn);
+
+        let stats = reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source)
+            .expect("legacy schema remains inspectable");
+        assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
+        assert!(stats.require_recovery_state().is_err());
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("message_recipients.{ack_ts}"))
+        );
+    }
+
+    #[test]
+    fn salvage_requires_shared_receipt_table_and_rejects_view_as_contact_authority() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+        for view in [false, true] {
+            let source = tmp.path().join(format!("missing-shared-{view}.sqlite3"));
+            let candidate = tmp.path().join(format!("candidate-{view}.sqlite3"));
+            let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+            conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+            if view {
+                conn.execute_raw("DROP TABLE agent_links; CREATE VIEW agent_links AS SELECT 'approved' AS status, NULL AS expires_ts;").unwrap();
+            } else {
+                conn.execute_raw("DROP TABLE project_mailbox_receipts;")
+                    .unwrap();
+            }
+            drop(conn);
+            let stats =
+                reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source)
+                    .expect("incomplete salvage remains inspectable");
+            assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
+            assert!(stats.require_recovery_state().is_err());
+            let missing_table = if view {
+                "agent_links"
+            } else {
+                "project_mailbox_receipts"
+            };
+            assert!(stats.warnings.iter().any(|warning| {
+                warning.contains(&format!("required state table {missing_table}"))
+            }));
+        }
+    }
+
+    #[test]
+    fn salvage_preserves_legacy_receipt_text_and_refuses_invalid_non_null_state() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+        for (name, timestamp, expected) in [
+            (
+                "legacy",
+                "2026-02-22T12:00:00Z",
+                Some(1_771_761_600_000_000_i64),
+            ),
+            ("invalid", "not-a-timestamp", None),
+        ] {
+            let source = tmp.path().join(format!("{name}.sqlite3"));
+            let candidate = tmp.path().join(format!("{name}-candidate.sqlite3"));
+            let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+            conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at) VALUES (100, 'test-project', '/test-project', 1);
+                 INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES
+                     (10, 100, 'Alice', 'coder', 'test', '', 1, 2), (11, 100, 'Bob', 'coder', 'test', '', 1, 2);
+                 INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) VALUES (77, 100, 10, 'Receipt witness', 'retained body', 3);"
+            ).unwrap();
+            conn.execute_sync("INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) VALUES (77, 11, 'to', 4, ?)", &[Value::Text(timestamp.to_string())]).unwrap();
+            drop(conn);
+            let source_before = std::fs::read(&source).unwrap();
+            let result =
+                reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source);
+            if let Some(expected) = expected {
+                let stats = result.expect("unambiguous legacy timestamp must survive salvage");
+                stats
+                    .require_recovery_state()
+                    .expect("no receipt state was discarded");
+                let recovered = SqliteDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+                let rows = recovered
+                    .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), 4);
+                assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), expected);
+            } else {
+                let error = result
+                    .expect_err("invalid non-NULL state must not become unread/unacknowledged");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("refusing to erase receipt/contact state"),
+                    "{error}"
+                );
+                let recovered = SqliteDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+                assert!(
+                    recovered
+                        .query_sync("SELECT id FROM messages", &[])
+                        .unwrap()
+                        .is_empty(),
+                    "refused salvage must roll back"
+                );
+            }
+            assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
     }
 
     #[test]
@@ -9252,6 +11609,214 @@ mod tests {
                 .get_named::<i64>("deregistered_at")
                 .expect("deregistered_at"),
             crate::iso_to_micros("2026-02-22T13:00:00Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn reconstructed_agent_lifecycle_timestamp_preserves_active_and_valid_states() {
+        let mut stats = ReconstructStats::default();
+        for field in ["retired_at", "deregistered_at"] {
+            for profile in [serde_json::json!({}), serde_json::json!({field: null})] {
+                assert_eq!(
+                    parse_reconstructed_agent_lifecycle_timestamp(
+                        &profile,
+                        field,
+                        4_000_000,
+                        "test profile",
+                        &mut stats,
+                    ),
+                    None,
+                    "absent and explicit null markers must retain active state"
+                );
+            }
+            for timestamp in [
+                serde_json::json!(2_000_000),
+                serde_json::json!("2000000"),
+                serde_json::json!("1970-01-01T00:00:02Z"),
+            ] {
+                assert_eq!(
+                    parse_reconstructed_agent_lifecycle_timestamp(
+                        &serde_json::json!({field: timestamp}),
+                        field,
+                        4_000_000,
+                        "test profile",
+                        &mut stats,
+                    ),
+                    Some(2_000_000),
+                    "valid lifecycle evidence must not be replaced by a fallback"
+                );
+            }
+        }
+        assert_eq!(stats.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reconstruct_preserves_malformed_agent_lifecycle_markers_and_history() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("lifecycle.db");
+        let storage_root = tmp.path().join("storage");
+        let project_dir = storage_root.join("projects/demo");
+        let write_profile = |name: &str, lifecycle: serde_json::Value| {
+            let agent_dir = project_dir.join("agents").join(name);
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            let mut profile = serde_json::json!({
+                "name": name,
+                "program": "claude-code",
+                "model": "opus-4.6",
+                "inception_ts": 1_000_000,
+                "last_active_ts": 4_000_000,
+            });
+            profile
+                .as_object_mut()
+                .unwrap()
+                .extend(lifecycle.as_object().unwrap().clone());
+            std::fs::write(
+                agent_dir.join("profile.json"),
+                serde_json::to_vec(&profile).unwrap(),
+            )
+            .unwrap();
+        };
+        let malformed = [
+            serde_json::json!("private-invalid-timestamp"),
+            serde_json::json!(""),
+            serde_json::json!("  "),
+            serde_json::json!(true),
+            serde_json::json!(1.5),
+            serde_json::json!(u64::MAX),
+            serde_json::json!([]),
+            serde_json::json!({"timestamp": 2_000_000}),
+        ];
+        for (index, marker) in malformed.iter().enumerate() {
+            write_profile(
+                &format!("Retired{index}"),
+                serde_json::json!({"retired_at": marker}),
+            );
+            write_profile(
+                &format!("Deregistered{index}"),
+                serde_json::json!({"deregistered_at": marker}),
+            );
+        }
+        write_profile(
+            "Active",
+            serde_json::json!({"retired_at": null, "deregistered_at": null}),
+        );
+        write_profile("Legacy", serde_json::json!({}));
+        write_profile(
+            "LegacyEnded",
+            serde_json::json!({
+                "task_description": "[DEREGISTERED 1970-01-01T00:00:02Z] completed work",
+                "contact_policy": "block_all",
+                "deregistered_at": "invalid",
+            }),
+        );
+        let messages_dir = project_dir.join("messages/2026/01");
+        std::fs::create_dir_all(&messages_dir).unwrap();
+        std::fs::write(
+            messages_dir.join("2026-01-01T00-00-00Z__history__77.md"),
+            "---json\n{\"id\":77,\"from\":\"Retired0\",\"to\":[\"Deregistered0\"],\"subject\":\"Retained history\",\"importance\":\"normal\",\"created_ts\":\"2026-01-01T00:00:00Z\"}\n---\n\nretained transcript\n",
+        )
+        .unwrap();
+
+        let stats = reconstruct_from_archive(&db_path, &storage_root).expect("reconstruct archive");
+        assert_eq!(stats.agents, malformed.len() * 2 + 3);
+        assert_eq!(
+            (stats.messages, stats.recipients, stats.parse_errors),
+            (1, 1, 0)
+        );
+        for (field, count) in [
+            ("retired_at", malformed.len()),
+            ("deregistered_at", malformed.len() + 1),
+        ] {
+            assert_eq!(
+                stats
+                    .warnings
+                    .iter()
+                    .filter(|warning| warning.contains(&format!("unparseable {field}")))
+                    .count(),
+                count,
+                "every uncertain lifecycle marker must be reported"
+            );
+        }
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("private-invalid-timestamp"))
+        );
+
+        // Reopen the actual reconstructed database: both lifecycle columns
+        // and the deregistration ledger must survive candidate construction.
+        let conn =
+            DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen rebuilt DB");
+        for index in 0..malformed.len() {
+            for (prefix, retired_at, deregistered_at) in [
+                ("Retired", Some(4_000_000), None),
+                ("Deregistered", None, Some(4_000_000)),
+            ] {
+                let rows = conn
+                    .query_sync(
+                        "SELECT a.retired_at, d.deregistered_at FROM agents a \
+                     LEFT JOIN agent_deregistrations d ON d.agent_id = a.id WHERE a.name = ?",
+                        &[Value::Text(format!("{prefix}{index}"))],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].get_named::<Option<i64>>("retired_at").unwrap(),
+                    retired_at
+                );
+                assert_eq!(
+                    rows[0].get_named::<Option<i64>>("deregistered_at").unwrap(),
+                    deregistered_at
+                );
+            }
+        }
+        let legacy = conn
+            .query_sync(
+                "SELECT d.deregistered_at FROM agent_deregistrations d \
+             JOIN agents a ON a.id = d.agent_id WHERE a.name = 'LegacyEnded'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            legacy[0].get_named::<i64>("deregistered_at").unwrap(),
+            2_000_000
+        );
+        let active = conn.query_sync(
+            "SELECT a.name FROM agents a LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
+             WHERE a.retired_at IS NULL AND d.agent_id IS NULL ORDER BY a.name",
+            &[],
+        ).unwrap();
+        assert_eq!(
+            active
+                .iter()
+                .map(|row| row.get_named::<String>("name").unwrap())
+                .collect::<Vec<_>>(),
+            vec!["Active", "Legacy"],
+            "malformed inactive markers must not restore eligibility for new work"
+        );
+        let history = conn
+            .query_sync(
+                "SELECT m.body_md, sender.name AS sender, recipient.name AS recipient \
+             FROM messages m JOIN agents sender ON sender.id = m.sender_id \
+             JOIN message_recipients r ON r.message_id = m.id \
+             JOIN agents recipient ON recipient.id = r.agent_id WHERE m.id = 77",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].get_named::<String>("body_md").unwrap(),
+            "retained transcript\n"
+        );
+        assert_eq!(
+            history[0].get_named::<String>("sender").unwrap(),
+            "Retired0"
+        );
+        assert_eq!(
+            history[0].get_named::<String>("recipient").unwrap(),
+            "Deregistered0"
         );
     }
 
@@ -9963,6 +12528,89 @@ body
         crate::close_db_conn(writer, "clean up engine-neutral salvage fixture");
     }
 
+    #[test]
+    fn live_salvage_materialization_cleans_up_after_success_and_failure() {
+        const CHILD_ENV: &str = "AM_TEST_LIVE_SALVAGE_CLEANUP_FIXTURE";
+        const CHILD_TEST: &str =
+            "reconstruct::tests::live_salvage_materialization_cleans_up_after_success_and_failure";
+        const CHILD_COMPLETE: &str = "live-salvage-cleanup-child-complete";
+
+        if let Some(fixture) = std::env::var_os(CHILD_ENV) {
+            let fixture = PathBuf::from(fixture);
+            let temp_root = fixture.join("snapshots").canonicalize().unwrap();
+            assert_eq!(crate::pool::snapshot_temp_root(), temp_root);
+            let source_dir = fixture.join("source");
+            std::fs::create_dir(&source_dir).unwrap();
+            let (source_path, source_before) = seed_sidecarless_canonical_salvage_source(
+                &source_dir,
+                &[
+                    "CREATE TABLE cleanup_witness(value INTEGER NOT NULL);",
+                    "INSERT INTO cleanup_witness(value) VALUES (41);",
+                ],
+            );
+
+            for _ in 0..3 {
+                let materialized = materialize_live_salvage(&source_path)
+                    .expect("materialize live source for a repeated read");
+                let snapshot_dir = materialized.path.parent().unwrap().to_path_buf();
+                assert_eq!(snapshot_dir.parent(), Some(temp_root.as_path()));
+                let reader = open_read_only_salvage_db(&materialized.path)
+                    .expect("open private salvage copy");
+                let rows = reader
+                    .query_sync("SELECT value FROM cleanup_witness", &[])
+                    .expect("read materialized source data");
+                assert_eq!(rows[0].get_named::<i64>("value").unwrap(), 41);
+                assert!(snapshot_dir.is_dir(), "the reader must retain its copy");
+                drop(reader);
+                drop(materialized);
+                assert!(
+                    !snapshot_dir.exists(),
+                    "the completed read must remove its database and companion artifacts"
+                );
+
+                let error = materialize_live_salvage(&source_dir.join("missing.sqlite3"))
+                    .err()
+                    .expect("a missing source must fail after allocating its private directory");
+                assert!(error.to_string().contains("cannot open source"));
+                assert!(
+                    std::fs::read_dir(&temp_root).unwrap().next().is_none(),
+                    "neither successful nor failed polling reads may leave scratch directories"
+                );
+            }
+            assert_eq!(
+                exact_test_directory_files(&source_dir),
+                source_before,
+                "temporary cleanup must leave the live source family byte-identical"
+            );
+            println!("{CHILD_COMPLETE}");
+            return;
+        }
+
+        // Isolate TMPDIR from the other parallel tests and from any staging
+        // fallback they choose; the child exercises the production allocator.
+        let fixture = tempfile::tempdir().unwrap();
+        let temp_root = fixture.path().join("snapshots");
+        std::fs::create_dir(&temp_root).unwrap();
+        let temp_root = temp_root.canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD_ENV, fixture.path())
+            .env("TMPDIR", &temp_root)
+            .env("TEMP", &temp_root)
+            .env("TMP", &temp_root)
+            .output()
+            .expect("run isolated live-salvage cleanup test");
+        assert!(
+            output.status.success(),
+            "live-salvage cleanup child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD_COMPLETE));
+        assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
+    }
+
     /// Seed a canonical-written source with no FrankenSQLite namespace pair:
     /// the shape of a primary restored from a backup or reconstructed from
     /// the archive that the archive has since outrun. Returns the source
@@ -10051,10 +12699,10 @@ body
             stats.salvaged_messages, 1,
             "the DB-only message must be merged from the canonical-served source"
         );
+        assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
         assert!(
-            stats.warnings.is_empty(),
-            "a healthy sidecar-less source must not degrade to archive-only: {:?}",
-            stats.warnings
+            stats.require_recovery_state().is_err(),
+            "this legacy fixture lacks contact/product schema, so successful row salvage cannot authorize promotion"
         );
 
         let target = SqliteDbConn::open_file(target_path.to_str().unwrap())
@@ -10394,6 +13042,8 @@ body
             "dangling link (agent 925) and recipient (agent 464) must be skipped, got {}",
             stats.salvaged_rows_skipped_unmapped
         );
+        assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
+        assert!(stats.require_recovery_state().is_err());
         assert!(
             stats
                 .warnings
@@ -10803,7 +13453,13 @@ Body for the canonical id golden test.
         let stats = reconstruct_from_archive(&db_path, &storage_root).expect("should succeed");
         assert_eq!(stats.messages, 0);
         assert_eq!(stats.parse_errors, 2, "both bad files should be counted");
-        assert_eq!(stats.warnings.len(), 2);
+        assert_eq!(stats.warnings.len(), 3);
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|warning| warning == LEGACY_RECOVERY_STATE_WARNING)
+        );
     }
 
     #[test]
@@ -11748,6 +14404,570 @@ body
         );
     }
 
+    fn reservation_revision_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().join("storage");
+        let project = storage.join("projects/revision-project");
+        let reservations = project.join("file_reservations");
+        std::fs::create_dir_all(&reservations).expect("reservation archive");
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"revision-project","human_key":"/revision-project","created_at":1}"#,
+        )
+        .expect("project metadata");
+        let target = temp.path().join("reconstructed.sqlite3");
+        (temp, storage, reservations, target)
+    }
+
+    fn reservation_revision_snapshot(revision: i64, exclusive: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": 7,
+            "db_generation": "aabb",
+            "project": "/revision-project",
+            "agent": "CoralMarsh",
+            "path_pattern": "src/**",
+            "exclusive": exclusive,
+            "reason": if exclusive { "exclusive work" } else { "shared inspection" },
+            "created_ts": 10,
+            "expires_ts": 1000,
+            "released_ts": null,
+            "revision": revision,
+        })
+    }
+
+    fn write_reservation_snapshot(path: &Path, snapshot: &serde_json::Value) {
+        std::fs::write(
+            path,
+            serde_json::to_vec(snapshot).expect("serialize reservation"),
+        )
+        .expect("reservation artifact");
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_selects_newest_intent_in_either_file_order() {
+        for canonical_is_newest in [false, true] {
+            let (_temp, storage, reservations, target) = reservation_revision_fixture();
+            let newest = reservation_revision_snapshot(2, true);
+            let stale = reservation_revision_snapshot(1, false);
+            let (canonical, mirror) = if canonical_is_newest {
+                (&newest, &stale)
+            } else {
+                (&stale, &newest)
+            };
+            write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), canonical);
+            write_reservation_snapshot(
+                &reservations.join("0000000000000000000000000000000000000000.json"),
+                mirror,
+            );
+
+            reconstruct_from_archive(&target, &storage).expect("reconstruct versioned lease");
+            let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+            let rows = conn
+                .query_sync(
+                    "SELECT exclusive, reason, expires_ts, revision FROM file_reservations",
+                    &[],
+                )
+                .expect("read lease");
+            assert_eq!(rows.len(), 1, "a changed intent is still one lease");
+            assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 1);
+            assert_eq!(
+                rows[0].get_named::<String>("reason").unwrap(),
+                "exclusive work"
+            );
+            assert_eq!(rows[0].get_named::<i64>("expires_ts").unwrap(), 1000);
+            assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_preserves_older_terminal_release() {
+        let (_temp, storage, reservations, target) = reservation_revision_fixture();
+        let newest = reservation_revision_snapshot(3, true);
+        let mut released = reservation_revision_snapshot(1, false);
+        released["expires_ts"] = serde_json::json!(600);
+        released["released_ts"] = serde_json::json!(500);
+        write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), &newest);
+        write_reservation_snapshot(&reservations.join("mirror.json"), &released);
+
+        reconstruct_from_archive(&target, &storage).expect("reconstruct released lease");
+        let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+        let rows = conn
+            .query_sync("SELECT exclusive, reason, expires_ts, released_ts, revision FROM file_reservations", &[])
+            .expect("read lease");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 1);
+        assert_eq!(
+            rows[0].get_named::<String>("reason").unwrap(),
+            "exclusive work"
+        );
+        assert_eq!(rows[0].get_named::<i64>("expires_ts").unwrap(), 1000);
+        assert_eq!(rows[0].get_named::<i64>("released_ts").unwrap(), 500);
+        assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 3);
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_refuses_shorter_active_expiry_in_either_file_order() {
+        for newer_is_terminal in [false, true] {
+            for canonical_is_newest in [false, true] {
+                let (_temp, storage, reservations, target) = reservation_revision_fixture();
+                let mut older = reservation_revision_snapshot(1, true);
+                older["expires_ts"] = serde_json::json!(2000);
+                let mut newer = reservation_revision_snapshot(2, true);
+                if newer_is_terminal {
+                    newer["released_ts"] = serde_json::json!(500);
+                }
+                let (canonical, mirror) = if canonical_is_newest {
+                    (&newer, &older)
+                } else {
+                    (&older, &newer)
+                };
+                write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), canonical);
+                write_reservation_snapshot(&reservations.join("mirror.json"), mirror);
+                let result = reconstruct_from_archive(&target, &storage);
+                if newer_is_terminal {
+                    result.expect("terminal release is independent of captured expiry");
+                    let conn = SqliteDbConn::open_file(target.to_str().unwrap()).unwrap();
+                    let rows = conn
+                        .query_sync("SELECT released_ts, revision FROM file_reservations", &[])
+                        .unwrap();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_named::<i64>("released_ts").unwrap(), 500);
+                    assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 2);
+                } else {
+                    let error = result.expect_err("a revision must not shorten active protection");
+                    assert!(error.to_string().contains("shorter active expiry"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_refuses_conflicting_evidence_without_mutating_archive() {
+        for (field, value) in [
+            ("exclusive", serde_json::json!(false)),
+            ("reason", serde_json::json!("other intent")),
+            ("expires_ts", serde_json::json!(900)),
+            ("agent", serde_json::json!("BlueLake")),
+            ("path_pattern", serde_json::json!("other/**")),
+            ("created_ts", serde_json::json!(11)),
+            ("revision", serde_json::json!(-1)),
+            ("revision", serde_json::json!(null)),
+            ("revision", serde_json::json!("2")),
+        ] {
+            let (_temp, storage, reservations, target) = reservation_revision_fixture();
+            let original = reservation_revision_snapshot(2, true);
+            let mut conflicting = original.clone();
+            conflicting[field] = value;
+            let canonical = reservations.join("id-7-gaabb.json");
+            let mirror = reservations.join("mirror.json");
+            write_reservation_snapshot(&canonical, &original);
+            write_reservation_snapshot(&mirror, &conflicting);
+            let canonical_before = std::fs::read(&canonical).unwrap();
+            let mirror_before = std::fs::read(&mirror).unwrap();
+
+            let error = reconstruct_from_archive(&target, &storage)
+                .expect_err("conflicting version evidence must refuse promotion");
+            assert!(
+                error.to_string().contains("reservation"),
+                "{field}: {error}"
+            );
+            assert_eq!(std::fs::read(&canonical).unwrap(), canonical_before);
+            assert_eq!(std::fs::read(&mirror).unwrap(), mirror_before);
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_never_orders_unrelated_generations() {
+        let (_temp, storage, reservations, target) = reservation_revision_fixture();
+        let shared = reservation_revision_snapshot(90, false);
+        let mut exclusive = reservation_revision_snapshot(1, true);
+        exclusive["db_generation"] = serde_json::json!("ccdd");
+        write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), &shared);
+        write_reservation_snapshot(&reservations.join("id-7-gccdd.json"), &exclusive);
+
+        reconstruct_from_archive(&target, &storage).expect("recover both generations");
+        let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+        let rows = conn
+            .query_sync(
+                "SELECT exclusive, revision FROM file_reservations ORDER BY exclusive",
+                &[],
+            )
+            .expect("read leases");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 0);
+        assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 90);
+        assert_eq!(rows[1].get_named::<i64>("exclusive").unwrap(), 1);
+        assert_eq!(rows[1].get_named::<i64>("revision").unwrap(), 1);
+    }
+
+    #[test]
+    fn reconstruct_reservation_generated_ids_cannot_overwrite_a_replayed_lease() {
+        let (_temp, storage, reservations, target) = reservation_revision_fixture();
+        for (id, generation, path) in [
+            (7, "aabb", "first/**"),
+            (7, "ccdd", "second/**"),
+            (8, "ccdd", "third/**"),
+        ] {
+            let mut snapshot = reservation_revision_snapshot(1, true);
+            snapshot["id"] = serde_json::json!(id);
+            snapshot["db_generation"] = serde_json::json!(generation);
+            snapshot["path_pattern"] = serde_json::json!(path);
+            write_reservation_snapshot(
+                &reservations.join(format!("id-{id}-g{generation}.json")),
+                &snapshot,
+            );
+        }
+        reconstruct_from_archive(&target, &storage).expect("recover colliding ids");
+        let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+        let rows = conn
+            .query_sync(
+                "SELECT path_pattern FROM file_reservations ORDER BY path_pattern",
+                &[],
+            )
+            .expect("read leases");
+        assert_eq!(
+            rows.len(),
+            3,
+            "a generated id must also be reserved before the next canonical insert"
+        );
+        assert_eq!(
+            rows[1].get_named::<String>("path_pattern").unwrap(),
+            "second/**"
+        );
+    }
+
+    fn seed_reservation_revision_salvage(
+        path: &Path,
+        generation: &str,
+        snapshot: &serde_json::Value,
+    ) {
+        let conn = SqliteDbConn::open_file(path.to_str().unwrap()).expect("open salvage");
+        conn.execute_raw(&crate::schema::init_schema_sql_base())
+            .expect("salvage schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (100, 'revision-project', '/revision-project', 1);
+             INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts)
+             VALUES (200, 100, 'CoralMarsh', 'codex-cli', 'test', '', 1, 2);",
+        ).expect("salvage identities");
+        conn.execute_sync(
+            "INSERT INTO db_identity (singleton, generation_id) VALUES (0, ?)",
+            &[Value::Text(generation.to_string())],
+        )
+        .expect("source generation");
+        conn.execute_sync(
+            "INSERT INTO file_reservations (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts, revision)
+             VALUES (7, 100, 200, ?, ?, ?, 10, ?, ?, ?)",
+            &[
+                Value::Text(snapshot["path_pattern"].as_str().unwrap().to_string()),
+                Value::BigInt(i64::from(snapshot["exclusive"].as_bool().unwrap())),
+                Value::Text(snapshot["reason"].as_str().unwrap().to_string()),
+                Value::BigInt(snapshot["expires_ts"].as_i64().unwrap()),
+                snapshot["released_ts"].as_i64().map_or(Value::Null, Value::BigInt),
+                Value::BigInt(snapshot["revision"].as_i64().unwrap()),
+            ],
+        ).expect("salvage reservation");
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_uses_provenance_for_mutable_intent() {
+        for archive_is_newest in [false, true] {
+            let (temp, storage, reservations, target) = reservation_revision_fixture();
+            let newer = reservation_revision_snapshot(3, true);
+            let older = reservation_revision_snapshot(1, false);
+            let (archive, source) = if archive_is_newest {
+                (&newer, &older)
+            } else {
+                (&older, &newer)
+            };
+            write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), archive);
+            let salvage = temp.path().join("source.sqlite3");
+            seed_reservation_revision_salvage(&salvage, "aabb", source);
+            let source_before = std::fs::read(&salvage).unwrap();
+
+            reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage))
+                .expect("merge revision using source generation and immutable identity");
+            let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+            let rows = conn
+                .query_sync(
+                    "SELECT exclusive, reason, expires_ts, revision FROM file_reservations",
+                    &[],
+                )
+                .expect("read recovered lease");
+            assert_eq!(
+                rows.len(),
+                1,
+                "reacquisition must not produce a phantom second lease"
+            );
+            assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 1);
+            assert_eq!(
+                rows[0].get_named::<String>("reason").unwrap(),
+                "exclusive work"
+            );
+            assert_eq!(rows[0].get_named::<i64>("expires_ts").unwrap(), 1000);
+            assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 3);
+            assert_eq!(
+                std::fs::read(&salvage).unwrap(),
+                source_before,
+                "salvage must stay read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_refuses_equal_revision_conflict() {
+        let (temp, storage, reservations, target) = reservation_revision_fixture();
+        write_reservation_snapshot(
+            &reservations.join("id-7-gaabb.json"),
+            &reservation_revision_snapshot(2, true),
+        );
+        let salvage = temp.path().join("source.sqlite3");
+        seed_reservation_revision_salvage(
+            &salvage,
+            "aabb",
+            &reservation_revision_snapshot(2, false),
+        );
+        let before = std::fs::read(&salvage).unwrap();
+        let error = reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage))
+            .expect_err("equal revision with different intent must refuse promotion");
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting reservation snapshots at revision 2")
+        );
+        assert_eq!(std::fs::read(&salvage).unwrap(), before);
+        let conn =
+            SqliteDbConn::open_file(target.to_str().unwrap()).expect("open rolled-back target");
+        let rows = conn
+            .query_sync("SELECT exclusive, revision FROM file_reservations", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 1);
+        assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 2);
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_refuses_shorter_active_expiry() {
+        for source_is_newest in [false, true] {
+            let (temp, storage, reservations, target) = reservation_revision_fixture();
+            let mut older = reservation_revision_snapshot(1, true);
+            older["expires_ts"] = serde_json::json!(2000);
+            let newer = reservation_revision_snapshot(2, true);
+            let (archive, source) = if source_is_newest {
+                (&older, &newer)
+            } else {
+                (&newer, &older)
+            };
+            write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), archive);
+            let salvage = temp.path().join("source.sqlite3");
+            seed_reservation_revision_salvage(&salvage, "aabb", source);
+            let source_before = std::fs::read(&salvage).unwrap();
+            let error = reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage))
+                .expect_err("salvage must not shorten a same-generation active lease");
+            assert!(error.to_string().contains("shorter active expiry"));
+            assert_eq!(std::fs::read(&salvage).unwrap(), source_before);
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_reads_mixed_case_column_strictly() {
+        for malformed in [false, true] {
+            let (temp, storage, _reservations, target) = reservation_revision_fixture();
+            let salvage = temp.path().join("source.sqlite3");
+            seed_reservation_revision_salvage(
+                &salvage,
+                "aabb",
+                &reservation_revision_snapshot(7, true),
+            );
+            {
+                let conn = SqliteDbConn::open_file(salvage.to_str().unwrap()).unwrap();
+                conn.execute_raw(
+                    "ALTER TABLE file_reservations RENAME COLUMN revision TO Revision;",
+                )
+                .expect("mixed-case SQLite column is valid");
+                if malformed {
+                    conn.execute_raw("UPDATE file_reservations SET Revision = 'malformed';")
+                        .expect("store malformed present revision");
+                }
+            }
+            let source_before = std::fs::read(&salvage).unwrap();
+            let result = reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage));
+            if malformed {
+                let error =
+                    result.expect_err("a present malformed Revision column is not legacy absence");
+                assert!(error.to_string().contains("invalid revision"));
+            } else {
+                result.expect("case-insensitive source column must preserve its revision");
+                let conn = SqliteDbConn::open_file(target.to_str().unwrap()).unwrap();
+                let rows = conn
+                    .query_sync("SELECT revision FROM file_reservations", &[])
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 7);
+            }
+            assert_eq!(std::fs::read(&salvage).unwrap(), source_before);
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_keeps_foreign_generation_separate() {
+        let (temp, storage, reservations, target) = reservation_revision_fixture();
+        write_reservation_snapshot(
+            &reservations.join("id-7-gaabb.json"),
+            &reservation_revision_snapshot(1, true),
+        );
+        let salvage = temp.path().join("source.sqlite3");
+        seed_reservation_revision_salvage(
+            &salvage,
+            "ccdd",
+            &reservation_revision_snapshot(90, false),
+        );
+        reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage))
+            .expect("separate source generation");
+        let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+        let rows = conn
+            .query_sync(
+                "SELECT exclusive, revision FROM file_reservations ORDER BY exclusive",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 0);
+        assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 90);
+        assert_eq!(rows[1].get_named::<i64>("exclusive").unwrap(), 1);
+        assert_eq!(rows[1].get_named::<i64>("revision").unwrap(), 1);
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_protects_coalesced_generation_authority() {
+        for source_changes_intent in [false, true] {
+            let (temp, storage, reservations, target) = reservation_revision_fixture();
+            let first = reservation_revision_snapshot(1, true);
+            let mut other_generation = reservation_revision_snapshot(50, true);
+            other_generation["db_generation"] = serde_json::json!("ccdd");
+            other_generation["expires_ts"] = serde_json::json!(2000);
+            other_generation["reason"] = serde_json::json!("other generation work");
+            write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), &first);
+            write_reservation_snapshot(&reservations.join("id-7-gccdd.json"), &other_generation);
+            let source = if source_changes_intent {
+                reservation_revision_snapshot(2, false)
+            } else {
+                first
+            };
+            let salvage = temp.path().join("source.sqlite3");
+            seed_reservation_revision_salvage(&salvage, "aabb", &source);
+
+            let result = reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage));
+            if source_changes_intent {
+                let error = result.expect_err("one generation must not weaken a coalesced lease");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("refusing to overwrite unrelated reservation evidence")
+                );
+            } else {
+                result.expect("unchanged source must retain the merged archive state");
+            }
+            let conn = SqliteDbConn::open_file(target.to_str().unwrap()).expect("open target");
+            let rows = conn
+                .query_sync(
+                    "SELECT exclusive, reason, expires_ts, revision FROM file_reservations",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 1);
+            assert_eq!(
+                rows[0].get_named::<String>("reason").unwrap(),
+                "other generation work"
+            );
+            assert_eq!(rows[0].get_named::<i64>("expires_ts").unwrap(), 2000);
+            assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 50);
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_release_beats_nonpositive_hot_sentinel() {
+        for sentinel in [0, -1] {
+            for ledger_only in [false, true] {
+                let (temp, storage, reservations, target) = reservation_revision_fixture();
+                let mut archive = reservation_revision_snapshot(1, true);
+                archive["released_ts"] = serde_json::json!(sentinel);
+                write_reservation_snapshot(&reservations.join("id-7-gaabb.json"), &archive);
+                let mut source = reservation_revision_snapshot(2, true);
+                source["released_ts"] = serde_json::json!(if ledger_only { sentinel } else { 400 });
+                let salvage = temp.path().join("source.sqlite3");
+                seed_reservation_revision_salvage(&salvage, "aabb", &source);
+                if ledger_only {
+                    let conn = SqliteDbConn::open_file(salvage.to_str().unwrap()).unwrap();
+                    conn.execute_raw("INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (7, 400);")
+                        .expect("terminal ledger evidence");
+                }
+
+                reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage))
+                    .expect("terminal source state must survive legacy hot-row sentinels");
+                let conn = SqliteDbConn::open_file(target.to_str().unwrap()).unwrap();
+                let rows = conn.query_sync(
+                    "SELECT COALESCE(rr.released_ts, fr.released_ts) AS effective_released_ts, fr.revision
+                     FROM file_reservations fr LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id",
+                    &[],
+                ).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].get_named::<i64>("effective_released_ts").unwrap(),
+                    400
+                );
+                assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn reconstruct_reservation_revision_salvage_protects_an_earlier_coalesced_source_row() {
+        let (temp, storage, reservations, target) = reservation_revision_fixture();
+        write_reservation_snapshot(
+            &reservations.join("id-7-gaabb.json"),
+            &reservation_revision_snapshot(1, true),
+        );
+        let salvage = temp.path().join("source.sqlite3");
+        seed_reservation_revision_salvage(
+            &salvage,
+            "aabb",
+            &reservation_revision_snapshot(2, false),
+        );
+        {
+            let conn = SqliteDbConn::open_file(salvage.to_str().unwrap()).unwrap();
+            conn.execute_raw(
+                "INSERT INTO file_reservations
+                 (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, revision)
+                 VALUES (6, 100, 200, 'src/**', 1, 'independent exclusive work', 10, 2000, 99);",
+            ).expect("source row encountered before the proven archive identity");
+        }
+        let source_before = std::fs::read(&salvage).unwrap();
+        let error = reconstruct_from_archive_with_salvage(&target, &storage, Some(&salvage))
+            .expect_err("later mutable intent must not erase an earlier salvaged lease");
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to overwrite unrelated reservation evidence")
+        );
+        assert_eq!(std::fs::read(&salvage).unwrap(), source_before);
+        let conn = SqliteDbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT exclusive, expires_ts, revision FROM file_reservations",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the refused merge must roll back all salvage writes"
+        );
+        assert_eq!(rows[0].get_named::<i64>("exclusive").unwrap(), 1);
+        assert_eq!(rows[0].get_named::<i64>("expires_ts").unwrap(), 1000);
+        assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 1);
+    }
+
     #[test]
     fn reconstruct_recovers_file_reservations_from_archive() {
         let storage_root = tempfile::tempdir().expect("tempdir");
@@ -11815,7 +15035,7 @@ body
         let conn = SqliteDbConn::open_file(db_path.display().to_string()).expect("open db");
         let rows = conn
             .query_sync(
-                "SELECT fr.id, a.name AS agent_name, fr.path_pattern, fr.exclusive, fr.reason
+                "SELECT fr.id, a.name AS agent_name, fr.path_pattern, fr.exclusive, fr.reason, fr.revision
                  FROM file_reservations fr
                  JOIN agents a ON a.id = fr.agent_id
                  ORDER BY fr.id ASC",
@@ -11825,6 +15045,8 @@ body
 
         assert_eq!(rows.len(), 2, "reconstruction should recover both formats");
         assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 904);
+        assert_eq!(rows[0].get_named::<i64>("revision").unwrap(), 0);
+        assert_eq!(rows[1].get_named::<i64>("revision").unwrap(), 0);
         assert_eq!(
             rows[0].get_named::<String>("agent_name").unwrap(),
             "CoralMarsh"
@@ -13713,8 +16935,13 @@ archive body
             )
             .expect("insert product link");
 
-        reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
-            .expect("salvage merge should preserve db-only rows");
+        let stats =
+            reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
+                .expect("salvage merge should preserve db-only rows");
+        assert_eq!(stats.salvage, ReconstructionSalvage::Merged);
+        stats
+            .require_recovery_state()
+            .expect("recognized committed salvage permits promotion");
 
         let conn = SqliteDbConn::open_file(db_path.to_str().unwrap()).unwrap();
         let contact_rows = conn
@@ -13893,11 +17120,17 @@ archive body
         FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
         let stats =
             reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
-                .expect("corrupt salvage merge must not block an archive-only heal");
+                .expect("corrupt salvage still permits inspecting an archive-only candidate");
+
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        let refusal = stats
+            .require_recovery_state()
+            .expect_err("rolled-back salvage must not authorize promotion");
+        assert!(refusal.to_string().contains("--allow-state-loss"));
 
         assert!(
             db_path.exists(),
-            "archive-only candidate must exist so doctor can promote a heal"
+            "archive-only candidate must remain available for inspection"
         );
         assert!(
             stats.warnings.iter().any(|warning| {
@@ -13955,9 +17188,11 @@ archive body
         let stats =
             reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
                 .expect("unreadable salvage must not block archive rebuild");
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        assert!(stats.require_recovery_state().is_err());
         assert!(
             db_path.exists(),
-            "archive-only candidate must exist so doctor can promote a heal"
+            "archive-only candidate must remain available for inspection"
         );
         assert!(
             stats.warnings.iter().any(|warning| {
@@ -14114,9 +17349,11 @@ archive body
         let stats =
             reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
                 .expect("integrity-failed salvage must not block archive rebuild");
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        assert!(stats.require_recovery_state().is_err());
         assert!(
             db_path.exists(),
-            "archive-only candidate must exist so doctor can promote a heal"
+            "archive-only candidate must remain available for inspection"
         );
         assert!(
             stats.warnings.iter().any(|warning| {
@@ -15058,6 +18295,291 @@ archive body
         let (ids, errors) = scan_archive_message_ids(tmp.path());
         assert_eq!(errors, 0);
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn archive_frontmatter_prefix_preserves_inventory_grammar() {
+        let cases = [
+            "---json\n{\"id\":1}\n---\nbody\n---\n",
+            "---json\r\n{\"id\":2}\r\n---\r\nbody",
+            "---json\n{\"id\":3}\n---",
+            "legacy preamble\n\u{feff}---json\n{\"id\":4}\n---\nbody",
+            "---json\n{\"id\":5,\"subject\":\"--- markers ---\"}\n---\nbody",
+            "---json\n{\"id\":6}\n---suffix\n---\nbody",
+            "---json invalid\n---json\n{\"id\":7}\n---\nbody",
+            "---json\n{\"id\":8}\n",
+            "---json",
+            "plain text\n---\n",
+            "",
+        ];
+        for content in cases {
+            let prefix = read_archive_frontmatter_prefix(content.as_bytes()).unwrap();
+            assert_eq!(
+                prefix.as_deref().and_then(extract_json_frontmatter),
+                extract_json_frontmatter(content),
+                "inventory frontmatter grammar changed for {content:?}",
+            );
+        }
+
+        let invalid_header = b"---json\n{\"id\":\xff}\n---\nbody";
+        assert_eq!(
+            read_archive_frontmatter_prefix(invalid_header.as_slice())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData,
+        );
+        // An inventory reports metadata only. Body validation remains on the
+        // full reconstruction path and must not make this scan read the body.
+        let invalid_body = b"---json\n{\"id\":9}\n---\n\xff";
+        let prefix = read_archive_frontmatter_prefix(invalid_body.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(extract_json_frontmatter(&prefix), Some("{\"id\":9}\n"));
+    }
+
+    #[test]
+    fn archive_frontmatter_prefix_reads_metadata_instead_of_large_bodies() {
+        use std::cell::Cell;
+        use std::io::{Read as _, Write as _};
+
+        struct CountedFile<'a> {
+            file: std::fs::File,
+            bytes: &'a Cell<usize>,
+        }
+        impl std::io::Read for CountedFile<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.file.read(buffer)?;
+                self.bytes.set(self.bytes.get() + read);
+                Ok(read)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("large.md");
+        let header = b"---json\n{\"id\":42,\"subject\":\"large message\"}\n---\n";
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(header).unwrap();
+        let body_chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..128 {
+            file.write_all(&body_chunk).unwrap();
+        }
+        drop(file);
+
+        // Run the incumbent full-artifact read and the metadata reader on the
+        // same real file. Count actual Read bytes instead of a noisy timing
+        // assertion; both paths must identify exactly the same message.
+        let full_bytes = Cell::new(0);
+        let mut full = String::new();
+        CountedFile {
+            file: std::fs::File::open(&path).unwrap(),
+            bytes: &full_bytes,
+        }
+        .take(MAX_ARCHIVE_ARTIFACT_BYTES + 1)
+        .read_to_string(&mut full)
+        .unwrap();
+        assert_eq!(full, read_archive_text_capped(&path).unwrap());
+
+        let prefix_bytes = Cell::new(0);
+        let prefix = read_archive_frontmatter_prefix(CountedFile {
+            file: std::fs::File::open(&path).unwrap(),
+            bytes: &prefix_bytes,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            extract_json_frontmatter(&prefix),
+            extract_json_frontmatter(&full),
+        );
+        assert_eq!(scan_archive_message_id(&path).unwrap(), Some(42));
+        assert_eq!(prefix.len(), header.len());
+        assert_eq!(full_bytes.get(), 8 * 1024 * 1024 + header.len());
+        assert!(
+            prefix_bytes.get() <= 8 * 1024 + header.len(),
+            "body was read: {} bytes for {} metadata bytes",
+            prefix_bytes.get(),
+            header.len(),
+        );
+        eprintln!(
+            "archive inventory actual bytes: incumbent={}, metadata={}, retained_prefix={}",
+            full_bytes.get(),
+            prefix_bytes.get(),
+            prefix.len(),
+        );
+    }
+
+    #[test]
+    fn scan_archive_message_inventory_preserves_ids_duplicates_and_parse_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let directory = root.join("projects/alpha/messages/2026/11");
+        std::fs::create_dir_all(&directory).unwrap();
+        let cases = [
+            ("one.md", "---json\n{\"id\":1}\n---\nbody"),
+            ("duplicate.md", "---json\r\n{\"id\":1}\r\n---\r\nbody"),
+            ("two.md", "preamble\n---json\n{\"id\":2}\n---"),
+            ("zero.md", "---json\n{\"id\":0}\n---\nbody"),
+            ("negative.md", "---json\n{\"id\":-1}\n---\nbody"),
+            ("missing_id.md", "---json\n{}\n---\nbody"),
+            ("bad_json.md", "---json\nnot json\n---\nbody"),
+            ("missing_header.md", "plain text"),
+            ("incomplete.md", "---json\n{\"id\":99}\n"),
+        ];
+        for (name, content) in cases {
+            let path = directory.join(name);
+            std::fs::write(&path, content).unwrap();
+            let legacy = extract_json_frontmatter(content).map(|metadata| {
+                serde_json::from_str::<serde_json::Value>(metadata).map(|value| {
+                    value
+                        .get("id")
+                        .and_then(serde_json::Value::as_i64)
+                        .filter(|id| *id > 0)
+                })
+            });
+            match legacy {
+                Some(Ok(id)) => assert_eq!(scan_archive_message_id(&path).unwrap(), id),
+                Some(Err(_)) => assert!(scan_archive_message_id(&path).is_err()),
+                None => assert_eq!(scan_archive_message_id(&path).unwrap(), None),
+            }
+        }
+        let inventory = scan_archive_message_inventory(root);
+        assert_eq!(inventory.projects, 1);
+        assert_eq!(inventory.canonical_message_files, cases.len());
+        assert_eq!(inventory.unique_message_ids, 2);
+        assert_eq!(inventory.duplicate_canonical_message_files, 1);
+        assert_eq!(inventory.duplicate_canonical_message_ids, 1);
+        assert_eq!(inventory.latest_message_id, Some(2));
+        assert_eq!(inventory.parse_errors, 1);
+        let (ids, parse_errors) = scan_archive_message_ids(root);
+        assert_eq!(ids, BTreeSet::from([1, 2]));
+        assert_eq!(parse_errors, 1);
+    }
+
+    #[test]
+    fn archive_inventory_reports_unreadable_directory_structure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("archive");
+        let messages = root.join("projects/alpha/messages/2026/11");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(messages.join("one.md"), "---json\n{\"id\":1}\n---\nbody").unwrap();
+        let inaccessible = root.join("projects/beta/messages");
+        std::fs::create_dir_all(inaccessible.parent().unwrap()).unwrap();
+        std::fs::write(&inaccessible, "retained directory obstruction").unwrap();
+
+        let inventory = scan_archive_message_inventory(&root);
+        assert_eq!(inventory.unique_message_ids, 1);
+        assert_eq!(inventory.latest_message_id, Some(1));
+        assert_eq!(inventory.parse_errors, 1, "a partial walk is not complete");
+        let (ids, errors) = scan_archive_message_ids(&root);
+        assert_eq!(ids, BTreeSet::from([1]));
+        assert_eq!(
+            errors, 1,
+            "incremental replay must also refuse a partial walk"
+        );
+        assert_eq!(
+            std::fs::read(&inaccessible).unwrap(),
+            b"retained directory obstruction"
+        );
+
+        // A missing optional directory is a valid empty archive. A pathname
+        // that cannot be traversed is different, even without any visible IDs.
+        let absent = tmp.path().join("missing");
+        assert_eq!(scan_archive_message_inventory(&absent).parse_errors, 0);
+        assert_eq!(scan_archive_message_ids(&absent), (BTreeSet::new(), 0));
+        let not_directory = tmp.path().join("not-a-directory");
+        std::fs::write(&not_directory, b"original").unwrap();
+        assert_eq!(
+            scan_archive_message_inventory(&not_directory).parse_errors,
+            1
+        );
+        assert_eq!(
+            scan_archive_message_ids(&not_directory),
+            (BTreeSet::new(), 1)
+        );
+    }
+
+    #[test]
+    fn archive_inventory_reports_obstructed_agent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("projects/alpha");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("agents"), b"retained agent evidence").unwrap();
+
+        let inventory = scan_archive_message_inventory(tmp.path());
+        assert_eq!(inventory.projects, 1);
+        assert_eq!(inventory.agents, 0);
+        assert_eq!(inventory.parse_errors, 1);
+    }
+
+    #[test]
+    fn archive_inventory_reports_obstructed_canonical_date_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let messages = tmp.path().join("projects/demo/messages");
+        std::fs::create_dir_all(messages.join("2026/11")).unwrap();
+        std::fs::write(
+            messages.join("2026/11/one.md"),
+            "---json\n{\"id\":1}\n---\nbody",
+        )
+        .unwrap();
+        for path in [messages.join("2025"), messages.join("2026/12")] {
+            std::fs::write(path, b"retained canonical directory obstruction").unwrap();
+        }
+        // Unrelated files do not constitute broken canonical date directories.
+        std::fs::write(messages.join("README.md"), b"archive notes").unwrap();
+        std::fs::write(messages.join("2026/notes.txt"), b"month notes").unwrap();
+
+        let inventory = scan_archive_message_inventory(tmp.path());
+        assert_eq!(inventory.unique_message_ids, 1);
+        assert_eq!(inventory.parse_errors, 2);
+        assert_eq!(
+            scan_archive_message_ids(tmp.path()),
+            (BTreeSet::from([1]), 2)
+        );
+        for path in [messages.join("2025"), messages.join("2026/12")] {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                b"retained canonical directory obstruction"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_frontmatter_prefix_preserves_artifact_cap_and_bounds_missing_markers() {
+        use std::io::Read as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("oversized.md");
+        std::fs::write(&path, "---json\n{\"id\":42}\n---\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_ARCHIVE_ARTIFACT_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            read_archive_frontmatter_capped(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+        );
+        assert!(scan_archive_message_id(&path).is_err());
+
+        let never_closes = b"---json\n".as_slice().chain(std::io::repeat(b'x'));
+        assert_eq!(
+            read_archive_frontmatter_prefix(never_closes)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_frontmatter_prefix_refuses_symlink_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.md");
+        let alias = tmp.path().join("alias.md");
+        std::fs::write(&source, "---json\n{\"id\":42}\n---\nbody").unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        assert_eq!(scan_archive_message_id(&source).unwrap(), Some(42));
+        assert!(scan_archive_message_id(&alias).is_err());
     }
 
     #[test]

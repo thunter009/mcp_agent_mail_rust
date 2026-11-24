@@ -540,9 +540,9 @@ e2e_mktemp() {
             return 2
             ;;
     esac
-    td="$(mktemp -d "${E2E_REAL_TMPDIR%/}/${prefix}.XXXXXX")"
+    td="$(mktemp -d "${E2E_REAL_TMPDIR%/}/${prefix}.XXXXXX")" || return 1
     _E2E_TMP_DIRS+=("$td")
-    printf '%s\n' "$td" >> "$_E2E_TMP_REGISTRY"
+    printf '%s\n' "$td" >> "$_E2E_TMP_REGISTRY" || return 1
     echo "$td"
 }
 
@@ -584,6 +584,11 @@ _e2e_cleanup() {
 }
 
 trap _e2e_cleanup EXIT
+
+# Each suite starts with its own archive even when invoked from an operator
+# shell. A fixture can still select a different archive after sourcing this file.
+_E2E_SUITE_STORAGE_ROOT="$(e2e_mktemp e2e_archive)" || return 1
+export STORAGE_ROOT="$_E2E_SUITE_STORAGE_ROOT"
 
 # ---------------------------------------------------------------------------
 # Artifact management
@@ -928,7 +933,9 @@ e2e_write_suite_manifest_json() {
     fi
 
     local rust_version binary_version os_name arch_name rerun_command
-    rust_version="$(rustc --version 2>/dev/null || echo "")"
+    # Reporting an installed binary must not download a toolchain into a
+    # fresh test home just to fill in an optional manifest field.
+    rust_version="$(RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || echo "")"
     binary_version="$(_e2e_binary_version)"
     os_name="$(uname -s 2>/dev/null || echo "")"
     arch_name="$(uname -m 2>/dev/null || echo "")"
@@ -1484,7 +1491,7 @@ e2e_write_diagnostics_files() {
     local tree_file="${diag_dir}/tree.txt"
     local td
     td="$(e2e_mktemp "e2e_tree")"
-    e2e_tree "$artifact_dir" > "${td}/tree.txt"
+    e2e_tree "$artifact_dir" > "${td}/tree.txt" || return $?
     cp "${td}/tree.txt" "$tree_file"
 }
 
@@ -2263,15 +2270,50 @@ e2e_validate_bundle_tree() {
 # File tree and hashing helpers
 # ---------------------------------------------------------------------------
 
-# Dump a directory tree (sorted, deterministic)
+# Dump regular files in byte-sorted relative-path order. This diagnostic format
+# preserves spaces/backslashes, but cannot represent CR/LF in a filename on one
+# line; reject those names visibly rather than publishing an ambiguous inventory.
 e2e_tree() {
     local dir="$1"
-    find "$dir" -type f | sort | while read -r f; do
-        local rel="${f#"$dir"/}"
-        local sz
-        sz=$(stat --format='%s' "$f" 2>/dev/null || stat -f '%z' "$f" 2>/dev/null || echo "?")
-        echo "${rel} (${sz}b)"
-    done
+    local py="python3"
+    if ! command -v "$py" >/dev/null 2>&1; then
+        py="python"
+    fi
+    if ! command -v "$py" >/dev/null 2>&1; then
+        e2e_log "ERROR: Python is required for complete diagnostic metadata"
+        return 1
+    fi
+    # One metadata process for the whole tree: no per-file shell/stat children
+    # and no payload reads. Collect before printing so metadata errors cannot
+    # masquerade as a complete inventory. Symlinks are excluded, as with find -type f.
+    "$py" - "$dir" <<'PY'
+import os
+import stat
+import sys
+
+def traversal_error(error):
+    raise error
+
+try:
+    root = os.path.abspath(sys.argv[1])
+    rows = []
+    for parent, _, names in os.walk(root, onerror=traversal_error, followlinks=False):
+        for name in names:
+            path = os.path.join(parent, name)
+            metadata = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(metadata.st_mode):
+                continue
+            relative = os.path.relpath(path, root).replace(os.sep, "/")
+            if "\n" in relative or "\r" in relative:
+                raise ValueError(f"CR/LF filename is not representable in diagnostic tree: {relative!r}")
+            rows.append((relative, metadata.st_size))
+    rows.sort(key=lambda row: os.fsencode(row[0]))
+    for relative, size in rows:
+        print(f"{relative} ({size}b)")
+except (OSError, ValueError) as error:
+    print(f"e2e_tree: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 # Stable SHA256 of a file
@@ -2835,6 +2877,168 @@ e2e_ensure_binary() {
     # Ensure built binaries are callable by name in E2E scripts.
     export PATH="${CARGO_TARGET_DIR}/debug:$(dirname "$bin_path"):${PATH}"
     echo "$bin_path"
+}
+
+# ---------------------------------------------------------------------------
+# Run an initialized MCP stdio session against a real server. An explicit
+# initialized notification is sent at the position supplied by the caller.
+# By default each response precedes the next request. --pipeline sends the
+# remaining frames in order without waiting between them.
+# E2E_STDIO_DEFAULT_ENTRYPOINT=1 starts the selected launcher without args.
+e2e_stdio_session() {
+    local mode=ordered
+    if [ "${1:-}" = "--pipeline" ]; then
+        mode=pipeline
+        shift
+    fi
+    local db_path="$1"
+    shift
+    local client_program
+    client_program="$(cat <<'PY'
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+mode, log_dir, db_path = sys.argv[1:]
+frames = sys.stdin.buffer.read().split(b"\0")
+if frames.pop() != b"":
+    sys.exit("Incomplete stdio fixture input")
+first, *requests = [json.loads(frame) for frame in frames]
+if first.get("method") != "initialize" or "id" not in first:
+    sys.exit("The first stdio request must be initialize with an id")
+deadline = time.monotonic() + float(os.environ.get("E2E_STDIO_TIMEOUT_SECONDS", "15"))
+env = dict(os.environ, DATABASE_URL="sqlite:///" + Path(db_path).absolute().as_posix())
+env.setdefault("RUST_LOG", "error")
+stderr_path = env.get("E2E_STDIO_STDERR_PATH")
+command = [env.get("E2E_STDIO_BINARY", "am")]
+if env.get("E2E_STDIO_DEFAULT_ENTRYPOINT") != "1":
+    command.append("serve-stdio")
+with (open(stderr_path, "wb") if stderr_path else
+      tempfile.NamedTemporaryFile(dir=log_dir, prefix="stdio-", suffix=".log", delete=False)) as log:
+    server = subprocess.Popen(command,
+                              env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8")
+lines = queue.Queue()
+writes = queue.SimpleQueue()
+written = queue.SimpleQueue()
+
+def read_stdout():
+    try:
+        for line in server.stdout:
+            lines.put(line)
+    except (OSError, UnicodeError) as error:
+        lines.put(error)
+    finally:
+        lines.put(None)
+
+def write_stdin():
+    try:
+        with server.stdin:
+            for frame in iter(writes.get, None):
+                server.stdin.write(frame)
+                server.stdin.flush()
+                written.put(None)
+    except OSError as error:
+        written.put(error)
+
+def send(request):
+    # A peer can stop reading after initialize. A body larger than the pipe
+    # buffer must still observe the same deadline as its response.
+    writes.put(json.dumps(request) + "\n")
+    try:
+        error = written.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        print(f"Timed out writing stdio {request['method']} (id={request.get('id')}). See {log.name}", file=sys.stderr)
+        sys.exit(124)
+    if error is not None:
+        sys.exit(f"Could not write stdio {request['method']}: {error}. See {log.name}")
+
+def receive(pending, end_by, *, until_eof=False):
+    while pending or until_eof:
+        try:
+            remaining = end_by - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            line = lines.get(timeout=remaining)
+        except queue.Empty:
+            if until_eof:
+                sys.exit(f"Timed out draining stdio after EOF. See {log.name}")
+            print(f"Timed out waiting for stdio response ids {sorted(pending, key=str)}. See {log.name}", file=sys.stderr)
+            sys.exit(124)
+        if line is None:
+            if until_eof:
+                return
+            sys.exit(f"Server exited before stdio response ids {sorted(pending, key=str)}. See {log.name}")
+        if isinstance(line, Exception):
+            sys.exit(f"Could not read server stdout: {line}. See {log.name}")
+        print(line, end="", flush=True)
+        try:
+            response = json.loads(line)
+        except json.JSONDecodeError as error:
+            sys.exit(f"Invalid JSON on server stdout: {error}. See {log.name}")
+        if not isinstance(response, dict) or response.get("jsonrpc") != "2.0":
+            sys.exit(f"Invalid JSON-RPC frame on server stdout. See {log.name}")
+        has_result = "result" in response
+        has_error = "error" in response
+        if has_result or has_error:
+            if has_result == has_error or "id" not in response:
+                sys.exit(f"Invalid JSON-RPC reply on server stdout. See {log.name}")
+            response_id = response["id"]
+            if type(response_id) not in (int, str) or response_id not in pending:
+                sys.exit(f"Unexpected or duplicate stdio response id {response_id!r}. See {log.name}")
+            pending.remove(response_id)
+            if not pending:
+                return response
+        elif not isinstance(response.get("method"), str):
+            sys.exit(f"Expected a JSON-RPC reply or method on server stdout. See {log.name}")
+
+writer = threading.Thread(target=write_stdin, daemon=True)
+writer.start()
+try:
+    threading.Thread(target=read_stdout, daemon=True).start()
+    send(first)
+    if "error" in receive({first["id"]}, deadline):
+        sys.exit("MCP initialize failed")
+    if not any(request.get("method") == "notifications/initialized" for request in requests):
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    pending = set()
+    for request in requests:
+        send(request)
+        if "id" in request:
+            pending.add(request["id"])
+            if mode == "ordered":
+                receive(pending, deadline)
+    if pending:
+        receive(pending, deadline)
+    writes.put(None)
+    # The request budget ends at the last reply. EOF also needs to drain
+    # acknowledged archive work before the next session opens this mailbox.
+    shutdown_deadline = time.monotonic() + 5
+    receive(set(), shutdown_deadline, until_eof=True)
+    try:
+        exit_code = server.wait(timeout=max(0, shutdown_deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        sys.exit(f"stdio server did not exit within five seconds after EOF. See {log.name}")
+    if exit_code:
+        sys.exit(f"stdio server exited with status {exit_code}. See {log.name}")
+finally:
+    writes.put(None)
+    if server.poll() is None:
+        server.kill()
+    server.wait()
+    # A child of the server may have inherited the pipe's read end.
+    writer.join(timeout=0.25)
+PY
+)"
+    # Large bodies fit the MCP transport but can exceed the OS argument
+    # limit. NUL separates frames even when their JSON spans multiple lines.
+    printf '%s\0' "$@" | python3 -c "$client_program" "$mode" "$E2E_ARTIFACT_DIR/logs" "$db_path"
 }
 
 # ---------------------------------------------------------------------------
@@ -3842,7 +4046,10 @@ e2e_capture_final_state() {
     fi
 
     # 2. Storage tree
-    local storage_root="${STORAGE_ROOT:-${_E2E_SERVER_STORAGE_ROOT:-}}"
+    local storage_root="${STORAGE_ROOT:-}"
+    if [ -z "$storage_root" ] || [ "$storage_root" = "${_E2E_SUITE_STORAGE_ROOT:-}" ]; then
+        storage_root="${_E2E_SERVER_STORAGE_ROOT:-$storage_root}"
+    fi
     if [ -n "$storage_root" ] && [ -d "$storage_root" ]; then
         e2e_snapshot_storage_tree "$storage_root" "final"
     fi
@@ -3894,7 +4101,10 @@ e2e_summary() {
         e2e_write_summary_json
         e2e_write_meta_json
         e2e_write_metrics_json
-        e2e_write_diagnostics_files
+        if ! e2e_write_diagnostics_files; then
+            e2e_log "Diagnostic inventory failed"
+            return 1
+        fi
         e2e_write_transcript_summary
         e2e_write_repro_files
         e2e_write_forensic_indexes

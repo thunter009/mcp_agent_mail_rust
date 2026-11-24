@@ -1,8 +1,9 @@
 //! Restart-safe scheduling for agent lifecycle archive recovery.
 //!
-//! The checkpoint contains IDs, roster position and bounded retry delays, never
-//! a profile or authorization token. The cursor owns one nonblocking sidecar
-//! lock for its lifetime, so independent workers cannot overwrite retry debt.
+//! The checkpoint contains IDs, roster position, bounded retry delays and
+//! conflict fingerprints, never a profile or authorization token. The cursor
+//! owns one nonblocking sidecar lock for its lifetime, so independent workers
+//! cannot overwrite retry debt or restore conflicting scheduling hints.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -23,9 +24,9 @@ use super::super::{
     AgentReconcileCursor, AgentReconcileReport, checkpoint, outcome, reconcile_agent_batch,
     source_error, validate_source,
 };
-use super::{Entry, MAX_BACKOFF, MAX_RETRY_IDS};
+use super::{ConflictEntry, Entry, MAX_BACKOFF, MAX_CONFLICT_IDS, MAX_RETRY_IDS};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Default)]
@@ -202,6 +203,7 @@ struct Snapshot {
     ceiling: Option<i64>,
     next_lane_is_retry: bool,
     retries: Vec<Retry>,
+    conflicts: Vec<ConflictEntry>,
 }
 
 impl Snapshot {
@@ -230,6 +232,7 @@ impl Snapshot {
                     .unwrap_or(u64::MAX),
                 })
                 .collect(),
+            conflicts: cursor.conflicts.entries.iter().cloned().collect(),
         }
     }
 
@@ -243,6 +246,7 @@ impl Snapshot {
             || self.after < 0
             || self.ceiling.is_some_and(|ceiling| ceiling < self.after)
             || self.retries.len() > MAX_RETRY_IDS
+            || self.conflicts.len() > MAX_CONFLICT_IDS
         {
             return Err(invalid("checkpoint scheduling bounds are invalid"));
         }
@@ -253,7 +257,25 @@ impl Snapshot {
                 return Err(invalid("checkpoint retry IDs or delays are invalid"));
             }
         }
+        for conflict in &self.conflicts {
+            if !conflict.is_valid() || !ids.insert(conflict.id) {
+                return Err(invalid(
+                    "checkpoint conflict IDs or fingerprints are invalid",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    fn matches_schedule_without_retries(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.binding == other.binding
+            && self.retries.is_empty()
+            && other.retries.is_empty()
+            && self.after == other.after
+            && self.ceiling == other.ceiling
+            && self.next_lane_is_retry == other.next_lane_is_retry
+            && self.conflicts == other.conflicts
     }
 
     fn restore(self, cursor: &mut AgentReconcileCursor, now: Instant, wall: i64) {
@@ -270,6 +292,7 @@ impl Snapshot {
                 ready_at: now + Duration::from_micros(retry.wait_us.saturating_sub(elapsed)),
             })
             .collect();
+        cursor.conflicts.entries = self.conflicts.into();
         // Never import pool authority or ownership from scheduling metadata.
         // A backwards clock can delay a retry by at most MAX_BACKOFF.
     }
@@ -306,11 +329,75 @@ fn check_path(path: &Path) -> io::Result<()> {
 }
 
 #[derive(Debug)]
+struct CheckpointWitness {
+    // Keep the confirmed file open so a replacement cannot reuse its identity.
+    file: File,
+    digest: [u8; 32],
+    metadata: std::fs::Metadata,
+}
+
+impl CheckpointWitness {
+    fn capture(file: File, bytes: &[u8]) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if metadata.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+            return Err(invalid("checkpoint changed while its bytes were read"));
+        }
+        Ok(Self {
+            file,
+            digest: Sha256::digest(bytes).into(),
+            metadata,
+        })
+    }
+
+    fn matches_file(&self, file: &File) -> io::Result<bool> {
+        let retained = self.file.metadata()?;
+        let observed = file.metadata()?;
+        if !retained.is_file()
+            || !observed.is_file()
+            || self.metadata.len() != observed.len()
+            || self.metadata.modified()? != observed.modified()?
+        {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(retained.nlink() == 1
+                && observed.nlink() == 1
+                && (retained.dev(), retained.ino()) == (observed.dev(), observed.ino())
+                && (self.metadata.ctime(), self.metadata.ctime_nsec())
+                    == (observed.ctime(), observed.ctime_nsec()))
+        }
+        #[cfg(windows)]
+        {
+            Ok(
+                mcp_agent_mail_core::disk::windows_file_link_count(&self.file)? == 1
+                    && mcp_agent_mail_core::disk::windows_file_link_count(file)? == 1
+                    && mcp_agent_mail_core::disk::windows_file_identity(&self.file)?
+                        == mcp_agent_mail_core::disk::windows_file_identity(file)?,
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            // Without a stable open-file identity, retain ordinary publication.
+            Ok(false)
+        }
+    }
+
+    fn matches(&self, observed: &Self) -> io::Result<bool> {
+        Ok(self.digest == observed.digest && self.matches_file(&observed.file)?)
+    }
+}
+
+#[derive(Debug)]
 struct Store {
     binding: Binding,
     path: PathBuf,
     lock_path: PathBuf,
     lock: File,
+    // Readable bytes alone do not prove a previous rename was synced. Only
+    // this store's successful durable publication can establish this witness.
+    confirmed: Option<CheckpointWitness>,
 }
 
 impl Store {
@@ -353,6 +440,7 @@ impl Store {
             path,
             lock_path,
             lock,
+            confirmed: None,
         };
         store.check_lock()?;
         Ok(store)
@@ -390,22 +478,39 @@ impl Store {
     }
 
     fn load(&self) -> io::Result<Option<Snapshot>> {
+        self.read_snapshot()
+            .map(|loaded| loaded.map(|(snapshot, _)| snapshot))
+    }
+
+    fn read_snapshot(&self) -> io::Result<Option<(Snapshot, CheckpointWitness)>> {
+        use std::io::Read as _;
+
         self.check_lock()?;
         check_path(&self.path)?;
-        let bytes = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
-            &self.path, MAX_BYTES,
-        ) {
-            Ok(bytes) => bytes,
+        let file = match mcp_agent_mail_core::disk::open_regular_file_no_follow(&self.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        if file.metadata()?.len() > MAX_BYTES {
+            return Err(invalid("checkpoint exceeds its byte limit"));
+        }
+        let mut bytes = Vec::new();
+        (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_BYTES {
+            return Err(invalid("checkpoint grew beyond its byte limit"));
+        }
         let snapshot: Snapshot =
             serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
         snapshot.validate(&self.binding)?;
-        Ok(Some(snapshot))
+        Ok(Some((snapshot, CheckpointWitness::capture(file, &bytes)?)))
     }
 
-    fn save(&self, cursor: &AgentReconcileCursor) -> io::Result<()> {
+    fn save(&mut self, cursor: &AgentReconcileCursor) -> io::Result<()> {
+        // Every failed save, including a failure AFTER rename, invalidates the
+        // durability witness. A later matching read must not certify that an
+        // earlier failed sync completed. A freshly opened store also writes once.
+        let confirmed = self.confirmed.take();
         self.check_lock()?;
         check_path(&self.path)?;
         // Ordinary data writes keep this binding; physical replacement does not.
@@ -426,6 +531,26 @@ impl Store {
             mcp_agent_mail_db::now_micros(),
         );
         snapshot.validate(&self.binding)?;
+        // Reuse only this store's confirmed publication, with freshly parsed
+        // bytes and a matching digest, metadata and retained file identity.
+        // An in-place overwrite or identical replacement is not a sync receipt.
+        // Retry delays remain on the ordinary save path so their wall-clock
+        // anchor stays paired with the captured remaining wait.
+        if snapshot.retries.is_empty()
+            && let Some(confirmed) = confirmed
+            && let Ok(Some((saved, observed))) = self.read_snapshot()
+            && saved.matches_schedule_without_retries(&snapshot)
+            && confirmed.matches(&observed).unwrap_or(false)
+        {
+            self.check_lock()?;
+            check_path(&self.path)?;
+            if let Ok(named) = mcp_agent_mail_core::disk::open_regular_file_no_follow(&self.path)
+                && confirmed.matches_file(&named).unwrap_or(false)
+            {
+                self.confirmed = Some(confirmed);
+                return Ok(());
+            }
+        }
         let bytes = serde_json::to_vec(&snapshot).map_err(|error| invalid(error.to_string()))?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_BYTES {
             return Err(invalid("checkpoint exceeds its byte limit"));
@@ -439,11 +564,54 @@ impl Store {
             .tempfile_in(parent)?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
+        #[cfg(any(unix, windows))]
+        let synced = temporary.as_file().metadata()?;
         self.check_lock()?;
         check_path(&self.path)?;
-        temporary.persist(&self.path).map_err(|error| error.error)?;
+        let published = temporary.persist(&self.path).map_err(|error| error.error)?;
+        #[cfg(test)]
+        tests::after_checkpoint_persist()?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
+        #[cfg(any(unix, windows))]
+        {
+            self.confirm_publication(published, &bytes, &synced)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            drop(published);
+            Ok(())
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn confirm_publication(
+        &mut self,
+        published: File,
+        bytes: &[u8],
+        synced: &std::fs::Metadata,
+    ) -> io::Result<()> {
+        let confirmed = CheckpointWitness::capture(published, bytes)?;
+        if confirmed.metadata.len() != synced.len()
+            || confirmed.metadata.modified()? != synced.modified()?
+        {
+            return Err(invalid("checkpoint changed after file sync"));
+        }
+        // Rename can change Unix ctime. Pin its post-publication value, then
+        // verify actual bounded bytes and metadata before retaining a receipt.
+        let Some((_, observed)) = self.read_snapshot()? else {
+            return Err(invalid("published checkpoint disappeared"));
+        };
+        if !confirmed.matches(&observed)? {
+            return Err(invalid("checkpoint changed after publication"));
+        }
+        self.check_lock()?;
+        check_path(&self.path)?;
+        let named = mcp_agent_mail_core::disk::open_regular_file_no_follow(&self.path)?;
+        if !confirmed.matches_file(&named)? {
+            return Err(invalid("published checkpoint identity changed"));
+        }
+        self.confirmed = Some(confirmed);
         Ok(())
     }
 }
@@ -460,9 +628,10 @@ impl AgentReconcileCursor {
     /// Run the ordinary lifecycle reconciler with restart-safe scheduling hints.
     ///
     /// One cursor owns the sidecar lock until dropped or rebound. The checkpoint
-    /// pairs its roster watermark with all retry IDs, bound to the configured
-    /// database/root and physical/logical generation. It never contains profiles
-    /// or tokens and does not relax the normal source or publication checks.
+    /// pairs its roster watermark with retry IDs and conflict fingerprints,
+    /// bound to the configured database/root and physical/logical generation.
+    /// It never contains profiles or tokens and does not relax the normal
+    /// source or publication checks.
     /// Unavailable hints leave repair memory-only; a failed save cannot cause a
     /// later load to replace newer in-memory work with an older snapshot.
     ///
@@ -492,6 +661,16 @@ impl AgentReconcileCursor {
                 Binding::capture(cx, pool, config, stop)?,
             )
         };
+        // A new pool is not a new mailbox. Preserve unsaved retry debt, scan
+        // progress, and the held checkpoint lock only when the independently
+        // retained binding agrees with this freshly validated source. Updating
+        // the process-local key also prevents the ordinary batch from resetting
+        // the cursor. Unknown or changed bindings still take the rescan path.
+        if self.source_identity != scope
+            && self.retries.persistence.binding.as_ref() == Some(&captured)
+        {
+            self.source_identity.clone_from(&scope);
+        }
         let rebind = self.source_identity != scope
             || self
                 .retries
@@ -551,7 +730,7 @@ impl AgentReconcileCursor {
         if self.source_identity == scope
             && checkpoint(cx, stop).is_ok()
             && !corruption_circuit_breaker().is_tripped()
-            && let Some(store) = &state.store
+            && let Some(store) = &mut state.store
         {
             let saved = (|| -> Result<(), String> {
                 {
@@ -587,6 +766,20 @@ mod tests {
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::sync::atomic::Ordering;
 
+    std::thread_local! {
+        static FAIL_AFTER_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn after_checkpoint_persist() -> io::Result<()> {
+        if FAIL_AFTER_PERSIST.replace(false) {
+            Err(io::Error::other(
+                "injected checkpoint directory sync failure",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn binding(temp: &tempfile::TempDir) -> Binding {
         let database = temp.path().join("mail.sqlite3");
         let archive = temp.path().join("archive");
@@ -619,7 +812,29 @@ mod tests {
         cursor.retries.defer(401, now);
         cursor.retries.defer(401, now);
         cursor.retries.defer(402, now);
+        cursor.conflicts.remember(403, "a".repeat(64));
+        cursor.conflicts.remember(404, "b".repeat(64));
         cursor
+    }
+
+    fn conflict_schedule() -> AgentReconcileCursor {
+        let mut cursor = debt(Instant::now());
+        cursor.retries.entries.clear();
+        cursor
+    }
+
+    #[cfg(any(unix, windows))]
+    fn file_identity(file: &File) -> (u64, u64) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = file.metadata().unwrap();
+            (metadata.dev(), metadata.ino())
+        }
+        #[cfg(windows)]
+        {
+            mcp_agent_mail_core::disk::windows_file_identity(file).unwrap()
+        }
     }
 
     #[test]
@@ -647,12 +862,32 @@ mod tests {
             "a hint cannot restore pool authority"
         );
         assert!(resumed.retries.persistence.store.is_none());
+        assert_eq!(resumed.next_retry_at(), Some(now));
+        assert!(resumed.has_retry_capacity());
         assert_eq!(resumed.retries.ready_ids(now), [402]);
         assert_eq!(
             resumed.retries.ready_ids(now + Duration::from_millis(500)),
             [401, 402]
         );
         assert_eq!(resumed.retries.entries[0].attempts, 1);
+        resumed.retries.forget(402);
+        assert_eq!(
+            resumed.next_retry_at(),
+            Some(now + Duration::from_millis(500))
+        );
+        assert!(resumed.retries.ready_ids(now).is_empty());
+        assert_eq!(resumed.conflicts.len(), 2);
+        assert!(resumed.conflicts.matches(403, &"a".repeat(64)));
+        assert!(resumed.conflicts.matches(404, &"b".repeat(64)));
+        assert_eq!(
+            resumed
+                .conflicts
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [403, 404]
+        );
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(!text.contains("registration_token") && !text.contains("task_description"));
     }
@@ -676,6 +911,15 @@ mod tests {
                     .entries
                     .iter()
                     .all(|entry| { entry.ready_at >= now && entry.ready_at <= now + MAX_BACKOFF })
+            );
+            assert_eq!(
+                resumed.next_retry_at(),
+                resumed
+                    .retries
+                    .entries
+                    .iter()
+                    .map(|entry| entry.ready_at)
+                    .min()
             );
             if wall >= 70_000_000 {
                 assert_eq!(resumed.retries.ready_ids(now), [402, 401]);
@@ -726,6 +970,91 @@ mod tests {
     }
 
     #[test]
+    fn malformed_conflict_hints_and_overlap_with_retry_debt_reject_the_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let binding = binding(&temp);
+        let now = Instant::now();
+        for mutation in [
+            "old_version",
+            "zero_id",
+            "negative_id",
+            "duplicate",
+            "retry_overlap",
+            "short_digest",
+            "long_digest",
+            "uppercase_digest",
+            "non_hex_digest",
+            "count",
+        ] {
+            let mut snapshot = Snapshot::capture(binding.clone(), &debt(now), now, 1_000_000);
+            match mutation {
+                "old_version" => snapshot.version = 1,
+                "zero_id" => snapshot.conflicts[0].id = 0,
+                "negative_id" => snapshot.conflicts[0].id = -1,
+                "duplicate" => snapshot.conflicts[1].id = snapshot.conflicts[0].id,
+                "retry_overlap" => snapshot.conflicts[0].id = snapshot.retries[0].id,
+                "short_digest" => snapshot.conflicts[0].fingerprint = "a".repeat(63),
+                "long_digest" => snapshot.conflicts[0].fingerprint = "a".repeat(65),
+                "uppercase_digest" => snapshot.conflicts[0].fingerprint = "A".repeat(64),
+                "non_hex_digest" => snapshot.conflicts[0].fingerprint = "g".repeat(64),
+                _ => {
+                    snapshot.conflicts = (1..=MAX_CONFLICT_IDS + 1)
+                        .map(|id| ConflictEntry {
+                            id: i64::try_from(id + MAX_RETRY_IDS).unwrap(),
+                            fingerprint: "a".repeat(64),
+                        })
+                        .collect();
+                }
+            }
+            assert!(snapshot.validate(&binding).is_err(), "{mutation}");
+        }
+        let mut value =
+            serde_json::to_value(Snapshot::capture(binding, &debt(now), now, 1_000_000)).unwrap();
+        value["conflicts"][0]["profile"] = serde_json::json!({"retired_at": null});
+        assert!(serde_json::from_value::<Snapshot>(value).is_err());
+    }
+
+    #[test]
+    fn full_retry_and_conflict_queues_fit_the_existing_checkpoint_byte_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let binding = binding(&temp);
+        let now = Instant::now();
+        let mut cursor = AgentReconcileCursor::default();
+        cursor.retries.entries = (0..MAX_RETRY_IDS)
+            .map(|offset| Entry {
+                id: i64::MAX - i64::try_from(offset).unwrap(),
+                attempts: u32::MAX,
+                ready_at: now + MAX_BACKOFF,
+            })
+            .collect();
+        for offset in 0..MAX_CONFLICT_IDS {
+            assert!(!cursor.conflicts.remember(
+                i64::MAX - i64::try_from(MAX_RETRY_IDS + offset).unwrap(),
+                "a".repeat(64),
+            ));
+        }
+        let mut store = Store::open(binding.clone()).unwrap();
+        store.save(&cursor).unwrap();
+        assert!(std::fs::metadata(&store.path).unwrap().len() <= MAX_BYTES);
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.retries.len(), MAX_RETRY_IDS);
+        assert_eq!(loaded.conflicts.len(), MAX_CONFLICT_IDS);
+
+        // Include long source paths and the maximum validated generation length
+        // as well as maximum-width IDs, attempts and remaining retry delays.
+        let long_binding = Binding {
+            database: PathBuf::from(format!("/{}", "d".repeat(4095))),
+            archive: PathBuf::from(format!("/{}", "a".repeat(4095))),
+            generation: "a".repeat(128),
+            ..binding
+        };
+        let snapshot = Snapshot::capture(long_binding.clone(), &cursor, now, i64::MAX);
+        snapshot.validate(&long_binding).unwrap();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert!(u64::try_from(bytes.len()).unwrap() <= MAX_BYTES);
+    }
+
+    #[test]
     fn binding_rejects_replacement_and_logical_generation_but_not_ordinary_writes() {
         let temp = tempfile::tempdir().unwrap();
         let before = binding(&temp);
@@ -772,7 +1101,7 @@ mod tests {
             Some(std::path::Component::Prefix(prefix))
                 if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
         ));
-        let store = Store::open(binding.clone()).unwrap();
+        let mut store = Store::open(binding.clone()).unwrap();
         assert!(store.load().unwrap().is_none());
         let mut cursor = debt(Instant::now());
         store.save(&cursor).unwrap();
@@ -788,6 +1117,406 @@ mod tests {
         let restored = Store::open(binding).unwrap().load().unwrap().unwrap();
         assert_eq!(restored.after, 433);
         assert_eq!(restored.retries.len(), 2);
+        assert_eq!(restored.conflicts.len(), 2);
+        let mut resumed = AgentReconcileCursor::default();
+        restored.restore(
+            &mut resumed,
+            Instant::now(),
+            mcp_agent_mail_db::now_micros(),
+        );
+        assert!(resumed.conflicts.matches(403, &"a".repeat(64)));
+        assert!(resumed.conflicts.matches(404, &"b".repeat(64)));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn unchanged_schedule_keeps_checkpoint_bytes_timestamp_and_file_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let binding = binding(&temp);
+        let mut store = Store::open(binding.clone()).unwrap();
+        let cursor = conflict_schedule();
+        store.save(&cursor).unwrap();
+        let saved_at_us = store.load().unwrap().unwrap().saved_at_us;
+        let retained = File::open(&store.path).unwrap();
+        let before = std::fs::read(&store.path).unwrap();
+        let modified = retained.metadata().unwrap().modified().unwrap();
+        for _ in 0..3 {
+            store.save(&cursor).unwrap();
+            assert_eq!(std::fs::read(&store.path).unwrap(), before);
+            let named = File::open(&store.path).unwrap();
+            assert_eq!(named.metadata().unwrap().modified().unwrap(), modified);
+            // Keeping the old handle open prevents inode reuse from making a
+            // replaced checkpoint look like the same file on Unix.
+            #[cfg(any(unix, windows))]
+            assert_eq!(file_identity(&retained), file_identity(&named));
+        }
+        assert_eq!(store.load().unwrap().unwrap().saved_at_us, saved_at_us);
+        assert_eq!(
+            Store::open(binding).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn fresh_store_or_identical_replacement_requires_a_new_durable_publication() {
+        for reopen in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let binding = binding(&temp);
+            let mut store = Store::open(binding.clone()).unwrap();
+            let cursor = conflict_schedule();
+            store.save(&cursor).unwrap();
+            let bytes = std::fs::read(&store.path).unwrap();
+            if reopen {
+                drop(store);
+                store = Store::open(binding).unwrap();
+                assert!(store.confirmed.is_none());
+            } else {
+                std::fs::rename(&store.path, temp.path().join("retained-checkpoint")).unwrap();
+                std::fs::write(&store.path, &bytes).unwrap();
+                assert!(store.confirmed.is_some());
+            }
+            let unconfirmed = File::open(&store.path).unwrap();
+            assert_eq!(std::fs::read(&store.path).unwrap(), bytes);
+            store.save(&cursor).unwrap();
+            let published = File::open(&store.path).unwrap();
+            assert_ne!(file_identity(&unconfirmed), file_identity(&published));
+            assert!(store.confirmed.is_some());
+            let saved = std::fs::read(&store.path).unwrap();
+            store.save(&cursor).unwrap();
+            assert_eq!(std::fs::read(&store.path).unwrap(), saved);
+            assert_eq!(
+                file_identity(&published),
+                file_identity(&File::open(&store.path).unwrap())
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn in_place_matching_new_state_cannot_inherit_an_older_durable_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let binding = binding(&temp);
+        let mut store = Store::open(binding.clone()).unwrap();
+        let mut cursor = conflict_schedule();
+        store.save(&cursor).unwrap();
+        let retained = File::open(&store.path).unwrap();
+        let modified = retained.metadata().unwrap().modified().unwrap();
+        let saved_at_us = store.load().unwrap().unwrap().saved_at_us;
+        cursor.conflicts.entries.front_mut().unwrap().fingerprint = "c".repeat(64);
+        let external = Snapshot::capture(binding, &cursor, Instant::now(), saved_at_us);
+        std::fs::write(&store.path, serde_json::to_vec(&external).unwrap()).unwrap();
+        let overwritten = OpenOptions::new().write(true).open(&store.path).unwrap();
+        overwritten
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(file_identity(&retained), file_identity(&overwritten));
+        let (_, observed) = store.read_snapshot().unwrap().unwrap();
+        let confirmed = store.confirmed.as_mut().unwrap();
+        assert_ne!(confirmed.digest, observed.digest);
+        // Model a filesystem whose metadata stamp cannot distinguish these
+        // writes. The real same-inode replacement still has different bytes;
+        // its digest must not borrow the old publication's durability proof.
+        confirmed.metadata = observed.metadata;
+        assert!(confirmed.matches_file(&overwritten).unwrap());
+        store.save(&cursor).unwrap();
+        assert_ne!(
+            file_identity(&retained),
+            file_identity(&File::open(&store.path).unwrap())
+        );
+        assert_eq!(
+            store.load().unwrap().unwrap().conflicts[0].fingerprint,
+            "c".repeat(64)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_directory_sync_cannot_certify_matching_named_checkpoint_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(binding(&temp)).unwrap();
+        let mut cursor = conflict_schedule();
+        store.save(&cursor).unwrap();
+        assert!(store.confirmed.is_some());
+        cursor.conflicts.entries.front_mut().unwrap().fingerprint = "c".repeat(64);
+        FAIL_AFTER_PERSIST.set(true);
+        let error = store.save(&cursor).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "injected checkpoint directory sync failure"
+        );
+        assert!(!FAIL_AFTER_PERSIST.get());
+        assert!(store.confirmed.is_none());
+        assert_eq!(
+            store.load().unwrap().unwrap().conflicts[0].fingerprint,
+            "c".repeat(64),
+            "rename succeeded before the injected directory sync failure"
+        );
+        let unconfirmed = File::open(&store.path).unwrap();
+        store.save(&cursor).unwrap();
+        let published = File::open(&store.path).unwrap();
+        assert_ne!(file_identity(&unconfirmed), file_identity(&published));
+        assert!(store.confirmed.is_some());
+        let bytes = std::fs::read(&store.path).unwrap();
+        store.save(&cursor).unwrap();
+        assert_eq!(std::fs::read(&store.path).unwrap(), bytes);
+        assert_eq!(
+            file_identity(&published),
+            file_identity(&File::open(&store.path).unwrap())
+        );
+    }
+
+    #[test]
+    fn changed_watermark_lane_or_ordered_conflicts_replace_the_checkpoint() {
+        for change in [
+            "after",
+            "ceiling",
+            "completed",
+            "lane",
+            "fingerprint",
+            "id",
+            "order",
+            "removed",
+            "added",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = Store::open(binding(&temp)).unwrap();
+            let mut cursor = conflict_schedule();
+            store.save(&cursor).unwrap();
+            let before = std::fs::read(&store.path).unwrap();
+            match change {
+                "after" => cursor.after = 433,
+                "ceiling" => cursor.ceiling = Some(481),
+                "completed" => cursor.ceiling = None,
+                "lane" => cursor.next_lane_is_retry = false,
+                "fingerprint" => {
+                    cursor.conflicts.entries.front_mut().unwrap().fingerprint = "c".repeat(64);
+                }
+                "id" => cursor.conflicts.entries.front_mut().unwrap().id = 405,
+                "order" => cursor.conflicts.entries.swap(0, 1),
+                "removed" => cursor.conflicts.forget(403),
+                "added" => {
+                    cursor.conflicts.remember(405, "c".repeat(64));
+                }
+                _ => unreachable!(),
+            }
+            store.save(&cursor).unwrap();
+            assert_ne!(std::fs::read(&store.path).unwrap(), before, "{change}");
+            let saved = store.load().unwrap().unwrap();
+            assert_eq!(saved.after, cursor.after, "{change}");
+            assert_eq!(saved.ceiling, cursor.ceiling, "{change}");
+            assert_eq!(
+                saved.next_lane_is_retry, cursor.next_lane_is_retry,
+                "{change}"
+            );
+            assert!(saved.retries.is_empty(), "{change}");
+            assert_eq!(
+                saved.conflicts,
+                cursor.conflicts.entries.iter().cloned().collect::<Vec<_>>(),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_new_or_removed_retry_debt_never_uses_the_unchanged_shortcut() {
+        for change in ["pending", "new", "removed"] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = Store::open(binding(&temp)).unwrap();
+            let now = Instant::now();
+            let mut cursor = debt(now);
+            if change == "new" {
+                cursor.retries.entries.clear();
+            }
+            store.save(&cursor).unwrap();
+            #[cfg(any(unix, windows))]
+            assert!(store.confirmed.is_some());
+            #[cfg(any(unix, windows))]
+            let retained = File::open(&store.path).unwrap();
+            match change {
+                "new" => {
+                    cursor.retries.defer(401, now);
+                    cursor.retries.defer(401, now);
+                    cursor.retries.defer(402, now);
+                }
+                "removed" => cursor.retries.entries.clear(),
+                _ => {}
+            }
+            let live_debt = cursor
+                .retries
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.attempts, entry.ready_at))
+                .collect::<Vec<_>>();
+            store.save(&cursor).unwrap();
+            #[cfg(any(unix, windows))]
+            assert_ne!(
+                file_identity(&retained),
+                file_identity(&File::open(&store.path).unwrap()),
+                "{change}"
+            );
+            let saved = store.load().unwrap().unwrap();
+            assert_eq!(
+                saved
+                    .retries
+                    .iter()
+                    .map(|retry| (retry.id, retry.attempts))
+                    .collect::<Vec<_>>(),
+                if change == "removed" {
+                    vec![]
+                } else {
+                    vec![(401, 1), (402, 0)]
+                },
+                "{change}"
+            );
+            assert_eq!(
+                cursor
+                    .retries
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.id, entry.attempts, entry.ready_at))
+                    .collect::<Vec<_>>(),
+                live_debt,
+                "saving must not rebase live retry deadlines: {change}"
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_memory_replaces_missing_stale_corrupt_or_obsolete_disk_hints() {
+        for change in [
+            "missing",
+            "stale",
+            "conflict",
+            "corrupt",
+            "oversized",
+            "generation",
+            "version",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = Store::open(binding(&temp)).unwrap();
+            let cursor = conflict_schedule();
+            store.save(&cursor).unwrap();
+            match change {
+                "missing" => {
+                    std::fs::rename(&store.path, temp.path().join("retained-checkpoint")).unwrap();
+                }
+                "corrupt" => std::fs::write(&store.path, b"{corrupt").unwrap(),
+                "oversized" => {
+                    std::fs::write(
+                        &store.path,
+                        vec![b'x'; usize::try_from(MAX_BYTES).unwrap() + 1],
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    let mut saved = store.load().unwrap().unwrap();
+                    saved.saved_at_us = 1;
+                    match change {
+                        "stale" => saved.after = 431,
+                        "conflict" => saved.conflicts[0].fingerprint = "c".repeat(64),
+                        "generation" => saved.binding.generation = "ccdd".into(),
+                        "version" => saved.version += 1,
+                        _ => unreachable!(),
+                    }
+                    std::fs::write(&store.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+                }
+            }
+            // No in-memory last-save marker can certify what is now at the
+            // named path, even though this cursor has not changed at all.
+            store.save(&cursor).unwrap();
+            let saved = store.load().unwrap().unwrap();
+            assert_ne!(saved.saved_at_us, 1, "{change}");
+            assert_eq!(saved.after, 432, "{change}");
+            assert_eq!(saved.ceiling, Some(480), "{change}");
+            assert!(saved.next_lane_is_retry, "{change}");
+            assert!(saved.retries.is_empty(), "{change}");
+            assert_eq!(saved.conflicts[0].fingerprint, "a".repeat(64), "{change}");
+            assert_eq!(saved.conflicts[1].fingerprint, "b".repeat(64), "{change}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn equal_checkpoint_does_not_bypass_source_or_lock_identity_changes() {
+        for changed_source in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let binding = binding(&temp);
+            let mut store = Store::open(binding.clone()).unwrap();
+            let cursor = conflict_schedule();
+            store.save(&cursor).unwrap();
+            let before = std::fs::read(&store.path).unwrap();
+            let path = if changed_source {
+                binding.database.clone()
+            } else {
+                store.lock_path.clone()
+            };
+            #[cfg(windows)]
+            let original = File::open(&path).unwrap();
+            std::fs::rename(&path, temp.path().join("retained-authority")).unwrap();
+            std::fs::write(&path, b"replacement authority").unwrap();
+            #[cfg(windows)]
+            match_creation_time(&path, &original);
+            let _new_owner = (!changed_source).then(|| Store::open(binding.clone()).unwrap());
+            assert_eq!(
+                store.save(&cursor).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(store.confirmed.is_none());
+            assert_eq!(std::fs::read(&store.path).unwrap(), before);
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement authority");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn equal_hardlinked_checkpoint_is_rejected_without_touching_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(binding(&temp)).unwrap();
+        let cursor = conflict_schedule();
+        store.save(&cursor).unwrap();
+        let before = std::fs::read(&store.path).unwrap();
+        let evidence = temp.path().join("retained-checkpoint-evidence");
+        std::fs::hard_link(&store.path, &evidence).unwrap();
+        assert_eq!(
+            store.save(&cursor).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.confirmed.is_none());
+        assert_eq!(std::fs::read(&store.path).unwrap(), before);
+        assert_eq!(std::fs::read(&evidence).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn equal_symlinked_checkpoint_and_directory_obstruction_are_not_replaced() {
+        for linked in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = Store::open(binding(&temp)).unwrap();
+            let cursor = conflict_schedule();
+            store.save(&cursor).unwrap();
+            let before = std::fs::read(&store.path).unwrap();
+            let evidence = temp.path().join("retained-checkpoint-evidence");
+            std::fs::rename(&store.path, &evidence).unwrap();
+            if linked {
+                std::os::unix::fs::symlink(&evidence, &store.path).unwrap();
+            } else {
+                std::fs::create_dir(&store.path).unwrap();
+            }
+            assert_eq!(
+                store.save(&cursor).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(store.confirmed.is_none());
+            assert_eq!(std::fs::read(&evidence).unwrap(), before);
+            assert_eq!(
+                std::fs::symlink_metadata(&store.path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                linked
+            );
+        }
     }
 
     #[test]
@@ -834,14 +1563,14 @@ mod tests {
     fn windows_replaced_lock_with_equal_creation_time_cannot_publish() {
         let temp = tempfile::tempdir().unwrap();
         let binding = binding(&temp);
-        let original = Store::open(binding.clone()).unwrap();
+        let mut original = Store::open(binding.clone()).unwrap();
         let mut cursor = debt(Instant::now());
         original.save(&cursor).unwrap();
         let previous = std::fs::read(&original.path).unwrap();
         std::fs::rename(&original.lock_path, temp.path().join("retained-lock")).unwrap();
         std::fs::write(&original.lock_path, b"replacement owner").unwrap();
         match_creation_time(&original.lock_path, &original.lock);
-        let replacement = Store::open(binding).unwrap();
+        let mut replacement = Store::open(binding).unwrap();
         assert!(original.load().is_err());
         cursor.after = 433;
         assert!(original.save(&cursor).is_err());
@@ -867,7 +1596,7 @@ mod tests {
         std::fs::hard_link(&foreign, &path).unwrap();
         assert!(Store::open(binding.clone()).is_err());
         std::fs::rename(&path, temp.path().join("retained-hardlink")).unwrap();
-        let store = Store::open(binding.clone()).unwrap();
+        let mut store = Store::open(binding.clone()).unwrap();
         std::fs::rename(&store.lock_path, temp.path().join("retained-lock")).unwrap();
         std::fs::write(&store.lock_path, b"new lock identity").unwrap();
         assert!(store.save(&debt(Instant::now())).is_err());
@@ -960,11 +1689,138 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    fn archive_deregistration_conflict(config: &Config) -> serde_json::Value {
+        let relative = "projects/project/agents/BlueLake/profile.json";
+        let mut conflicting = profile(config);
+        conflicting["deregistered_at"] =
+            serde_json::json!(mcp_agent_mail_db::micros_to_iso(234_567_891));
+        conflicting["extension"] = serde_json::json!({"preserve": "archived evidence"});
+        crate::write_json(&config.storage_root.join(relative), &conflicting, true).unwrap();
+        crate::commit_paths_with_retry(
+            &config.storage_root,
+            config,
+            "fixture: archived deregistration without live ledger",
+            &[relative],
+        )
+        .unwrap();
+        assert_eq!(profile(config), conflicting);
+        conflicting
+    }
+
+    #[test]
+    fn restarted_conflict_suppression_keeps_evidence_and_repairs_changed_live_ledger() {
+        with_mailbox(|cx, pool, config, _| {
+            let stop = AtomicBool::new(false);
+            let mut first = AgentReconcileCursor::default();
+            assert_eq!(
+                first
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap()
+                    .repaired,
+                1
+            );
+            let conflicting = archive_deregistration_conflict(config);
+            let deferred = first
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (deferred.deferred, deferred.conflict_len, deferred.retry_len),
+                (1, 1, 0)
+            );
+            assert_eq!(deferred.suppressed_conflicts, 0);
+            assert_eq!(profile(config), conflicting);
+            let binding = first.retries.persistence.binding.clone().unwrap();
+            assert_eq!(
+                first
+                    .retries
+                    .persistence
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .unwrap()
+                    .conflicts
+                    .len(),
+                1
+            );
+            drop(first);
+
+            // A new daemon owns neither the old cursor nor its process-local
+            // pool identity. Only the validated durable binding survives.
+            let reopened = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            assert_eq!(
+                Binding::capture(cx, &reopened, config, &stop).unwrap(),
+                binding
+            );
+            let mut restarted = AgentReconcileCursor::default();
+            let repeated = restarted
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (
+                    repeated.suppressed_conflicts,
+                    repeated.deferred,
+                    repeated.repaired,
+                    repeated.conflict_len,
+                ),
+                (1, 0, 0, 1)
+            );
+            assert_eq!(profile(config), conflicting);
+
+            outcome(block_on(mcp_agent_mail_db::queries::deregister_agent(
+                cx,
+                &reopened,
+                101,
+                234_567_891,
+            )))
+            .unwrap();
+            let repaired = restarted
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (
+                    repaired.repaired,
+                    repaired.deferred,
+                    repaired.suppressed_conflicts,
+                    repaired.conflict_len,
+                    repaired.retry_len,
+                ),
+                (1, 0, 0, 0, 0)
+            );
+            let archived = profile(config);
+            assert_eq!(archived["deregistered_at"], conflicting["deregistered_at"]);
+            assert_eq!(archived["extension"], conflicting["extension"]);
+            assert_eq!(archived["contact_policy"], "block_all");
+            let saved = restarted
+                .retries
+                .persistence
+                .store
+                .as_ref()
+                .unwrap()
+                .load()
+                .unwrap()
+                .unwrap();
+            assert!(saved.conflicts.is_empty());
+            assert!(saved.retries.is_empty());
+        });
+    }
+
     #[test]
     fn gh369_competing_checkpoint_owner_defers_agent_repair_without_memory_fallback() {
         with_mailbox(|cx, pool, config, _| {
             let stop = AtomicBool::new(false);
-            let owner = Store::open(Binding::capture(cx, pool, config, &stop).unwrap()).unwrap();
+            let mut owner =
+                Store::open(Binding::capture(cx, pool, config, &stop).unwrap()).unwrap();
             owner.save(&AgentReconcileCursor::default()).unwrap();
             let saved = std::fs::read(&owner.path).unwrap();
             let profile_path = config
@@ -1000,6 +1856,9 @@ mod tests {
     fn agent_generation_initializes_once_and_restarts_without_reservations() {
         with_mailbox(|cx, pool, config, _| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            // GH#404 seeds fresh pools. Recreate the legacy unseeded state
+            // explicitly so this still exercises the reconciler's initializer.
+            conn.execute_raw("DELETE FROM db_identity").unwrap();
             assert!(
                 conn.query_sync("SELECT * FROM db_identity", &[])
                     .unwrap()
@@ -1066,6 +1925,9 @@ mod tests {
         for mode in 0..3 {
             with_mailbox(|cx, pool, config, scratch| {
                 let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                // Exercise the legacy initializer, not the identity already
+                // established by the pool's recovery-state checkpoint.
+                conn.execute_raw("DELETE FROM db_identity").unwrap();
                 assert!(
                     conn.query_sync("SELECT * FROM db_identity", &[])
                         .unwrap()
@@ -1178,6 +2040,9 @@ mod tests {
         for competing in [false, true] {
             with_mailbox(|cx, pool, config, _| {
                 let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                // An existing startup generation would bypass both the
+                // competing initializer and the ignored-write control.
+                conn.execute_raw("DELETE FROM db_identity").unwrap();
                 let other = if competing {
                     "INSERT OR IGNORE INTO db_identity VALUES(0,'cafefeed');"
                 } else {
@@ -1262,7 +2127,7 @@ mod tests {
                     report.deferred_transient,
                     report.retry_len
                 ),
-                (9, 0, 9, 9)
+                (9, 0, 1, 1)
             );
             let path = first
                 .retries
@@ -1279,7 +2144,7 @@ mod tests {
                     .iter()
                     .map(|retry| retry.id)
                     .collect::<Vec<_>>(),
-                [33, 34, 35, 36, 37, 38, 39, 40, 101]
+                [101]
             );
             assert_eq!(durable.after, 101);
             drop(first); // releases the actual OS lock, not just the retry payload
@@ -1441,8 +2306,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn checkpoint_io_failure_never_reloads_older_progress_over_live_retry_debt() {
+    fn exercise_checkpoint_io_failure(reopen_pool: bool) {
         with_mailbox(|cx, pool, config, scratch| {
             let stop = AtomicBool::new(false);
             let mut cursor = AgentReconcileCursor::default();
@@ -1467,18 +2331,83 @@ mod tests {
             // failed save and reappearance of the OLD valid checkpoint.
             cursor.retries.defer(999_999, Instant::now());
             cursor.retries.defer(999_999, Instant::now() + MAX_BACKOFF);
+            cursor.conflicts.remember(999_998, "a".repeat(64));
             let report = cursor
                 .reconcile_checkpointed(cx, pool, config, &stop)
                 .unwrap();
             assert_eq!(report.retry_len, 1);
+            assert!(cursor.conflicts.matches(999_998, &"a".repeat(64)));
             assert!(cursor.retries.persistence.warned);
             std::fs::rename(&path, scratch.join("retained-checkpoint-obstruction")).unwrap();
             std::fs::rename(scratch.join("old-checkpoint"), &path).unwrap();
+            let binding = cursor.retries.persistence.binding.clone().unwrap();
+            let reopened = reopen_pool.then(|| {
+                DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                    database_url: config.database_url.clone(),
+                    storage_root: Some(config.storage_root.clone()),
+                    min_connections: 1,
+                    max_connections: 1,
+                    warmup_connections: 0,
+                    ..Default::default()
+                })
+                .unwrap()
+            });
+            let source = reopened.as_ref().unwrap_or(pool);
+            assert_eq!(
+                source.sqlite_identity_key() != pool.sqlite_identity_key(),
+                reopen_pool,
+                "a cached pool would not exercise source-key turnover"
+            );
+            assert_eq!(
+                Binding::capture(cx, source, config, &stop).unwrap(),
+                binding
+            );
+            // Pool initialization can be slow under contention. Establish the
+            // observed cooldown after it completes instead of racing a timer.
+            cursor.retries.entries.front_mut().unwrap().ready_at = Instant::now() + MAX_BACKOFF;
+            let debt = cursor
+                .retries
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.attempts, entry.ready_at))
+                .collect::<Vec<_>>();
+            // Linux flock belongs to the shared open-file description. Keeping
+            // a duplicate makes an accidental drop/reopen fail deterministically
+            // instead of allowing a new owner through a temporary lock gap.
+            #[cfg(target_os = "linux")]
+            let _retained_lock = cursor
+                .retries
+                .persistence
+                .store
+                .as_ref()
+                .unwrap()
+                .lock
+                .try_clone()
+                .unwrap();
             let report = cursor
-                .reconcile_checkpointed(cx, pool, config, &stop)
+                .reconcile_checkpointed(cx, source, config, &stop)
                 .unwrap();
             assert_eq!(report.retry_len, 1);
+            assert_eq!(cursor.source_identity, source.sqlite_identity_key());
+            assert_eq!(
+                cursor
+                    .retries
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.id, entry.attempts, entry.ready_at))
+                    .collect::<Vec<_>>(),
+                debt,
+                "pool turnover must not reload or rebase the live cooldown"
+            );
+            assert!(
+                cursor.conflicts.matches(999_998, &"a".repeat(64)),
+                "pool turnover must not reload older conflict hints"
+            );
             assert!(!cursor.retries.persistence.warned);
+            assert_eq!(
+                Store::open(binding).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
             let saved = cursor
                 .retries
                 .persistence
@@ -1489,6 +2418,111 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(saved.retries[0].id, 999_999);
+            assert_eq!(saved.conflicts[0].id, 999_998);
+        });
+    }
+
+    #[test]
+    fn checkpoint_io_failure_never_reloads_older_progress_over_live_retry_debt() {
+        exercise_checkpoint_io_failure(false);
+    }
+
+    #[test]
+    fn same_source_pool_recreation_retains_unsaved_agent_debt_and_checkpoint_owner() {
+        exercise_checkpoint_io_failure(true);
+    }
+
+    #[test]
+    fn pool_recreation_without_a_retained_agent_binding_starts_a_new_scan() {
+        with_mailbox(|cx, pool, config, _| {
+            let stop = AtomicBool::new(false);
+            let mut cursor = AgentReconcileCursor::default();
+            reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(cursor.retries.persistence.binding.is_none());
+            cursor.retries.defer(999_999, Instant::now() + MAX_BACKOFF);
+            cursor.conflicts.remember(999_998, "a".repeat(64));
+            let reopened = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            let report = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!((report.unchanged, report.retry_len), (1, 0));
+            assert_eq!(cursor.conflicts.len(), 0);
+            assert_eq!(cursor.source_identity, reopened.sqlite_identity_key());
+        });
+    }
+
+    #[test]
+    fn pool_recreation_with_a_changed_agent_generation_rechecks_conflicts_and_rejects_old_debt() {
+        with_mailbox(|cx, pool, config, _| {
+            let stop = AtomicBool::new(false);
+            let mut cursor = AgentReconcileCursor::default();
+            cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            let conflicting = archive_deregistration_conflict(config);
+            let report = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!((report.deferred, report.conflict_len), (1, 1));
+            let binding = cursor.retries.persistence.binding.clone().unwrap();
+            cursor.retries.defer(999_999, Instant::now() + MAX_BACKOFF);
+            let mut store = cursor.retries.persistence.store.take().unwrap();
+            store.save(&cursor).unwrap();
+            cursor.retries.persistence.store = Some(store);
+            let generation = if binding.generation == "ccdd" {
+                "eeff"
+            } else {
+                "ccdd"
+            };
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_sync(
+                "UPDATE db_identity SET generation_id = ? WHERE singleton = 0",
+                &[generation.into()],
+            )
+            .unwrap();
+            drop(conn);
+            let reopened = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            assert_ne!(
+                Binding::capture(cx, &reopened, config, &stop).unwrap(),
+                binding
+            );
+            let report = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (
+                    report.deferred,
+                    report.suppressed_conflicts,
+                    report.conflict_len,
+                    report.retry_len,
+                ),
+                (1, 0, 1, 0),
+                "the new database generation must reclassify the conflict"
+            );
+            assert_eq!(profile(config), conflicting);
+            let store = cursor.retries.persistence.store.as_ref().unwrap();
+            assert_eq!(
+                store.load().unwrap().unwrap().binding.generation,
+                generation
+            );
         });
     }
 }

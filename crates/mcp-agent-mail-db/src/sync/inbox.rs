@@ -5,9 +5,11 @@
 //! history-sized join plans. Bodies and sender names are hydrated only for
 //! the newest requested window. The caller supplies one read snapshot.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
-use sqlmodel_core::{Row, Value};
+use asupersync::{CancelReason, Cx, Outcome};
+use sqlmodel_core::{Error as SqlError, Row, Value};
 
 use super::{InboxBodyPolicy, InboxFetchOptions};
 use crate::error::DbError;
@@ -38,6 +40,67 @@ pub const HEADER_COLUMNS: &str =
 
 fn db_error(error: impl std::fmt::Display) -> DbError {
     DbError::Sqlite(error.to_string())
+}
+
+/// Cancellation belongs to each request, not to a process-global read gate.
+/// Keep cleanup executable after cancellation so no read snapshot is left on
+/// a reused connection. Each query is a bounded page or primary-key lookup.
+pub struct CancellableRead<'a, C> {
+    connection: &'a C,
+    cx: &'a Cx,
+    interrupted: Cell<bool>,
+}
+
+impl<'a, C: SyncQuery> CancellableRead<'a, C> {
+    pub(crate) const fn new(connection: &'a C, cx: &'a Cx) -> Self {
+        Self {
+            connection,
+            cx,
+            interrupted: Cell::new(false),
+        }
+    }
+
+    fn checkpoint(&self) -> Result<(), SqlError> {
+        if self.cx.checkpoint().is_err() {
+            self.interrupted.set(true);
+            Err(SqlError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn finish<T>(&self, result: Result<T, DbError>) -> Outcome<T, DbError> {
+        if self.interrupted.get() || self.checkpoint().is_err() {
+            return Outcome::Cancelled(
+                self.cx
+                    .cancel_reason()
+                    .unwrap_or_else(|| CancelReason::user("inbox read cancelled")),
+            );
+        }
+        match result {
+            Ok(value) => Outcome::Ok(value),
+            Err(error) => Outcome::Err(error),
+        }
+    }
+}
+
+impl<C: SyncQuery> SyncQuery for CancellableRead<'_, C> {
+    fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
+        self.checkpoint()?;
+        let started = crate::tracking::query_timer();
+        let result = self.connection.query_sync(sql, params);
+        crate::tracking::record_query(sql, crate::tracking::elapsed_us(started));
+        let rows = result?;
+        self.checkpoint()?;
+        Ok(rows)
+    }
+
+    fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+        if sql != "RELEASE SAVEPOINT am_inbox_read" {
+            self.checkpoint()?;
+        }
+        self.connection.execute_raw(sql)
+    }
 }
 
 struct ReadSnapshot<'a, C: SyncQuery> {
@@ -143,17 +206,29 @@ pub(super) fn fetch_direct_with_policy(
 /// Direct inboxes that span more than one receipt page (`PAGE_SIZE`) may try
 /// the newest-first walk (br-kp1in.40).
 const NEWEST_FIRST_MIN_INBOX: i64 = 256;
+/// Bound speculation independently of the cached receipt count. The increasing
+/// page charge in `newest_first_window` permits at most eight 128-header pages
+/// with this budget before exact receipt fallback. This leaves room for
+/// moderately interleaved mail without letting an inflated hint justify
+/// walking the whole project's history.
+const NEWEST_FIRST_MAX_WORK: i64 = 4096;
 pub const INBOX_STATS_HINT_SQL: &str = "SELECT total_count FROM inbox_stats WHERE agent_id = ?";
+const INBOX_RECEIPT_SIZE_PROBE_SQL: &str =
+    "SELECT message_id FROM message_recipients WHERE agent_id = ? LIMIT 256";
 
 /// Without a read/ACK-state filter the receipt scan reads one receipt and one
 /// header per inbox row, so its cost grows with the whole inbox. Walking the
 /// project's newest headers costs the same per row read but can stop once
 /// the window is complete, which pays when the agent receives a good share
-/// of the project's recent mail. `inbox_stats` only chooses the plan and caps
-/// the walk at a quarter of the receipt count; both plans are exact, so a
-/// stale count costs time, never rows. A missing count, or a mailbox without
-/// the table, keeps the receipt scan. Read/ACK-state filters keep it too: it
-/// skips their header lookups, while their rows can sit anywhere in history.
+/// of the project's recent mail. `inbox_stats` only chooses the plan and limits
+/// the walk to a quarter of its receipt-count hint, subject to an independent
+/// work ceiling. Both plans are exact; an overstated count can waste only
+/// bounded speculation before the receipt scan. Missing or understated
+/// counts must not make an unfiltered five-message read scan a large inbox
+/// (GH#374): a bounded receipt probe can establish eligibility without
+/// rebuilding the hint or counting history. Read/ACK-state filters keep the
+/// receipt scan: it skips their header lookups, while their rows can sit
+/// anywhere in history.
 fn newest_first_budget(
     conn: &impl SyncQuery,
     agent_id: i64,
@@ -163,22 +238,40 @@ fn newest_first_budget(
     if options.unread_only || options.ack_required_only || options.ack_overdue_before.is_some() {
         return Ok(None);
     }
-    let rows = match conn.query_sync(INBOX_STATS_HINT_SQL, &[Value::BigInt(agent_id)]) {
-        Ok(rows) => rows,
-        Err(error) if super::is_missing_inbox_stats_table_error(&error.to_string()) => {
-            return Ok(None);
-        }
+    let total = match conn.query_sync(INBOX_STATS_HINT_SQL, &[Value::BigInt(agent_id)]) {
+        Ok(rows) => rows
+            .first()
+            .map(|row| row.get_named::<i64>("total_count"))
+            .transpose()
+            .map_err(db_error)?,
+        Err(error) if super::is_missing_inbox_stats_table_error(&error.to_string()) => None,
         Err(error) => return Err(db_error(error)),
     };
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let total = row.get_named::<i64>("total_count").map_err(db_error)?;
     let wanted = i64::try_from(limit).unwrap_or(i64::MAX);
-    if total < NEWEST_FIRST_MIN_INBOX || wanted.saturating_mul(4) > total {
+    if let Some(total) = total.filter(|total| *total >= NEWEST_FIRST_MIN_INBOX) {
+        if wanted.saturating_mul(4) > total {
+            return Ok(None);
+        }
+        return Ok(usize::try_from((total / 4).min(NEWEST_FIRST_MAX_WORK)).ok());
+    }
+    // The probe proves only a lower bound of PAGE_SIZE receipts. Restrict its
+    // use to small windows, keeping the existing quarter-inbox work budget.
+    // A dense inbox finishes in the first header page; a sparse one falls
+    // back after that page rather than trusting its partial selection.
+    if limit > PAGE_SIZE / 4 {
         return Ok(None);
     }
-    Ok(usize::try_from(total / 4).ok())
+    let receipts = query(
+        conn,
+        INBOX_RECEIPT_SIZE_PROBE_SQL,
+        &[Value::BigInt(agent_id)],
+    )?;
+    if receipts.len() > PAGE_SIZE {
+        return Err(DbError::Internal(
+            "inbox size probe exceeded its receipt bound".into(),
+        ));
+    }
+    Ok((receipts.len() == PAGE_SIZE).then_some(PAGE_SIZE / 4))
 }
 
 /// A page's receipts as one index range read. IDs usually follow creation
@@ -248,9 +341,10 @@ fn page_receipts(
 /// The newest window from the project's headers, newest first, or `None` once
 /// `budget` rows have been read without completing it. Only header filters
 /// apply here; [`newest_first_budget`] keeps read/ACK-state filters off it.
-/// A page below a timestamp ceiling costs its position, not its size: the
-/// pinned engine seeks the project's newest header and steps back past every
-/// newer one before the first row it returns, so page `k` is charged `k` pages.
+/// Keep the conservative increasing page charge: page `k` costs `k` pages.
+/// Timestamp-range seeks avoid revisiting newer timestamps, but a long run
+/// of equal timestamps still incurs the boundary OFFSET. This retains the
+/// existing speculation ceiling and exact fallback policy.
 fn newest_first_window(
     conn: &impl SyncQuery,
     project_id: i64,
@@ -337,7 +431,7 @@ fn newest_first_window(
             }
         }
         // Finish the boundary timestamp even after collecting `limit` rows.
-        // Otherwise a later page could contain a larger ID at the same time.
+        // Retain the conservative complete-timestamp cutoff for this window.
         let window_complete = newest.len() == limit
             && newest
                 .first_key_value()
@@ -650,25 +744,38 @@ pub(super) fn hydrate_priority_rows(
 }
 
 const SHARED_PAGE_SIZE: usize = 128;
+/// Limit speculative project-header work independently of mailbox history
+/// and the requested window. Sparse shared inboxes must eventually switch
+/// to their actual deliveries, including reads without receipt-state filters.
+const SHARED_HEADER_MAX_PAGES: usize = 8;
+
+#[derive(Clone, Copy)]
+struct SharedViewer {
+    project_id: i64,
+    agent_id: i64,
+    inception: i64,
+}
 
 /// Page authoritative message timestamps, not the denormalized delivery time.
-/// Ordering on a second column disables the pinned engine's timestamp index.
-/// Within the same read snapshot, skip only the already visited part of the
-/// boundary timestamp's index run. Never assume IDs track creation time or
-/// that equal-timestamp rows arrive in any particular ID order.
+/// The pinned engine's reverse composite seek needs a timestamp range and
+/// the explicit ID tie break. A typed i64 minimum includes the entire valid
+/// timestamp domain and enables that seek even on the first page. Within
+/// the same read snapshot, skip only the already visited part of the
+/// boundary timestamp's index run. Never assume IDs track creation time.
 #[must_use]
 pub fn shared_page_query(
     project_id: i64,
     ceiling: Option<i64>,
     skip_at_ceiling: i64,
 ) -> (String, Vec<Value>) {
-    let mut sql = format!("SELECT {HEADER_COLUMNS} FROM messages WHERE project_id = ?");
-    let mut params = vec![Value::BigInt(project_id)];
+    let mut sql =
+        format!("SELECT {HEADER_COLUMNS} FROM messages WHERE project_id = ? AND created_ts >= ?");
+    let mut params = vec![Value::BigInt(project_id), Value::BigInt(i64::MIN)];
     if let Some(ts) = ceiling {
         sql.push_str(" AND created_ts <= ?");
         params.push(Value::BigInt(ts));
     }
-    sql.push_str(" ORDER BY created_ts DESC LIMIT 128 OFFSET ?");
+    sql.push_str(" ORDER BY created_ts DESC, id DESC LIMIT 128 OFFSET ?");
     params.push(Value::BigInt(skip_at_ceiling));
     (sql, params)
 }
@@ -751,7 +858,7 @@ pub fn fetch_shared_with_policy(
     }
     let viewer = query(
         conn,
-        "SELECT project_id, inception_ts, retired_at, contact_policy FROM agents WHERE id = ?",
+        crate::project_mailbox::SHARED_VIEWER_SQL,
         &[Value::BigInt(agent_id)],
     )?;
     let Some(viewer) = viewer.first() else {
@@ -769,7 +876,51 @@ pub fn fetch_shared_with_policy(
     {
         return Ok(Vec::new());
     }
-    let inception = viewer.get_named::<i64>("inception_ts").map_err(db_error)?;
+    let viewer = SharedViewer {
+        project_id,
+        agent_id,
+        inception: viewer.get_named::<i64>("inception_ts").map_err(db_error)?,
+    };
+    // Every shared inbox can be sparse, even without read/ACK filters. Bound
+    // header speculation, but allow moderately interleaved recent deliveries
+    // to fill their window before falling back to delivery history. Keep the
+    // GH#399 one-page bound for receipt-state filters, which can reject every
+    // recent delivery. Neither budget grows with project history or limit.
+    let max_pages =
+        if options.unread_only || options.ack_required_only || options.ack_overdue_before.is_some()
+        {
+            1
+        } else {
+            SHARED_HEADER_MAX_PAGES
+        };
+    let newest =
+        match shared_header_window(conn, viewer, since_ts, limit, options, Some(max_pages))? {
+            Some(newest) => newest,
+            None => shared_delivery_window(conn, viewer, since_ts, limit, options)?,
+        };
+    hydrate(
+        conn,
+        project_id,
+        newest,
+        options.body_policy,
+        candidates_only,
+    )
+}
+
+fn shared_header_window(
+    conn: &impl SyncQuery,
+    viewer: SharedViewer,
+    since_ts: Option<i64>,
+    limit: usize,
+    options: InboxFetchOptions<'_>,
+    max_pages: Option<usize>,
+) -> Result<Option<NewestWindow>, DbError> {
+    let SharedViewer {
+        project_id,
+        agent_id,
+        inception,
+    } = viewer;
+    let mut pages = 0_usize;
     let mut newest: BTreeMap<(i64, i64), Receipt> = BTreeMap::new();
     let mut ceiling = None;
     let mut skip_at_ceiling = 0_i64;
@@ -781,6 +932,7 @@ pub fn fetch_shared_with_policy(
                 "shared inbox page exceeded its bound".into(),
             ));
         }
+        pages += 1;
         let finished = rows.len() < SHARED_PAGE_SIZE;
         let mut last_ts = ceiling;
         let mut trailing_count = skip_at_ceiling;
@@ -908,24 +1060,172 @@ pub fn fetch_shared_with_policy(
             }
         }
         // Finish the boundary timestamp even after collecting `limit` rows.
-        // Otherwise a later page could contain a larger ID at the same time.
+        // Retain the conservative complete-timestamp cutoff for this window.
         let window_complete = newest.len() == limit
             && newest
                 .first_key_value()
                 .is_some_and(|((oldest, _), _)| last_ts.is_some_and(|last| last < *oldest));
         if finished || lower_bound_reached || window_complete {
-            break;
+            return Ok(Some(newest));
+        }
+        if max_pages.is_some_and(|maximum| pages >= maximum) {
+            return Ok(None);
         }
         ceiling = last_ts;
         skip_at_ceiling = trailing_count;
     }
-    hydrate(
+}
+
+/// Read only project delivery pages and bounded primary-key lookups. Delivery
+/// timestamps and IDs are traversal keys, never message-time cutoffs: imports
+/// may preserve creation times while assigning different delivery timestamps.
+/// Exhaust those pages and retain only the newest requested message window.
+/// Without a receipt-state filter, read/ACK timestamps are only response data;
+/// load them after selection instead of probing the whole delivery history.
+fn shared_delivery_window(
+    conn: &impl SyncQuery,
+    viewer: SharedViewer,
+    since_ts: Option<i64>,
+    limit: usize,
+    options: InboxFetchOptions<'_>,
+) -> Result<NewestWindow, DbError> {
+    let mut newest = NewestWindow::new();
+    let filter_receipts =
+        options.unread_only || options.ack_required_only || options.ack_overdue_before.is_some();
+    let mut floor = None;
+    let mut skip_at_floor = 0_i64;
+    loop {
+        let ids = crate::project_mailbox::project_mailbox_delivery_ids(
+            conn,
+            viewer.project_id,
+            &mut floor,
+            &mut skip_at_floor,
+        )?;
+        let finished = ids.len() < SHARED_PAGE_SIZE;
+        let mut candidates: HashMap<i64, Receipt> = ids
+            .iter()
+            .copied()
+            .map(|id| {
+                (
+                    id,
+                    Receipt {
+                        kind: crate::project_mailbox::PROJECT_MAILBOX_KIND.into(),
+                        read_ts: None,
+                        ack_ts: None,
+                    },
+                )
+            })
+            .collect();
+        for row in shared_receipt_rows(
+            conn,
+            "message_recipients",
+            "message_id",
+            &ids,
+            viewer.agent_id,
+        )? {
+            // Direct delivery wins even when its own read/ACK state would
+            // exclude it. A shared receipt must never resurrect that mail.
+            candidates.remove(&row.get_named::<i64>("message_id").map_err(db_error)?);
+        }
+        if filter_receipts {
+            let ids: Vec<i64> = candidates.keys().copied().collect();
+            for row in shared_receipt_rows(
+                conn,
+                "project_mailbox_receipts",
+                "message_id, read_ts, ack_ts",
+                &ids,
+                viewer.agent_id,
+            )? {
+                let id = row.get_named::<i64>("message_id").map_err(db_error)?;
+                let receipt = candidates
+                    .get_mut(&id)
+                    .ok_or_else(|| DbError::Internal("unrequested shared inbox receipt".into()))?;
+                receipt.read_ts = row.get_named("read_ts").map_err(db_error)?;
+                receipt.ack_ts = row.get_named("ack_ts").map_err(db_error)?;
+            }
+            candidates.retain(|_, receipt| {
+                (!options.unread_only || receipt.read_ts.is_none())
+                    && (!(options.ack_required_only || options.ack_overdue_before.is_some())
+                        || receipt.ack_ts.is_none())
+            });
+        }
+        if !candidates.is_empty() {
+            let ids: Vec<i64> = candidates.keys().copied().collect();
+            let (sql, params) = lookup_query("messages", HEADER_COLUMNS, &ids);
+            for row in query(conn, &sql, &params)? {
+                let id = row.get_named::<i64>("id").map_err(db_error)?;
+                let receipt = candidates.remove(&id).ok_or_else(|| {
+                    DbError::Internal("unrequested shared inbox message header".into())
+                })?;
+                let created = row.get_named::<i64>("created_ts").map_err(db_error)?;
+                let ack = row.get_named::<i64>("ack_required").map_err(db_error)?;
+                let importance = row.get_named::<String>("importance").map_err(db_error)?;
+                let topic = row.get_named::<Option<String>>("topic").map_err(db_error)?;
+                if row.get_named::<i64>("project_id").map_err(db_error)? != viewer.project_id
+                    || row.get_named::<i64>("sender_id").map_err(db_error)? == viewer.agent_id
+                    || created < viewer.inception
+                    || since_ts.is_some_and(|ts| created <= ts)
+                    || (options.urgent_only && !matches!(importance.as_str(), "high" | "urgent"))
+                    || (options.ack_required_only && ack != 1)
+                    || options
+                        .ack_overdue_before
+                        .is_some_and(|ts| ack != 1 || created >= ts)
+                    || options.topic.is_some_and(|wanted| {
+                        !topic
+                            .as_deref()
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+                    })
+                {
+                    continue;
+                }
+                let key = (created, id);
+                if newest.len() < limit
+                    || newest.first_key_value().is_some_and(|(old, _)| key > *old)
+                {
+                    newest.insert(key, receipt);
+                    if newest.len() > limit {
+                        newest.pop_first();
+                    }
+                }
+            }
+        }
+        if finished {
+            if !filter_receipts {
+                hydrate_shared_window_receipts(conn, viewer.agent_id, &mut newest)?;
+            }
+            return Ok(newest);
+        }
+    }
+}
+
+/// Read the selected shared rows' state in the same snapshot as selection.
+/// Direct recipients have already been removed, so these lazy receipts must
+/// never override a direct delivery's read/ACK state.
+fn hydrate_shared_window_receipts(
+    conn: &impl SyncQuery,
+    agent_id: i64,
+    newest: &mut NewestWindow,
+) -> Result<(), DbError> {
+    let mut keys: HashMap<i64, (i64, i64)> = newest.keys().map(|&key| (key.1, key)).collect();
+    let ids: Vec<i64> = keys.keys().copied().collect();
+    for row in shared_receipt_rows(
         conn,
-        project_id,
-        newest,
-        options.body_policy,
-        candidates_only,
-    )
+        "project_mailbox_receipts",
+        "message_id, read_ts, ack_ts",
+        &ids,
+        agent_id,
+    )? {
+        let id = row.get_named::<i64>("message_id").map_err(db_error)?;
+        let key = keys
+            .remove(&id)
+            .ok_or_else(|| DbError::Internal("unrequested shared inbox receipt".into()))?;
+        let receipt = newest
+            .get_mut(&key)
+            .ok_or_else(|| DbError::Internal("missing selected shared inbox receipt".into()))?;
+        receipt.read_ts = row.get_named("read_ts").map_err(db_error)?;
+        receipt.ack_ts = row.get_named("ack_ts").map_err(db_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1077,15 +1377,18 @@ mod tests {
     #[test]
     fn indexed_pipeline_bounds_each_lookup_and_hydrates_only_selected_bodies() {
         let conn = seed(600);
-        // Pin the receipt scan this test bounds: without a count the
-        // newest-first walk is not tried (its bounds are asserted below).
-        conn.execute_raw("DELETE FROM inbox_stats").unwrap();
+        // State filters select the receipt scan this test bounds; the
+        // newest-first walk's bounds are asserted separately below.
+        let filters = InboxFetchOptions {
+            unread_only: true,
+            ..options()
+        };
         let recording = Recording {
             conn: &conn,
             calls: RefCell::new(Vec::new()),
         };
         let result = with_snapshot(&recording, || {
-            fetch_direct(&recording, 1, 2, None, 7, options())
+            fetch_direct(&recording, 1, 2, None, 7, filters)
         })
         .unwrap();
         assert_eq!(result.len(), 7);
@@ -1430,10 +1733,155 @@ mod tests {
         let count =
             |wanted: &dyn Fn(&str) -> bool| calls.iter().filter(|(sql, _, _)| wanted(sql)).count();
         (
-            count(&|sql| sql.contains("ORDER BY created_ts DESC LIMIT 128")),
+            count(&|sql| sql.contains("ORDER BY created_ts DESC, id DESC LIMIT 128")),
             count(&|sql| sql == RECIPIENT_PAGE_SQL || sql == RECIPIENT_NEXT_SQL),
             count(&|sql| sql.contains("FROM message_recipients WHERE message_id IN (")),
         )
+    }
+
+    #[test]
+    fn gh374_header_pages_seek_with_timestamp_extremes_and_ties() {
+        fn timestamp(id: i64) -> i64 {
+            match id % 4 {
+                0 => i64::MIN,
+                1 => -1,
+                2 => 0,
+                _ => i64::MAX,
+            }
+        }
+
+        // Freeze the incumbent query for a complete-walk comparison. Its
+        // timestamp-only ordering does not define the ID order inside a tie.
+        fn incumbent_page_query(
+            ceiling: Option<i64>,
+            skip_at_ceiling: i64,
+        ) -> (String, Vec<Value>) {
+            let mut sql = format!("SELECT {HEADER_COLUMNS} FROM messages WHERE project_id = ?");
+            let mut params = vec![Value::BigInt(1)];
+            if let Some(ts) = ceiling {
+                sql.push_str(" AND created_ts <= ?");
+                params.push(Value::BigInt(ts));
+            }
+            sql.push_str(" ORDER BY created_ts DESC LIMIT 128 OFFSET ?");
+            params.push(Value::BigInt(skip_at_ceiling));
+            (sql, params)
+        }
+
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 520), 1, timestamp, |_| "normal");
+        // Leave 129 rows at each timestamp in project 1, plus a foreign
+        // project witness at each timestamp. Every tie exceeds one page.
+        conn.execute_raw(
+            "UPDATE messages SET project_id = 2 WHERE id > 516; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let mut expected = (1_i64..=516)
+            .map(|id| (timestamp(id), id))
+            .collect::<Vec<_>>();
+        expected.sort_unstable_by(|left, right| right.cmp(left));
+
+        with_snapshot(&conn, || {
+            for (ceiling, skip) in [
+                (None, 0),
+                (Some(i64::MAX), 0),
+                (Some(i64::MAX), 128),
+                (Some(0), 127),
+                (Some(-1), 126),
+                (Some(i64::MIN), 125),
+                (Some(i64::MIN), 129),
+            ] {
+                let (sql, params) = shared_page_query(1, ceiling, skip);
+                let actual = query(&conn, &sql, &params)?
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.get_named::<i64>("created_ts").unwrap(),
+                            row.get_named::<i64>("id").unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let expected_page = expected
+                    .iter()
+                    .copied()
+                    .filter(|(created, _)| ceiling.is_none_or(|upper| *created <= upper))
+                    .skip(usize::try_from(skip).unwrap())
+                    .take(SHARED_PAGE_SIZE)
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected_page, "ceiling={ceiling:?}, skip={skip}");
+
+                // Relate the seek key to its producing record; do not pin
+                // cursor IDs, register numbers, or the number of seek ops.
+                // Continuations must anchor on both project and timestamp.
+                let ops = explain_ops(&conn, &sql, &params);
+                let required_fields = if ceiling.is_some() { 2 } else { 1 };
+                let reverse_seek = ops.iter().any(|(op, _, key)| {
+                    op == "SeekLE"
+                        && ops.iter().any(|(producer, fields, output)| {
+                            producer == "MakeRecord" && output == key && *fields >= required_fields
+                        })
+                });
+                assert!(
+                    reverse_seek && ops.iter().any(|(op, _, _)| op == "Prev"),
+                    "{sql} must use a bounded reverse index seek: {ops:?}",
+                );
+                assert!(
+                    ops.iter().all(|(op, _, _)| {
+                        !matches!(
+                            op.as_str(),
+                            "Rewind"
+                                | "Last"
+                                | "OpenEphemeral"
+                                | "SorterOpen"
+                                | "SorterInsert"
+                                | "SorterSort"
+                                | "Sort"
+                        )
+                    }),
+                    "{sql} must not sort or start a history walk: {ops:?}",
+                );
+            }
+
+            let mut incumbent = Vec::new();
+            let mut ceiling = None;
+            let mut skip_at_ceiling = 0_i64;
+            // Bound the test loop so a broken cursor cannot hang the suite.
+            for _ in 0..=expected.len().div_ceil(SHARED_PAGE_SIZE) {
+                let (sql, params) = incumbent_page_query(ceiling, skip_at_ceiling);
+                let rows = query(&conn, &sql, &params)?;
+                assert!(rows.len() <= SHARED_PAGE_SIZE);
+                let finished = rows.len() < SHARED_PAGE_SIZE;
+                for row in rows {
+                    let created = row.get_named::<i64>("created_ts").unwrap();
+                    let id = row.get_named::<i64>("id").unwrap();
+                    if ceiling == Some(created) {
+                        skip_at_ceiling += 1;
+                    } else {
+                        ceiling = Some(created);
+                        skip_at_ceiling = 1;
+                    }
+                    incumbent.push((created, id));
+                }
+                if finished {
+                    break;
+                }
+            }
+            incumbent.sort_unstable_by(|left, right| right.cmp(left));
+            assert_eq!(
+                incumbent, expected,
+                "incumbent walk changed the message set"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        assert_eq!(
+            conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            1,
+        );
     }
 
     #[test]
@@ -1538,7 +1986,8 @@ mod tests {
             assert_eq!(len, limit);
             assert_eq!((pages, receipt_pages > 0), (1, true), "limit {limit}");
         }
-        // An overstated count lets the walk read the whole project history.
+        // An overstated count still allows this moderately interleaved window
+        // to finish within the independent speculation ceiling.
         conn.execute_raw("UPDATE inbox_stats SET total_count = 100000 WHERE agent_id = 2")
             .unwrap();
         let (len, (pages, receipt_pages, _)) = run(20, options());
@@ -1569,6 +2018,1817 @@ mod tests {
         conn.execute_raw("DROP TABLE inbox_stats").unwrap();
         let (_, (pages, _, _)) = run(20, options());
         assert_eq!(pages, 0);
+    }
+
+    #[test]
+    fn inflated_stats_bound_speculation_without_truncating_the_inbox() {
+        let conn = walk_conn();
+        // Only five receipts belong to GreenStone; the other project mail
+        // must not become its scan budget merely because the hint is inflated.
+        seed_walk(
+            &conn,
+            (1, 4096),
+            4096,
+            |id| 1_000_000 + id * 1000,
+            mixed_importance,
+        );
+        conn.execute_raw(
+            "UPDATE message_recipients SET agent_id = 2 WHERE message_id IN (1,2,3,4); \
+             UPDATE inbox_stats SET total_count = 9223372036854775807 WHERE agent_id = 2; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+
+        let run = |case: &str, since, limit, filters, expected_ids: &[i64]| {
+            let recording = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let rows =
+                fetch_inbox_rows_from_conn_impl(&recording, 1, 2, since, limit, filters).unwrap();
+            same_rows(&rows, &newest_reference(&conn, since, limit, filters));
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.message.id.unwrap())
+                    .collect::<Vec<_>>(),
+                expected_ids,
+                "{case}",
+            );
+            let calls = recording.calls.borrow();
+            let (header_pages, receipt_pages, _) = query_counts(&calls);
+            assert!(
+                (1..=8).contains(&header_pages),
+                "{case}: inflated stats caused {header_pages} speculative header pages",
+            );
+            assert_eq!(
+                receipt_pages, 1,
+                "{case}: the exact fallback must read the five-receipt inbox",
+            );
+        };
+
+        // The speculative window contains only the newest receipt. The
+        // fallback must recover the older messages rather than return it.
+        run("unfiltered", None, 5, options(), &[4096, 4, 3, 2, 1]);
+        run("cutoff", Some(1_003_000), 5, options(), &[4096, 4]);
+        run(
+            "urgent",
+            None,
+            5,
+            InboxFetchOptions {
+                urgent_only: true,
+                ..options()
+            },
+            &[4, 3, 2],
+        );
+        run(
+            "topic",
+            None,
+            5,
+            InboxFetchOptions {
+                topic: Some("HANDOFFS"),
+                ..options()
+            },
+            &[4096, 4],
+        );
+
+        // A filled window is still provisional while its boundary timestamp
+        // continues across pages. Exhausting the budget must use the exact
+        // fallback to preserve the message-ID tie break.
+        conn.execute_raw(
+            "PRAGMA query_only = OFF; \
+             UPDATE messages SET created_ts = 1000000; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        run("timestamp boundary", None, 1, options(), &[4096]);
+        assert_eq!(
+            conn.query_sync(INBOX_STATS_HINT_SQL, &[Value::BigInt(2)])
+                .unwrap()[0]
+                .get_named::<i64>("total_count")
+                .unwrap(),
+            i64::MAX,
+            "a read must not repair or otherwise mutate the cached hint",
+        );
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn gh374_missing_hint_probe_keeps_small_and_sparse_inboxes_exact() {
+        for (every, expected_header_pages) in [(40, 0), (8, 1)] {
+            let conn = walk_conn();
+            seed_walk(
+                &conn,
+                (1, 4096),
+                every,
+                |id| 1_000_000 + id * 1000,
+                mixed_importance,
+            );
+            conn.execute_raw("DELETE FROM inbox_stats WHERE agent_id = 2; PRAGMA query_only = ON")
+                .unwrap();
+            let recording = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let rows =
+                fetch_inbox_rows_from_conn_impl(&recording, 1, 2, None, 20, options()).unwrap();
+            same_rows(&rows, &newest_reference(&conn, None, 20, options()));
+            assert_eq!(rows.len(), 20);
+            let calls = recording.calls.borrow();
+            let (header_pages, receipt_pages, _) = query_counts(&calls);
+            assert_eq!(header_pages, expected_header_pages, "every {every}");
+            assert!(
+                receipt_pages > 0,
+                "every {every}: exact fallback did not run"
+            );
+            let probe_rows = calls
+                .iter()
+                .filter(|(sql, _, _)| sql == INBOX_RECEIPT_SIZE_PROBE_SQL)
+                .map(|(_, _, rows)| *rows)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                probe_rows,
+                [usize::try_from(4096 / every).unwrap().min(PAGE_SIZE)],
+            );
+            // The sparse case finds only 16 of the requested 20 receipts in
+            // its first header page. It must discard that partial window.
+            if every == 8 {
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.message.id.unwrap())
+                        .collect::<Vec<_>>(),
+                    (0..20).map(|offset| 4096 - offset * 8).collect::<Vec<_>>(),
+                );
+            }
+            conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        }
+    }
+
+    /// The pre-GH#399 shared plan, run live on the same connection for work
+    /// and result comparisons. These fixtures all have a visible viewer;
+    /// read its actual inception so timestamp-extreme cases stay faithful.
+    fn original_shared_rows(
+        conn: &impl SyncQuery,
+        since: Option<i64>,
+        limit: usize,
+        filters: InboxFetchOptions<'_>,
+    ) -> Result<Vec<InboxRow>, DbError> {
+        let viewer = query(
+            conn,
+            crate::project_mailbox::SHARED_VIEWER_SQL,
+            &[2_i64.into()],
+        )?;
+        let viewer = SharedViewer {
+            project_id: 1,
+            agent_id: 2,
+            inception: viewer[0].get_named("inception_ts").map_err(db_error)?,
+        };
+        let newest = shared_header_window(conn, viewer, since, limit, filters, None)?
+            .expect("unbounded reference must finish its shared window");
+        hydrate(conn, 1, newest, filters.body_policy, false)
+    }
+
+    #[test]
+    fn gh399_unread_shared_work_is_independent_of_unrelated_message_history() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 257), i64::MAX, |id| id * 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',CASE WHEN id <= 200 THEN -9223372036854775808 \
+             ELSE 9223372036854775807 END FROM messages; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             SELECT id,2,CASE WHEN id <= 252 THEN 1 ELSE NULL END,NULL FROM messages; \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts) \
+             VALUES(257,2,'to',1); \
+             UPDATE messages SET created_ts = 1000 WHERE id <= 257",
+        )
+        .unwrap();
+        let mut previous_last = 257;
+        let mut work_by_state = HashMap::new();
+        for message_count in [2_000, 10_000] {
+            seed_walk(
+                &conn,
+                (previous_last + 1, message_count),
+                i64::MAX,
+                |id| id * 1000,
+                |_| "normal",
+            );
+            previous_last = message_count;
+            for all_read in [false, true] {
+                conn.execute_raw(if all_read {
+                    "UPDATE project_mailbox_receipts SET read_ts = 1 WHERE agent_id = 2"
+                } else {
+                    "UPDATE project_mailbox_receipts SET read_ts = NULL \
+                     WHERE agent_id = 2 AND message_id > 252"
+                })
+                .unwrap();
+                conn.execute_raw("PRAGMA query_only = ON").unwrap();
+                let filters = InboxFetchOptions {
+                    unread_only: true,
+                    body_policy: InboxBodyPolicy::MetadataOnly,
+                    ..options()
+                };
+                let old = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let started = std::time::Instant::now();
+                let expected =
+                    with_snapshot(&old, || original_shared_rows(&old, None, 20, filters)).unwrap();
+                let original_us = started.elapsed().as_micros();
+                let observed = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let started = std::time::Instant::now();
+                let actual = crate::project_mailbox::fetch_project_mailbox_rows_from_conn(
+                    &observed, 1, 2, None, 20, filters,
+                )
+                .unwrap();
+                let candidate_us = started.elapsed().as_micros();
+                same_rows(&actual, &expected);
+                let expected_ids: Vec<i64> = if all_read {
+                    Vec::new()
+                } else {
+                    vec![256, 255, 254, 253]
+                };
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|row| row.message.id.unwrap())
+                        .collect::<Vec<_>>(),
+                    expected_ids,
+                    "direct read receipt must suppress the shared copy; creation-time ties use ID"
+                );
+                let calls = observed.calls.borrow();
+                assert_eq!(
+                    query_counts(&calls).0,
+                    1,
+                    "sparse filtered reads must stop speculative project-header work"
+                );
+                let delivery_pages: Vec<_> = calls
+                    .iter()
+                    .filter(|(sql, _, _)| sql == crate::project_mailbox::DELIVERY_PAGE_SQL)
+                    .collect();
+                assert_eq!(delivery_pages.len(), 3);
+                assert_eq!(
+                    delivery_pages
+                        .iter()
+                        .map(|(_, _, rows)| *rows)
+                        .sum::<usize>(),
+                    257
+                );
+                let header_rows = calls
+                    .iter()
+                    .filter(|(sql, _, _)| {
+                        sql.starts_with(&format!(
+                            "SELECT {HEADER_COLUMNS} FROM messages WHERE id IN"
+                        ))
+                    })
+                    .map(|(_, _, rows)| *rows)
+                    .sum::<usize>();
+                assert_eq!(
+                    header_rows,
+                    expected_ids.len(),
+                    "read receipts must be filtered before headers"
+                );
+                assert!(calls.iter().all(|(sql, binds, rows)| !sql.contains("JOIN")
+                    && *binds <= SHARED_PAGE_SIZE
+                    && *rows <= SHARED_PAGE_SIZE));
+                assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+                let work = (calls.len(), delivery_pages.len(), header_rows);
+                if let Some(previous) = work_by_state.insert(all_read, work) {
+                    assert_eq!(
+                        work, previous,
+                        "unrelated messages changed shared inbox work"
+                    );
+                }
+                assert!(
+                    query_counts(&old.calls.borrow()).0
+                        >= usize::try_from(message_count).unwrap() / SHARED_PAGE_SIZE,
+                    "live incumbent must still exercise the project-history scan"
+                );
+                let original_pages = query_counts(&old.calls.borrow()).0;
+                let candidate_pages = query_counts(&calls).0;
+                println!(
+                    "{{\"case\":\"gh399_sparse_shared\",\"messages\":{message_count},\"shared_deliveries\":257,\"all_read\":{all_read},\"limit\":20,\"original_header_pages\":{original_pages},\"candidate_header_pages\":{candidate_pages},\"delivery_pages\":3,\"candidate_header_probes\":{header_rows},\"original_us\":{original_us},\"candidate_us\":{candidate_us}}}"
+                );
+                conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+            }
+        }
+        // The cursor must seek on both project and timestamp, including signed
+        // extremes and the second page of a long timestamp tie. Verify the
+        // actual pinned engine's program, not only its optimistic plan label.
+        for (floor, skip) in [(i64::MIN, 0_i64), (i64::MIN, 128), (i64::MAX, 56)] {
+            let sql = crate::project_mailbox::DELIVERY_PAGE_SQL;
+            let params = [1_i64.into(), floor.into(), skip.into()];
+            assert_bounded_seek(&conn, sql, &params, 2);
+            let ops = explain_ops(&conn, sql, &params);
+            assert!(
+                ops.iter().all(|(op, _, _)| !matches!(
+                    op.as_str(),
+                    "Rewind"
+                        | "Last"
+                        | "OpenEphemeral"
+                        | "SorterOpen"
+                        | "SorterInsert"
+                        | "SorterSort"
+                        | "Sort"
+                )),
+                "delivery cursor must seek without sorting or walking another project's history: {ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gh399_sparse_shared_header_speculation_falls_back_without_losing_old_mail() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 2_000), i64::MAX, |id| id * 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(1,1,'to',9223372036854775807),(2,1,'to',-9223372036854775808); \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let observed = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let filters = InboxFetchOptions {
+            unread_only: true,
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        let actual = crate::project_mailbox::fetch_project_mailbox_rows_from_conn(
+            &observed, 1, 2, None, 20, filters,
+        )
+        .unwrap();
+        let expected =
+            with_snapshot(&conn, || original_shared_rows(&conn, None, 20, filters)).unwrap();
+        same_rows(&actual, &expected);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(query_counts(&observed.calls.borrow()).0, 1);
+        assert_eq!(
+            observed
+                .calls
+                .borrow()
+                .iter()
+                .filter(|(sql, _, _)| sql == crate::project_mailbox::DELIVERY_PAGE_SQL)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn shared_delivery_receipts_are_hydrated_only_for_selected_rows() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 257), i64::MAX, |id| id * 1000, mixed_importance);
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',-id FROM messages; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             SELECT id,2,2000000,2500000 FROM messages; \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) \
+             VALUES(256,2,'bcc',2000000,2500000)",
+        )
+        .unwrap();
+        let metadata = InboxFetchOptions {
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        let cases = [
+            ("default", metadata),
+            (
+                "urgent",
+                InboxFetchOptions {
+                    urgent_only: true,
+                    ..metadata
+                },
+            ),
+            (
+                "topic",
+                InboxFetchOptions {
+                    topic: Some("HANDOFFS"),
+                    ..metadata
+                },
+            ),
+            (
+                "empty_topic",
+                InboxFetchOptions {
+                    topic: Some("absent"),
+                    ..metadata
+                },
+            ),
+        ];
+        let mut previous_last = 257;
+        let mut work_by_case = HashMap::new();
+        for message_count in [2_000, 10_000] {
+            seed_walk(
+                &conn,
+                (previous_last + 1, message_count),
+                i64::MAX,
+                |id| id * 1000,
+                mixed_importance,
+            );
+            previous_last = message_count;
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            for (case, filters) in cases {
+                let expected = unbounded_shared_merge(&conn, None, 20, filters);
+                let candidate = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let actual =
+                    fetch_inbox_rows_from_conn_impl(&candidate, 1, 2, None, 20, filters).unwrap();
+                same_rows(&actual, &expected);
+                if case == "empty_topic" {
+                    assert!(actual.is_empty());
+                } else {
+                    assert_eq!(actual.len(), 20, "{case}");
+                    assert!(actual.iter().all(|row| row.read_ts == Some(2_000_000)));
+                    assert!(actual.iter().all(|row| row.ack_ts == Some(2_500_000)));
+                }
+                assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+                if matches!(case, "default" | "topic") {
+                    assert_eq!(
+                        actual
+                            .iter()
+                            .find(|row| row.message.id == Some(256))
+                            .map(|row| row.kind.as_str()),
+                        Some("bcc"),
+                        "direct delivery must remain present and override the shared copy"
+                    );
+                }
+                let calls = candidate.calls.borrow();
+                let header_pages = query_counts(&calls).0;
+                assert_eq!(header_pages, 8, "{case}: bounded header speculation");
+                let delivery_rows: usize = calls
+                    .iter()
+                    .filter(|(sql, _, _)| sql == crate::project_mailbox::DELIVERY_PAGE_SQL)
+                    .map(|(_, _, rows)| *rows)
+                    .sum();
+                assert_eq!(delivery_rows, 257, "{case}: exhaust actual deliveries");
+                let receipt_calls: Vec<_> = calls
+                    .iter()
+                    .filter(|(sql, _, _)| {
+                        sql.starts_with(
+                            "SELECT message_id, read_ts, ack_ts FROM project_mailbox_receipts",
+                        )
+                    })
+                    .collect();
+                let receipt_rows: usize = receipt_calls.iter().map(|(_, _, rows)| *rows).sum();
+                // The shared lane retains its own top twenty before merging
+                // with the one direct row. Every planted shared receipt exists,
+                // so both returned rows and probe count measure actual work.
+                let expected_receipts: usize = if case == "empty_topic" { 0 } else { 20 };
+                assert_eq!(receipt_rows, expected_receipts, "{case}");
+                assert_eq!(receipt_calls.len(), expected_receipts.div_ceil(8), "{case}");
+                assert!(calls.iter().all(|(_, _, rows)| *rows <= PAGE_SIZE));
+                let work = (calls.len(), header_pages, delivery_rows, receipt_rows);
+                if let Some(previous) = work_by_case.insert(case, work) {
+                    assert_eq!(work, previous, "{case}: unrelated history changed work");
+                }
+            }
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+        }
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn shared_default_fallback_completes_partial_windows_across_timestamp_ties() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 1400), i64::MAX, |_| 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(1,1,'to',9223372036854775807),(40,1,'to',0), \
+                   (1399,1,'to',-9223372036854775808),(1400,1,'to',1); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) \
+             VALUES(1400,2,'cc',2000,3000); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             VALUES(40,2,2000,3000); \
+             UPDATE agents SET inception_ts=1000 WHERE id=2; PRAGMA query_only = ON",
+        )
+        .unwrap();
+        for since in [None, Some(999), Some(1000)] {
+            let recording = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let actual =
+                fetch_inbox_rows_from_conn_impl(&recording, 1, 2, since, 20, options()).unwrap();
+            same_rows(
+                &actual,
+                &unbounded_shared_merge(&conn, since, 20, options()),
+            );
+            if since == Some(1000) {
+                assert!(actual.is_empty(), "since_ts is exclusive");
+                assert_eq!(query_counts(&recording.calls.borrow()).0, 1);
+                continue;
+            }
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row.message.id.unwrap())
+                    .collect::<Vec<_>>(),
+                [1400, 1399, 40, 1],
+                "retain both the speculative match and older shared deliveries"
+            );
+            assert_eq!(actual[0].kind, "cc");
+            assert_eq!(actual[2].read_ts, Some(2000));
+            assert_eq!(actual[2].ack_ts, Some(3000));
+            assert!(
+                actual
+                    .iter()
+                    .all(|row| row.message.body_md.starts_with("body-"))
+            );
+            let calls = recording.calls.borrow();
+            assert_eq!(query_counts(&calls).0, 8);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(sql, _, _)| sql == crate::project_mailbox::DELIVERY_PAGE_SQL)
+                    .map(|(_, _, rows)| *rows)
+                    .sum::<usize>(),
+                4
+            );
+        }
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn shared_candidate_only_fallback_retains_read_and_ack_state() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 1600), i64::MAX, |id| id * 1000, |_| "high");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',-id FROM messages WHERE id <= 17; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             SELECT message_id,2,2000000,2500000 FROM project_mailbox_deliveries; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let recording = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let actual = crate::project_mailbox::fetch_project_mailbox_rows_with_policy(
+            &recording,
+            1,
+            2,
+            None,
+            10,
+            InboxFetchOptions {
+                body_policy: InboxBodyPolicy::MetadataOnly,
+                ..options()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            (8..=17).rev().collect::<Vec<_>>()
+        );
+        assert!(actual.iter().all(|row| row.read_ts == Some(2_000_000)));
+        assert!(actual.iter().all(|row| row.ack_ts == Some(2_500_000)));
+        assert!(
+            actual
+                .iter()
+                .all(|row| row.kind == crate::project_mailbox::PROJECT_MAILBOX_KIND)
+        );
+        assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+        assert_eq!(query_counts(&recording.calls.borrow()).0, 8);
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn gh399_sparse_shared_header_filters_bound_unrelated_history() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 2_000), i64::MAX, |id| id * 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(2,1,'to',9223372036854775807),(4,1,'to',0), \
+             (8,1,'to',-9223372036854775808),(2000,1,'to',-1); \
+             UPDATE messages SET importance='urgent' WHERE id IN (4,8,2000); \
+             UPDATE messages SET created_ts=8000 WHERE id=4",
+        )
+        .unwrap();
+        let metadata = InboxFetchOptions {
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        let mut previous_last = 2_000;
+        for message_count in [2_000, 10_000] {
+            if message_count > previous_last {
+                seed_walk(
+                    &conn,
+                    (previous_last + 1, message_count),
+                    i64::MAX,
+                    |id| id * 1000,
+                    |_| "normal",
+                );
+                previous_last = message_count;
+            }
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            for (case, filters, expected_ids) in [
+                ("unfiltered", metadata, vec![2000, 8, 4, 2]),
+                (
+                    "urgent",
+                    InboxFetchOptions {
+                        urgent_only: true,
+                        ..metadata
+                    },
+                    vec![2000, 8, 4],
+                ),
+                (
+                    "topic",
+                    InboxFetchOptions {
+                        topic: Some("HANDOFFS"),
+                        ..metadata
+                    },
+                    vec![2000, 8, 4],
+                ),
+                (
+                    "absent_topic",
+                    InboxFetchOptions {
+                        topic: Some("absent"),
+                        ..metadata
+                    },
+                    vec![],
+                ),
+            ] {
+                let original = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let expected = unbounded_shared_merge(&original, None, 20, filters);
+                let candidate = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let actual =
+                    fetch_inbox_rows_from_conn_impl(&candidate, 1, 2, None, 20, filters).unwrap();
+                same_rows(&actual, &expected);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|row| row.message.id.unwrap())
+                        .collect::<Vec<_>>(),
+                    expected_ids,
+                    "{case}: preserve old mail, timestamp ties and a speculative partial window"
+                );
+                let original_pages = query_counts(&original.calls.borrow()).0;
+                assert!(
+                    original_pages >= usize::try_from(message_count).unwrap() / SHARED_PAGE_SIZE,
+                    "{case}: the incumbent must exercise the project-history scan"
+                );
+                let calls = candidate.calls.borrow();
+                let header_pages = query_counts(&calls).0;
+                assert_eq!(
+                    header_pages, 8,
+                    "{case}: project history must not set the budget"
+                );
+                let delivery_rows: usize = calls
+                    .iter()
+                    .filter(|(sql, _, _)| sql == crate::project_mailbox::DELIVERY_PAGE_SQL)
+                    .map(|(_, _, rows)| *rows)
+                    .sum();
+                assert_eq!(
+                    delivery_rows, 4,
+                    "{case}: fallback visits actual deliveries"
+                );
+                assert!(calls.iter().all(|(sql, binds, rows)| !sql.contains("JOIN")
+                    && *binds <= PAGE_SIZE
+                    && *rows <= PAGE_SIZE));
+                assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+                println!(
+                    "{{\"case\":\"gh399_header_{case}\",\"messages\":{message_count},\"shared_deliveries\":4,\"original_header_pages\":{original_pages},\"candidate_header_pages\":{header_pages},\"delivery_rows\":{delivery_rows}}}"
+                );
+            }
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+        }
+    }
+
+    #[test]
+    fn gh399_interleaved_shared_windows_keep_the_short_header_path() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 4_096), i64::MAX, |id| id * 1000, |_| "high");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',-id FROM messages WHERE id % 16 = 0; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        for filters in [
+            options(),
+            InboxFetchOptions {
+                urgent_only: true,
+                ..options()
+            },
+            InboxFetchOptions {
+                topic: Some("HANDOFFS"),
+                ..options()
+            },
+        ] {
+            let observed = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let actual =
+                fetch_inbox_rows_from_conn_impl(&observed, 1, 2, None, 20, filters).unwrap();
+            same_rows(&actual, &unbounded_shared_merge(&conn, None, 20, filters));
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row.message.id.unwrap())
+                    .collect::<Vec<_>>(),
+                (0..20).map(|offset| 4096 - offset * 16).collect::<Vec<_>>()
+            );
+            assert_eq!(query_counts(&observed.calls.borrow()).0, 3);
+            assert!(
+                observed
+                    .calls
+                    .borrow()
+                    .iter()
+                    .all(|(sql, _, _)| sql != crate::project_mailbox::DELIVERY_PAGE_SQL),
+                "moderately interleaved recent mail must not scan delivery history"
+            );
+            assert!(
+                actual
+                    .iter()
+                    .all(|row| row.message.body_md.starts_with("body-"))
+            );
+        }
+    }
+
+    #[test]
+    fn gh399_shared_header_budget_preserves_large_windows_and_timestamp_boundaries() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 1_400), i64::MAX, |id| id * 1000, |_| "high");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',-id FROM messages; PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let filters = InboxFetchOptions {
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        for (limit, expected_pages, fallback) in [
+            (20, 1, false),
+            (128, 2, false),
+            (129, 2, false),
+            (256, 3, false),
+            (897, 8, false),
+            (1024, 8, true),
+            (2000, 8, true),
+        ] {
+            let observed = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let actual =
+                fetch_inbox_rows_from_conn_impl(&observed, 1, 2, None, limit, filters).unwrap();
+            same_rows(
+                &actual,
+                &unbounded_shared_merge(&conn, None, limit, filters),
+            );
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row.message.id.unwrap())
+                    .collect::<Vec<_>>(),
+                (1..=1400).rev().take(limit).collect::<Vec<_>>()
+            );
+            let calls = observed.calls.borrow();
+            assert_eq!(query_counts(&calls).0, expected_pages, "limit={limit}");
+            assert_eq!(
+                calls
+                    .iter()
+                    .any(|(sql, _, _)| sql == crate::project_mailbox::DELIVERY_PAGE_SQL),
+                fallback,
+                "limit={limit}: exhaust speculation without publishing a partial window"
+            );
+        }
+    }
+
+    #[test]
+    fn gh399_dense_and_time_bounded_unread_reads_keep_the_short_header_path() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 600), i64::MAX, |id| id * 1000, |_| "high");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',-id FROM messages; PRAGMA query_only = ON",
+        )
+        .unwrap();
+        for filters in [
+            options(),
+            InboxFetchOptions {
+                unread_only: true,
+                ..options()
+            },
+            InboxFetchOptions {
+                ack_required_only: true,
+                ..options()
+            },
+        ] {
+            for since in [None, Some(599_000), Some(600_000)] {
+                let observed = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let actual = crate::project_mailbox::fetch_project_mailbox_rows_from_conn(
+                    &observed, 1, 2, since, 20, filters,
+                )
+                .unwrap();
+                let expected =
+                    with_snapshot(&conn, || original_shared_rows(&conn, since, 20, filters))
+                        .unwrap();
+                same_rows(&actual, &expected);
+                assert_eq!(query_counts(&observed.calls.borrow()).0, 1);
+                assert!(
+                    observed
+                        .calls
+                        .borrow()
+                        .iter()
+                        .all(|(sql, _, _)| sql != crate::project_mailbox::DELIVERY_PAGE_SQL),
+                    "a complete recent window must not scan delivery history"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gh399_cancelled_delivery_fallback_releases_its_snapshot() {
+        struct Interrupt<'a> {
+            conn: &'a DbConn,
+            cx: &'a Cx,
+            target: &'a str,
+            interrupted: Cell<bool>,
+            queries_after_cancel: Cell<usize>,
+            releases_after_cancel: Cell<usize>,
+        }
+        impl SyncQuery for Interrupt<'_> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
+                if self.cx.is_cancel_requested() {
+                    self.queries_after_cancel
+                        .set(self.queries_after_cancel.get() + 1);
+                }
+                let rows = self.conn.query_sync(sql, params)?;
+                if sql.starts_with(self.target) {
+                    self.interrupted.set(true);
+                    self.cx.set_cancel_requested(true);
+                }
+                Ok(rows)
+            }
+            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+                if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
+                    self.releases_after_cancel
+                        .set(self.releases_after_cancel.get() + 1);
+                }
+                self.conn.execute_raw(sql)
+            }
+        }
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 600), i64::MAX, |id| id * 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(1,1,'to',0),(2,1,'to',0),(3,1,'to',0); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts) VALUES(1,2,1); \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let filters = InboxFetchOptions {
+            unread_only: true,
+            ..options()
+        };
+        let control = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let expected = crate::project_mailbox::fetch_project_mailbox_rows_from_conn(
+            &control, 1, 2, None, 20, filters,
+        )
+        .unwrap();
+        assert_eq!(expected.len(), 2);
+        let header_prefix = format!("SELECT {HEADER_COLUMNS} FROM messages WHERE id IN");
+        for prefix in [
+            crate::project_mailbox::DELIVERY_PAGE_SQL,
+            "SELECT message_id, read_ts, ack_ts FROM project_mailbox_receipts WHERE message_id IN",
+            header_prefix.as_str(),
+        ] {
+            assert!(
+                control
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|(sql, _, _)| sql.starts_with(prefix)),
+                "delivery cancellation stage did not execute: {prefix}"
+            );
+            let cx = Cx::for_testing();
+            let interrupt = Interrupt {
+                conn: &conn,
+                cx: &cx,
+                target: prefix,
+                interrupted: Cell::new(false),
+                queries_after_cancel: Cell::new(0),
+                releases_after_cancel: Cell::new(0),
+            };
+            let cancellable = CancellableRead::new(&interrupt, &cx);
+            let result = crate::project_mailbox::fetch_project_mailbox_rows_from_conn(
+                &cancellable,
+                1,
+                2,
+                None,
+                20,
+                filters,
+            );
+            assert!(
+                matches!(cancellable.finish(result), Outcome::Cancelled(_)),
+                "{prefix}"
+            );
+            assert!(interrupt.interrupted.get(), "{prefix}");
+            assert_eq!(interrupt.queries_after_cancel.get(), 0, "{prefix}");
+            assert_eq!(interrupt.releases_after_cancel.get(), 1, "{prefix}");
+            assert!(
+                conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err(),
+                "{prefix}"
+            );
+            let reused = crate::project_mailbox::fetch_project_mailbox_rows_from_conn(
+                &conn, 1, 2, None, 20, filters,
+            )
+            .unwrap();
+            same_rows(&reused, &expected);
+        }
+    }
+
+    /// The pre-GH#374 merge, retained as an independent exact-result/work
+    /// comparison: each lane reads its complete top-N before merging. Keep
+    /// the original shared header plan even as production changes its plan.
+    fn unbounded_shared_merge(
+        conn: &impl SyncQuery,
+        since: Option<i64>,
+        limit: usize,
+        filters: InboxFetchOptions<'_>,
+    ) -> Vec<InboxRow> {
+        with_snapshot(conn, || {
+            let direct = fetch_direct(conn, 1, 2, since, limit, filters)?;
+            let shared = original_shared_rows(conn, since, limit, filters)?;
+            Ok(crate::project_mailbox::merge_inbox_rows(
+                direct, shared, limit,
+            ))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn gh399_unread_and_ack_windows_skip_unrelated_project_history() {
+        let conn = walk_conn();
+        seed_walk(
+            &conn,
+            (1, 8192),
+            i64::MAX,
+            |id| 1_000_000 + id * 1000,
+            |_| "normal",
+        );
+        let deliveries = (128..=8192)
+            .step_by(128)
+            .map(|id| format!("({id},1,'to',{})", 100_000 - id))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute_raw(&format!(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES {deliveries}; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             SELECT message_id,2,1,1 FROM project_mailbox_deliveries; \
+             UPDATE project_mailbox_receipts SET read_ts=NULL \
+             WHERE message_id IN (128,1024,4096,8064); \
+             UPDATE project_mailbox_receipts SET ack_ts=NULL \
+             WHERE message_id IN (256,1024,4096,8192); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) \
+             VALUES(1024,2,'to',1,1); PRAGMA query_only = ON"
+        ))
+        .unwrap();
+        let viewer = SharedViewer {
+            project_id: 1,
+            agent_id: 2,
+            inception: 0,
+        };
+        let metadata = InboxFetchOptions {
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        let cases = [
+            (
+                "unread",
+                InboxFetchOptions {
+                    unread_only: true,
+                    ..metadata
+                },
+                vec![8064, 4096, 128],
+            ),
+            (
+                "pending_ack",
+                InboxFetchOptions {
+                    ack_required_only: true,
+                    ..metadata
+                },
+                vec![8192, 4096, 256],
+            ),
+            (
+                "overdue_ack",
+                InboxFetchOptions {
+                    ack_overdue_before: Some(8_000_000),
+                    ..metadata
+                },
+                vec![4096, 256],
+            ),
+            (
+                "unread_pending_ack",
+                InboxFetchOptions {
+                    unread_only: true,
+                    ack_required_only: true,
+                    ..metadata
+                },
+                vec![4096],
+            ),
+            (
+                "unread_urgent",
+                InboxFetchOptions {
+                    unread_only: true,
+                    urgent_only: true,
+                    ..metadata
+                },
+                vec![],
+            ),
+            (
+                "unread_missing_topic",
+                InboxFetchOptions {
+                    unread_only: true,
+                    topic: Some("missing-topic"),
+                    ..metadata
+                },
+                vec![],
+            ),
+        ];
+        for (case, filters, expected_ids) in cases {
+            let original = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let candidate = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            // The unchanged, uncapped header reader is the incumbent in the
+            // same invocation, rather than a self-comparison of the new route.
+            let start = std::time::Instant::now();
+            let expected = with_snapshot(&original, || {
+                let window = shared_header_window(&original, viewer, None, 20, filters, None)?
+                    .expect("uncapped reader completes");
+                hydrate(&original, 1, window, filters.body_policy, false)
+            })
+            .unwrap();
+            let original_us = start.elapsed().as_micros();
+            let start = std::time::Instant::now();
+            let actual =
+                fetch_inbox_rows_from_conn_impl(&candidate, 1, 2, None, 20, filters).unwrap();
+            let candidate_us = start.elapsed().as_micros();
+            same_rows(&actual, &expected);
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row.message.id.unwrap())
+                    .collect::<Vec<_>>(),
+                expected_ids,
+                "{case}: planted recipients, read state and ACK state must agree"
+            );
+            let (original_pages, _, _) = query_counts(&original.calls.borrow());
+            let calls = candidate.calls.borrow();
+            let (candidate_pages, _, _) = query_counts(&calls);
+            assert!(
+                original_pages >= 64,
+                "{case}: incumbent must walk project history"
+            );
+            assert_eq!(candidate_pages, 1, "{case}: bounded newest-first attempt");
+            let delivery_rows: usize = calls
+                .iter()
+                .filter(|(sql, _, _)| {
+                    sql.starts_with(
+                        "SELECT message_id, delivered_ts FROM project_mailbox_deliveries",
+                    )
+                })
+                .map(|(_, _, rows)| *rows)
+                .sum();
+            assert_eq!(delivery_rows, 64, "{case}: only actual shared deliveries");
+            assert!(calls.iter().all(|(_, _, rows)| *rows <= PAGE_SIZE));
+            assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+            println!(
+                "{{\"case\":\"gh399_{case}\",\"messages\":8192,\"shared_deliveries\":64,\"original_header_pages\":{original_pages},\"candidate_header_pages\":{candidate_pages},\"delivery_rows\":{delivery_rows},\"original_us\":{original_us},\"candidate_us\":{candidate_us}}}"
+            );
+        }
+        // Reads did not create receipts or leave their nested snapshot open.
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM project_mailbox_receipts", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            64
+        );
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn gh399_delivery_pages_preserve_imported_times_visibility_and_dense_reads() {
+        let conn = walk_conn();
+        seed_walk(
+            &conn,
+            (1, 520),
+            i64::MAX,
+            |id| ((id * 373) % 521) * 1000,
+            |_| "normal",
+        );
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,1,'to',-9223372036854775808 FROM messages; \
+             UPDATE project_mailbox_deliveries SET delivered_ts=9223372036854775807 \
+             WHERE message_id>260; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             SELECT id,2,1,NULL FROM messages; \
+             UPDATE project_mailbox_receipts SET read_ts=NULL WHERE message_id<=16; \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) \
+             VALUES(7,2,'bcc',1,1); \
+             UPDATE messages SET sender_id=2 WHERE id=10; \
+             UPDATE messages SET project_id=2 WHERE id=12; \
+             UPDATE project_mailbox_deliveries SET project_id=2 WHERE message_id=13; \
+             UPDATE agents SET inception_ts=20000 WHERE id=2; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let filters = InboxFetchOptions {
+            unread_only: true,
+            ..options()
+        };
+        let recording = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let actual =
+            fetch_inbox_rows_from_conn_impl(&recording, 1, 2, Some(50_000), 20, filters).unwrap();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            [11, 4, 15, 8, 1, 5, 16, 9, 2, 6, 3],
+            "rank by message time; exclude sender, foreign projects and direct delivery"
+        );
+        assert!(
+            actual
+                .iter()
+                .all(|row| row.message.body_md.starts_with("body-"))
+        );
+        let delivery_pages = recording
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(sql, _, _)| {
+                sql.starts_with("SELECT message_id, delivered_ts FROM project_mailbox_deliveries")
+            })
+            .count();
+        assert_eq!(
+            delivery_pages, 5,
+            "finish ties larger than a page at both i64 extremes"
+        );
+
+        // When unread mail fills a recent window, keep the existing one-page
+        // early stop rather than reading the whole shared-delivery history.
+        conn.execute_raw(
+            "PRAGMA query_only = OFF; \
+             UPDATE project_mailbox_receipts SET read_ts=NULL; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let dense = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let actual = fetch_inbox_rows_from_conn_impl(&dense, 1, 2, None, 20, filters).unwrap();
+        assert_eq!(actual.len(), 20);
+        assert_eq!(query_counts(&dense.calls.borrow()).0, 1);
+        assert!(
+            dense.calls.borrow().iter().all(|(sql, _, _)| {
+                !sql.starts_with("SELECT message_id, delivered_ts FROM project_mailbox_deliveries")
+            }),
+            "dense reads must not fall back to historical deliveries"
+        );
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn gh374_large_inbox_bounds_direct_and_sparse_shared_history() {
+        let conn = walk_conn();
+        seed_walk(
+            &conn,
+            (1, 25_100),
+            2,
+            |id| 1_000_000 + id * 1000,
+            |_| "normal",
+        );
+        let filters = InboxFetchOptions {
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        // A real direct-only inbox can lose its stats row during a failed
+        // rebuild. Compare against the exact whole-receipt plan before any
+        // shared deliveries exist, rather than relying on the shared fix.
+        let original_direct = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let started = std::time::Instant::now();
+        let expected_direct = with_snapshot(&original_direct, || {
+            let newest = receipt_window(&original_direct, 1, 2, None, 5, filters)?;
+            hydrate(&original_direct, 1, newest, filters.body_policy, false)
+        })
+        .unwrap();
+        let original_direct_us = started.elapsed().as_micros();
+        let (_, original_receipt_pages, _) = query_counts(&original_direct.calls.borrow());
+        assert!(original_receipt_pages > 45);
+        assert_eq!(
+            expected_direct
+                .iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            [25100, 25098, 25096, 25094, 25092],
+        );
+        for (hint, update) in [
+            (
+                "understated",
+                "UPDATE inbox_stats SET total_count = 64 WHERE agent_id = 2",
+            ),
+            ("missing", "DELETE FROM inbox_stats WHERE agent_id = 2"),
+        ] {
+            conn.execute_raw(update).unwrap();
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            let candidate = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let started = std::time::Instant::now();
+            let actual =
+                fetch_inbox_rows_from_conn_impl(&candidate, 1, 2, None, 5, filters).unwrap();
+            let candidate_us = started.elapsed().as_micros();
+            same_rows(&actual, &expected_direct);
+            let calls = candidate.calls.borrow();
+            let (header_pages, receipt_pages, _) = query_counts(&calls);
+            assert_eq!((header_pages, receipt_pages), (1, 0), "{hint}");
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(sql, _, _)| sql == INBOX_RECEIPT_SIZE_PROBE_SQL)
+                    .map(|(_, _, rows)| *rows)
+                    .collect::<Vec<_>>(),
+                [PAGE_SIZE],
+                "{hint}: eligibility reads only one bounded receipt probe",
+            );
+            assert!(calls.iter().all(|(sql, _, _)| !sql.contains("COUNT(*)")));
+            println!(
+                "{{\"case\":\"gh374_direct_{hint}_hint\",\"messages\":25100,\"limit\":5,\"original_receipt_pages\":{original_receipt_pages},\"candidate_header_pages\":{header_pages},\"candidate_receipt_pages\":{receipt_pages},\"probe_rows\":256,\"original_us\":{original_direct_us},\"candidate_us\":{candidate_us}}}"
+            );
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+        }
+        super::super::rebuild_agent_inbox_stats_sync(&conn, 2).unwrap();
+        // One old shared delivery made every inbox page traverse the full
+        // project's history. Include recent shared mail and a direct/shared
+        // duplicate to prove the bound preserves both ranking and precedence.
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(1,1,'to',90000000),(25099,1,'to',0),(25100,1,'to',0); \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        let original = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let candidate = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let started = std::time::Instant::now();
+        let expected = unbounded_shared_merge(&original, None, 5, filters);
+        let original_us = started.elapsed().as_micros();
+        let started = std::time::Instant::now();
+        let actual = fetch_inbox_rows_from_conn_impl(&candidate, 1, 2, None, 5, filters).unwrap();
+        let candidate_us = started.elapsed().as_micros();
+        same_rows(&actual, &expected);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            [25100, 25099, 25098, 25096, 25094]
+        );
+        assert_eq!(
+            actual[0].kind, "bcc",
+            "direct receipt wins over shared delivery"
+        );
+        assert_eq!(actual[1].kind, crate::project_mailbox::PROJECT_MAILBOX_KIND);
+        let (original_pages, _, _) = query_counts(&original.calls.borrow());
+        let (candidate_pages, _, _) = query_counts(&candidate.calls.borrow());
+        assert!(
+            original_pages > 190,
+            "fixture must exercise the full-history scan"
+        );
+        assert!(
+            candidate_pages <= 2,
+            "a small inbox window rescanned history"
+        );
+        assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM messages", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            25_100
+        );
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        println!(
+            "{{\"case\":\"gh374_sparse_shared\",\"messages\":25100,\"limit\":5,\"original_header_pages\":{original_pages},\"candidate_header_pages\":{candidate_pages},\"original_us\":{original_us},\"candidate_us\":{candidate_us}}}"
+        );
+    }
+
+    #[test]
+    fn gh374_recently_inactive_large_inbox_uses_exact_fallback() {
+        let conn = walk_conn();
+        // A large but recently inactive inbox is different from the dense
+        // newest-page fixtures: none of the next 1,024 project messages is
+        // addressed to GreenStone. Bounded speculation must not hide its
+        // older mail or imply that the complete read has constant work.
+        seed_walk(
+            &conn,
+            (1, 25_100),
+            1,
+            |id| 1_000_000 + id * 1000,
+            |_| "normal",
+        );
+        seed_walk(
+            &conn,
+            (25_101, 26_124),
+            i64::MAX,
+            |id| 1_000_000 + id * 1000,
+            |_| "normal",
+        );
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        let filters = InboxFetchOptions {
+            body_policy: InboxBodyPolicy::MetadataOnly,
+            ..options()
+        };
+        let reference = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let started = std::time::Instant::now();
+        let expected = with_snapshot(&reference, || {
+            let newest = receipt_window(&reference, 1, 2, None, 5, filters)?;
+            hydrate(&reference, 1, newest, filters.body_policy, false)
+        })
+        .unwrap();
+        let reference_us = started.elapsed().as_micros();
+        let (_, reference_receipt_pages, _) = query_counts(&reference.calls.borrow());
+        assert_eq!(reference_receipt_pages, 25_100_usize.div_ceil(PAGE_SIZE));
+        assert_eq!(
+            expected
+                .iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            [25100, 25099, 25098, 25097, 25096],
+        );
+        for (hint, update, expected_header_pages) in [
+            ("accurate", None, 8),
+            (
+                "understated",
+                Some("UPDATE inbox_stats SET total_count = 64 WHERE agent_id = 2"),
+                1,
+            ),
+            (
+                "missing",
+                Some("DELETE FROM inbox_stats WHERE agent_id = 2"),
+                1,
+            ),
+        ] {
+            if let Some(update) = update {
+                conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+                conn.execute_raw(update).unwrap();
+                conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            }
+            let recording = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let started = std::time::Instant::now();
+            let actual =
+                fetch_inbox_rows_from_conn_impl(&recording, 1, 2, None, 5, filters).unwrap();
+            let candidate_us = started.elapsed().as_micros();
+            same_rows(&actual, &expected);
+            assert!(actual.iter().all(|row| row.message.body_md.is_empty()));
+            let calls = recording.calls.borrow();
+            let (header_pages, receipt_pages, _) = query_counts(&calls);
+            let receipt_rows: usize = calls
+                .iter()
+                .filter(|(sql, _, _)| sql == RECIPIENT_PAGE_SQL || sql == RECIPIENT_NEXT_SQL)
+                .map(|(_, _, rows)| *rows)
+                .sum();
+            assert_eq!(header_pages, expected_header_pages, "{hint}");
+            assert_eq!(receipt_pages, reference_receipt_pages, "{hint}");
+            assert_eq!(receipt_rows, 25_100, "{hint}: exact history fallback");
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, binds, rows)| { *binds <= PAGE_SIZE && *rows <= PAGE_SIZE })
+            );
+            conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+            println!(
+                "{}",
+                serde_json::json!({"case":"gh374_recently_inactive_large_inbox",
+                    "hint":hint, "project_messages":26_124, "recipient_messages":25_100,
+                    "recent_other_recipient_messages":1024, "limit":5, "include_bodies":false,
+                    "speculative_header_pages":header_pages, "fallback_receipt_pages":receipt_pages,
+                    "fallback_receipt_rows":receipt_rows, "reference_receipt_pages":reference_receipt_pages,
+                    "candidate_sql_queries":calls.len(), "reference_us":reference_us,
+                    "candidate_us":candidate_us}),
+            );
+        }
+
+        // Cancellation during the exact fallback still releases the read
+        // scope and publishes no partial window, even on this larger history.
+        struct InterruptFallback<'a> {
+            conn: &'a DbConn,
+            cx: &'a Cx,
+            interrupted: Cell<bool>,
+            queries_after_cancel: Cell<usize>,
+        }
+        impl SyncQuery for InterruptFallback<'_> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
+                if self.cx.is_cancel_requested() {
+                    self.queries_after_cancel
+                        .set(self.queries_after_cancel.get() + 1);
+                }
+                let rows = self.conn.query_sync(sql, params)?;
+                if sql == RECIPIENT_NEXT_SQL {
+                    self.interrupted.set(true);
+                    self.cx.set_cancel_requested(true);
+                }
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+                self.conn.execute_raw(sql)
+            }
+        }
+        let cx = Cx::for_testing();
+        let interrupted = InterruptFallback {
+            conn: &conn,
+            cx: &cx,
+            interrupted: Cell::new(false),
+            queries_after_cancel: Cell::new(0),
+        };
+        assert!(matches!(
+            crate::sync::fetch_inbox_filtered_rows_with_cx(
+                &cx,
+                &interrupted,
+                1,
+                2,
+                None,
+                5,
+                filters,
+            ),
+            Outcome::Cancelled(_)
+        ));
+        assert!(interrupted.interrupted.get());
+        assert_eq!(interrupted.queries_after_cancel.get(), 0);
+        assert!(conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err());
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        let fresh_cx = Cx::for_testing();
+        let Outcome::Ok(reused) = crate::sync::fetch_inbox_filtered_rows_with_cx(
+            &fresh_cx, &conn, 1, 2, None, 5, filters,
+        ) else {
+            panic!("recently inactive inbox could not be read after cancellation");
+        };
+        same_rows(&reused, &expected);
+        assert_eq!(
+            conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            1,
+        );
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM messages", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            26_124,
+        );
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn gh374_shared_merge_bound_preserves_ties_filters_and_partial_windows() {
+        let conn = walk_conn();
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,importance,ack_required,topic) VALUES \
+             (1,1,1,'one','body-one',100,'high',1,'Handoffs'), \
+             (2,1,1,'two','body-two',100,'normal',1,'other'), \
+             (3,1,1,'three','body-three',120,'urgent',1,'Handoffs'), \
+             (4,1,1,'four','body-four',100,'high',1,'Handoffs'), \
+             (5,1,1,'five','body-five',90,'normal',1,'other'), \
+             (6,1,1,'six','body-six',150,'low',1,'Handoffs'); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES \
+             (1,2,'to',NULL,NULL),(2,2,'cc',5,7),(3,2,'bcc',NULL,NULL); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES \
+             (4,1,'to',1000),(5,1,'to',2000),(6,1,'to',0); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES \
+             (4,2,1,NULL),(5,2,NULL,1); PRAGMA query_only = ON",
+        ).unwrap();
+        for flags in 0..8 {
+            for since in [None, Some(99), Some(100)] {
+                for limit in [0, 1, 2, 3, 4, 6, 10] {
+                    for body_policy in [InboxBodyPolicy::Full, InboxBodyPolicy::MetadataOnly] {
+                        let filters = InboxFetchOptions {
+                            urgent_only: flags & 1 != 0,
+                            unread_only: flags & 2 != 0,
+                            ack_required_only: flags & 4 != 0,
+                            body_policy,
+                            ..options()
+                        };
+                        let expected = unbounded_shared_merge(&conn, since, limit, filters);
+                        let actual =
+                            fetch_inbox_rows_from_conn_impl(&conn, 1, 2, since, limit, filters)
+                                .unwrap();
+                        same_rows(&actual, &expected);
+                    }
+                }
+            }
+        }
+        for topic in [Some("HANDOFFS"), Some("other"), Some("absent")] {
+            for ack_overdue_before in [None, Some(100), Some(121)] {
+                let filters = InboxFetchOptions {
+                    ack_overdue_before,
+                    topic,
+                    ..options()
+                };
+                for limit in [1, 3, 6] {
+                    same_rows(
+                        &fetch_inbox_rows_from_conn_impl(&conn, 1, 2, None, limit, filters)
+                            .unwrap(),
+                        &unbounded_shared_merge(&conn, None, limit, filters),
+                    );
+                }
+            }
+        }
+        let tied = fetch_inbox_rows_from_conn_impl(&conn, 1, 2, None, 3, options()).unwrap();
+        assert_eq!(
+            tied.iter()
+                .map(|row| row.message.id.unwrap())
+                .collect::<Vec<_>>(),
+            [6, 3, 4],
+            "same-time higher shared ID must displace the direct boundary"
+        );
+        let partial = fetch_inbox_rows_from_conn_impl(&conn, 1, 2, None, 6, options()).unwrap();
+        assert_eq!(
+            partial.len(),
+            6,
+            "partial direct windows must admit older shared mail"
+        );
+        conn.execute_raw(
+            "PRAGMA query_only = OFF; \
+             UPDATE messages SET created_ts = -9223372036854775808; \
+             UPDATE agents SET inception_ts = -9223372036854775808 WHERE id = 2; \
+             PRAGMA query_only = ON",
+        )
+        .unwrap();
+        same_rows(
+            &fetch_inbox_rows_from_conn_impl(&conn, 1, 2, None, 3, options()).unwrap(),
+            &unbounded_shared_merge(&conn, None, 3, options()),
+        );
+    }
+
+    #[test]
+    fn gh374_cancelled_inbox_pages_release_snapshot_without_publishing_partial_mail() {
+        struct Interrupt<'a> {
+            conn: &'a DbConn,
+            cx: &'a Cx,
+            sql: &'a str,
+            matches: Cell<usize>,
+            queries_after_cancel: Cell<usize>,
+            releases_after_cancel: Cell<usize>,
+        }
+        impl SyncQuery for Interrupt<'_> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
+                if self.cx.is_cancel_requested() {
+                    self.queries_after_cancel
+                        .set(self.queries_after_cancel.get() + 1);
+                }
+                let rows = self.conn.query_sync(sql, params)?;
+                if sql == self.sql {
+                    self.matches.set(self.matches.get() + 1);
+                    self.cx.set_cancel_requested(true);
+                }
+                Ok(rows)
+            }
+            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+                if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
+                    self.releases_after_cancel
+                        .set(self.releases_after_cancel.get() + 1);
+                }
+                self.conn.execute_raw(sql)
+            }
+        }
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 600), 2, |id| id * 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(1,1,'to',0),(599,1,'to',0)",
+        )
+        .unwrap();
+        let (first_header_sql, _) = shared_page_query(1, None, 0);
+        let hydration_prefix =
+            "SELECT id, project_id, sender_id, thread_id, topic, reply_to, subject,";
+        // Keep the receipt-scan cases, then interrupt the newest-first lane at
+        // each read stage, including both reasons to probe eligibility. The
+        // successful control identifies the complete SQL to interrupt, so a
+        // similar query from another stage cannot satisfy the injection.
+        for (needle, unread_only, hint_update) in [
+            (RECIPIENT_NEXT_SQL, true, None),
+            (
+                "SELECT message_id, project_id FROM project_mailbox_deliveries WHERE message_id IN (",
+                true,
+                None,
+            ),
+            (hydration_prefix, true, None),
+            (INBOX_STATS_HINT_SQL, false, None),
+            (
+                INBOX_RECEIPT_SIZE_PROBE_SQL,
+                false,
+                Some("DELETE FROM inbox_stats WHERE agent_id = 2"),
+            ),
+            (
+                INBOX_RECEIPT_SIZE_PROBE_SQL,
+                false,
+                Some("UPDATE inbox_stats SET total_count = 64 WHERE agent_id = 2"),
+            ),
+            (first_header_sql.as_str(), false, None),
+            (RECIPIENT_RANGE_SQL, false, None),
+            (hydration_prefix, false, None),
+            (
+                "SELECT message_id, delivered_ts FROM project_mailbox_deliveries",
+                true,
+                Some("UPDATE message_recipients SET read_ts=1 WHERE agent_id=2"),
+            ),
+        ] {
+            for (body_policy, caller_transaction) in [
+                (InboxBodyPolicy::Full, false),
+                (InboxBodyPolicy::Full, true),
+                (InboxBodyPolicy::MetadataOnly, false),
+                (InboxBodyPolicy::MetadataOnly, true),
+            ] {
+                super::super::rebuild_agent_inbox_stats_sync(&conn, 2).unwrap();
+                if let Some(update) = hint_update {
+                    conn.execute_raw(update).unwrap();
+                }
+                if caller_transaction {
+                    conn.execute_raw(
+                        "BEGIN; UPDATE messages SET subject='caller write' WHERE id=1",
+                    )
+                    .unwrap();
+                } else {
+                    conn.execute_raw("PRAGMA query_only = ON").unwrap();
+                }
+                let filters = InboxFetchOptions {
+                    unread_only,
+                    body_policy,
+                    ..options()
+                };
+                let control = Recording {
+                    conn: &conn,
+                    calls: RefCell::new(Vec::new()),
+                };
+                let expected =
+                    fetch_inbox_rows_from_conn_impl(&control, 1, 2, None, 5, filters).unwrap();
+                let expected_len = if needle
+                    == "SELECT message_id, delivered_ts FROM project_mailbox_deliveries"
+                {
+                    2
+                } else {
+                    5
+                };
+                assert_eq!(expected.len(), expected_len, "{needle}");
+                let target_sql = control
+                    .calls
+                    .borrow()
+                    .iter()
+                    .find(|(sql, _, _)| sql.starts_with(needle))
+                    .unwrap_or_else(|| panic!("cancellation stage did not execute: {needle}"))
+                    .0
+                    .clone();
+                let cx = Cx::for_testing();
+                let interrupted = Interrupt {
+                    conn: &conn,
+                    cx: &cx,
+                    sql: &target_sql,
+                    matches: Cell::new(0),
+                    queries_after_cancel: Cell::new(0),
+                    releases_after_cancel: Cell::new(0),
+                };
+                assert!(
+                    matches!(
+                        crate::sync::fetch_inbox_filtered_rows_with_cx(
+                            &cx,
+                            &interrupted,
+                            1,
+                            2,
+                            None,
+                            5,
+                            filters,
+                        ),
+                        Outcome::Cancelled(_)
+                    ),
+                    "{needle}"
+                );
+                assert_eq!(interrupted.matches.get(), 1, "{needle}");
+                assert_eq!(interrupted.queries_after_cancel.get(), 0, "{needle}");
+                // A shared-lane stage runs inside two nested read scopes and each
+                // releases its savepoint; the next check proves none stays active.
+                assert!(interrupted.releases_after_cancel.get() >= 1, "{needle}");
+                assert!(
+                    conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err(),
+                    "cancelled read left its savepoint active: {needle}"
+                );
+                let fresh_cx = Cx::for_testing();
+                let Outcome::Ok(reused) = crate::sync::fetch_inbox_filtered_rows_with_cx(
+                    &fresh_cx, &conn, 1, 2, None, 5, filters,
+                ) else {
+                    panic!("connection could not serve a fresh inbox after cancellation: {needle}");
+                };
+                same_rows(&reused, &expected);
+                if caller_transaction {
+                    assert_eq!(
+                        conn.query_sync("SELECT subject FROM messages WHERE id=1", &[])
+                            .unwrap()[0]
+                            .get_named::<String>("subject")
+                            .unwrap(),
+                        "caller write"
+                    );
+                    conn.execute_raw("ROLLBACK").unwrap();
+                } else {
+                    assert_eq!(
+                        conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                            .get_as::<i64>(0)
+                            .unwrap(),
+                        1
+                    );
+                    conn.execute_raw("BEGIN; ROLLBACK; PRAGMA query_only = OFF")
+                        .unwrap();
+                }
+            }
+        }
+        let cx = Cx::for_testing();
+        cx.set_cancel_requested(true);
+        let recording = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        assert!(matches!(
+            crate::sync::fetch_inbox_filtered_rows_with_cx(
+                &cx,
+                &recording,
+                1,
+                2,
+                None,
+                5,
+                options(),
+            ),
+            Outcome::Cancelled(_)
+        ));
+        assert!(
+            recording.calls.borrow().is_empty(),
+            "pre-cancelled request did SQL work"
+        );
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM messages", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            600
+        );
     }
 
     /// Stands in for a plan that ignores index order: unordered receipt pages

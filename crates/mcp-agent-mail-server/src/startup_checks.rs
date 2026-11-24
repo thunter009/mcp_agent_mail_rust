@@ -15,6 +15,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1735,7 +1736,7 @@ const STARTUP_PRIMARY_FAILURE_PRIORITY: &[&str] = &[
     "integrity",
     "port",
     "auth",
-    "http_path",
+    "http-path",
 ];
 
 fn startup_failure_priority(name: &str) -> usize {
@@ -2333,7 +2334,7 @@ fn probe_storage_root(config: &Config) -> ProbeResult {
     }
 
     // Check writability via a unique, create_new probe to avoid clobbering files.
-    let probe_nonce = std::time::SystemTime::now()
+    let probe_nonce = std::time::SystemTime::now() // ubs:ignore -- Nonsecret filename; create_new below refuses collisions.
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
@@ -2416,7 +2417,10 @@ fn probe_database(config: &Config) -> ProbeResult {
 ///    `.bak.YYYYMMDD_HHMMSS[-NN]` file. Historical `.backup-*` generations
 ///    and `.recovery` WAL families are excluded until recovery can settle and
 ///    stage an unambiguous complete family.
-/// 2. If no healthy backup exists, reinitialize an empty database.
+/// 2. When an authoritative archive exists, reconstruct only if readable
+///    salvage preserves database-only coordination state. Archive-only
+///    candidates require an explicit operator decision before promotion.
+/// 3. Without durable archive state, use the non-archive recovery policy.
 ///
 /// Startup only fails if recovery itself fails. Successful recovery
 /// logs a warning and allows startup to continue.
@@ -2427,6 +2431,13 @@ fn probe_database(config: &Config) -> ProbeResult {
 /// legacy-import regression can run it from a fresh process against a
 /// freshly imported target (GH#268).
 pub fn probe_integrity(config: &Config) -> ProbeResult {
+    probe_integrity_with_cancellation(config, &mut || false)
+}
+
+fn probe_integrity_with_cancellation(
+    config: &Config,
+    cancelled: &mut impl FnMut() -> bool,
+) -> ProbeResult {
     #[cfg(test)]
     record_startup_work(0);
     if !config.integrity_check_on_startup {
@@ -2451,53 +2462,39 @@ pub fn probe_integrity(config: &Config) -> ProbeResult {
         }
     }
 
-    let database_file_missing = resolved_db_path.as_ref().is_some_and(|path| !path.exists());
-
-    // Skip integrity probe for fresh installs to avoid noisy recovery warnings.
-    if database_file_missing
-        && !path_is_real_directory(&std::path::Path::new(&config.storage_root).join("projects"))
-    {
-        return ProbeResult::Ok { name: "integrity" };
-    }
-
-    // Retry the activity lock with short backoff.  After auto_clear_db_blockers
-    // kills a stale Agent Mail process, the kernel may need a few hundred
-    // milliseconds to fully release flock() descriptors (especially on macOS).
-    // Without this retry the integrity probe would immediately fail with a
-    // misleading "mailbox activity lock is busy" error.
-    let _integrity_activity_lock = {
-        const MAX_LOCK_ATTEMPTS: u32 = 8;
-        const LOCK_BACKOFF_MS: u64 = 150;
-        let mut last_err = String::new();
-        let mut acquired = None;
-        for attempt in 0..MAX_LOCK_ATTEMPTS {
-            match acquire_mailbox_activity_lock_for_database_url(
+    let _integrity_activity_lock = match wait_for_mailbox_activity_lock(
+        "integrity probe",
+        || {
+            acquire_mailbox_activity_lock_for_database_url(
                 &config.database_url,
                 MailboxActivityLockMode::Exclusive,
-            ) {
-                Ok(lock) => {
-                    acquired = Some(lock);
-                    break;
-                }
-                Err(err) => {
-                    last_err = err.to_string();
-                    if attempt + 1 < MAX_LOCK_ATTEMPTS {
-                        tracing::debug!(
-                            attempt = attempt + 1,
-                            max = MAX_LOCK_ATTEMPTS,
-                            "activity lock busy during integrity probe; retrying after {}ms",
-                            LOCK_BACKOFF_MS
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(LOCK_BACKOFF_MS));
-                    }
-                }
-            }
-        }
-        match acquired {
-            Some(lock) => lock,
-            None => return integrity_busy_probe_failure(config, &last_err),
+            )
+        },
+        cancelled,
+    ) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return ProbeResult::Fail(ProbeFailure {
+                name: "integrity",
+                problem: format!(
+                    "Failed to acquire mailbox activity lock for integrity probe: {error}"
+                ),
+                fix: "Check DATABASE_URL, the activity-lock path, and filesystem permissions."
+                    .into(),
+            });
         }
     };
+
+    // A legitimate writer may have created or restored the primary while we
+    // waited. Only the state observed under the activity lock can authorize
+    // missing-primary recovery.
+    let database_file_missing = resolved_db_path.as_ref().is_some_and(|path| !path.exists());
+
+    // Fresh installs need no integrity/recovery work. Check this under the lock
+    // too: a direct CLI initializer may have created the mailbox during the wait.
+    if database_file_missing && !path_is_real_directory(&config.storage_root.join("projects")) {
+        return ProbeResult::Ok { name: "integrity" };
+    }
 
     // `run_startup_integrity_check` owns recovery for a database it can open,
     // but deliberately reports a missing primary as `IntegrityCorruption` so
@@ -2549,19 +2546,19 @@ pub fn probe_integrity(config: &Config) -> ProbeResult {
         Ok(_) => {
             #[cfg(test)]
             record_startup_work(1);
-            let verdict = mcp_agent_mail_db::compute_mailbox_verdict(
-                &config.database_url,
-                &config.storage_root,
-                &mcp_agent_mail_db::VerdictOptions {
-                    skip_integrity_check: true,
-                    ..mcp_agent_mail_db::VerdictOptions::default()
-                },
-            );
-            if verdict.archive_drift.state
-                == mcp_agent_mail_db::MailboxArchiveDriftState::ArchiveAhead
+            // The admitted integrity check above has already proved the
+            // database. Only archive drift is needed here: the full mailbox
+            // verdict repeats size-proportional database sanity probes,
+            // discovers owners and writes an archive writability probe whose
+            // results this recovery decision never consumes.
+            let archive_drift = resolved_db_path.as_deref().map(|db_path| {
+                mcp_agent_mail_db::inspect_mailbox_archive_drift(db_path, &config.storage_root)
+            });
+            if let Some(drift) = archive_drift
+                && drift.state == mcp_agent_mail_db::MailboxArchiveDriftState::ArchiveAhead
             {
                 tracing::warn!(
-                    detail = %verdict.archive_drift.detail,
+                    detail = %drift.detail,
                     "startup integrity probe found archive-backed state ahead of healthy sqlite; attempting archive reconciliation (not confirmed corruption)"
                 );
                 return attempt_probe_recovery(config);
@@ -2626,7 +2623,7 @@ pub fn probe_integrity(config: &Config) -> ProbeResult {
                     "Startup integrity recovery failed for {db_target}: {}",
                     classify_recovery_failure_root_cause(&err_str)
                 ),
-                fix: "Run `am doctor repair --yes`, then retry startup. If the database remains unhealthy, run `am doctor reconstruct --yes`."
+                fix: "Preserve the complete database family and archive. Run `am doctor repair --yes`, or inspect `am doctor reconstruct --dry-run --json` before rebuilding. If reconstruction reports unavailable read/ack, contact, or delivery-cursor state, restore a verified backup; `--allow-state-loss --yes` is an explicit operator acceptance of those losses, never an automatic retry."
                     .into(),
             })
         }
@@ -2887,6 +2884,77 @@ fn integrity_busy_probe_failure(config: &Config, detail: &str) -> ProbeResult {
     })
 }
 
+/// Wait for startup admission without turning legitimate mailbox activity into
+/// a supervisor restart loop (GH#403). Ordinary CLI lock acquisitions remain
+/// nonblocking. Only contention is retryable; filesystem/configuration errors
+/// must still fail promptly.
+///
+/// This runs before the standalone server installs its signal handlers, so
+/// SIGINT/SIGTERM retain their normal termination behavior during the wait.
+/// Refresh Type=notify's startup deadline without ever claiming readiness.
+/// Embedded callers supply their cancellation authority; the bounded sleep
+/// keeps shutdown responsive without installing process-global signal handlers.
+pub(crate) fn wait_for_mailbox_activity_lock<T>(
+    phase: &'static str,
+    mut acquire: impl FnMut() -> std::io::Result<T>,
+    mut cancelled: impl FnMut() -> bool,
+) -> std::io::Result<T> {
+    const MAX_BACKOFF: Duration = Duration::from_secs(1);
+    const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+
+    let started = std::time::Instant::now();
+    let mut backoff = Duration::from_millis(150);
+    let mut next_status = Duration::ZERO;
+    let mut waited = false;
+    loop {
+        if cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                format!("server startup cancelled while waiting for {phase}"),
+            ));
+        }
+        match acquire() {
+            Ok(lock) => {
+                if waited {
+                    tracing::info!(
+                        target: "mcp_agent_mail_server::startup",
+                        phase,
+                        waited_secs = started.elapsed().as_secs(),
+                        "startup_mailbox_activity_lock_acquired"
+                    );
+                    // Lock contention may have consumed the unit's entire
+                    // normal 300s activation budget. Give the remaining
+                    // integrity/preflight work that budget again on progress.
+                    crate::sd_notify(&format!(
+                        "STATUS=Mailbox activity lock acquired for {phase}; continuing startup\nEXTEND_TIMEOUT_USEC=300000000"
+                    ));
+                }
+                return Ok(lock);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let elapsed = started.elapsed();
+                if elapsed >= next_status {
+                    tracing::warn!(
+                        target: "mcp_agent_mail_server::startup",
+                        phase,
+                        waited_secs = elapsed.as_secs(),
+                        %error,
+                        "startup_mailbox_activity_lock_waiting"
+                    );
+                    crate::sd_notify(&format!(
+                        "STATUS=Waiting for mailbox activity lock during {phase}\nEXTEND_TIMEOUT_USEC=15000000"
+                    ));
+                    next_status = elapsed + STATUS_INTERVAL;
+                }
+                waited = true;
+                std::thread::sleep(backoff);
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static PROBE_RECOVERY_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -2923,8 +2991,11 @@ fn probe_recovery_attempt_count() -> u32 {
 ///    `.bak.YYYYMMDD_HHMMSS[-NN]` backup. Historical `.backup-*` generations
 ///    and `.recovery` WAL families are excluded until family-aware settlement
 ///    exists.
-/// 2. Reconstruct from the Git archive (recovers messages + agents)
-/// 3. Reinitialize an empty database (last resort)
+/// 2. Reconstruct from the Git archive with validated salvage or checkpoint authority.
+///
+/// A candidate without complete salvage or validated checkpoint authority is
+/// retained for operator review, never promoted automatically or replaced by
+/// an empty database.
 #[allow(dead_code)]
 fn attempt_probe_recovery(config: &Config) -> ProbeResult {
     #[cfg(test)]
@@ -3071,7 +3142,21 @@ fn probe_auth(config: &Config) -> ProbeResult {
 /// Samples the last `limit` messages from the DB and verifies that their
 /// canonical archive files exist on disk. Reports count of missing files
 /// but does NOT block startup (warnings only).
-fn probe_consistency(config: &Config) -> ProbeResult {
+fn probe_consistency(
+    config: &Config,
+    cancelled: Option<&AtomicBool>,
+) -> std::io::Result<ProbeResult> {
+    let checkpoint = || {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "startup consistency probe cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    checkpoint()?;
     let pool_config = DbPoolConfig {
         database_url: config.database_url.clone(),
         storage_root: Some(config.storage_root.clone()),
@@ -3082,27 +3167,40 @@ fn probe_consistency(config: &Config) -> ProbeResult {
     let Ok(pool) = mcp_agent_mail_db::DbPool::new(&pool_config) else {
         // If we can't open DB, skip consistency check (integrity probe
         // will catch the root cause).
-        return ProbeResult::Ok {
+        checkpoint()?;
+        return Ok(ProbeResult::Ok {
             name: "consistency",
-        };
+        });
     };
 
     // Sample last 100 messages for consistency check
+    checkpoint()?;
     let limit = 100i64;
     let Ok(refs) = pool.sample_recent_message_refs(limit) else {
         // DB query failed; skip silently (other probes will catch DB issues).
-        return ProbeResult::Ok {
+        checkpoint()?;
+        return Ok(ProbeResult::Ok {
             name: "consistency",
-        };
+        });
     };
 
+    checkpoint()?;
     if refs.is_empty() {
-        return ProbeResult::Ok {
+        return Ok(ProbeResult::Ok {
             name: "consistency",
-        };
+        });
     }
 
-    let report = mcp_agent_mail_storage::check_archive_consistency(&config.storage_root, &refs);
+    let report = if let Some(cancelled) = cancelled {
+        mcp_agent_mail_storage::check_archive_consistency_cancellable(
+            &config.storage_root,
+            &refs,
+            cancelled,
+        )?
+    } else {
+        mcp_agent_mail_storage::check_archive_consistency(&config.storage_root, &refs)
+    };
+    checkpoint()?;
 
     if report.missing > 0 {
         tracing::warn!(
@@ -3117,9 +3215,9 @@ fn probe_consistency(config: &Config) -> ProbeResult {
     }
 
     // Consistency is advisory; never block startup
-    ProbeResult::Ok {
+    Ok(ProbeResult::Ok {
         name: "consistency",
-    }
+    })
 }
 
 /// Run the archive consistency probe as an advisory one-shot.
@@ -3127,7 +3225,14 @@ fn probe_consistency(config: &Config) -> ProbeResult {
 /// Intended for background execution so startup critical path stays focused on
 /// hard readiness checks while still preserving consistency diagnostics.
 pub fn run_consistency_probe_advisory(config: &Config) {
-    let _ = probe_consistency(config);
+    let _ = probe_consistency(config, None);
+}
+
+pub(crate) fn run_consistency_probe_advisory_cancellable(
+    config: &Config,
+    cancelled: &AtomicBool,
+) -> std::io::Result<()> {
+    probe_consistency(config, Some(cancelled)).map(drop)
 }
 
 /// Minimum recommended file descriptor limit for production workloads.
@@ -3240,23 +3345,55 @@ fn probe_db_lock(config: &Config) -> ProbeResult {
     }
 }
 
-/// Run all startup probes and return a report.
-///
-/// The probes are ordered from fastest to slowest, and all probes run
-/// even if earlier ones fail (so the user sees all problems at once).
-fn shared_runtime_startup_probes(config: &Config) -> Vec<ProbeResult> {
-    vec![
-        probe_database(config),
-        probe_db_lock(config),
-        probe_storage_root(config),
-        probe_integrity(config),
-        probe_fd_limit(config),
-    ]
+/// Run independent checks even after a failure, but do not wait for integrity
+/// admission when a prerequisite has already made startup impossible.
+fn shared_runtime_startup_probes(
+    config: &Config,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Vec<ProbeResult> {
+    let mut results = vec![
+        // The default SQLite database lives under this directory on first run.
+        timed_startup_phase("storage", || probe_storage_root(config)),
+        timed_startup_phase("database", || probe_database(config)),
+        timed_startup_phase("db-lock", || probe_db_lock(config)),
+    ];
+    if results
+        .iter()
+        .all(|result| matches!(result, ProbeResult::Ok { .. }))
+    {
+        results.push(timed_startup_phase("integrity", || {
+            probe_integrity_with_cancellation(config, cancelled)
+        }));
+    }
+    results.push(timed_startup_phase("fd-limit", || probe_fd_limit(config)));
+    results
+}
+
+/// Attribute startup wall time without changing the phase's return value or
+/// failure handling. A finish event means the call returned, not that it passed.
+/// A start with no finish also identifies a phase that stalls or panics.
+pub(crate) fn timed_startup_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    tracing::info!(
+        target: "mcp_agent_mail_server::startup",
+        phase,
+        "startup_phase_started"
+    );
+    let started = std::time::Instant::now();
+    let result = run();
+    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    tracing::info!(
+        target: "mcp_agent_mail_server::startup",
+        phase,
+        duration_us,
+        "startup_phase_finished"
+    );
+    result
 }
 
 /// Best-effort rotation of old backup detritus in `storage_root`. Errors are
 /// logged at warn level and otherwise ignored — rotation failures must never
-/// prevent the server from starting.
+/// prevent the server from starting. The listener waits for this pass, so a
+/// backlog beyond the budget is left for the background loop.
 fn rotate_backups_best_effort(config: &Config) {
     #[cfg(test)]
     record_startup_work(3);
@@ -3264,8 +3401,12 @@ fn rotate_backups_best_effort(config: &Config) {
         return;
     };
     let keep = crate::backup_rotation::resolved_keep_per_kind();
-    match crate::backup_rotation::rotate_storage_backups(&config.storage_root, &database_path, keep)
-    {
+    match crate::backup_rotation::rotate_storage_backups_within(
+        &config.storage_root,
+        &database_path,
+        keep,
+        crate::backup_rotation::COLD_START_ROTATION_BUDGET,
+    ) {
         Ok(report) => crate::integrity_guard::report_backup_rotation(&report, "startup"),
         Err(err) => {
             tracing::warn!(
@@ -3280,8 +3421,16 @@ fn rotate_backups_best_effort(config: &Config) {
 /// Run the full HTTP/TUI startup probe set.
 #[must_use]
 pub fn run_startup_probes(config: &Config) -> StartupReport {
-    let mut results = run_http_startup_preflight_probes(config).results;
-    results.push(probe_port(config));
+    run_startup_probes_with_cancellation(config, &mut || false)
+}
+
+pub(crate) fn run_startup_probes_with_cancellation(
+    config: &Config,
+    cancelled: &mut impl FnMut() -> bool,
+) -> StartupReport {
+    let mut results =
+        run_http_startup_preflight_probes_with_cancellation(config, cancelled).results;
+    results.push(timed_startup_phase("port", || probe_port(config)));
     StartupReport { results }
 }
 
@@ -3290,22 +3439,33 @@ pub fn run_startup_probes(config: &Config) -> StartupReport {
 /// Call this before deciding whether it is safe to tear down an existing server.
 #[must_use]
 pub fn run_http_startup_preflight_probes(config: &Config) -> StartupReport {
-    let existing_agent_mail_server = matches!(
-        check_port_status_at_mcp_path(&config.http_host, config.http_port, &config.http_path),
-        PortStatus::AgentMailServer
-    );
+    run_http_startup_preflight_probes_with_cancellation(config, &mut || false)
+}
+
+fn run_http_startup_preflight_probes_with_cancellation(
+    config: &Config,
+    cancelled: &mut impl FnMut() -> bool,
+) -> StartupReport {
+    let existing_agent_mail_server = timed_startup_phase("listener-detection", || {
+        matches!(
+            check_port_status_at_mcp_path(&config.http_host, config.http_port, &config.http_path),
+            PortStatus::AgentMailServer
+        )
+    });
 
     // Best-effort housekeeping — rotate old backup detritus in `storage_root`,
     // but only when no Agent Mail server is already running. Running it during
     // a live server's steady state risks racing against an in-flight corrupt-
     // or reconstruct-backup write; we let the next cold start handle cleanup.
     if !existing_agent_mail_server {
-        rotate_backups_best_effort(config);
+        timed_startup_phase("backup-rotation", || rotate_backups_best_effort(config));
     }
     let mut results = vec![
-        probe_http_path(config),
-        probe_auth(config),
-        probe_database(config),
+        timed_startup_phase("http-path", || probe_http_path(config)),
+        timed_startup_phase("auth", || probe_auth(config)),
+        // Create STORAGE_ROOT before validating the default database's parent.
+        timed_startup_phase("storage", || probe_storage_root(config)),
+        timed_startup_phase("database", || probe_database(config)),
     ];
     if existing_agent_mail_server {
         tracing::info!(
@@ -3314,13 +3474,18 @@ pub fn run_http_startup_preflight_probes(config: &Config) -> StartupReport {
             "HTTP preflight detected an existing Agent Mail listener; deferring db-lock and integrity probes until after port handoff"
         );
     } else {
-        results.push(probe_db_lock(config));
+        results.push(timed_startup_phase("db-lock", || probe_db_lock(config)));
     }
-    results.push(probe_storage_root(config));
-    if !existing_agent_mail_server {
-        results.push(probe_integrity(config));
+    if !existing_agent_mail_server
+        && results
+            .iter()
+            .all(|result| matches!(result, ProbeResult::Ok { .. }))
+    {
+        results.push(timed_startup_phase("integrity", || {
+            probe_integrity_with_cancellation(config, cancelled)
+        }));
     }
-    results.push(probe_fd_limit(config));
+    results.push(timed_startup_phase("fd-limit", || probe_fd_limit(config)));
     StartupReport { results }
 }
 
@@ -3330,8 +3495,15 @@ pub fn run_http_startup_preflight_probes(config: &Config) -> StartupReport {
 /// checks are intentionally omitted to avoid noisy false positives.
 #[must_use]
 pub fn run_stdio_startup_probes(config: &Config) -> StartupReport {
+    run_stdio_startup_probes_with_cancellation(config, &mut || false)
+}
+
+pub(crate) fn run_stdio_startup_probes_with_cancellation(
+    config: &Config,
+    cancelled: &mut impl FnMut() -> bool,
+) -> StartupReport {
     StartupReport {
-        results: shared_runtime_startup_probes(config),
+        results: shared_runtime_startup_probes(config, cancelled),
     }
 }
 
@@ -3343,6 +3515,311 @@ pub fn run_stdio_startup_probes(config: &Config) -> StartupReport {
 mod tests {
     use super::*;
     use fs2::FileExt;
+
+    #[derive(Debug, Default)]
+    struct StartupPhaseEvent {
+        phase: String,
+        message: String,
+        duration_us: Option<u64>,
+    }
+
+    impl tracing::field::Visit for StartupPhaseEvent {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "phase" {
+                self.phase = value.to_owned();
+            }
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "duration_us" {
+                self.duration_us = Some(value);
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct StartupPhaseCapture(std::sync::Arc<std::sync::Mutex<Vec<StartupPhaseEvent>>>);
+
+    impl tracing::Subscriber for StartupPhaseCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            // Production enables this crate's prefix through LOG_LEVEL.
+            // Opting in an arbitrary custom target here would hide a wiring bug.
+            metadata.target() == concat!(env!("CARGO_CRATE_NAME"), "::startup")
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = StartupPhaseEvent::default();
+            event.record(&mut fields);
+            self.0.lock().expect("startup phase events").push(fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    impl StartupPhaseCapture {
+        fn assert_phases(&self, expected: &[&str]) {
+            let events = self.0.lock().expect("startup phase events");
+            assert_eq!(events.len(), 2 * expected.len(), "{events:?}");
+            for (pair, phase) in events.as_chunks::<2>().0.iter().zip(expected) {
+                assert_eq!(&pair[0].phase, phase);
+                assert_eq!(&pair[1].phase, phase);
+                assert!(pair[0].message.contains("startup_phase_started"));
+                assert!(pair[0].duration_us.is_none());
+                assert!(pair[1].message.contains("startup_phase_finished"));
+                assert!(pair[1].duration_us.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn startup_phase_records_elapsed_work_and_preserves_failure() {
+        let dir = tempfile::tempdir().expect("private phase fixture");
+        let capture = StartupPhaseCapture::default();
+        let result = tracing::subscriber::with_default(capture.clone(), || {
+            timed_startup_phase("missing-file", || {
+                std::thread::sleep(Duration::from_millis(2));
+                std::fs::read(dir.path().join("missing"))
+            })
+        });
+        assert_eq!(
+            result.expect_err("original I/O failure").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        capture.assert_phases(&["missing-file"]);
+        let events = capture.0.lock().expect("startup phase events");
+        assert!(
+            events[1]
+                .duration_us
+                .is_some_and(|duration| duration >= 1_000),
+            "phase timing must include the work, even when it fails: {events:?}"
+        );
+    }
+
+    #[test]
+    fn startup_phase_events_cover_cold_start_after_a_probe_failure() {
+        let dir = tempfile::tempdir().expect("private startup fixture");
+        let mut config = default_config();
+        config.http_host = "127.0.0.1".into();
+        config.http_port = 0;
+        config.database_url = format!("sqlite:///{}", dir.path().join("storage.sqlite3").display());
+        config.storage_root = dir.path().join("storage");
+        config.http_jwt_enabled = true;
+        config.http_jwt_secret = None;
+        config.http_jwt_jwks_url = None;
+        let capture = StartupPhaseCapture::default();
+        let report =
+            tracing::subscriber::with_default(capture.clone(), || run_startup_probes(&config));
+        assert_eq!(report.results.len(), 7);
+        assert!(
+            report
+                .failures()
+                .iter()
+                .any(|failure| failure.name == "auth")
+        );
+        capture.assert_phases(&[
+            "listener-detection",
+            "backup-rotation",
+            "http-path",
+            "auth",
+            "storage",
+            "database",
+            "db-lock",
+            "fd-limit",
+            "port",
+        ]);
+    }
+
+    fn persisted_startup_fixture(dir: &Path, message_count: i64) -> Config {
+        let mut config = default_config();
+        config.http_host = "127.0.0.1".into();
+        config.http_port = 0;
+        config.database_url = format!("sqlite:///{}", dir.join("storage.sqlite3").display());
+        config.storage_root = dir.join("archive");
+        config.boot_check_mode = "abort".into();
+        let archive = mcp_agent_mail_storage::ensure_archive(&config, "startup-timing")
+            .expect("initialize private Git archive");
+        std::fs::write(
+            archive.root.join("project.json"),
+            r#"{"slug":"startup-timing","human_key":"/startup-timing","created_at":0}"#,
+        )
+        .expect("project identity");
+        for name in ["BlueLake", "GreenCedar"] {
+            let agent_dir = archive.root.join("agents").join(name);
+            std::fs::create_dir_all(&agent_dir).expect("agent directory");
+            std::fs::write(
+                agent_dir.join("profile.json"),
+                serde_json::json!({"agent_name": name, "program": "test", "model": "test"})
+                    .to_string(),
+            )
+            .expect("agent profile");
+        }
+        let messages_dir = archive.root.join("messages/2026/11");
+        std::fs::create_dir_all(&messages_dir).expect("canonical messages directory");
+
+        // Canonical SQLite only constructs the retained fixture. The measured
+        // preparation below still executes the production FrankenSQLite path.
+        let db_path = dir.join("storage.sqlite3");
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.display().to_string())
+            .expect("fixture database");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("full base mailbox schema");
+        conn.execute_raw(
+            "BEGIN; \
+             INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (1, 'startup-timing', '/startup-timing', 0); \
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 1, 'BlueLake', 'test', 'test', 0, 0), \
+                    (2, 1, 'GreenCedar', 'test', 'test', 0, 0);",
+        )
+        .expect("fixture identities");
+        let body = "retained startup timing message ".repeat(16);
+        for id in 1..=message_count {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) \
+                 VALUES ({id}, 1, 1, 'Startup timing', '{body}', 1793577600000000); \
+                 INSERT INTO message_recipients (message_id, agent_id) VALUES ({id}, 2);"
+            ))
+            .expect("persist message and recipient");
+            let metadata = serde_json::json!({
+                "id": id,
+                "from": "BlueLake",
+                "to": ["GreenCedar"],
+                "subject": "Startup timing",
+                "created_ts": "2026-11-02T00:00:00Z",
+                "importance": "normal"
+            });
+            std::fs::write(
+                messages_dir.join(format!("2026-11-02T00-00-00Z__startup-timing__{id}.md")),
+                format!("---json\n{metadata}\n---\n\n{body}\n"),
+            )
+            .expect("canonical archive message");
+        }
+        conn.execute_raw("COMMIT").expect("commit retained mailbox");
+        drop(conn);
+        commit_startup_fixture_archive(&config.storage_root);
+        config
+    }
+
+    fn commit_startup_fixture_archive(root: &Path) {
+        let repo = git2::Repository::open(root).expect("open fixture Git repo");
+        let mut index = repo.index().expect("fixture index");
+        index
+            .add_all(["projects"], git2::IndexAddOption::DEFAULT, None)
+            .expect("stage retained archive");
+        index.write().expect("persist fixture index");
+        let tree_id = index.write_tree().expect("archive tree");
+        let tree = repo.find_tree(tree_id).expect("find archive tree");
+        let parent = repo
+            .head()
+            .expect("initialized archive HEAD")
+            .peel_to_commit()
+            .expect("initial archive commit");
+        let signature = git2::Signature::now("Startup Fixture", "startup@example.invalid")
+            .expect("fixture Git signature");
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "Retained startup fixture",
+            &tree,
+            &[&parent],
+        )
+        .expect("commit retained archive files");
+    }
+
+    #[test]
+    fn startup_phase_attribution_for_persisted_mailbox_sizes() {
+        const TEST: &str =
+            "startup_checks::tests::startup_phase_attribution_for_persisted_mailbox_sizes";
+        if crate::tests::run_prepared_http_test_in_child(TEST) {
+            return;
+        }
+        // This attributes the preparation window, not listener readiness or an
+        // incumbent-relative speedup. Fixture construction warms OS caches.
+        for message_count in [100_i64, 10_000] {
+            let dir = tempfile::tempdir().expect("private retained mailbox");
+            let config = persisted_startup_fixture(dir.path(), message_count);
+            let db_path = dir.path().join("storage.sqlite3");
+            let database_bytes = std::fs::metadata(&db_path).expect("fixture size").len();
+            let capture = StartupPhaseCapture::default();
+            let started = std::time::Instant::now();
+            let result = tracing::subscriber::with_default(capture.clone(), || {
+                crate::prepare_http_startup(&config)
+            });
+            let prepare_us = started.elapsed().as_micros();
+            for event in capture.0.lock().expect("phase measurements").iter() {
+                if let Some(duration_us) = event.duration_us {
+                    println!(
+                        "startup_size_attribution messages={message_count} database_bytes={database_bytes} prepare_us={prepare_us} phase={} duration_us={duration_us}",
+                        event.phase
+                    );
+                }
+            }
+            let _startup = result.expect("full retained-mail startup must succeed");
+            capture.assert_phases(&[
+                "listener-detection",
+                "backup-rotation",
+                "http-path",
+                "auth",
+                "storage",
+                "database",
+                "db-lock",
+                "integrity",
+                "fd-limit",
+                "port",
+                "archive-preflight",
+            ]);
+            let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
+                .expect("runtime engine reads retained mailbox after preparation");
+            let rows = conn
+                .query_sync(
+                    "SELECT COUNT(*) AS count, MAX(id) AS max_id, SUM(length(body_md)) AS body_bytes FROM messages",
+                    &[],
+                )
+                .expect("retained messages");
+            assert_eq!(rows[0].get_named::<i64>("count").unwrap(), message_count);
+            assert_eq!(rows[0].get_named::<i64>("max_id").unwrap(), message_count);
+            let body_bytes = i64::try_from("retained startup timing message ".len() * 16).unwrap();
+            assert_eq!(
+                rows[0].get_named::<i64>("body_bytes").unwrap(),
+                message_count * body_bytes
+            );
+            let recipients = conn
+                .query_sync("SELECT COUNT(*) AS count FROM message_recipients", &[])
+                .expect("retained recipients");
+            assert_eq!(
+                recipients[0].get_named::<i64>("count").unwrap(),
+                message_count
+            );
+            drop(conn);
+            let drift =
+                mcp_agent_mail_db::inspect_mailbox_archive_drift(&db_path, &config.storage_root);
+            assert_eq!(
+                drift.state,
+                mcp_agent_mail_db::MailboxArchiveDriftState::Aligned
+            );
+            assert_eq!(
+                i64::try_from(drift.archive_messages).unwrap(),
+                message_count
+            );
+        }
+    }
 
     fn sidecar_diagnosis_config(db: &Path) -> Config {
         let mut config = default_config();
@@ -3639,7 +4116,7 @@ mod tests {
     }
 
     #[test]
-    fn integrity_probe_missing_db_with_archive_runs_one_caller_owned_recovery() {
+    fn integrity_probe_missing_db_with_archive_refuses_after_one_caller_owned_recovery() {
         let temp = tempfile::tempdir().expect("tempdir");
         let db_path = temp.path().join("missing-with-archive.sqlite3");
         let storage_root = temp.path().join("storage");
@@ -3670,9 +4147,13 @@ mod tests {
 
         reset_probe_recovery_attempt_count();
         let result = probe_integrity(&config);
+        let ProbeResult::Fail(failure) = result else {
+            panic!("missing DB with archive-only state must require operator review: {result:?}");
+        };
         assert!(
-            matches!(result, ProbeResult::Ok { name: "integrity" }),
-            "missing DB with durable archive state should recover: {result:?}"
+            failure.problem.contains("--allow-state-loss"),
+            "startup must explain why archive-only promotion was refused: {}",
+            failure.problem
         );
         assert_eq!(
             probe_recovery_attempt_count(),
@@ -3680,8 +4161,31 @@ mod tests {
             "a missing primary with archive state needs exactly one caller-owned recovery"
         );
 
-        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref())
-            .expect("open reconstructed database");
+        assert!(
+            !db_path.exists(),
+            "no replacement may become the live mailbox"
+        );
+        assert!(
+            !temp
+                .path()
+                .join(".mcp-agent-mail-recovery-receipts")
+                .exists(),
+            "neither archive-only nor blank promotion may publish a receipt"
+        );
+        let candidate = std::fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .starts_with("missing-with-archive.sqlite3.reconstruct-failed-")
+                })
+            })
+            .expect("refused candidate remains available for inspection");
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(candidate.to_string_lossy().as_ref())
+                .expect("open retained reconstruction candidate");
         let rows = conn
             .query_sync(
                 "SELECT COUNT(*) AS count, COALESCE(MAX(id), 0) AS max_id FROM messages",
@@ -3703,7 +4207,7 @@ mod tests {
     #[test]
     fn sqlite_url_with_missing_parent_and_query_fails() {
         let mut config = default_config();
-        let nonce = std::time::SystemTime::now()
+        let nonce = std::time::SystemTime::now() // ubs:ignore -- Test-only missing-path fixture name.
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
@@ -3809,7 +4313,7 @@ mod tests {
 
     #[test]
     fn storage_probe_does_not_clobber_existing_probe_file() {
-        let nonce = std::time::SystemTime::now()
+        let nonce = std::time::SystemTime::now() // ubs:ignore -- Test-only directory fixture name.
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
@@ -3916,6 +4420,31 @@ mod tests {
             errors.contains("Secondary findings: 1 additional failing probe(s)."),
             "expected secondary summary in output:\n{errors}"
         );
+
+        let report = StartupReport {
+            results: vec![
+                ProbeResult::Fail(ProbeFailure {
+                    name: "fd-limit",
+                    problem: "descriptor limit too low".into(),
+                    fix: "Raise the descriptor limit.".into(),
+                }),
+                ProbeResult::Fail(ProbeFailure {
+                    name: "http-path",
+                    problem: "HTTP path must start with '/'".into(),
+                    fix: "Use /mcp/.".into(),
+                }),
+            ],
+        };
+        assert_eq!(
+            report.primary_failure().expect("primary HTTP issue").name,
+            "http-path",
+            "the named probe priority must apply regardless of report order"
+        );
+        assert!(
+            report
+                .format_errors()
+                .contains("Primary issue: [http-path]")
+        );
     }
 
     #[test]
@@ -3932,7 +4461,10 @@ mod tests {
 
     #[test]
     fn run_startup_probes_returns_results() {
-        let config = default_config();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = default_config();
+        config.database_url = format!("sqlite:///{}", dir.path().join("storage.sqlite3").display());
+        config.storage_root = dir.path().join("storage");
         let report = run_startup_probes(&config);
         // When an existing Agent Mail server is detected on the default port, the
         // preflight defers db-lock + integrity probes (6 results). Otherwise all 8
@@ -3945,9 +4477,43 @@ mod tests {
     }
 
     #[test]
+    fn startup_probes_accept_first_use_of_nested_storage_root() {
+        let dir = tempfile::tempdir().expect("private cold-start fixture");
+        let probes = [
+            ("http", run_startup_probes as fn(&Config) -> StartupReport),
+            ("stdio", run_stdio_startup_probes),
+        ];
+        for (transport, run_probes) in probes {
+            let mut config = default_config();
+            config.http_host = "127.0.0.1".into();
+            config.http_port = 0;
+            config.storage_root = dir.path().join(transport).join("mailbox");
+            let database = config.storage_root.join("storage.sqlite3");
+            config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+            assert!(!config.storage_root.exists());
+
+            let report = run_probes(&config);
+
+            assert!(report.is_ok(), "{transport} cold startup: {report:?}");
+            assert!(config.storage_root.is_dir());
+            assert!(
+                !database.exists(),
+                "preflight must leave database initialization to startup"
+            );
+        }
+    }
+
+    #[test]
     fn run_stdio_startup_probes_omits_http_only_checks() {
-        let config = default_config();
-        let report = run_stdio_startup_probes(&config);
+        // These probes open the real mailbox; never touch the shared default paths.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = default_config();
+        config.database_url = format!("sqlite:///{}", dir.path().join("storage.sqlite3").display());
+        config.storage_root = dir.path().join("storage");
+        let capture = StartupPhaseCapture::default();
+        let report = tracing::subscriber::with_default(capture.clone(), || {
+            run_stdio_startup_probes(&config)
+        });
         assert_eq!(report.results.len(), 5);
         assert!(!report.results.iter().any(|result| matches!(
             result,
@@ -3966,6 +4532,7 @@ mod tests {
                     ..
                 })
         )));
+        capture.assert_phases(&["storage", "database", "db-lock", "integrity", "fd-limit"]);
     }
 
     #[test]
@@ -4044,6 +4611,7 @@ mod tests {
     #[test]
     fn run_http_startup_preflight_probes_skips_db_sensitive_checks_when_agent_mail_listener_exists()
     {
+        let dir = tempfile::tempdir().expect("private handoff fixture");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let port = listener.local_addr().expect("listener addr").port();
 
@@ -4078,8 +4646,13 @@ mod tests {
         let mut config = default_config();
         config.http_host = "127.0.0.1".into();
         config.http_port = port;
+        config.database_url = format!("sqlite:///{}", dir.path().join("storage.sqlite3").display());
+        config.storage_root = dir.path().join("storage");
 
-        let report = run_http_startup_preflight_probes(&config);
+        let capture = StartupPhaseCapture::default();
+        let report = tracing::subscriber::with_default(capture.clone(), || {
+            run_http_startup_preflight_probes(&config)
+        });
         assert!(
             report.is_ok(),
             "preflight report should defer db-sensitive checks while an Agent Mail listener is present"
@@ -4100,6 +4673,14 @@ mod tests {
                     ..
                 })
         )));
+        capture.assert_phases(&[
+            "listener-detection",
+            "http-path",
+            "auth",
+            "storage",
+            "database",
+            "fd-limit",
+        ]);
 
         server_thread.join().expect("join test server");
     }
@@ -4983,7 +5564,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_integrity_recovers_corrupt_db_with_archive() {
+    fn probe_integrity_refuses_archive_only_recovery_of_corrupt_db() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("corrupt.db");
         let storage_root = dir.path().join("storage");
@@ -5005,10 +5586,43 @@ mod tests {
         config.database_url = format!("sqlite:///{}", db_path.display());
         config.storage_root = storage_root;
 
+        reset_probe_recovery_attempt_count();
         let result = probe_integrity(&config);
+        let ProbeResult::Fail(failure) = result else {
+            panic!("archive-only recovery must not silently reset the mailbox: {result:?}");
+        };
         assert!(
-            matches!(result, ProbeResult::Ok { .. }),
-            "probe_integrity should auto-recover corrupt DB; got: {result:?}"
+            failure.problem.contains("--allow-state-loss"),
+            "startup must retain the state-loss refusal: {}",
+            failure.problem
+        );
+        assert!(failure.fix.contains("--dry-run --json"));
+        assert!(failure.fix.contains("verified backup"));
+        assert_eq!(
+            probe_recovery_attempt_count(),
+            0,
+            "a terminal DB-owned refusal must not trigger a second server-owned recovery"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            b"not-a-sqlite-db",
+            "the unreadable source must remain available at its original path"
+        );
+        assert!(
+            !dir.path()
+                .join(".mcp-agent-mail-recovery-receipts")
+                .exists(),
+            "a refused candidate must not publish a promotion receipt"
+        );
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("corrupt.db.reconstruct-failed-")),
+            "the completed but refused candidate must be retained for review"
         );
     }
 
@@ -5109,6 +5723,40 @@ mod tests {
         assert!(
             matches!(result, ProbeResult::Ok { .. }),
             "healthy DB should pass probe_integrity; got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn probe_integrity_preserves_archive_writability_probe_artifact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("archive");
+        std::fs::create_dir(&storage_root).expect("archive root");
+        let probe_path = storage_root.join(".write_probe");
+        let original = b"pre-existing archive artifact: do not overwrite or remove";
+        std::fs::write(&probe_path, original).expect("preserve archive sentinel");
+        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref())
+            .expect("open database");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("initialize real mailbox schema");
+        drop(conn);
+
+        let mut config = default_config();
+        config.database_url = format!("sqlite:///{}", db_path.display());
+        config.storage_root = storage_root;
+        let _ = take_startup_work_counts();
+
+        let result = probe_integrity(&config);
+        assert!(matches!(result, ProbeResult::Ok { .. }), "{result:?}");
+        assert_eq!(
+            take_startup_work_counts(),
+            [1, 1, 1, 0],
+            "integrity, archive drift and ID-floor checks must still run"
+        );
+        assert_eq!(
+            std::fs::read(&probe_path).expect("archive artifact must survive startup"),
+            original,
+            "post-integrity inventory checking must not run unrelated writability probes"
         );
     }
 
@@ -5333,15 +5981,16 @@ mod tests {
     }
 
     #[test]
-    fn probe_integrity_reports_busy_when_mailbox_activity_lock_is_held() {
+    fn probe_integrity_waits_for_mailbox_activity_lock_release() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("busy.db");
         let conn =
             mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref()).unwrap();
-        conn.execute_raw("CREATE TABLE t(x TEXT)").unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("initialize mailbox schema");
         drop(conn);
 
-        let _shared_lock = acquire_mailbox_activity_lock_for_database_url(
+        let shared_lock = acquire_mailbox_activity_lock_for_database_url(
             &format!("sqlite:///{}", db_path.display()),
             MailboxActivityLockMode::Shared,
         )
@@ -5349,11 +5998,102 @@ mod tests {
 
         let mut config = default_config();
         config.database_url = format!("sqlite:///{}", db_path.display());
+        config.storage_root = dir.path().join("storage");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            let started = started_rx.recv_timeout(Duration::from_secs(5));
+            // Exceed the old eight-attempt/1.05s budget after the probe enters
+            // lock admission, rather than depending on thread scheduling.
+            std::thread::sleep(Duration::from_millis(1_500));
+            drop(shared_lock);
+            started.expect("probe reached lock admission");
+        });
+        let mut started_tx = Some(started_tx);
 
-        let result = probe_integrity(&config);
+        reset_probe_recovery_attempt_count();
+        let result = probe_integrity_with_cancellation(&config, &mut || {
+            if let Some(tx) = started_tx.take() {
+                tx.send(()).expect("announce lock admission");
+            }
+            false
+        });
+        releaser.join().expect("lock releaser");
         assert!(
-            matches!(result, ProbeResult::Fail(ProbeFailure { name: "integrity", ref problem, .. }) if problem.contains("busy")),
-            "probe_integrity should report mailbox activity contention as busy: {result:?}"
+            matches!(result, ProbeResult::Ok { name: "integrity" }),
+            "probe must wait for legitimate activity and then check integrity: {result:?}"
+        );
+        assert_eq!(probe_recovery_attempt_count(), 0);
+    }
+
+    #[test]
+    fn probe_integrity_rechecks_missing_primary_after_activity_lock_wait() {
+        let dir = tempfile::tempdir().expect("private mailbox fixture");
+        let db_path = dir.path().join("created-during-wait.db");
+        let storage_root = dir.path().join("storage");
+        std::fs::create_dir_all(storage_root.join("projects")).expect("archive directory");
+        let mut config = default_config();
+        config.database_url = format!("sqlite:///{}", db_path.display());
+        config.storage_root = storage_root;
+        let writer_lock = acquire_mailbox_activity_lock_for_database_url(
+            &config.database_url,
+            MailboxActivityLockMode::Exclusive,
+        )
+        .expect("hold initializer's activity lock");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("probe reached lock admission with a missing primary");
+            let conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref())
+                .expect("initializer creates primary while holding activity lock");
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .expect("initialize mailbox schema");
+            drop(conn);
+            drop(writer_lock);
+        });
+        let mut started_tx = Some(started_tx);
+
+        reset_probe_recovery_attempt_count();
+        let result = probe_integrity_with_cancellation(&config, &mut || {
+            if let Some(tx) = started_tx.take() {
+                tx.send(()).expect("announce lock admission");
+            }
+            false
+        });
+        writer.join().expect("mailbox initializer");
+        assert!(
+            matches!(result, ProbeResult::Ok { name: "integrity" }),
+            "the newly initialized primary must be checked, not reconstructed: {result:?}"
+        );
+        assert_eq!(
+            probe_recovery_attempt_count(),
+            0,
+            "pre-lock missing-primary evidence cannot authorize recovery"
+        );
+    }
+
+    #[test]
+    fn probe_integrity_reports_activity_lock_io_errors_without_retrying() {
+        let dir = tempfile::tempdir().expect("private mailbox fixture");
+        let db_path = dir.path().join("unavailable.db");
+        std::fs::create_dir(db_path.with_file_name("unavailable.db.activity.lock"))
+            .expect("directory cannot be opened as a lock file, even by root");
+        let mut config = default_config();
+        config.database_url = format!("sqlite:///{}", db_path.display());
+        config.storage_root = dir.path().join("storage");
+        let mut checkpoints = 0;
+
+        let result = probe_integrity_with_cancellation(&config, &mut || {
+            checkpoints += 1;
+            // Bound a regression that accidentally treats every I/O error as
+            // contention, while retaining the real lock-file open failure.
+            checkpoints > 1
+        });
+
+        assert_eq!(checkpoints, 1, "permanent I/O failure must not retry");
+        assert!(
+            matches!(result, ProbeResult::Fail(ProbeFailure { name: "integrity", ref problem, .. }) if problem.contains("Failed to acquire mailbox activity lock") && !problem.contains("cancelled")),
+            "the real lock-file error must remain visible: {result:?}"
         );
     }
 

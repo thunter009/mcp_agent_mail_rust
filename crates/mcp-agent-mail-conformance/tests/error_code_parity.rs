@@ -297,6 +297,9 @@ fn error_code_catalog_is_stable() {
         "PATH_TOO_LONG",
         "PAYLOAD_TOO_LARGE",
         "RECIPIENT_NOT_FOUND",
+        // GH#404: a committed receipt whose recovery-state publication
+        // failed must not claim archive-only recovery is complete.
+        "RECOVERY_STATE_UNAVAILABLE",
         "RELEASE_INTENT_WRITE_FAILED",
         "RESERVATION_ACTIVE",
         // fdece065: acquire and renew fail closed when the guard-visible
@@ -373,6 +376,7 @@ fn validation_and_lookup_errors_have_expected_envelope_shape() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect_err("empty program must fail");
@@ -386,6 +390,7 @@ fn validation_and_lookup_errors_have_expected_envelope_shape() {
             String::new(),
             Some("BlueLake".to_string()),
             Some("error code parity".to_string()),
+            None,
             None,
             None,
             None,
@@ -526,6 +531,7 @@ fn not_found_without_suggestions_and_missing_agent_have_expected_payload_fields(
             "gpt-5".to_string(),
             Some("BlueLake".to_string()),
             Some("error code parity".to_string()),
+            None,
             None,
             None,
             None,

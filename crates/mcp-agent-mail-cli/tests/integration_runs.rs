@@ -860,20 +860,29 @@ struct ArchivePressureServer {
 
 impl ArchivePressureServer {
     fn start(env: &TestEnv) -> Self {
+        Self::start_with_env(
+            env,
+            &[
+                ("AM_MESSAGE_ARCHIVE_RECONCILE_ENABLED", "false"),
+                ("AM_WBQ_CHANNEL_CAPACITY", "256"),
+                ("AM_WBQ_DRAIN_BATCH_CAP", "16"),
+                ("AM_WBQ_ENQUEUE_TIMEOUT_MS", "10"),
+                ("AM_ARCHIVE_BACKLOG_CAP", "1"),
+            ],
+        )
+    }
+
+    fn start_with_env(env: &TestEnv, extra: &[(&str, &str)]) -> Self {
         let stdout_path = env.tmp.path().join("archive-pressure.stdout");
         let stderr_path = env.tmp.path().join("archive-pressure.stderr");
         let child = Command::new(am_bin())
             .env_clear()
             .envs(env.isolated_env())
             .env("AM_ATC_ENABLED", "false")
-            .env("AM_MESSAGE_ARCHIVE_RECONCILE_ENABLED", "false")
             .env("RETENTION_REPORT_ENABLED", "false")
             .env("QUOTA_ENABLED", "false")
-            .env("AM_WBQ_CHANNEL_CAPACITY", "256")
-            .env("AM_WBQ_DRAIN_BATCH_CAP", "16")
-            .env("AM_WBQ_ENQUEUE_TIMEOUT_MS", "10")
-            .env("AM_ARCHIVE_BACKLOG_CAP", "1")
             .env("RUST_LOG", "warn")
+            .envs(extra.iter().copied())
             .current_dir(env.hostile_repo())
             .arg("serve-stdio")
             .stdin(Stdio::piped())
@@ -967,6 +976,389 @@ impl ArchivePressureServer {
 impl Drop for ArchivePressureServer {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_stdio_recovers_released_reservations_after_restart_and_reports_real_progress() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let env = TestEnv::new();
+    let second_project = env.tmp.path().join("second-project");
+    std::fs::create_dir(&second_project).unwrap();
+    git2::Repository::init(env.hostile_repo()).unwrap();
+    git2::Repository::init(&second_project).unwrap();
+    let project_keys = [
+        env.hostile_repo.display().to_string(),
+        second_project.display().to_string(),
+    ];
+    let patterns = ["src/recover.rs", "src/contended.rs"];
+    let mut first = ArchivePressureServer::start_with_env(
+        &env,
+        &[("AM_RESERVATION_ARCHIVE_RECONCILE_ENABLED", "false")],
+    );
+    let mut artifacts = Vec::new();
+    let mut ids = Vec::new();
+    for (project_key, pattern) in project_keys.iter().zip(patterns) {
+        let project = first.request("ensure_project", json!({"human_key": project_key}));
+        first.request(
+            "register_agent",
+            json!({
+                "project_key": project_key, "name": "BlueLake",
+                "program": "reservation-recovery-e2e", "model": "test"
+            }),
+        );
+        let granted = first.request(
+            "file_reservation_paths",
+            json!({
+                "project_key": project_key, "agent_name": "BlueLake", "paths": [pattern],
+                "ttl_seconds": 3600, "exclusive": true, "reason": "public restart recovery"
+            }),
+        );
+        assert_eq!(granted["granted"].as_array().unwrap().len(), 1, "{granted}");
+        assert_eq!(granted["conflicts"], json!([]), "{granted}");
+        let id = granted["granted"][0]["id"].as_i64().unwrap();
+        let directory = env
+            .storage_root
+            .join("projects")
+            .join(project["slug"].as_str().unwrap())
+            .join("file_reservations");
+        let paths: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("id-{id}-g"))
+            })
+            .collect();
+        assert_eq!(
+            paths.len(),
+            1,
+            "exactly one current generation artifact: {paths:?}"
+        );
+        let active: Value = serde_json::from_slice(&std::fs::read(&paths[0]).unwrap()).unwrap();
+        assert_eq!(active["id"], id);
+        assert_eq!(active["path_pattern"], pattern);
+        assert!(active["released_ts"].is_null(), "{active}");
+        ids.push(id);
+        artifacts.push(paths[0].clone());
+    }
+    let mut cli_env = env.isolated_env();
+    for (key, value) in [
+        ("AGENT_MAIL_BYPASS", "0"),
+        ("AGENT_MAIL_GUARD_MODE", "block"),
+        ("FILE_RESERVATIONS_ENFORCEMENT_ENABLED", "true"),
+        ("AM_ATC_ENABLED", "false"),
+    ] {
+        cli_env.push((key.to_string(), value.to_string()));
+    }
+    let check_guard = |index: usize, expected: i32| {
+        let out = run_am(
+            &cli_env,
+            Some(env.hostile_repo()),
+            &["guard", "check", "--repo", &project_keys[index]],
+            Some(format!("{}\n", patterns[index]).as_bytes()),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "guard stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    check_guard(0, 1);
+    check_guard(1, 1);
+
+    let before: Vec<_> = artifacts
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    // A real non-directory obstruction fails even for a privileged runner.
+    // Preserve both the old ACTIVE artifacts and the obstructing bytes.
+    let obstruction = b"retain real reservation archive obstruction";
+    let mut blocked_directories = Vec::new();
+    for artifact in &artifacts {
+        let directory = artifact.parent().unwrap().to_path_buf();
+        let saved = directory.with_file_name("file_reservations.before-release");
+        let retained = directory.with_file_name("file_reservations.obstruction.saved");
+        assert!(!saved.exists() && !retained.exists());
+        std::fs::rename(&directory, &saved).unwrap();
+        std::fs::write(&directory, obstruction).unwrap();
+        let error = std::fs::File::create(directory.join(".release-write-probe"))
+            .expect_err("the private archive path must actually reject writes");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        blocked_directories.push((directory, saved, retained));
+    }
+    for (project_key, pattern) in project_keys.iter().zip(patterns) {
+        let released = first.request(
+            "release_file_reservations",
+            json!({
+                "project_key": project_key, "agent_name": "BlueLake", "paths": [pattern]
+            }),
+        );
+        assert_eq!(released["released"], 1, "{released}");
+    }
+    first.stop().unwrap();
+    for (directory, saved, retained) in &blocked_directories {
+        assert_eq!(std::fs::read(directory).unwrap(), obstruction);
+        std::fs::rename(directory, retained).unwrap();
+        std::fs::rename(saved, directory).unwrap();
+        assert_eq!(std::fs::read(retained).unwrap(), obstruction);
+    }
+    for (path, bytes) in artifacts.iter().zip(&before) {
+        assert_eq!(
+            &std::fs::read(path).unwrap(),
+            bytes,
+            "failed write changed old artifact"
+        );
+    }
+    for path in [&first.stdout_path, &first.stderr_path] {
+        let saved = path.with_file_name(format!(
+            "{}.before-restart.saved",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(path, saved).unwrap();
+    }
+
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.display().to_string()).unwrap();
+    let generation = mcp_agent_mail_db::queries::db_generation_id_conn(&conn).unwrap();
+    let mut releases = Vec::new();
+    for (id, artifact) in ids.iter().zip(&artifacts) {
+        assert_eq!(
+            artifact.file_name().unwrap().to_str().unwrap(),
+            format!("id-{id}-g{generation}.json")
+        );
+        let rows = conn
+            .query_sync(
+                "SELECT COALESCE((SELECT released_ts FROM file_reservation_releases l \
+             WHERE l.reservation_id=r.id), r.released_ts) AS released_ts \
+             FROM file_reservations r WHERE r.id=?",
+                &[SqlValue::BigInt(*id)],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let timestamp = rows[0].get_named::<i64>("released_ts").unwrap();
+        assert!(timestamp > 0, "a real committed release is required");
+        releases.push(timestamp);
+    }
+    conn.close_sync().unwrap();
+    let mut foreign: Value = serde_json::from_slice(&before[0]).unwrap();
+    assert_ne!(generation, "ffff");
+    foreign["db_generation"] = json!("ffff");
+    foreign["path_pattern"] = json!("foreign/untouched.rs");
+    let foreign_path = artifacts[0]
+        .parent()
+        .unwrap()
+        .join(format!("id-{}-gffff.json", ids[0]));
+    let foreign_bytes = serde_json::to_vec_pretty(&foreign).unwrap();
+    std::fs::write(&foreign_path, &foreign_bytes).unwrap();
+    let foreign_metadata = std::fs::metadata(&foreign_path).unwrap();
+    let foreign_identity = (
+        foreign_metadata.ino(),
+        foreign_metadata.modified().unwrap(),
+        foreign_metadata.mode(),
+    );
+
+    let stalled = run_am(
+        &cli_env,
+        Some(env.hostile_repo()),
+        &["doctor", "health"],
+        None,
+    );
+    let stalled_text = String::from_utf8_lossy(&stalled.stdout);
+    assert_eq!(stalled.status.code(), Some(1), "{stalled_text}");
+    assert!(!stalled_text.contains("reconciling"), "{stalled_text}");
+
+    let mut busy = mcp_agent_mail_storage::FileLock::new(
+        artifacts[1]
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".archive.lock"),
+    );
+    busy.acquire().unwrap();
+    // Default-on production maintenance, not a read or operator repair. The
+    // first project must converge while an independent project remains busy.
+    let mut restarted = ArchivePressureServer::start_with_env(&env, &[]);
+    let committed_release = |index: usize| {
+        let path = &artifacts[index];
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        if value["released_ts"]
+            .as_str()
+            .and_then(mcp_agent_mail_core::iso_to_micros)
+            != Some(releases[index])
+        {
+            return false;
+        }
+        let Ok(repo) = git2::Repository::open(&env.storage_root) else {
+            return false;
+        };
+        let Ok(tree) = repo.head().and_then(|head| head.peel_to_tree()) else {
+            return false;
+        };
+        let Ok(entry) = tree.get_path(path.strip_prefix(&env.storage_root).unwrap()) else {
+            return false;
+        };
+        repo.find_blob(entry.id())
+            .is_ok_and(|blob| blob.content() == bytes)
+    };
+    let deadline = Instant::now() + Duration::from_secs(105);
+    loop {
+        let progress = mcp_agent_mail_storage::recovery::reservation_reconcile::read_progress(
+            &env.storage_root,
+        );
+        if committed_release(0) && progress.is_some_and(|value| value.last_repair_us.is_some()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline
+                && restarted
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none(),
+            "idle repair did not progress: {}",
+            std::fs::read_to_string(&restarted.stderr_path).unwrap()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        std::fs::read(&artifacts[1]).unwrap(),
+        before[1],
+        "busy project changed prematurely"
+    );
+    let converging = run_am(
+        &cli_env,
+        Some(env.hostile_repo()),
+        &["doctor", "health"],
+        None,
+    );
+    let health = String::from_utf8_lossy(&converging.stdout);
+    assert!(
+        converging.status.success(),
+        "health stdout={health} stderr={}",
+        String::from_utf8_lossy(&converging.stderr)
+    );
+    assert!(
+        health.contains("reconciling") && health.contains("released reservation"),
+        "{health}"
+    );
+    check_guard(0, 0);
+    check_guard(1, 1);
+    drop(busy);
+    let deadline = Instant::now() + Duration::from_secs(105);
+    while !committed_release(1) {
+        assert!(
+            Instant::now() < deadline
+                && restarted
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none(),
+            "contended repair did not converge: {}",
+            std::fs::read_to_string(&restarted.stderr_path).unwrap()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    check_guard(1, 0);
+    let healthy = run_am(
+        &cli_env,
+        Some(env.hostile_repo()),
+        &["doctor", "health"],
+        None,
+    );
+    assert!(
+        healthy.status.success(),
+        "health stdout={} stderr={}",
+        String::from_utf8_lossy(&healthy.stdout),
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    assert!(String::from_utf8_lossy(&healthy.stdout).contains("reservation_parity: ok"));
+    assert_eq!(std::fs::read(&foreign_path).unwrap(), foreign_bytes);
+    let metadata = std::fs::metadata(&foreign_path).unwrap();
+    assert_eq!(
+        (
+            metadata.ino(),
+            metadata.modified().unwrap(),
+            metadata.mode()
+        ),
+        foreign_identity
+    );
+    restarted.stop().unwrap();
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.display().to_string()).unwrap();
+    let rows = conn
+        .query_sync("SELECT COUNT(*) AS total FROM file_reservations", &[])
+        .unwrap();
+    assert_eq!(rows[0].get_named::<i64>("total").unwrap(), 2);
+    for (id, expected) in ids.iter().zip(&releases) {
+        let rows = conn
+            .query_sync(
+                "SELECT COALESCE((SELECT released_ts FROM file_reservation_releases l \
+                 WHERE l.reservation_id=r.id), r.released_ts) AS released_ts \
+                 FROM file_reservations r WHERE r.id=?",
+                &[SqlValue::BigInt(*id)],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("released_ts").unwrap(), *expected);
+    }
+    conn.close_sync().unwrap();
+    eprintln!(
+        "public release/restart/guard/health recovery passed: ids={ids:?} generation={generation}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reservation_parity_shell_suite_uses_cargo_built_binary() {
+    let env = TestEnv::new();
+    let binary = am_bin();
+    let target = binary.parent().unwrap().parent().unwrap();
+    assert_eq!(
+        target.join("debug/am").canonicalize().unwrap(),
+        binary.canonicalize().unwrap()
+    );
+    let out = Command::new("bash")
+        .arg(repo_root().join("tests/e2e/test_reservation_parity.sh"))
+        .env_clear()
+        .envs(env.isolated_env())
+        .env("CARGO_TARGET_DIR", target)
+        .env("E2E_FORCE_BUILD", "0")
+        .env("RCH_REQUIRE_REMOTE", "1")
+        .env("E2E_CARGO_REQUIRE_RCH", "1")
+        .env("AM_E2E_KEEP_TMP", "1")
+        .current_dir(env.hostile_repo())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    eprintln!("reservation parity suite stdout={stdout}\nstderr={stderr}");
+    assert!(out.status.success(), "reservation parity suite failed");
+    for required in [
+        "setup: GoldFox reservation granted through the MCP tool surface",
+        "F1: missing artifact was healed back onto disk by reconcile-on-read",
+        "F1: compatible artifact advances to the authoritative intent revision",
+        "F2: reconcile-on-read preserves conflicting identity byte for byte",
+        "F3: second identical release is a clean released=0 no-op",
+    ] {
+        assert!(
+            stdout.contains(required),
+            "missing populated case: {required}"
+        );
     }
 }
 
@@ -3473,6 +3865,10 @@ fn projects_adopt_dry_run_prints_plan_and_leaves_artifacts_unchanged() {
         stdout
     );
     assert!(
+        stdout.contains("- Plan status: executable; rerun with --apply to perform it"),
+        "expected executable plan status in stdout:\n{stdout}"
+    );
+    assert!(
         source_archive_file.exists(),
         "dry-run should not move source artifacts"
     );
@@ -3507,7 +3903,7 @@ fn agents_create_offline_validates_policy_and_mints_a_sender_token() {
             "--json",
         ];
         args.extend_from_slice(extra);
-        run_am(&env.base_env(), Some(env.tmp.path()), &args, None)
+        run_am_hermetic(&env.isolated_env(), Some(env.tmp.path()), &args)
     };
 
     // No daemon answers (HTTP_PORT=1), so this is the local path; it must
@@ -3529,11 +3925,730 @@ fn agents_create_offline_validates_policy_and_mints_a_sender_token() {
     );
     let value: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(value["name"], "BlueLake", "{value}");
+    assert!(value.get("registration_token").is_none(), "{value}");
+    assert_eq!(value["registration_token_returned"], false);
+    let token = stored_registration_token(&env, "BlueLake");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&token));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+
+    // The secret is saved even though it never appeared in the command output.
+    // A separate fail-closed send proves it can still be used by the CLI.
+    let sent = Command::new(am_bin())
+        .env_clear()
+        .envs(env.isolated_env())
+        .env("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true")
+        .current_dir(env.tmp.path())
+        .args([
+            "mail",
+            "send",
+            "--project",
+            &project_key,
+            "--from",
+            "BlueLake",
+            "--to",
+            "BlueLake",
+            "--subject",
+            "private identity",
+            "--body",
+            "sender credential remains usable",
+            "--json",
+        ])
+        .output()
+        .expect("send with privately saved create token");
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(receipt["verified_sender"], true);
+
+    let shown = create(&["-n", "RedPeak", "--show-token"]);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let value: Value = serde_json::from_slice(&shown.stdout).expect("valid JSON");
     assert!(
         value["registration_token"]
             .as_str()
             .is_some_and(|token| !token.is_empty()),
-        "an offline-created agent gets a sender token: {value}"
+        "--show-token explicitly exports an offline-created agent's token: {value}"
+    );
+    assert_eq!(
+        value["registration_token"],
+        stored_registration_token(&env, "RedPeak")
+    );
+}
+
+fn stored_registration_token(env: &TestEnv, agent: &str) -> String {
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap())
+        .expect("open isolated mailbox to inspect persisted token");
+    let rows = conn
+        .query_sync(
+            "SELECT registration_token FROM agents WHERE name = ?",
+            &[SqlValue::Text(agent.to_string())],
+        )
+        .expect("read registration token");
+    assert_eq!(rows.len(), 1, "fixture has exactly one matching agent");
+    let token = rows[0].get_named::<String>("registration_token").unwrap();
+    assert!(
+        !token.is_empty(),
+        "persisted registration token must be usable"
+    );
+    conn.close_sync()
+        .expect("close token inspection connection");
+    token
+}
+
+#[test]
+fn agent_token_lifecycle_offline_preserves_identity_and_rejects_revoked_credentials() {
+    let env = TestEnv::new();
+    let project = env.hostile_repo().to_str().unwrap();
+    let vars = env.isolated_env();
+    let run = |args: &[&str]| run_am_hermetic(&vars, Some(env.hostile_repo()), args);
+    let registered = run(&[
+        "agents",
+        "register",
+        "--project",
+        project,
+        "--name",
+        "token-worker",
+        "--program",
+        "codex-cli",
+        "--model",
+        "test",
+        "--task",
+        "preserve profile",
+        "--json",
+    ]);
+    assert!(
+        registered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&registered.stderr)
+    );
+    let original_token = stored_registration_token(&env, "token-worker");
+    let original_file = env.tmp.path().join("original-token.txt");
+    std::fs::write(&original_file, &original_token).unwrap();
+    let show_args = [
+        "agents",
+        "show",
+        "token-worker",
+        "--project",
+        project,
+        "--json",
+    ];
+    let before = run(&show_args);
+    assert!(
+        before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+
+    let rotated = run(&[
+        "agents",
+        "rotate-token",
+        "--project",
+        project,
+        "--agent",
+        "TOKEN-WORKER",
+        "--json",
+    ]);
+    assert!(
+        rotated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&rotated.stdout).unwrap();
+    assert_eq!(receipt["token_status"], "rotated");
+    assert_eq!(receipt["registration_token_returned"], false);
+    assert!(receipt.get("registration_token").is_none());
+    let replacement = stored_registration_token(&env, "token-worker");
+    assert_ne!(replacement, original_token);
+    for bytes in [&rotated.stdout, &rotated.stderr] {
+        let output = String::from_utf8_lossy(bytes);
+        assert!(!output.contains(&replacement));
+        assert!(!output.contains(&original_token));
+    }
+    let after = run(&show_args);
+    assert!(
+        after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+    for field in [
+        "id",
+        "name",
+        "program",
+        "model",
+        "task_description",
+        "inception_ts",
+        "last_active_ts",
+        "attachments_policy",
+    ] {
+        assert_eq!(
+            after[field], before[field],
+            "rotation must preserve {field}"
+        );
+    }
+
+    // A stale explicit token cannot win a second mutation or fall back to the
+    // current private credential, even though that valid credential exists.
+    for command in ["rotate-token", "revoke-token"] {
+        let refused = run(&[
+            "agents",
+            command,
+            "--project",
+            project,
+            "--agent",
+            "token-worker",
+            "--sender-token-file",
+            original_file.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&refused.stderr).contains(&original_token));
+        assert_eq!(stored_registration_token(&env, "token-worker"), replacement);
+    }
+    let send_args = [
+        "mail",
+        "send",
+        "--project",
+        project,
+        "--from",
+        "token-worker",
+        "--to",
+        "token-worker",
+        "--subject",
+        "lifecycle history",
+        "--body",
+        "keep this message",
+        "--json",
+    ];
+    let sent = run(&send_args);
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let sent: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent["verified_sender"], true);
+    let replacement_file = env.tmp.path().join("replacement-token.txt");
+    std::fs::write(&replacement_file, &replacement).unwrap();
+    let identity_files: Vec<_> = std::fs::read_dir(env.storage_root.join(".identity"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(identity_files.len(), 1);
+
+    let revoked = run(&[
+        "agents",
+        "revoke-token",
+        "--project",
+        project,
+        "--agent",
+        "token-worker",
+        "--json",
+    ]);
+    assert!(
+        revoked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&revoked.stdout).unwrap();
+    assert_eq!(receipt["token_status"], "revoked");
+    assert!(receipt.get("registration_token").is_none());
+    assert_eq!(receipt["registration_token_returned"], false);
+    assert!(
+        identity_files[0].is_file(),
+        "revocation preserves the identity file"
+    );
+    let private: Value =
+        serde_json::from_slice(&std::fs::read(&identity_files[0]).unwrap()).unwrap();
+    assert_eq!(private["sender_token"], "");
+    assert_eq!(private["agent_name"], "token-worker");
+
+    // The default profile permits tokenless sends; explicitly presenting the
+    // revoked bearer must still fail and must not insert another message.
+    let mut stale_send = send_args.to_vec();
+    stale_send.extend(["--sender-token-file", replacement_file.to_str().unwrap()]);
+    let refused = run(&stale_send);
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains(&replacement));
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
+    let rows = conn.query_sync(
+        "SELECT COUNT(*) AS n FROM agents WHERE name = ? AND registration_token IS NULL AND retired_at IS NULL",
+        &[SqlValue::Text("token-worker".into())],
+    ).unwrap();
+    assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 1);
+    let rows = conn
+        .query_sync("SELECT COUNT(*) AS n FROM messages", &[])
+        .unwrap();
+    assert_eq!(
+        rows[0].get_named::<i64>("n").unwrap(),
+        1,
+        "revocation preserves history and rejected sends write nothing"
+    );
+    conn.close_sync().unwrap();
+
+    let mut fail_closed_vars = vars.clone();
+    fail_closed_vars.push(("MESSAGING_FAIL_CLOSED_SEND_PROFILE".into(), "true".into()));
+    let refused = run_am_hermetic(&fail_closed_vars, Some(env.hostile_repo()), &send_args);
+    assert!(
+        !refused.status.success(),
+        "tokenless private state cannot satisfy fail-closed sending"
+    );
+    let unverified = run(&send_args);
+    assert!(
+        unverified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unverified.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&unverified.stdout).unwrap();
+    assert_eq!(
+        receipt["verified_sender"], false,
+        "trusted-local tokenless behavior stays available"
+    );
+}
+
+#[test]
+fn agent_token_lifecycle_real_server_keeps_rotation_private_and_clears_saved_token() {
+    let env = TestEnv::new();
+    let project = env.hostile_repo().to_str().unwrap();
+    let registered = run_am_hermetic(
+        &env.isolated_env(),
+        Some(env.hostile_repo()),
+        &[
+            "agents",
+            "register",
+            "--project",
+            project,
+            "--name",
+            "remote-token-worker",
+            "--program",
+            "codex-cli",
+            "--model",
+            "test",
+            "--json",
+        ],
+    );
+    assert!(
+        registered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&registered.stderr)
+    );
+    let mut previous = stored_registration_token(&env, "remote-token-worker");
+    let stale_file = env.tmp.path().join("stale-remote-token.txt");
+    std::fs::write(&stale_file, &previous).unwrap();
+    let port = unused_loopback_port();
+    let _server = reservation_read_start_server(&env, port);
+    let forbidden_local_db = env.tmp.path().join("token-client-must-not-open.sqlite3");
+    let client_env = reservation_read_env(
+        &env,
+        port,
+        &format!("sqlite:///{}", forbidden_local_db.display()),
+    );
+    let run = |args: &[&str]| run_am_hermetic(&client_env, Some(env.hostile_repo()), args);
+    for format in ["table", "json", "toon"] {
+        for show_token in [false, true] {
+            let mut args = vec![
+                "agents",
+                "rotate-token",
+                "--project",
+                project,
+                "--agent",
+                "remote-token-worker",
+                "--format",
+                format,
+            ];
+            if show_token {
+                args.push("--show-token");
+            }
+            let rotated = run(&args);
+            assert!(
+                rotated.status.success(),
+                "{}",
+                String::from_utf8_lossy(&rotated.stderr)
+            );
+            let records: Vec<Value> = std::fs::read_dir(env.storage_root.join(".identity"))
+                .unwrap()
+                .map(|entry| {
+                    serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()
+                })
+                .collect();
+            assert_eq!(records.len(), 1);
+            let replacement = records[0]["sender_token"].as_str().unwrap();
+            assert!(!replacement.is_empty());
+            assert_ne!(replacement, previous);
+            let stdout = String::from_utf8_lossy(&rotated.stdout);
+            assert_eq!(stdout.contains(replacement), show_token, "{format}");
+            assert!(!stdout.contains(&previous));
+            assert!(!String::from_utf8_lossy(&rotated.stderr).contains(replacement));
+            if format == "json" {
+                let receipt: Value = serde_json::from_slice(&rotated.stdout).unwrap();
+                assert_eq!(receipt["registration_token_returned"], show_token);
+                assert_eq!(receipt.get("registration_token").is_some(), show_token);
+            }
+            previous = replacement.to_string();
+        }
+    }
+    let rejected = run(&[
+        "agents",
+        "revoke-token",
+        "--project",
+        project,
+        "--agent",
+        "remote-token-worker",
+        "--sender-token-file",
+        stale_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    let send = [
+        "mail",
+        "send",
+        "--project",
+        project,
+        "--from",
+        "remote-token-worker",
+        "--to",
+        "remote-token-worker",
+        "--subject",
+        "HTTP token rotation",
+        "--body",
+        "private replacement works",
+        "--json",
+    ];
+    let sent = run(&send);
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(receipt["verified_sender"], true);
+    let revoked_file = env.tmp.path().join("revoked-remote-token.txt");
+    std::fs::write(&revoked_file, &previous).unwrap();
+    let revoked = run(&[
+        "agents",
+        "revoke-token",
+        "--project",
+        project,
+        "--agent",
+        "remote-token-worker",
+        "--json",
+    ]);
+    assert!(
+        revoked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&revoked.stdout).contains(&previous));
+    assert!(!String::from_utf8_lossy(&revoked.stderr).contains(&previous));
+    let mut stale_send = send.to_vec();
+    stale_send.extend(["--sender-token-file", revoked_file.to_str().unwrap()]);
+    let refused = run(&stale_send);
+    assert!(
+        !refused.status.success(),
+        "HTTP must reject an explicitly revoked bearer"
+    );
+    assert!(
+        !forbidden_local_db.exists(),
+        "live lifecycle requests must never open the local fallback"
+    );
+}
+
+#[test]
+fn agent_token_lifecycle_reports_private_state_failure_after_server_mutation() {
+    for command in ["rotate-token", "revoke-token"] {
+        let env = TestEnv::new();
+        let project = env.hostile_repo().to_str().unwrap();
+        let run =
+            |args: &[&str]| run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), args);
+        let registered = run(&[
+            "agents",
+            "register",
+            "--project",
+            project,
+            "--name",
+            "save-failure-worker",
+            "--program",
+            "codex-cli",
+            "--model",
+            "test",
+            "--json",
+        ]);
+        assert!(
+            registered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&registered.stderr)
+        );
+        let token = stored_registration_token(&env, "save-failure-worker");
+        let token_file = env.tmp.path().join("current-token.txt");
+        std::fs::write(&token_file, &token).unwrap();
+        let private_path = env.storage_root.join(".identity");
+        std::fs::rename(
+            &private_path,
+            env.storage_root.join("saved-private-identity"),
+        )
+        .unwrap();
+        std::fs::write(&private_path, b"preserve obstruction").unwrap();
+        let failed = run(&[
+            "agents",
+            command,
+            "--project",
+            project,
+            "--agent",
+            "save-failure-worker",
+            "--sender-token-file",
+            token_file.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            error.contains("private identity state could not be updated"),
+            "{error}"
+        );
+        assert!(
+            error.contains("previous token no longer authorizes"),
+            "{error}"
+        );
+        assert!(!error.contains(&token));
+        assert_eq!(
+            std::fs::read(&private_path).unwrap(),
+            b"preserve obstruction"
+        );
+        if command == "rotate-token" {
+            let replacement = stored_registration_token(&env, "save-failure-worker");
+            assert_ne!(replacement, token);
+            assert!(!error.contains(&replacement));
+        } else {
+            let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
+            let rows = conn
+                .query_sync(
+                    "SELECT COUNT(*) AS n FROM agents WHERE registration_token IS NULL",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 1);
+            conn.close_sync().unwrap();
+        }
+    }
+}
+
+#[test]
+fn agent_registration_reports_private_token_save_failure_without_echoing_the_secret() {
+    for command in ["register", "create"] {
+        let env = TestEnv::new();
+        let project = env.hostile_repo().to_str().unwrap();
+        let identity_path = env.storage_root.join(".identity");
+        std::fs::write(&identity_path, b"preserve this obstruction").unwrap();
+        let mut args = vec![
+            "agents",
+            command,
+            "--project",
+            project,
+            "-n",
+            "private-worker",
+            "--program",
+            "codex-cli",
+            "--model",
+            "test",
+            "--json",
+        ];
+        let failed = run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), &args);
+        assert!(!failed.status.success());
+        assert!(
+            failed.stdout.is_empty(),
+            "failed save must not emit success JSON"
+        );
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            error.contains("sender credential could not be saved privately"),
+            "{error}"
+        );
+        assert!(
+            error.contains("registration completed"),
+            "partial effect must be explicit: {error}"
+        );
+        let token = stored_registration_token(&env, "private-worker");
+        assert!(!error.contains(&token));
+        assert_eq!(
+            std::fs::read(&identity_path).unwrap(),
+            b"preserve this obstruction"
+        );
+
+        // Repair the fixture without removing the obstruction, then follow the
+        // command's recovery guidance. Re-registration replaces the stranded
+        // credential with a new one and persists it privately.
+        std::fs::rename(
+            &identity_path,
+            env.storage_root.join("identity-obstruction.saved"),
+        )
+        .unwrap();
+        args[1] = "register";
+        let retried = run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), &args);
+        assert!(
+            retried.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retried.stderr)
+        );
+        let payload: Value = serde_json::from_slice(&retried.stdout).unwrap();
+        assert!(payload.get("registration_token").is_none());
+        assert_eq!(payload["registration_token_returned"], false);
+        let replacement = stored_registration_token(&env, "private-worker");
+        assert_ne!(token, replacement);
+        for output in [&retried.stdout, &retried.stderr] {
+            let text = String::from_utf8_lossy(output);
+            assert!(!text.contains(&token));
+            assert!(!text.contains(&replacement));
+        }
+    }
+}
+
+#[test]
+fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
+    let env = TestEnv::new();
+    let project = env.hostile_repo().to_str().unwrap();
+    let seed = run_am_hermetic(
+        &env.isolated_env(),
+        Some(env.hostile_repo()),
+        &[
+            "agents",
+            "register",
+            "--project",
+            project,
+            "-n",
+            "seed-worker",
+            "--program",
+            "codex-cli",
+            "--model",
+            "test",
+            "--json",
+        ],
+    );
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let port = unused_loopback_port();
+    let _server = reservation_read_start_server(&env, port);
+    // The daemon owns the real mailbox. A distinct, absent client database
+    // proves these CLI requests used HTTP rather than a local fallback.
+    let forbidden_local_db = env
+        .tmp
+        .path()
+        .join("registration-client-must-not-open.sqlite3");
+    let client_env = reservation_read_env(
+        &env,
+        port,
+        &format!("sqlite:///{}", forbidden_local_db.display()),
+    );
+
+    for command in ["register", "create"] {
+        for format in ["table", "json", "toon"] {
+            for show_token in [false, true] {
+                let name = format!("output-{command}-{format}-{show_token}");
+                let mut args = vec![
+                    "agents",
+                    command,
+                    "--project",
+                    project,
+                    "-n",
+                    &name,
+                    "--program",
+                    "codex-cli",
+                    "--model",
+                    "test",
+                    "--format",
+                    format,
+                ];
+                if show_token {
+                    args.push("--show-token");
+                }
+                let out = run_am_hermetic(&client_env, Some(env.hostile_repo()), &args);
+                assert!(
+                    out.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let records: Vec<_> = std::fs::read_dir(env.storage_root.join(".identity"))
+                    .expect("private sender state directory")
+                    .map(|entry| entry.unwrap().path())
+                    .filter_map(|path| {
+                        let state: Value =
+                            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                        (state["agent_name"] == name).then_some((path, state))
+                    })
+                    .collect();
+                assert_eq!(records.len(), 1, "the CLI persisted this exact identity");
+                let (path, state) = &records[0];
+                let token = state["sender_token"].as_str().expect("saved sender token");
+                assert!(!token.is_empty());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                        0
+                    );
+                }
+                #[cfg(not(unix))]
+                let _ = path;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(stdout.contains(token), show_token, "{args:?}");
+                assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+                if format == "json" {
+                    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    if show_token {
+                        assert_eq!(payload["registration_token"], token);
+                    } else {
+                        assert!(payload.get("registration_token").is_none());
+                        assert_eq!(payload["registration_token_returned"], false);
+                    }
+                }
+                if !show_token && format == "json" {
+                    let sent = run_am_hermetic(
+                        &client_env,
+                        Some(env.hostile_repo()),
+                        &[
+                            "mail",
+                            "send",
+                            "--project",
+                            project,
+                            "--from",
+                            &name,
+                            "--to",
+                            &name,
+                            "--subject",
+                            "private HTTP credential",
+                            "--body",
+                            "saved token survives output redaction",
+                            "--json",
+                        ],
+                    );
+                    assert!(
+                        sent.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&sent.stderr)
+                    );
+                    let receipt: Value = serde_json::from_slice(&sent.stdout).unwrap();
+                    assert_eq!(receipt["verified_sender"], true);
+                }
+            }
+        }
+    }
+    assert!(
+        !forbidden_local_db.exists(),
+        "HTTP success must never open the local fallback"
     );
 }
 
@@ -3677,19 +4792,27 @@ fn projects_adopt_apply_cross_repo_refuses_and_keeps_source_artifacts() {
         &["projects", "adopt", &source_key, &target_key, "--apply"],
         None,
     );
-    if !out.status.success() {
+    // GH#366: a refused --apply must not exit 0, or a script would read the
+    // refusal as a completed move.
+    if out.status.code() != Some(1) {
         write_artifact(
             "projects_adopt_apply_cross_repo_refusal",
             &["projects", "adopt", &source_key, &target_key, "--apply"],
             &out,
         );
         panic!(
-            "expected success with refusal semantics\nstdout:\n{}\nstderr:\n{}",
+            "expected exit 1 for a refused adopt, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("- Plan status: refused; nothing was changed"),
+        "expected refused plan status in stdout:\n{stdout}"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains(
@@ -3711,6 +4834,165 @@ fn projects_adopt_apply_cross_repo_refuses_and_keeps_source_artifacts() {
     assert!(
         !target_archive_file.exists(),
         "cross-repo refusal should not create target artifacts"
+    );
+}
+
+#[test]
+fn projects_adopt_refuses_non_git_keys_in_dry_run_and_apply() {
+    // GH#366: two registered keys that are plain directories, not checkouts.
+    let env = TestEnv::new();
+    init_cli_schema(&env.db_path);
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.display().to_string())
+        .expect("open sqlite db");
+    let tmp_root = env.tmp.path().canonicalize().expect("canonical tmp root");
+    let source_dir = tmp_root.join("plain_source");
+    let target_dir = tmp_root.join("plain_target");
+    std::fs::create_dir_all(&source_dir).expect("create source dir");
+    std::fs::create_dir_all(&target_dir).expect("create target dir");
+    let source_key = source_dir.display().to_string();
+    let target_key = target_dir.display().to_string();
+    insert_project(&conn, 1, "plain-source", &source_key);
+    insert_project(&conn, 2, "plain-target", &target_key);
+    drop(conn);
+
+    // Keep Git discovery inside the temp root, so a checkout that happens to
+    // enclose the test's temp directory cannot make the keys look related.
+    let mut env_vars = env.base_env();
+    env_vars.push((
+        "GIT_CEILING_DIRECTORIES".to_string(),
+        tmp_root.display().to_string(),
+    ));
+    for args in [
+        vec![
+            "projects",
+            "adopt",
+            source_key.as_str(),
+            target_key.as_str(),
+        ],
+        vec![
+            "projects",
+            "adopt",
+            source_key.as_str(),
+            target_key.as_str(),
+            "--apply",
+        ],
+    ] {
+        let out = run_am(&env_vars, Some(&tmp_root), &args, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "args={args:?}: a refused plan must exit 1\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("- Same repo (git-common-dir): no"),
+            "args={args:?}: stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("- Plan status: refused; nothing was changed")
+                && !stdout.contains("Plan status: executable"),
+            "args={args:?}: stdout:\n{stdout}"
+        );
+        assert!(
+            stderr.contains("A project key outside a Git repository cannot be re-keyed"),
+            "args={args:?}: stderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !env.storage_root
+            .join("projects")
+            .join("plain-target")
+            .join("aliases.json")
+            .exists(),
+        "a refused adopt must not write aliases.json"
+    );
+}
+
+#[test]
+fn projects_adopt_accepts_keys_at_different_depths_of_one_checkout() {
+    // `git rev-parse --git-common-dir` is relative to the directory it ran in,
+    // so keys at different depths print different relative paths.
+    let env = TestEnv::new();
+    init_cli_schema(&env.db_path);
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.display().to_string())
+        .expect("open sqlite db");
+    let tmp_root = env.tmp.path().canonicalize().expect("canonical tmp root");
+    let repo_root = tmp_root.join("checkout");
+    init_git_repo(&repo_root);
+    let nested = repo_root.join("crates").join("app");
+    std::fs::create_dir_all(&nested).expect("create nested dir");
+    let source_key = repo_root.display().to_string();
+    let target_key = nested.display().to_string();
+    insert_project(&conn, 1, "checkout-root", &source_key);
+    insert_project(&conn, 2, "checkout-nested", &target_key);
+    drop(conn);
+
+    let args = [
+        "projects",
+        "adopt",
+        source_key.as_str(),
+        target_key.as_str(),
+    ];
+    let out = run_am(&env.base_env(), Some(env.tmp.path()), &args, None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "two directories of one checkout must merge\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("- Same repo (git-common-dir): yes")
+            && stdout.contains("- Plan status: executable; rerun with --apply to perform it"),
+        "expected an executable same-repo plan:\n{stdout}"
+    );
+}
+
+#[test]
+fn projects_adopt_refuses_separate_repositories_nested_in_a_parent_repository() {
+    // Keys one level below two different repositories print the same `../.git`.
+    // Resolved against the repository root, both landed on the parent's `.git`
+    // and an unrelated pair looked like one repository.
+    let env = TestEnv::new();
+    init_cli_schema(&env.db_path);
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.display().to_string())
+        .expect("open sqlite db");
+    let tmp_root = env.tmp.path().canonicalize().expect("canonical tmp root");
+    let parent = tmp_root.join("parent");
+    init_git_repo(&parent);
+    let first_repo = parent.join("first");
+    let second_repo = parent.join("second");
+    init_git_repo(&first_repo);
+    init_git_repo(&second_repo);
+    let source_dir = first_repo.join("src");
+    let target_dir = second_repo.join("src");
+    std::fs::create_dir_all(&source_dir).expect("create source dir");
+    std::fs::create_dir_all(&target_dir).expect("create target dir");
+    let source_key = source_dir.display().to_string();
+    let target_key = target_dir.display().to_string();
+    insert_project(&conn, 1, "first-src", &source_key);
+    insert_project(&conn, 2, "second-src", &target_key);
+    drop(conn);
+
+    let args = [
+        "projects",
+        "adopt",
+        source_key.as_str(),
+        target_key.as_str(),
+    ];
+    let out = run_am(&env.base_env(), Some(env.tmp.path()), &args, None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "separate repositories must not merge\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("- Same repo (git-common-dir): no")
+            && stdout.contains("- Plan status: refused; nothing was changed"),
+        "expected a refused plan:\n{stdout}"
     );
 }
 
@@ -3818,6 +5100,12 @@ fn projects_adopt_apply_duplicate_agent_name_conflict_exits_nonzero() {
         stderr
     );
     assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("- Plan status: refused; nothing was changed"),
+        "expected the refused status line:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
         source_archive_file.exists(),
         "conflict should preserve source artifacts"
     );
@@ -3830,6 +5118,43 @@ fn projects_adopt_apply_duplicate_agent_name_conflict_exits_nonzero() {
     assert!(
         !target_archive_file.exists(),
         "conflict should not move artifacts to target"
+    );
+}
+
+#[test]
+fn projects_adopt_dry_run_refuses_duplicate_agent_name_conflict() {
+    // --apply refuses this pair, so the dry run must not call it executable.
+    let env = TestEnv::new();
+    let (_source_slug, _target_slug, source_key, target_key) = seed_projects_for_adopt(&env, true);
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.display().to_string())
+        .expect("open sqlite db");
+    insert_agent(&conn, 101, 1, "GreenCastle", "test", "test");
+    insert_agent(&conn, 202, 2, "greencastle", "test", "test");
+    drop(conn);
+
+    let out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["projects", "adopt", &source_key, &target_key],
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a dry run of a conflicting pair must exit 1\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("- Plan status: refused; nothing was changed")
+            && !stdout.contains("- Plan status: executable"),
+        "expected a refused plan:\n{stdout}"
+    );
+    assert!(
+        stderr
+            .to_ascii_lowercase()
+            .contains("agent name conflicts in target project"),
+        "expected the conflict reason in stderr:\n{stderr}"
     );
 }
 
@@ -4785,6 +6110,7 @@ fn startup_recovery_crash_replay_writes_artifacts_and_smokes_repair_and_reconstr
         "before doctor output should identify the archive-backed reconstruct fixture:\n{reconstruct_before_text}"
     );
 
+    let reconstruct_archive_before = snapshot_tree(&reconstruct_env.storage_root.join("projects"));
     let reconstruct_startup =
         run_startup_server_once_at_with_env(&reconstruct_env_vars, &reconstruct_project_path);
     write_text_artifact(
@@ -4802,13 +6128,150 @@ fn startup_recovery_crash_replay_writes_artifacts_and_smokes_repair_and_reconstr
         reconstruct_startup.stdout, reconstruct_startup.stderr
     );
     assert!(
-        reconstruct_startup_combined.contains("Automatic mailbox reconstruction completed"),
-        "startup output should show automatic reconstruction completion:\n{reconstruct_startup_combined}"
+        !reconstruct_startup.timed_out && reconstruct_startup.exit_code == Some(1),
+        "archive-only startup must refuse before serving:\n{reconstruct_startup_combined}"
+    );
+    assert!(
+        reconstruct_startup_combined.contains("--allow-state-loss")
+            && !reconstruct_startup_combined.contains("Automatic mailbox reconstruction completed"),
+        "startup must explain the required explicit recovery decision:\n{reconstruct_startup_combined}"
     );
     assert!(
         !reconstruct_startup_combined.contains("RefCell already borrowed")
             && !reconstruct_startup_combined.contains("panicked at"),
         "startup reconstruct replay must not panic:\n{reconstruct_startup_combined}"
+    );
+    assert!(
+        !reconstruct_env.db_path.exists(),
+        "refused startup must not publish a database with lost coordination state"
+    );
+    assert_eq!(
+        snapshot_tree(&reconstruct_env.storage_root.join("projects")),
+        reconstruct_archive_before,
+        "refused startup must preserve authoritative archive evidence"
+    );
+
+    // A retry with ordinary mutation confirmation must stay refused, even
+    // though startup retained an inspectable reconstruction candidate nearby.
+    let reconstruct_refused = run_am(
+        &reconstruct_env_vars,
+        Some(&reconstruct_project_path),
+        &["doctor", "reconstruct", "--yes", "--json"],
+        None,
+    );
+    write_text_artifact(
+        &run_root,
+        "reconstruct_refused.json",
+        &String::from_utf8_lossy(&reconstruct_refused.stdout),
+    );
+    write_text_artifact(
+        &run_root,
+        "reconstruct_refused.stderr.txt",
+        &String::from_utf8_lossy(&reconstruct_refused.stderr),
+    );
+    assert_eq!(reconstruct_refused.status.code(), Some(1));
+    let reconstruct_refused_json: Value = serde_json::from_slice(&reconstruct_refused.stdout)
+        .expect("refused reconstruct must produce a structured loss disclosure");
+    assert_eq!(reconstruct_refused_json["status"], "refused");
+    assert!(reconstruct_refused_json["salvage"].is_null());
+    assert_eq!(reconstruct_refused_json["salvage_outcome"], "archive_only");
+    assert_eq!(
+        reconstruct_refused_json["recovery_checkpoint_present"],
+        false
+    );
+    assert_eq!(reconstruct_refused_json["archived_receipts"], 0);
+    assert_eq!(reconstruct_refused_json["archived_contacts"], 0);
+    assert!(reconstruct_refused_json["delivery_cursor_reset_floor"].is_null());
+    assert!(reconstruct_refused_json["recovery_state_limitations"].is_array());
+    assert_eq!(reconstruct_refused_json["requires_lossy_recovery"], true);
+    assert_eq!(reconstruct_refused_json["allow_state_loss"], false);
+    assert_eq!(reconstruct_refused_json["actions_taken"], 0);
+    assert!(
+        !reconstruct_refused_json["state_loss_risks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(Path::new(reconstruct_refused_json["candidate_path"].as_str().unwrap()).is_file());
+    assert!(!reconstruct_env.db_path.exists());
+    assert_eq!(
+        snapshot_tree(&reconstruct_env.storage_root.join("projects")),
+        reconstruct_archive_before
+    );
+
+    // Explicit operator acceptance is the recovery path for this fixture;
+    // preserve all subsequent native health, search, and transport assertions.
+    let reconstruct_operator = run_am(
+        &reconstruct_env_vars,
+        Some(&reconstruct_project_path),
+        &[
+            "doctor",
+            "reconstruct",
+            "--yes",
+            "--allow-state-loss",
+            "--json",
+        ],
+        None,
+    );
+    write_text_artifact(
+        &run_root,
+        "reconstruct_operator.json",
+        &String::from_utf8_lossy(&reconstruct_operator.stdout),
+    );
+    write_text_artifact(
+        &run_root,
+        "reconstruct_operator.stderr.txt",
+        &String::from_utf8_lossy(&reconstruct_operator.stderr),
+    );
+    assert!(
+        reconstruct_operator.status.success(),
+        "explicit archive-only recovery must succeed:\n{}",
+        String::from_utf8_lossy(&reconstruct_operator.stderr)
+    );
+    let reconstruct_operator_json: Value =
+        serde_json::from_slice(&reconstruct_operator.stdout).expect("accepted reconstruct JSON");
+    assert_eq!(reconstruct_operator_json["status"], "ok");
+    assert_eq!(reconstruct_operator_json["requires_lossy_recovery"], true);
+    assert_eq!(reconstruct_operator_json["allow_state_loss"], true);
+    assert!(reconstruct_operator_json["salvage"].is_null());
+    assert_eq!(reconstruct_operator_json["salvage_outcome"], "archive_only");
+    assert_eq!(
+        reconstruct_operator_json["recovery_checkpoint_present"],
+        false
+    );
+    assert_eq!(reconstruct_operator_json["archived_receipts"], 0);
+    assert_eq!(reconstruct_operator_json["archived_contacts"], 0);
+    assert!(reconstruct_operator_json["delivery_cursor_reset_floor"].is_null());
+    assert!(reconstruct_operator_json["recovery_state_limitations"].is_array());
+    assert!(
+        !reconstruct_operator_json["state_loss_risks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(reconstruct_operator_json["recovered"]["messages"], 1);
+    assert!(
+        String::from_utf8_lossy(&reconstruct_operator.stderr)
+            .contains("WARNING: --allow-state-loss")
+    );
+
+    let reconstruct_restart =
+        run_startup_server_once_at_with_env(&reconstruct_env_vars, &reconstruct_project_path);
+    write_text_artifact(
+        &run_root,
+        "reconstruct_restart_stdout.txt",
+        &reconstruct_restart.stdout,
+    );
+    write_text_artifact(
+        &run_root,
+        "reconstruct_restart_stderr.txt",
+        &reconstruct_restart.stderr,
+    );
+    assert!(
+        !reconstruct_restart.timed_out && reconstruct_restart.exit_code == Some(0),
+        "the explicitly recovered mailbox must restart successfully:\n{}\n{}",
+        reconstruct_restart.stdout,
+        reconstruct_restart.stderr
     );
 
     let reconstruct_after = run_am(
@@ -4835,7 +6298,10 @@ fn startup_recovery_crash_replay_writes_artifacts_and_smokes_repair_and_reconstr
     );
     let reconstruct_after_json: Value = serde_json::from_slice(&reconstruct_after.stdout)
         .expect("reconstruct after doctor JSON should parse");
-    assert_doctor_mailbox_recovered(&reconstruct_after_json, "after startup reconstruct");
+    assert_doctor_mailbox_recovered(
+        &reconstruct_after_json,
+        "after explicit reconstruct and restart",
+    );
 
     let reconstruct_doctor_health = run_am(
         &reconstruct_env_vars,
@@ -5021,7 +6487,18 @@ fn startup_recovery_crash_replay_writes_artifacts_and_smokes_repair_and_reconstr
                 "exit_code": reconstruct_startup.exit_code,
                 "timed_out": reconstruct_startup.timed_out,
                 "reconstruct_completed": reconstruct_startup_combined.contains("Automatic mailbox reconstruction completed"),
+                "state_loss_refused": reconstruct_startup_combined.contains("--allow-state-loss"),
                 "refcell_panic_seen": reconstruct_startup_combined.contains("RefCell already borrowed"),
+            },
+            "reconstruct_operator": {
+                "exit_code": reconstruct_operator.status.code(),
+                "requires_lossy_recovery": reconstruct_operator_json["requires_lossy_recovery"],
+                "allow_state_loss": reconstruct_operator_json["allow_state_loss"],
+                "state_loss_risks": reconstruct_operator_json["state_loss_risks"],
+            },
+            "reconstruct_restart": {
+                "exit_code": reconstruct_restart.exit_code,
+                "timed_out": reconstruct_restart.timed_out,
             },
             "doctor": {
                 "before_healthy": before_json.get("healthy").and_then(Value::as_bool),
@@ -5739,6 +7216,11 @@ fn reservation_reads_direct_and_real_server_preserve_output_without_local_admiss
             ],
         );
         reservation_read_failed_closed(&unauthorized);
+        assert!(
+            String::from_utf8_lossy(&unauthorized.stderr).contains("authentication failed"),
+            "HTTP authentication rejection lost its classification: {}",
+            String::from_utf8_lossy(&unauthorized.stderr)
+        );
     }
     let unknown = run_am_hermetic(
         &server_env,
@@ -5772,6 +7254,423 @@ fn reservation_reads_direct_and_real_server_preserve_output_without_local_admiss
         ],
     );
     reservation_read_failed_closed(&offline);
+}
+
+fn reservation_history_fixture(count: i64, reason: &str) -> (TestEnv, String, String) {
+    use std::fmt::Write as _;
+
+    let (env, project, slug) = reservation_read_fixture();
+    let conn = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
+    insert_agent(&conn, 3, 1, "RetiredVale", "test", "test");
+    conn.execute_raw("UPDATE agents SET retired_at=1704067500000000 WHERE id=3; BEGIN")
+        .unwrap();
+    // Batched inserts keep this real persisted >10,000-row fixture affordable.
+    for start in (7..=count).step_by(250) {
+        let end = count.min(start + 249);
+        let mut sql = String::from(
+            "INSERT INTO file_reservations \
+             (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) VALUES ",
+        );
+        let mut params = Vec::new();
+        for id in start..=end {
+            if id != start {
+                sql.push(',');
+            }
+            write!(
+                sql,
+                "({id}, 1, 3, 'history/{id:05}.rs', 1, ?, {}, 4102444800000000)",
+                1_704_067_200_000_000_i64 + id
+            )
+            .unwrap();
+            params.push(SqlValue::Text(reason.to_string()));
+        }
+        conn.execute_sync(&sql, &params).unwrap();
+    }
+    conn.execute_raw(
+        "UPDATE file_reservations SET released_ts=1704067400000000 WHERE id>=7 AND id%2=0; \
+         INSERT INTO file_reservation_releases (reservation_id, released_ts) \
+         SELECT id, 1704067400000000 FROM file_reservations WHERE id>=7 AND id%2=1; COMMIT",
+    )
+    .unwrap();
+    conn.close_sync().unwrap();
+    mcp_agent_mail_db::pool::wal_checkpoint_truncate_path(&env.db_path).unwrap();
+    (env, project, slug)
+}
+
+fn reservation_read_http_rpc(port: u16, bearer: Option<&str>, request: &Value) -> (u16, Value) {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut socket =
+        std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(45)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body = request.to_string();
+    write!(
+        socket,
+        "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: mcp_agent_mail_rust-agent\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    )
+    .unwrap();
+    if let Some(bearer) = bearer {
+        write!(socket, "Authorization: Bearer {bearer}\r\n").unwrap();
+    }
+    write!(socket, "\r\n{body}").unwrap();
+    let mut response = Vec::new();
+    socket
+        .take(12 * 1024 * 1024)
+        .read_to_end(&mut response)
+        .unwrap();
+    let split = response
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .unwrap();
+    let headers = std::str::from_utf8(&response[..split]).unwrap();
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = &response[split + 4..];
+    let payload = serde_json::from_slice(body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+    (status, payload)
+}
+
+fn reservation_read_http_resource(port: u16, uri: &str) -> Value {
+    let request = json!({
+        "jsonrpc": "2.0", "id": "gh377-history", "method": "resources/read",
+        "params": {"uri": uri},
+    });
+    let (status, reply) =
+        reservation_read_http_rpc(port, Some(RESERVATION_READ_TEST_TOKEN), &request);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["id"], request["id"]);
+    assert!(reply.get("error").is_none(), "{reply}");
+    let contents = reply["result"]["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 1);
+    assert_eq!(contents[0]["uri"], uri);
+    let text = contents[0]["text"].as_str().unwrap();
+    assert!(text.len() <= mcp_agent_mail_db::queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES);
+    serde_json::from_str(text).unwrap()
+}
+
+fn reservation_read_assert_snapshot_limit(port: u16, slug: &str) {
+    let (status, reply) = reservation_read_http_rpc(
+        port,
+        Some(RESERVATION_READ_TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0", "id": "gh377-limit", "method": "resources/read",
+            "params": {"uri": format!(
+                "resource://file_reservations/{slug}?snapshot=true&active_only=false&format=json"
+            )},
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply.get("result").is_none(),
+        "bounded snapshot unexpectedly fit"
+    );
+    assert!(
+        reply["error"]
+            .to_string()
+            .contains("FILE_RESERVATION_SNAPSHOT_TOO_LARGE"),
+        "snapshot capacity refusal must retain a machine-readable reason: {reply}"
+    );
+}
+
+fn reservation_read_history_pages(port: u16, slug: &str, first: &Value) -> Vec<Value> {
+    let token = first["snapshot_token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(first["schema_version"], 1);
+    assert_eq!(first["consistency"], "materialized_snapshot");
+    assert_eq!(first["supports_release"], true);
+    assert_eq!(first["active_only"], false);
+    let total = usize::try_from(first["total_count"].as_u64().unwrap()).unwrap();
+    let mut rows = Vec::with_capacity(total);
+    let mut page = first.clone();
+    loop {
+        for field in [
+            "schema_version",
+            "consistency",
+            "snapshot_token",
+            "supports_release",
+            "project",
+            "agents",
+            "active_only",
+            "captured_ts",
+            "total_count",
+        ] {
+            assert_eq!(page[field], first[field], "page authority changed: {field}");
+        }
+        assert_eq!(page["offset"], rows.len());
+        let batch = page["reservations"].as_array().unwrap();
+        assert_eq!(page["count"], batch.len());
+        assert!(batch.len() <= 250);
+        rows.extend(batch.iter().cloned());
+        assert!(rows.len() <= total);
+        if page["next_offset"].is_null() {
+            assert_eq!(rows.len(), total, "terminal page lost reservations");
+            return rows;
+        }
+        assert!(!batch.is_empty(), "nonterminal page must advance");
+        assert_eq!(page["next_offset"], rows.len());
+        page = reservation_read_http_resource(
+            port,
+            &format!(
+                "resource://file_reservations/{slug}?snapshot_pages=true&snapshot_token={token}&offset={}&active_only=false&format=json",
+                rows.len()
+            ),
+        );
+    }
+}
+
+fn reservation_read_native_ids(out: &Output) -> Vec<i64> {
+    reservation_read_success(out)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+#[test]
+fn reservation_history_real_server_reads_over_snapshot_row_limit_without_local_admission() {
+    let (env, project, slug) = reservation_history_fixture(10_001, "retained-history");
+    let port = unused_loopback_port();
+    let _server = reservation_read_start_server(&env, port);
+    reservation_read_assert_snapshot_limit(port, &slug);
+    let unavailable = env.tmp.path().join("gh377-unusable-client.sqlite3");
+    std::fs::write(
+        &unavailable,
+        b"History must come from the authenticated server.\n",
+    )
+    .unwrap();
+    let before = file_snapshot(&unavailable);
+    let vars = reservation_read_env(&env, port, &format!("sqlite:///{}", unavailable.display()));
+    let history_started = Instant::now();
+    let history = run_am_hermetic(
+        &vars,
+        Some(env.hostile_repo()),
+        &["file_reservations", "list", &project, "--all", "--server"],
+    );
+    assert_eq!(
+        reservation_read_native_ids(&history),
+        (1..=10_001).collect::<Vec<_>>()
+    );
+    let history_text = reservation_read_success(&history);
+    for (id, holder) in [
+        (7, "RetiredVale"),
+        (250, "RetiredVale"),
+        (10_001, "RetiredVale"),
+    ] {
+        let id_text = id.to_string();
+        let line = history_text
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(id_text.as_str()))
+            .unwrap();
+        assert!(
+            line.contains(holder),
+            "retired holder omitted from history: {line}"
+        );
+        assert!(line.contains(&format!("history/{id:05}.rs")));
+    }
+    let active = run_am_hermetic(
+        &vars,
+        Some(env.hostile_repo()),
+        &["file_reservations", "list", &project, "--server"],
+    );
+    assert_eq!(reservation_read_native_ids(&active), [1, 2, 3]);
+    assert_eq!(file_snapshot(&unavailable), before);
+    for suffix in ["-wal", "-shm", ".fsqlite-shm", ".fsqlite-wal"] {
+        assert!(!PathBuf::from(format!("{}{suffix}", unavailable.display())).exists());
+    }
+
+    // The normal command must select the same authenticated daemon when the
+    // configured local mailbox matches, including when its history needs pages.
+    let automatic = run_am_hermetic(
+        &reservation_read_env(&env, port, &env.database_url()),
+        Some(env.hostile_repo()),
+        &["file_reservations", "list", &project, "--all"],
+    );
+    assert_eq!(
+        reservation_read_native_ids(&automatic),
+        (1..=10_001).collect::<Vec<_>>()
+    );
+    // These are history reads three through five against the same daemon.
+    // Every completed CLI read must release its token: retaining all captures
+    // until TTL would exhaust the four-slot cache on the fifth invocation.
+    for read_number in 3..=5 {
+        let repeated = run_am_hermetic(
+            &vars,
+            Some(env.hostile_repo()),
+            &["file_reservations", "list", &project, "--all", "--server"],
+        );
+        assert_eq!(
+            reservation_read_native_ids(&repeated),
+            (1..=10_001).collect::<Vec<_>>(),
+            "completed history read {read_number} must not exhaust snapshot slots"
+        );
+    }
+    assert!(
+        history_started.elapsed() < Duration::from_secs(300),
+        "five history reads must complete inside the cache TTL to distinguish release from expiry"
+    );
+    assert_eq!(file_snapshot(&unavailable), before);
+}
+
+#[test]
+fn reservation_history_real_server_byte_pages_remain_immutable_between_requests() {
+    let reason = "x".repeat(20_000);
+    let (env, project, slug) = reservation_history_fixture(301, &reason);
+    let writer = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
+    // Put the two leases that will change after page zero near the end of the
+    // captured order, beyond both the byte boundary and the usual row boundary.
+    writer.execute_raw(
+        "BEGIN; UPDATE file_reservations SET agent_id=1, released_ts=NULL WHERE id IN (300,301); \
+         DELETE FROM file_reservation_releases WHERE reservation_id IN (300,301); COMMIT",
+    ).unwrap();
+    let port = unused_loopback_port();
+    let _server = reservation_read_start_server(&env, port);
+    reservation_read_assert_snapshot_limit(port, &slug);
+    let vars = reservation_read_env(&env, port, &env.database_url());
+    let history = run_am_hermetic(
+        &vars,
+        Some(env.hostile_repo()),
+        &["file_reservations", "list", &project, "--all", "--server"],
+    );
+    assert_eq!(
+        reservation_read_native_ids(&history),
+        (1..=301).collect::<Vec<_>>()
+    );
+    assert!(history.stdout.len() > 4 * 1024 * 1024);
+    assert!(reservation_read_success(&history).contains(&reason));
+
+    let initial_uri = format!(
+        "resource://file_reservations/{slug}?snapshot_pages=true&active_only=false&format=json"
+    );
+    let first = reservation_read_http_resource(port, &initial_uri);
+    assert_eq!(first["total_count"], 301);
+    let offset = first["next_offset"].as_u64().unwrap();
+    assert!(
+        offset > 0 && offset < 250,
+        "byte-bound page must be short but nonterminal"
+    );
+    let token = first["snapshot_token"].as_str().unwrap();
+    let next_uri = format!(
+        "resource://file_reservations/{slug}?snapshot_pages=true&snapshot_token={token}&offset={offset}&active_only=false&format=json"
+    );
+    let release_uri = format!(
+        "resource://file_reservations/{slug}?snapshot_pages=true&snapshot_token={token}&snapshot_release=true&active_only=false&format=json"
+    );
+
+    // Same total count, different membership and lease state: a count check or
+    // independent offset reads would silently mix these two database versions.
+    writer.execute_raw(
+        "BEGIN IMMEDIATE; \
+         INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (300,1800000000000000); \
+         UPDATE file_reservations SET expires_ts=4102444860000000 WHERE id=301; \
+         DELETE FROM file_reservations WHERE id=250; \
+         INSERT INTO file_reservations \
+         (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+         VALUES (302,1,1,'inserted-between-pages.rs',1,'concurrent grant',1704067200000302,4102444800000000); \
+         COMMIT",
+    ).unwrap();
+
+    for bearer in [None, Some("wrong-history-token")] {
+        for uri in [&next_uri, &release_uri] {
+            let (status, response) = reservation_read_http_rpc(
+                port,
+                bearer,
+                &json!({
+                    "jsonrpc": "2.0", "id": "gh377-denied", "method": "resources/read",
+                    "params": {"uri": uri},
+                }),
+            );
+            assert!(matches!(status, 401 | 403), "{status}: {response}");
+            assert!(
+                response.get("result").is_none(),
+                "snapshot token bypassed authentication"
+            );
+        }
+    }
+    let (status, response) = reservation_read_http_rpc(
+        port,
+        Some(RESERVATION_READ_TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0", "id": "gh377-wrong-release-scope", "method": "resources/read",
+            "params": {"uri": format!(
+                "resource://file_reservations/{slug}?snapshot_pages=true&snapshot_token={token}&snapshot_release=true&active_only=true&format=json"
+            )},
+        }),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("result").is_none());
+    assert_eq!(
+        response["error"]["data"]["error"]["type"],
+        "PAGED_SNAPSHOT_SCOPE_MISMATCH"
+    );
+
+    // Unauthorized or mismatched releases must leave the capture usable.
+    let captured = reservation_read_history_pages(port, &slug, &first);
+    let ids = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&captured), (1..=301).collect::<Vec<_>>());
+    assert!(captured[299]["released_ts"].is_null());
+    assert_eq!(captured[300]["expires_ts"], "2100-01-01T00:00:00.000000Z");
+    let repeated = reservation_read_http_resource(
+        port,
+        &format!(
+            "resource://file_reservations/{slug}?snapshot_pages=true&snapshot_token={token}&offset=0&active_only=false&format=json"
+        ),
+    );
+    assert_eq!(
+        repeated, first,
+        "retrying an immutable page changed its contents"
+    );
+    assert_eq!(
+        reservation_read_http_resource(port, &release_uri),
+        json!({"schema_version": 1, "snapshot_token": token, "released": true})
+    );
+    let (status, response) = reservation_read_http_rpc(
+        port,
+        Some(RESERVATION_READ_TEST_TOKEN),
+        &json!({
+            "jsonrpc": "2.0", "id": "gh377-released-snapshot", "method": "resources/read",
+            "params": {"uri": next_uri},
+        }),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert!(response.get("result").is_none());
+    assert_eq!(
+        response["error"]["data"]["error"]["type"],
+        "PAGED_SNAPSHOT_EXPIRED"
+    );
+    assert_eq!(
+        reservation_read_http_resource(port, &release_uri),
+        json!({"schema_version": 1, "snapshot_token": token, "released": false}),
+        "releasing an already released token must be idempotent"
+    );
+
+    let fresh = reservation_read_http_resource(port, &initial_uri);
+    assert_ne!(fresh["snapshot_token"], first["snapshot_token"]);
+    let current = reservation_read_history_pages(port, &slug, &fresh);
+    assert_eq!(
+        ids(&current),
+        (1..=302).filter(|id| *id != 250).collect::<Vec<_>>()
+    );
+    let released = current.iter().find(|row| row["id"] == 300).unwrap();
+    assert_eq!(
+        released["released_ts"],
+        mcp_agent_mail_db::micros_to_iso(1_800_000_000_000_000)
+    );
+    let renewed = current.iter().find(|row| row["id"] == 301).unwrap();
+    assert_eq!(renewed["expires_ts"], "2100-01-01T00:01:00.000000Z");
+    assert_eq!(
+        current.last().unwrap()["path_pattern"],
+        "inserted-between-pages.rs"
+    );
+    writer.close_sync().unwrap();
 }
 
 /// Scripted transport faults complement the real-server test above. The peer
@@ -7302,6 +9201,89 @@ fn list_acks_with_seeded_project() {
 }
 
 #[test]
+fn beads_show_renders_real_issue_and_preserves_json_response() {
+    let env = TestEnv::new();
+    let project_dir = std::fs::canonicalize(env.tmp.path()).expect("canonical project path");
+    let beads_dir = project_dir.join(".beads");
+    let mut child_env = env.isolated_env();
+    child_env.extend([
+        (
+            "PATH".to_string(),
+            std::env::var("PATH").expect("test PATH"),
+        ),
+        ("AM_BR_BIN".to_string(), "br".to_string()),
+        ("AM_INTERFACE_MODE".to_string(), "cli".to_string()),
+    ]);
+    let run_br = |args: &[&str]| {
+        let out = Command::new("br")
+            .current_dir(env.tmp.path())
+            .envs(child_env.iter().map(|(key, value)| (key, value)))
+            .env("BEADS_DIR", &beads_dir)
+            .env_remove("BEADS_DB")
+            .env_remove("BD_DB")
+            .env_remove("BD_DATABASE")
+            .args([
+                "--json",
+                "--quiet",
+                "--no-daemon",
+                "--allow-stale",
+                "--no-auto-import",
+                "--no-auto-flush",
+            ])
+            .args(args)
+            .output()
+            .expect("run real br");
+        assert!(
+            out.status.success(),
+            "br {args:?} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_br(&["init", "--prefix", "show"]);
+    let created = run_br(&[
+        "create",
+        "Visible Beads title",
+        "--description",
+        "Visible Beads description",
+        "--priority",
+        "1",
+    ]);
+    let issue: Value = serde_json::from_slice(&created.stdout).expect("created issue JSON");
+    let id = issue["id"].as_str().expect("created issue ID");
+    let expected = run_br(&["show", id]);
+    let project = project_dir.to_str().expect("UTF-8 project path");
+    for format in ["table", "json"] {
+        let args = ["beads", "show", id, "--path", project, "--format", format];
+        let out = run_am(&child_env, Some(env.tmp.path()), &args, None);
+        if !out.status.success() {
+            write_artifact("beads_show_real_issue", &args, &out);
+        }
+        assert!(out.status.success(), "am beads show failed: {out:?}");
+        if format == "json" {
+            let actual: Value = serde_json::from_slice(&out.stdout).expect("am show JSON");
+            let expected: Value = serde_json::from_slice(&expected.stdout).expect("br show JSON");
+            assert_eq!(
+                actual, expected,
+                "JSON must retain the complete br response"
+            );
+        } else {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for required in [
+                id,
+                "Visible Beads title",
+                "Visible Beads description",
+                "P1",
+                "open",
+            ] {
+                assert!(text.contains(required), "missing {required:?} in {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn robot_handoff_dashboard_writes_artifacts_and_keeps_beads_read_only() {
     let env = TestEnv::new();
     init_cli_schema(&env.db_path);
@@ -8163,6 +10145,28 @@ fn check_reconstruct_preview_reservations(ambiguous_source: bool, check_reseed: 
             "{}",
             String::from_utf8_lossy(&repaired.stderr)
         );
+        let repaired_json: Value = serde_json::from_slice(&repaired.stdout).unwrap_or_else(|error| {
+            panic!(
+                // ubs:ignore — GH#386 regression: real `--yes --json` stdout must be one JSON value
+                "reconstruct --yes --json stdout must be a single JSON value ({error}):\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&repaired.stdout),
+                String::from_utf8_lossy(&repaired.stderr)
+            )
+        });
+        assert_eq!(repaired_json["status"], "ok");
+        assert_eq!(repaired_json["salvage"]["status"], "ok");
+        for disclosure in [&preview_json, &repaired_json] {
+            assert_eq!(disclosure["salvage_outcome"], "merged");
+            assert_eq!(disclosure["requires_lossy_recovery"], false);
+            assert_eq!(disclosure["allow_state_loss"], false);
+            assert_eq!(disclosure["state_loss_risks"], json!([]));
+            assert!(disclosure["recovery_state_limitations"].is_array());
+        }
+        assert!(
+            String::from_utf8_lossy(&repaired.stderr)
+                .contains("Reconstructing database from archive at"),
+            "progress lines should go to stderr in --json mode"
+        );
         assert_eq!(preview_json["candidate_validation"]["status"], "valid");
         assert_eq!(
             preview_json["candidate_validation"]["recovered"]["reservations"],
@@ -8345,9 +10349,20 @@ fn check_explicit_sender_token_mode(direct_registration: bool) {
     } else {
         &identity["agent"]
     };
-    let token = agent["registration_token"]
-        .as_str()
-        .expect("real registration token");
+    let registration_token = if direct_registration {
+        assert!(agent.get("registration_token").is_none());
+        assert_eq!(agent["registration_token_returned"], false);
+        let token = stored_registration_token(&env, "BlueLake");
+        assert!(!String::from_utf8_lossy(&registration.stdout).contains(&token));
+        assert!(!String::from_utf8_lossy(&registration.stderr).contains(&token));
+        token
+    } else {
+        agent["registration_token"]
+            .as_str()
+            .expect("real registration token")
+            .to_string()
+    };
+    let token = registration_token.as_str();
     let send = [
         "mail",
         "send",
@@ -8434,11 +10449,21 @@ fn check_explicit_sender_token_mode(direct_registration: bool) {
         );
         let refreshed: Value = serde_json::from_slice(&registered_again.stdout).unwrap();
         assert_eq!(refreshed["id"], agent["id"]);
+        assert!(refreshed.get("registration_token").is_none());
+        assert_eq!(refreshed["registration_token_returned"], false);
+        let fresh_token = stored_registration_token(&env, "BlueLake");
+        assert_ne!(fresh_token, token);
+        for output in [&registered_again.stdout, &registered_again.stderr] {
+            let text = String::from_utf8_lossy(output);
+            assert!(!text.contains(token));
+            assert!(!text.contains(&fresh_token));
+        }
+        let stale = run(&send, true, Some(token));
         assert!(
-            refreshed["registration_token"]
-                .as_str()
-                .is_some_and(|fresh| !fresh.is_empty() && fresh != token)
+            !stale.status.success(),
+            "rotation must invalidate the old token"
         );
+        assert!(!String::from_utf8_lossy(&stale.stderr).contains(token));
         let sent = run(&send, false, None);
         assert!(
             sent.status.success(),
@@ -8465,7 +10490,34 @@ fn check_explicit_sender_token_mode(direct_registration: bool) {
         assert_eq!(archived["name"], "BlueLake");
         assert!(archived.get("registration_token").is_none());
         assert!(!profile.contains(token));
-        assert!(!profile.contains(refreshed["registration_token"].as_str().unwrap()));
+        assert!(!profile.contains(&fresh_token));
+
+        // Credential export is an explicit choice, still backed by the same
+        // persisted token and private sender state as the default path.
+        let mut show_args = registration_args.to_vec();
+        show_args.push("--show-token");
+        let shown = run(&show_args, false, None);
+        assert!(
+            shown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let exported: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        let exported_token = exported["registration_token"].as_str().unwrap();
+        assert!(!exported_token.is_empty());
+        assert_ne!(exported_token, fresh_token);
+        assert_eq!(exported_token, stored_registration_token(&env, "BlueLake"));
+        assert!(!String::from_utf8_lossy(&shown.stderr).contains(exported_token));
+        let sent = run(&send, false, None);
+        assert!(
+            sent.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sent.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent.stdout).unwrap()["verified_sender"],
+            true
+        );
 
         let before_db = file_snapshot(&env.db_path);
         let before_archive = snapshot_tree(&env.storage_root);
@@ -8505,6 +10557,310 @@ fn check_explicit_sender_token_mode(direct_registration: bool) {
 #[test]
 fn serve_http_preserves_existing_client_configs_by_default() {
     check_serve_http_client_config_setup(false);
+}
+
+// GH#403: real cross-process flock contention must delay startup, including
+// systemd admission, without turning a busy CLI writer into a restart loop.
+#[cfg(target_os = "linux")]
+mod startup_mailbox_locks {
+    use super::*;
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+    struct Server {
+        child: std::process::Child,
+        notify: UnixDatagram,
+        notifications: Vec<String>,
+        log_path: PathBuf,
+        address: std::net::SocketAddr,
+    }
+
+    impl Server {
+        fn start(env: &TestEnv, integrity_check: bool) -> Self {
+            let port = unused_loopback_port();
+            // Linux systemd accepts abstract sockets; avoid UNIX pathname
+            // limits when CI supplies a long TMPDIR for the private fixture.
+            let notify_name = format!(
+                "am-startup-{}-{}",
+                std::process::id(),
+                env.tmp.path().file_name().unwrap().to_string_lossy()
+            );
+            let notify_address = SocketAddr::from_abstract_name(notify_name.as_bytes()).unwrap();
+            let notify =
+                UnixDatagram::bind_addr(&notify_address).expect("bind systemd notify socket");
+            notify.set_nonblocking(true).unwrap();
+            let log_path = env.tmp.path().join("startup-lock-server.log");
+            let log = std::fs::File::create(&log_path).unwrap();
+            // Cargo supplies this path when compiling integration tests; it
+            // need not also exist in the test process's runtime environment.
+            let child = Command::new(env!("CARGO_BIN_EXE_am"))
+                .env_clear()
+                .envs(env.isolated_env())
+                .env("AM_ATC_ENABLED", "false")
+                .env("INTEGRITY_CHECK_ON_STARTUP", integrity_check.to_string())
+                .env("HTTP_PORT", port.to_string())
+                .env("NOTIFY_SOCKET", format!("@{notify_name}"))
+                .env("TMPDIR", env.tmp.path())
+                .current_dir(env.hostile_repo())
+                .args([
+                    "serve-http",
+                    "--no-tui",
+                    "--no-auth",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                ])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .expect("start actual server under mailbox contention");
+            Self {
+                child,
+                notify,
+                notifications: Vec::new(),
+                log_path,
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            }
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(&self.log_path).unwrap()
+        }
+
+        fn drain_notifications(&mut self) {
+            let mut buffer = [0; 4096];
+            loop {
+                match self.notify.recv(&mut buffer) {
+                    Ok(len) => self
+                        .notifications
+                        .push(String::from_utf8_lossy(&buffer[..len]).into_owned()),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("read systemd startup notification: {error}"),
+                }
+            }
+        }
+
+        fn assert_waiting(&mut self) {
+            self.drain_notifications();
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "server exited while another process held the activity lock:\n{}",
+                self.log()
+            );
+            assert!(
+                !self.notifications.iter().any(|notice| ready_notice(notice)),
+                "startup advertised readiness before acquiring the activity lock: {:?}",
+                self.notifications
+            );
+            assert!(
+                std::net::TcpStream::connect_timeout(&self.address, Duration::from_millis(50))
+                    .is_err(),
+                "server started serving without acquiring the activity lock"
+            );
+        }
+
+        fn wait_for_contention(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                self.assert_waiting();
+                if self.notifications.iter().any(|notice| wait_notice(notice)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "server did not report its mailbox wait to systemd:\n{}",
+                    self.log()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn wait_for_readiness(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                self.drain_notifications();
+                assert!(
+                    self.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                    "server did not become ready after the activity lock was released:\n{}",
+                    self.log()
+                );
+                if self.notifications.iter().any(|notice| ready_notice(notice)) {
+                    let mut socket =
+                        std::net::TcpStream::connect_timeout(&self.address, Duration::from_secs(1))
+                            .expect("READY must name a live listener");
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    socket.write_all(b"GET /health/readiness HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: mcp_agent_mail_rust-agent\r\nConnection: close\r\n\r\n").unwrap();
+                    let mut response = String::new();
+                    BufReader::new(socket).read_line(&mut response).unwrap();
+                    assert!(
+                        response.starts_with("HTTP/1.1 200"),
+                        "systemd READY preceded HTTP readiness: {response}\n{}",
+                        self.log()
+                    );
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn ready_notice(notice: &str) -> bool {
+        notice.lines().any(|line| line == "READY=1")
+    }
+
+    fn wait_notice(notice: &str) -> bool {
+        notice
+            .lines()
+            .any(|line| line.starts_with("STATUS=") && line.contains("mailbox"))
+            && notice.lines().any(|line| {
+                line.strip_prefix("EXTEND_TIMEOUT_USEC=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|micros| micros > 0)
+            })
+    }
+
+    fn database_lock_path(env: &TestEnv) -> PathBuf {
+        PathBuf::from(format!("{}.activity.lock", env.db_path.display()))
+    }
+
+    fn hold_activity_lock(env: &TestEnv, integrity_check: bool) -> std::fs::File {
+        let path = if integrity_check {
+            database_lock_path(env)
+        } else {
+            env.storage_root.join(".mailbox.activity.lock")
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&file).expect("hold real cross-process activity lock");
+        file
+    }
+
+    #[test]
+    fn serve_http_waits_through_live_contention_and_becomes_ready_after_release() {
+        // The second case exercises runtime admission even when the integrity
+        // probe is disabled; extending only the probe would leave that exit.
+        for integrity_check in [true, false] {
+            let env = TestEnv::new();
+            init_cli_schema(&env.db_path);
+            let held_lock = hold_activity_lock(&env, integrity_check);
+            let before = file_snapshot(&env.db_path);
+            let mut server = Server::start(&env, integrity_check);
+            server.wait_for_contention();
+
+            // Synchronize on the actual wait before measuring. This exceeds
+            // the old 1.05 s retry limit and requires a second 5 s notification.
+            let deadline = Instant::now() + Duration::from_millis(6500);
+            while Instant::now() < deadline {
+                server.assert_waiting();
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(
+                file_snapshot(&env.db_path),
+                before,
+                "startup modified the mailbox before acquiring ownership"
+            );
+            assert!(
+                server
+                    .notifications
+                    .iter()
+                    .filter(|notice| wait_notice(notice))
+                    .count()
+                    >= 2,
+                "systemd timeout was not renewed during sustained contention: {:?}",
+                server.notifications
+            );
+            drop(held_lock);
+            server.wait_for_readiness();
+        }
+    }
+
+    #[test]
+    fn serve_http_responds_to_sigterm_while_waiting_for_activity_lock() {
+        let env = TestEnv::new();
+        init_cli_schema(&env.db_path);
+        let _held_lock = hold_activity_lock(&env, true);
+        let before = file_snapshot(&env.db_path);
+        let mut server = Server::start(&env, true);
+        server.wait_for_contention();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)
+            .expect("send SIGTERM to this test's waiting server");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                assert_eq!(
+                    status.signal(),
+                    Some(nix::sys::signal::Signal::SIGTERM as i32)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "startup lock wait ignored SIGTERM:\n{}",
+                server.log()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(file_snapshot(&env.db_path), before);
+    }
+
+    #[test]
+    fn serve_http_rejects_activity_lock_io_errors_without_waiting() {
+        let env = TestEnv::new();
+        init_cli_schema(&env.db_path);
+        // Use the storage-root lock: the CLI's earlier database cleanup
+        // intentionally quarantines non-file database-lock artifacts. A
+        // directory fails deterministically even when this test runs as root.
+        std::fs::create_dir(env.storage_root.join(".mailbox.activity.lock")).unwrap();
+        let before = file_snapshot(&env.db_path);
+        let mut server = Server::start(&env, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                assert!(!status.success(), "invalid lock path was accepted");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "startup retried a permanent activity-lock I/O error:\n{}",
+                server.log()
+            );
+            server.drain_notifications();
+            thread::sleep(Duration::from_millis(25));
+        }
+        server.drain_notifications();
+        assert!(
+            server
+                .notifications
+                .iter()
+                .all(|notice| !wait_notice(notice) && !ready_notice(notice)),
+            "permanent lock error was advertised as a wait or success: {:?}",
+            server.notifications
+        );
+        assert!(server.log().contains("Is a directory"), "{}", server.log());
+        assert_eq!(file_snapshot(&env.db_path), before);
+    }
 }
 
 #[test]
@@ -8628,6 +10984,261 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
 #[test]
 fn serve_http_updates_client_configs_only_with_explicit_setup() {
     check_serve_http_client_config_setup(true);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn robot_health_preserves_real_daemon_memory_pressure() {
+    check_robot_and_doctor_live_daemon_health(true);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn robot_and_doctor_health_accept_real_healthy_daemon() {
+    check_robot_and_doctor_live_daemon_health(false);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
+    struct OwnedServer(std::process::Child);
+    impl Drop for OwnedServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let env = TestEnv::new();
+    let port = unused_loopback_port();
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let log_path = env.tmp.path().join("health-pressure-server.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut server = OwnedServer(
+        Command::new(am_bin())
+            .env_clear()
+            .envs(env.isolated_env())
+            .env("AM_ATC_ENABLED", "false")
+            .env("HTTP_PORT", port.to_string())
+            // Exercise the real serving process's RSS sampler without putting
+            // the host under pressure. The CLI keeps its ordinary thresholds.
+            .envs(
+                memory_pressure
+                    .then_some([
+                        ("MEMORY_WARNING_MB", "1"),
+                        ("MEMORY_CRITICAL_MB", "2"),
+                        ("MEMORY_FATAL_MB", "0"),
+                    ])
+                    .into_iter()
+                    .flatten(),
+            )
+            .current_dir(env.hostile_repo())
+            .args([
+                "serve-http",
+                "--no-tui",
+                "--no-auth",
+                "--port",
+                &port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("start real health server"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && server.0.try_wait().unwrap().is_none(),
+            "health server failed to start: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !memory_pressure {
+        // A blank daemon has no archive inventory or initialized lexical
+        // index. Establish both through the real MCP tools before expecting
+        // the CLI's broader health assessment to be completely green.
+        let project_key = env.hostile_repo().display().to_string();
+        for (id, tool, arguments) in [
+            (41, "ensure_project", json!({"human_key": &project_key})),
+            (
+                42,
+                "register_agent",
+                json!({"project_key": &project_key, "program": "codex", "model": "test", "name": "BlueLake"}),
+            ),
+            (
+                43,
+                "send_message",
+                json!({"project_key": &project_key, "sender_name": "BlueLake", "to": ["BlueLake"],
+                    "subject": "Healthy daemon control", "body_md": "healthydaemoncontrolfixture"}),
+            ),
+            (
+                44,
+                "search_messages",
+                json!({"project_key": &project_key, "query": "healthydaemoncontrolfixture"}),
+            ),
+        ] {
+            let (status, response) =
+                reservation_read_http_rpc(port, None, &tool_call(id, tool, arguments));
+            assert_eq!(status, 200, "{tool}: {response}");
+            assert!(response.get("error").is_none(), "{tool}: {response}");
+            assert_ne!(response["result"]["isError"], true, "{tool}: {response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            let _: Value = serde_json::from_str(text).expect("real tool JSON payload");
+            assert!(
+                Instant::now() < deadline,
+                "healthy fixture startup exceeded its deadline"
+            );
+        }
+    }
+    let health = loop {
+        let output = Command::new(am_bin())
+            .env_clear()
+            .envs(env.isolated_env())
+            .env("HTTP_PORT", port.to_string())
+            .env("AGENT_MAIL_URL", format!("http://127.0.0.1:{port}/mcp/"))
+            .current_dir(env.hostile_repo())
+            .args(["robot", "health", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\nserver:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        let health: Value = serde_json::from_slice(&output.stdout).expect("robot health JSON");
+        assert!(
+            Instant::now() < deadline && server.0.try_wait().unwrap().is_none(),
+            "healthy fixture did not converge within its original startup deadline: {health}"
+        );
+        if memory_pressure || health["overall"] == "healthy" {
+            break health;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if !memory_pressure {
+        assert_eq!(health["overall"], "healthy", "{health}");
+        assert_eq!(health["health_level"], "green", "{health}");
+        assert!(
+            health["probes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|probe| { probe["name"] == "server_health" && probe["status"] == "ok" }),
+            "{health}"
+        );
+    } else {
+        assert_eq!(health["overall"], "unhealthy", "{health}");
+        assert_eq!(health["health_level"], "red", "{health}");
+        assert_eq!(health["capacity_health_level"], "red", "{health}");
+        let probes = health["probes"].as_array().unwrap();
+        let server_probe = probes
+            .iter()
+            .find(|probe| probe["name"] == "server_health")
+            .unwrap();
+        assert_eq!(server_probe["status"], "fail", "{server_probe}");
+        assert!(
+            server_probe["detail"]
+                .as_str()
+                .unwrap()
+                .contains("pressure=red")
+        );
+        let pressure = probes
+            .iter()
+            .find(|probe| probe["name"] == "backpressure")
+            .unwrap();
+        assert_eq!(pressure["status"], "red", "{pressure}");
+        assert!(
+            pressure["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("live server:")
+        );
+        assert!(pressure["detail"].as_str().unwrap().contains("memory"));
+        let circuits = probes
+            .iter()
+            .find(|probe| probe["name"] == "circuit_breakers")
+            .unwrap();
+        assert!(
+            circuits["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("live server:")
+        );
+        assert!(
+            health["_alerts"].as_array().unwrap().iter().any(|alert| {
+                alert["severity"] == "error"
+                    && alert["summary"]
+                        .as_str()
+                        .is_some_and(|summary| summary.contains("pressure=red"))
+            }),
+            "{health}"
+        );
+    }
+    let doctor = || {
+        Command::new(am_bin())
+            .env_clear()
+            .envs(env.isolated_env())
+            .env("HTTP_PORT", port.to_string())
+            .env("AGENT_MAIL_URL", format!("http://127.0.0.1:{port}/mcp/"))
+            .current_dir(env.hostile_repo())
+            .args(["doctor", "health"])
+            .output()
+            .unwrap()
+    };
+    let output = doctor();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("database_target: live_server"),
+        "{stdout}\n{stderr}"
+    );
+    if memory_pressure {
+        assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+        assert!(stdout.contains("fail: live server"), "{stdout}\n{stderr}");
+        assert!(stdout.contains("pressure=red"), "{stdout}\n{stderr}");
+        assert!(!stdout.contains("live mailbox needs"), "{stdout}\n{stderr}");
+    } else {
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("ok: live mailbox healthy"),
+            "{stdout}\n{stderr}"
+        );
+        // The producer's real staging limit holds off refresh while doctor
+        // observes a zero-byte backup left beside this private mailbox.
+        for n in 0..mcp_agent_mail_db::recovery_retention::staging::MAX_RETAINED_STAGES {
+            std::fs::create_dir(
+                env.tmp
+                    .path()
+                    .join(format!(".mcp-agent-mail-proactive-backup-case{n}")),
+            )
+            .unwrap();
+        }
+        let backup = env.db_path.with_added_extension("bak");
+        if backup.exists() {
+            std::fs::rename(&backup, env.tmp.path().join("original-backup")).unwrap();
+        }
+        std::fs::File::create_new(&backup).unwrap();
+        let blocked = doctor();
+        let report = String::from_utf8_lossy(&blocked.stdout);
+        assert_eq!(blocked.status.code(), Some(1), "{report}");
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("proactive_backup: fail") && line.contains("empty")),
+            "{report}"
+        );
+        assert!(
+            report.contains("automatic_backup_staging: fail"),
+            "{report}"
+        );
+        assert!(report.contains("backup_retention:"), "{report}");
+        assert_eq!(std::fs::metadata(backup).unwrap().len(), 0);
+    }
 }
 
 fn check_serve_http_client_config_setup(setup: bool) {
@@ -8815,7 +11426,10 @@ fn legacy_am_serve_reports_migration_preflight() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cli_discovers_nondefault_mailbox_daemon_port() {
+fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
     struct OwnedServer(std::process::Child);
     impl Drop for OwnedServer {
         fn drop(&mut self) {
@@ -8824,6 +11438,119 @@ fn cli_discovers_nondefault_mailbox_daemon_port() {
         }
     }
     let env = TestEnv::new();
+    let port = unused_loopback_port();
+    let token = mcp_agent_mail_core::setup::generate_token().expect("secure test bearer token");
+    let log_path = env.tmp.path().join("asset-daemon.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut server = OwnedServer(
+        Command::new(am_bin())
+            .env_clear()
+            .envs(env.isolated_env())
+            .env("HTTP_BEARER_TOKEN", &token)
+            .env("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false")
+            .env("AM_ATC_ENABLED", "false")
+            .env("TMPDIR", env.tmp.path())
+            .current_dir(&env.hostile_repo)
+            .args([
+                "serve-http",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--no-tui",
+            ])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "{}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        assert!(Instant::now() < deadline, "asset daemon did not bind");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let request = |method: &str, path: &str| {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: mcp_agent_mail_rust-agent\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        (
+            String::from_utf8(response[..split].to_vec()).unwrap(),
+            response[split + 4..].to_vec(),
+        )
+    };
+    let path = "/mail/static/tailwind-3.4.17.min.js";
+    let (headers, script) = request("GET", path);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("content-type: text/javascript")
+    );
+    assert_eq!(script.len(), 407_279);
+    let integrity = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&script))
+    );
+    assert_eq!(
+        integrity,
+        "sha256-F26JRmGqnNyaXLpscgBEy797i9gNHJoUKnwksbbFDRU="
+    );
+    let (headers, _) = request("GET", "/mail");
+    assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
+    let (headers, html) = request("GET", &format!("/mail?token={token}"));
+    assert!(
+        headers.starts_with("HTTP/1.1 200"),
+        "{headers}\n{}",
+        std::fs::read_to_string(&log_path).unwrap()
+    );
+    let html = String::from_utf8(html).unwrap().replace("&#x2f;", "/");
+    assert!(html.contains(&format!("src=\"{path}\"")));
+    assert!(html.contains(&format!("integrity=\"{integrity}\"")));
+    assert!(!html.contains("https://cdn.tailwindcss.com"));
+    let (headers, body) = request("HEAD", path);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("content-length: 407279")
+    );
+    assert!(body.is_empty());
+    let (headers, _) = request("GET", "/mail/static/vendor_manifest.json");
+    assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_discovers_nondefault_mailbox_daemon_port() {
+    struct OwnedServer(std::process::Child);
+    impl Drop for OwnedServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut env = TestEnv::new();
+    // Percent-encoding makes this URI exceed the request-ID limit without
+    // inflating its ASCII archive slug or exceeding a filesystem component.
+    env.hostile_repo = env.hostile_repo.join("é".repeat(100));
+    std::fs::create_dir_all(&env.hostile_repo).unwrap();
     let project = env.hostile_repo.to_str().unwrap();
     let port = unused_loopback_port();
     let log_path = env.tmp.path().join("discovered-daemon.log");
@@ -8990,6 +11717,85 @@ fn cli_discovers_nondefault_mailbox_daemon_port() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("discovered-port-proof"));
 }
 
+/// br-eos8u: a client that sees a live server own a non-default mailbox, but
+/// cannot tie a listener to it, stops with an error. Its own TMPDIR hides the
+/// daemon's listener hints, so the only endpoint left is the default one, which
+/// could belong to another mailbox's server.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_refuses_a_mailbox_server_it_cannot_confirm() {
+    struct OwnedServer(std::process::Child);
+    impl Drop for OwnedServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let env = TestEnv::new();
+    let project = env.hostile_repo.to_str().unwrap();
+    let port = unused_loopback_port();
+    let log_path = env.tmp.path().join("unconfirmed-daemon.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let client_tmp = env.tmp.path().join("client-tmp");
+    std::fs::create_dir_all(&client_tmp).unwrap();
+    let command = |tmpdir: &std::path::Path| {
+        let mut cmd = Command::new(am_bin());
+        cmd.env_clear()
+            .envs(env.isolated_env())
+            .env_remove("HTTP_HOST")
+            .env_remove("HTTP_PORT")
+            .env("TMPDIR", tmpdir)
+            .env("HTTP_BEARER_TOKEN", "unconfirmed-server-token")
+            .env("AM_ATC_ENABLED", "false")
+            .current_dir(&env.hostile_repo);
+        cmd
+    };
+    let mut server_command = command(env.tmp.path());
+    server_command
+        .args([
+            "serve-http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--no-tui",
+            "--no-auth",
+        ])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let mut server = OwnedServer(server_command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "{}",
+            std::fs::read_to_string(&log_path).unwrap()
+        );
+        assert!(Instant::now() < deadline, "daemon did not bind");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let agents_list = ["agents", "list", "--project", project, "--json"];
+    let out = command(&client_tmp).args(agents_list).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("could not be confirmed"), "{stderr}");
+    assert!(stderr.contains("nothing was sent to"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("owner PID {}", server.0.id())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("HTTP_PORT"), "{stderr}");
+    assert!(!stderr.contains("unconfirmed-server-token"), "{stderr}");
+    // The daemon's own TMPDIR reaches the same listener, so only the guess was
+    // refused. The daemon has no such project, and the refusal is its answer.
+    let out = command(env.tmp.path()).args(agents_list).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("list_agents via server failed"), "{stderr}");
+    assert!(stderr.contains("NOT_FOUND"), "{stderr}");
+    assert!(!stderr.contains("could not be confirmed"), "{stderr}");
+}
+
 #[test]
 fn serve_http_help_exits_zero() {
     let env = TestEnv::new();
@@ -9146,6 +11952,452 @@ fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
         daemon_reload < restart,
         "reload must precede restart: {calls}"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn private_service_test_environment(env: &TestEnv) -> (Vec<(String, String)>, PathBuf) {
+    let fake_bin = env.tmp.path().join("fake-service-bin");
+    std::fs::create_dir_all(&fake_bin).expect("create fake service bin");
+    let calls_path = env.tmp.path().join("private-service-systemctl.log");
+    let systemctl = fake_bin.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            calls_path.display()
+        ),
+    )
+    .expect("write fake systemctl");
+    set_executable(&systemctl);
+    let runtime_dir = env.tmp.path().join("service-run");
+    std::fs::create_dir_all(&runtime_dir).expect("create service runtime directory");
+
+    let mut service_env = env.isolated_env();
+    service_env.retain(|(key, _)| key != "PATH");
+    service_env.extend([
+        (
+            "PATH".to_string(),
+            format!("{}:/usr/local/bin:/usr/bin:/bin", fake_bin.display()),
+        ),
+        (
+            "XDG_RUNTIME_DIR".to_string(),
+            runtime_dir.display().to_string(),
+        ),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            format!("unix:path={}/bus", runtime_dir.display()),
+        ),
+        ("AM_INTERFACE_MODE".to_string(), "cli".to_string()),
+    ]);
+    (service_env, calls_path)
+}
+
+/// GH#405: the installed definition must never carry the bearer itself, even
+/// when replacing a legacy world-readable unit. Exercise the real CLI writer,
+/// including a custom absolute XDG path containing spaces and exact token bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_keeps_tokens_private_and_repairs_legacy_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let env = TestEnv::new();
+    let (mut service_env, calls_path) = private_service_test_environment(&env);
+    let xdg = env.tmp.path().join("private config");
+    let token_path = xdg.join("mcp-agent-mail/service-token");
+    let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
+    let token = "service-token 'quoted' \"double\" \\backslash $cash %value & <tag>";
+    service_env.retain(|(key, _)| key != "XDG_CONFIG_HOME");
+    service_env.extend([
+        ("XDG_CONFIG_HOME".to_string(), xdg.display().to_string()),
+        ("HTTP_BEARER_TOKEN".to_string(), token.to_string()),
+    ]);
+
+    for reinstall in [false, true] {
+        let previous_inodes = if reinstall {
+            std::fs::write(
+                &unit_path,
+                format!("[Service]\nEnvironment=HTTP_BEARER_TOKEN={token}\n"),
+            )
+            .expect("write legacy credential-bearing unit");
+            std::fs::write(&token_path, "stale-service-token").expect("write stale credential");
+            for path in [&unit_path, &token_path] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+                    .expect("simulate legacy public permissions");
+            }
+            Some((
+                std::fs::metadata(&unit_path)
+                    .expect("legacy unit metadata")
+                    .ino(),
+                std::fs::metadata(&token_path)
+                    .expect("legacy token metadata")
+                    .ino(),
+            ))
+        } else {
+            None
+        };
+
+        let out = run_am_hermetic(
+            &service_env,
+            Some(env.tmp.path()),
+            &["service", "install", "--port", "18999"],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "install failed: {stdout}\n{stderr}");
+        assert!(
+            !stdout.contains(token) && !stderr.contains(token),
+            "install disclosed bearer"
+        );
+        let unit = std::fs::read_to_string(&unit_path).expect("read installed unit");
+        assert!(!unit.contains(token), "unit disclosed bearer");
+        assert!(
+            !unit.contains("HTTP_BEARER_TOKEN="),
+            "unit embeds direct bearer environment"
+        );
+        assert!(
+            unit.contains(&format!(
+                "Environment=\"HTTP_BEARER_TOKEN_FILE={}\"",
+                token_path.display()
+            )),
+            "unit must point to the private credential under the selected XDG directory: {unit}"
+        );
+        assert_eq!(
+            std::fs::read(&token_path).expect("read service token"),
+            token.as_bytes()
+        );
+        for path in [&unit_path, &token_path] {
+            assert_eq!(
+                std::fs::metadata(path)
+                    .expect("private file metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "{} must be private after install and reinstall",
+                path.display()
+            );
+        }
+        if let Some((unit_inode, token_inode)) = previous_inodes {
+            assert_ne!(
+                std::fs::metadata(&unit_path)
+                    .expect("new unit metadata")
+                    .ino(),
+                unit_inode,
+                "reinstall must replace the unit atomically"
+            );
+            assert_ne!(
+                std::fs::metadata(&token_path)
+                    .expect("new token metadata")
+                    .ino(),
+                token_inode,
+                "reinstall must replace the token atomically"
+            );
+        }
+    }
+
+    let calls = std::fs::read_to_string(calls_path).expect("systemctl calls");
+    let expected = "--user daemon-reload\n--user enable agent-mail.service\n--user restart agent-mail.service\n";
+    assert_eq!(
+        calls,
+        expected.repeat(2),
+        "each install must reload before restart"
+    );
+    assert!(
+        !env.xdg_config_home
+            .join("mcp-agent-mail/service-token")
+            .exists(),
+        "custom XDG install must not leave a second credential under HOME"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_without_auth_does_not_persist_or_reference_a_token() {
+    for configured_token in [None, Some("unused-service-secret")] {
+        let env = TestEnv::new();
+        let (mut service_env, _) = private_service_test_environment(&env);
+        let mut args = vec!["service", "install", "--port", "18999"];
+        if let Some(token) = configured_token {
+            service_env.push(("HTTP_BEARER_TOKEN".to_string(), token.to_string()));
+            args.push("--no-auth");
+        }
+        let out = run_am_hermetic(&service_env, Some(env.tmp.path()), &args);
+        assert!(
+            out.status.success(),
+            "token-free install: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let unit =
+            std::fs::read_to_string(env.home_dir.join(".config/systemd/user/agent-mail.service"))
+                .expect("installed token-free unit");
+        assert!(
+            !unit.contains("HTTP_BEARER_TOKEN"),
+            "token-free unit has a credential setting"
+        );
+        assert!(
+            !env.xdg_config_home
+                .join("mcp-agent-mail/service-token")
+                .exists(),
+            "token-free install must not create a credential file"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("unused-service-secret"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("unused-service-secret"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_preserves_legacy_and_file_only_credentials_on_reinstall() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let (service_env, calls_path) = private_service_test_environment(&env);
+    let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
+    let token_path = env.xdg_config_home.join("mcp-agent-mail/service-token");
+    let token = "legacy-only-service-secret";
+    std::fs::create_dir_all(unit_path.parent().expect("unit directory"))
+        .expect("create unit directory");
+    std::fs::write(
+        &unit_path,
+        format!("[Service]\nEnvironment=HTTP_BEARER_TOKEN={token}\n"),
+    )
+    .expect("write legacy unit");
+    std::fs::set_permissions(&unit_path, std::fs::Permissions::from_mode(0o644))
+        .expect("legacy unit mode");
+
+    // The first process migrates a legacy inline token. The second must find
+    // that same token via the new definition's file reference, with no ambient
+    // HTTP_BEARER_TOKEN or config.env available in either process.
+    for phase in ["legacy-only", "file-only"] {
+        let out = run_am_hermetic(
+            &service_env,
+            Some(env.tmp.path()),
+            &["service", "install", "--port", "18999"],
+        );
+        assert!(
+            out.status.success(),
+            "{phase} reinstall: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let unit = std::fs::read_to_string(&unit_path).expect("migrated unit");
+        assert!(!unit.contains(token) && !unit.contains("HTTP_BEARER_TOKEN="));
+        assert!(unit.contains(&format!("HTTP_BEARER_TOKEN_FILE={}", token_path.display())));
+        assert_eq!(
+            std::fs::read(&token_path).expect("retained credential"),
+            token.as_bytes()
+        );
+        for path in [&unit_path, &token_path] {
+            assert_eq!(
+                std::fs::metadata(path)
+                    .expect("private metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+    }
+
+    let completed_calls = std::fs::read_to_string(&calls_path).expect("successful manager calls");
+    for file_value in [
+        env.tmp.path().join("missing-token").display().to_string(),
+        "\"unterminated".to_string(),
+    ] {
+        let broken_unit = format!("[Service]\nEnvironment=HTTP_BEARER_TOKEN_FILE={file_value}\n");
+        std::fs::write(&unit_path, &broken_unit).expect("write broken managed reference");
+        let out = run_am_hermetic(
+            &service_env,
+            Some(env.tmp.path()),
+            &["service", "install", "--port", "18999"],
+        );
+        assert!(
+            !out.status.success(),
+            "invalid managed credential must not become an unauthenticated install"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&unit_path).expect("retained definition"),
+            broken_unit
+        );
+        assert_eq!(
+            std::fs::read(&token_path).expect("retained credential"),
+            token.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls_path).expect("manager calls"),
+            completed_calls
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_rejects_linked_credential_targets_before_manager_calls() {
+    use std::os::unix::fs::symlink;
+
+    for linked_directory in [false, true] {
+        let env = TestEnv::new();
+        let (mut service_env, calls_path) = private_service_test_environment(&env);
+        service_env.push((
+            "HTTP_BEARER_TOKEN".to_string(),
+            "must-stay-private".to_string(),
+        ));
+        let config_dir = env.xdg_config_home.join("mcp-agent-mail");
+        let outside = env.tmp.path().join("outside-credentials");
+        std::fs::create_dir_all(&outside).expect("outside directory");
+        let outside_token = outside.join("service-token");
+        std::fs::write(&outside_token, "do-not-overwrite").expect("outside credential");
+        if linked_directory {
+            symlink(&outside, &config_dir).expect("symlink credential directory");
+        } else {
+            std::fs::create_dir_all(&config_dir).expect("credential directory");
+            symlink(&outside_token, config_dir.join("service-token")).expect("symlink credential");
+        }
+        let out = run_am_hermetic(
+            &service_env,
+            Some(env.tmp.path()),
+            &["service", "install", "--port", "18999"],
+        );
+        assert!(
+            !out.status.success(),
+            "linked credential path must fail closed"
+        );
+        assert!(
+            !calls_path.exists(),
+            "unsafe credentials must fail before calling systemctl"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_token).expect("outside credential"),
+            "do-not-overwrite"
+        );
+        assert!(
+            !env.home_dir
+                .join(".config/systemd/user/agent-mail.service")
+                .exists(),
+            "unsafe credential install must not publish a service definition"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("must-stay-private"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("must-stay-private"));
+    }
+}
+
+/// Start a new CLI process with only the file reference. This checks the real
+/// Config loader, rather than proving only that a renderer emits the key.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_reads_private_token_file_in_a_fresh_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let (mut service_env, _) = private_service_test_environment(&env);
+    let source = env.tmp.path().join("source-token");
+    let token = "file-token 'quoted' \"double\" \\backslash $cash %value & <tag>";
+    std::fs::write(&source, token).expect("write source token");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))
+        .expect("private source");
+    service_env.push((
+        "HTTP_BEARER_TOKEN_FILE".to_string(),
+        source.display().to_string(),
+    ));
+
+    let out = run_am_hermetic(
+        &service_env,
+        Some(env.tmp.path()),
+        &["service", "install", "--port", "18999"],
+    );
+    assert!(
+        out.status.success(),
+        "file-backed service install: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let installed = env.xdg_config_home.join("mcp-agent-mail/service-token");
+    assert_eq!(
+        std::fs::read(&installed).expect("persisted loaded token"),
+        token.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(&source).expect("source token unchanged"),
+        token.as_bytes()
+    );
+    let unit =
+        std::fs::read_to_string(env.home_dir.join(".config/systemd/user/agent-mail.service"))
+            .expect("installed unit");
+    assert!(!unit.contains(token) && !unit.contains("HTTP_BEARER_TOKEN="));
+    assert!(unit.contains(&format!("HTTP_BEARER_TOKEN_FILE={}", installed.display())));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(token));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_fails_closed_for_missing_or_unsafe_token_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for case in ["missing", "symlink", "empty"] {
+        let env = TestEnv::new();
+        let (mut service_env, calls_path) = private_service_test_environment(&env);
+        let source = env.tmp.path().join("source-token");
+        if case == "symlink" {
+            let outside = env.tmp.path().join("outside-token");
+            std::fs::write(&outside, "source-secret").expect("outside token");
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600))
+                .expect("private outside");
+            symlink(&outside, &source).expect("symlink source");
+        } else if case != "missing" {
+            std::fs::write(&source, if case == "empty" { "" } else { "source-secret" })
+                .expect("source token");
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))
+                .expect("source mode");
+        }
+        service_env.extend([
+            (
+                "HTTP_BEARER_TOKEN_FILE".to_string(),
+                source.display().to_string(),
+            ),
+            (
+                "HTTP_BEARER_TOKEN".to_string(),
+                "must-not-fallback".to_string(),
+            ),
+        ]);
+        let out = run_am_hermetic(
+            &service_env,
+            Some(env.tmp.path()),
+            &["service", "install", "--port", "18999"],
+        );
+        assert!(
+            !out.status.success(),
+            "{case} explicit credential file must fail closed"
+        );
+        assert!(
+            !calls_path.exists(),
+            "{case} credential file reached systemctl"
+        );
+        assert!(
+            !env.home_dir
+                .join(".config/systemd/user/agent-mail.service")
+                .exists(),
+            "{case} credential file published a unit"
+        );
+        assert!(
+            !env.xdg_config_home
+                .join("mcp-agent-mail/service-token")
+                .exists(),
+            "{case} credential file fell back to a different token"
+        );
+        for secret in ["source-secret", "must-not-fallback"] {
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains(secret),
+                "{case} leaked a secret"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains(secret),
+                "{case} leaked a secret"
+            );
+        }
+    }
 }
 
 /// Hermetic env for one `am` run against a private HOME and mailbox. The

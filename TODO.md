@@ -1,5 +1,54 @@
 # MCP Agent Mail Rust Port — TODO (Granular)
 
+## Current operational reliability improvements
+
+- [x] Bound project identity cache retention by freshness, entry count, aggregate
+  string bytes, and per-identity bytes; return oversized discovery results
+  unchanged without retaining them (`br-xai5l`).
+- [x] Prepare and validate reconciliation attachments before global archive
+  publication admission, with cancellation checkpoints and final under-lock
+  disk/Git/ancestor authority rechecks (`br-5a5s0`).
+- [x] Revalidate queued ATC releases against the current engine, population,
+  policy and activity; use a bounded holder snapshot and guarded database
+  mutation, with atomic grant/renewal activity and no voluntary-release intent
+  fallback (`br-qo8j5`).
+- [x] Carry request-token and request-scope liveness through database checkout,
+  writer admission and pre-commit checks for automatic releases; roll back
+  observed cancellation before commit admission (`br-qo8j5`).
+- [x] Run native identity regressions: 150 passed, 0 failed, 1 ignored,
+  including all five new cache cases (`br-xai5l`).
+- [x] Pass the core production library check and strict core all-targets Clippy.
+- [ ] Complete archive/ATC native regressions and final workspace compiler/lint
+  validation. On this executor, both workspace check graphs (all targets and production
+  libraries/binaries) and strict workspace Clippy were killed with SIGKILL
+  while compiling the pinned Asupersync dependency before reaching the
+  application changes, including a single-job, no-debug, dependency opt-level
+  zero retry. Broader daemon memory attribution and archive soak acceptance
+  remain open.
+- [ ] Prevent concurrent deliveries from losing notification wakeups during
+  inbox reads, including cross-process debounce and filtered/peek behavior
+  (`br-dksvp`).
+- [x] Bind ATC write mode and kill-switch authority to each server lifetime;
+  prevent delayed observations or controls from reusing another mailbox policy
+  and fail closed when the current marker authority cannot be inspected.
+- [x] Make archive flushes honor FIFO persistence barriers and report unresolved
+  write failures; retain failure status across unrelated successful writes,
+  shutdown, and restart until the existing repair ledger verifies recovery.
+- [x] Reject invalid or unresolved query filters before search routing and caching;
+  preserve explicit facet precedence and propagate project lookup failures and
+  cancellation without broadening the search.
+- [x] Publish archive epoch and index-sync control markers through private,
+  exclusively created staging files; preserve foreign staging entries and reject
+  symlinked control paths and nonregular destinations.
+- [x] Make glob reservation discovery lazy and bounded without hashing tracked
+  file contents; honor Git ignore rules and preserve unknown activity for partial
+  scans, nested repositories, and submodules before force-release decisions.
+- [x] Keep descriptor-floor monitoring safe during declining counts, sampler
+  restarts, and missed windows; use observed minima timestamps for growth and
+  expose a conditional soft-limit exhaustion estimate in health and logs.
+- [ ] Complete the broader `br-kp1in.29` operation-normalized resource-growth,
+  statistical calibration, shared soak predicates, and release-overhead acceptance.
+
 ## 0. Coordination / Meta
 - [x] Read `AGENTS.md` and `README.md` (baseline orientation).
 - [x] Register with MCP Agent Mail and announce to active agents.

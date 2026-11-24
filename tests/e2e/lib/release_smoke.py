@@ -4,7 +4,8 @@
 Drives a real `am serve-http` binary through the MCP HTTP protocol, as agents
 do, in an isolated HOME/STORAGE_ROOT/DATABASE_URL, with the server's soft
 RLIMIT_NOFILE started at 1024. Each arm (the candidate and an optional
-control, usually the previous release) runs the same phases:
+control, usually the previous release) starts its workload after mailbox
+readiness and runs the same phases:
 
   flow           README coordination loop: register, invalid-name refusal,
                  symmetric-glob reservation conflict, release + re-grant,
@@ -33,6 +34,7 @@ control, usually the previous release) runs the same phases:
                  window, send/reserve/release p99 under budget with zero
                  30 s dispatch timeouts or tool errors, no connection errors
                  outside the kill window, and archive convergence after load.
+                 Report time to first acknowledged send and server-log silence.
   archive_contention (optional) a second full-strength swarm with recurring
                  thread digests interleaved with unique threads across the
                  same 3 projects. Retains every swarm gate and independently
@@ -57,6 +59,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
+from itertools import pairwise
 import json
 import os
 import random
@@ -187,12 +190,31 @@ def mcp_post(url: str, session: str | None, rid: int, method: str, params: dict 
     with urllib.request.urlopen(req, timeout=timeout) as r:
         sid = r.headers.get("Mcp-Session-Id")
         raw = r.read().decode()
-    if raw.lstrip().startswith("{"):
-        return json.loads(raw), sid
-    for line in raw.splitlines():
-        if line.startswith("data:"):
-            return json.loads(line[5:].strip()), sid
-    raise RuntimeError(f"unparseable response: {raw[:300]}")
+    bodies = (raw,) if raw.lstrip().startswith("{") else (
+        line[5:].strip() for line in raw.splitlines() if line.startswith("data:")
+    )
+    for data in bodies:
+        response = json.loads(data)
+        if (
+            not isinstance(response, dict)
+            or response.get("jsonrpc") != "2.0"
+            or type(response.get("id")) is not int
+            or response["id"] != rid
+        ):
+            continue
+        if method == "initialize":
+            result = response.get("result")
+            if (
+                "error" in response
+                or not isinstance(result, dict)
+                or not isinstance(result.get("protocolVersion"), str)
+                or not result["protocolVersion"]
+                or not isinstance(result.get("capabilities"), dict)
+                or not isinstance(result.get("serverInfo"), dict)
+            ):
+                raise RuntimeError(f"MCP initialize failed: {response}")
+        return response, sid
+    raise RuntimeError(f"no correlated MCP response for {method} id {rid}")
 
 
 def tool_result(resp: dict) -> tuple[bool, object]:
@@ -742,7 +764,7 @@ class Arm:
             "AM_INTERFACE_MODE": "cli",
         }
 
-    def start(self) -> None:
+    def start(self, *, wait_for_readiness: bool = False) -> None:
         def soft_limit_1024() -> None:
             _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
             resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
@@ -754,22 +776,30 @@ class Arm:
                 cwd=self.root, env=self.env(), stdout=log_file, stderr=log_file,
                 preexec_fn=soft_limit_1024,
             )
-        deadline = time.time() + 120
-        while time.time() < deadline:
+        # Initial qualification starts with an admitted mailbox. Deliberate
+        # crash and restart phases still resume as soon as HTTP is live.
+        health_path = "/health/readiness" if wait_for_readiness else "/healthz"
+        health_url = f"http://127.0.0.1:{self.port}{health_path}"
+        deadline = time.monotonic() + 120
+        last_response = "no HTTP response"
+        while time.monotonic() < deadline:
             try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{self.port}/healthz", timeout=2
-                ) as r:
+                with urllib.request.urlopen(health_url, timeout=2) as r:
                     if r.status == 200:
                         self.session = None
                         self.initialize()
                         return
+                    last_response = f"HTTP {r.status}"
+            except urllib.error.HTTPError as err:
+                last_response = f"HTTP {err.code}"
+                err.close()
             except (urllib.error.URLError, OSError):
                 pass
             if self.proc.poll() is not None:
                 raise RuntimeError(f"{self.name}: server exited during startup")
             time.sleep(0.5)
-        raise RuntimeError(f"{self.name}: server not ready within 120 s")
+        raise RuntimeError(f"{self.name}: {health_path} did not become healthy within 120 s "
+                           f"({last_response})")
 
     def kill(self, sig: int = signal.SIGKILL, grace_s: float = 60) -> bool:
         """Signal the server and wait up to `grace_s` for it to exit.
@@ -790,6 +820,14 @@ class Arm:
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def kill_for_recovery(self, checks: list) -> bool:
+        running = self.alive()
+        self.kill(signal.SIGKILL)
+        exit_code = self.proc.returncode if self.proc is not None else None
+        return check(checks, "server exits from the deliberate SIGKILL",
+                     running and exit_code == -signal.SIGKILL,
+                     f"running_before={running} exit_code={exit_code}")
 
     def pid(self) -> int:
         assert self.proc is not None
@@ -1100,7 +1138,7 @@ def phase_storm(arm: Arm, state: dict, c: list) -> dict:
 def phase_crash(arm: Arm, state: dict, c: list) -> dict:
     st = storm(arm, state, STORM_THREADS, 40)
     time.sleep(6)
-    arm.kill(signal.SIGKILL)
+    killed = arm.kill_for_recovery(c)
     res = join(st)
     arm.start()
     seen: set = set()
@@ -1110,7 +1148,8 @@ def phase_crash(arm: Arm, state: dict, c: list) -> dict:
         if isinstance(inbox, list):
             seen |= {m.get("id") for m in inbox}
     missing = sorted(set(res["acked"]) - seen)
-    check(c, f"all {len(res['acked'])} acknowledged ids survive SIGKILL", not missing,
+    recovery = "survive SIGKILL" if killed else "are present after restart"
+    check(c, f"all {len(res['acked'])} acknowledged ids {recovery}", not missing,
           f"missing={missing[:10]}")
     # Informational: right after a restart the server honestly reports that no
     # full check has run in this process yet; the gate uses an independent one.
@@ -1327,6 +1366,38 @@ def drain_stalled_windows(samples: list) -> list:
     return bad
 
 
+def swarm_log_gaps(log_text: str, started: float, stopped: float,
+                   killed: float | None) -> dict:
+    """Measure silence within load, including the edges of the observation window."""
+    timestamps = []
+    for line in log_text.splitlines():
+        timestamp = line.partition(" ")[0]
+        if not timestamp.endswith("Z"):
+            continue
+        try:
+            # Python 3.10's fromisoformat requires a numeric UTC offset.
+            stamp = datetime.fromisoformat(timestamp[:-1] + "+00:00").timestamp()  # noqa: FURB162
+        except ValueError:
+            continue
+        if started <= stamp <= stopped:
+            timestamps.append(stamp)
+    timestamps.sort()
+
+    def longest_gap(end: float) -> float:
+        points = [started, *(stamp for stamp in timestamps if stamp < end), end]
+        return round(max(b - a for a, b in pairwise(points)), 3)
+
+    return {"swarm_log_events": len(timestamps),
+            "longest_log_silence_s": longest_gap(stopped),
+            "longest_pre_kill_log_silence_s": longest_gap(killed) if killed is not None else None}
+
+
+def read_log_since(path: Path, offset: int) -> str:
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        return stream.read().decode(errors="replace")
+
+
 def error_code(payload: object) -> str:
     text = json.dumps(payload, default=str)
     m = re.search(r'"type":\s*"([A-Z_]+)"', text)
@@ -1386,14 +1457,18 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
     records: list = []
     error_samples: dict = {}  # "tool CODE" -> up to 3 truncated error payloads
     acked: list = []
+    first_send_ack_at = None
     lock = threading.Lock()
     stop = threading.Event()
     restarting = threading.Event()
-    clock = {"kill_t": None, "restarted_t": None}
+    restart_attempt_t = None
+    kill_t = None
+    restarted_t = None
     send_workload = {proj: {"shared_attempts": 0, "unique_attempts": 0,
                             "shared_ok": 0, "unique_ok": 0} for proj in projects}
 
     def timed(sess: Session, tool: str, args: dict) -> tuple[bool, object] | None:
+        nonlocal first_send_ack_at
         if stop.is_set():
             return None  # do not launch another read after the load stops
         send_kind = None
@@ -1412,9 +1487,15 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
         outcome = classify_call(e, p)
         code = error_code(p) if outcome != "ok" else ""
         with lock:
-            records.append((tool, t0, time.time(), outcome, code))
+            finished = time.time()
+            records.append((tool, t0, finished, outcome, code))
             if send_kind and outcome == "ok":
                 send_workload[args["project_key"]][send_kind + "_ok"] += 1
+                mid = deliveries_id(p)
+                if mid is not None:
+                    acked.append(mid)
+                    if first_send_ack_at is None or finished < first_send_ack_at:
+                        first_send_ack_at = finished
             if code:  # a code alone cannot name the failing site; keep a few payloads
                 kept = error_samples.setdefault(f"{tool} {code}", [])
                 if len(kept) < 3:
@@ -1444,11 +1525,6 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
                 sess = Session(arm.url)
                 time.sleep(0.5)
                 continue
-            if not r[0]:
-                mid = deliveries_id(r[1])
-                if mid is not None:
-                    with lock:
-                        acked.append(mid)
             r = timed(sess, "fetch_inbox", {"project_key": proj, "agent_name": me, "limit": 10})
             if r is not None and not r[0] and isinstance(r[1], list):
                 for m in r[1][:3]:
@@ -1478,14 +1554,20 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
     zombies_max = 0
     unobserved = 0
     kill_at = started + SWARM_SECS / 2
+    restart_error = None
     while time.time() - started < SWARM_SECS:
         time.sleep(SOAK_WINDOW_SECS)
-        if clock["kill_t"] is None and time.time() >= kill_at:
+        if restart_attempt_t is None and time.time() >= kill_at:
             restarting.set()
-            clock["kill_t"] = time.time()
-            arm.kill(signal.SIGKILL)
-            arm.start()
-            clock["restarted_t"] = time.time()
+            restart_attempt_t = time.time()
+            if arm.kill_for_recovery(c):
+                kill_t = restart_attempt_t
+            try:
+                arm.start()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                restart_error = f"{type(error).__name__}: {error}"
+                break
+            restarted_t = time.time()
             restarting.clear()
             segments.append([])
             continue
@@ -1497,6 +1579,7 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
                                  h["queues"]["wbq"]["depth"]))
         except Exception:  # a server too sick to answer health is judged by its windows
             unobserved += 1
+    stopped = time.time()
     stop.set()
     clients_deadline = time.monotonic() + 120
     for t in threads:
@@ -1504,16 +1587,30 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
     active_clients = sum(t.is_alive() for t in threads)
     check(c, "all swarm clients stop before the quiet interval", active_clients == 0,
           {"active_client_threads": active_clients})
-    if active_clients:
-        extra.update(active_client_threads=active_clients, quiet_interval_observed=False)
-        return extra  # no quiet or archive-convergence claim from a live client
     load_secs = time.time() - started
+    with lock:
+        completed_calls = records.copy()
+        first_ack = first_send_ack_at
+        acked_count = len(acked)
+    extra.update(swarm_log_gaps(read_log_since(arm.server_log, log_offset),
+                                started, stopped, kill_t))
+    extra["restart_attempt_s"] = round(restart_attempt_t - started, 1) if restart_attempt_t else None
+    extra["kill_at_s"] = round(kill_t - started, 1) if kill_t else None
+    extra["restart_s"] = (round(restarted_t - restart_attempt_t, 2)
+                          if restarted_t and restart_attempt_t else None)
+    extra["first_successful_send_s"] = round(first_ack - started, 3) if first_ack is not None else None
+    extra["acked_sends"] = acked_count
     # Every call, so a latency tail can be placed in time (restart, backup, checkpoint).
     with (arm.root / "out" / f"{phase_name}_calls.jsonl").open("w") as f:
-        for tool, start, end, outcome, code in records:
+        for tool, start, end, outcome, code in completed_calls:
             f.write(json.dumps([tool, round(start - started, 3), round(end - start, 3),
                                 outcome, code]) + "\n")
-    stats = swarm_tool_stats(records, clock["kill_t"], clock["restarted_t"])
+    if restart_error is not None:
+        check(c, "server restarts after deliberate SIGKILL", False, restart_error)
+    if active_clients or restart_error is not None:
+        extra.update(active_client_threads=active_clients, quiet_interval_observed=False)
+        return extra
+    stats = swarm_tool_stats(records, kill_t, restarted_t)
     if sparse_conflicts:
         check(c, "each project acknowledges repeated shared and unique thread traffic",
               all(s["shared_ok"] >= 2 and s["unique_ok"] >= 1 for s in send_workload.values()),
@@ -1539,7 +1636,7 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
     ok, detail = arm.wait_converged(CONVERGE_SECS, 10, client_threads=threads)
     check(c, f"archive converges to DB after the swarm without client reads "
              f"(<= {CONVERGE_SECS}s)", ok, detail)
-    log_text = arm.server_log.read_text(errors="replace")[log_offset:]
+    log_text = read_log_since(arm.server_log, log_offset)
     restarts = [m for m in HTTP_RESTART_MARKERS if m in log_text]
     check(c, "zero HTTP server restarts and no EMFILE", not restarts and not has_emfile(log_text),
           {"markers": restarts, "emfile": has_emfile(log_text)})
@@ -1557,15 +1654,13 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
         present = set()
         detail = f"{type(ex).__name__}: {ex}"
     lost = sorted(set(acked) - present)
-    check(c, f"all {len(acked)} acknowledged swarm sends survive SIGKILL", acked and not lost,
+    recovery = "survive SIGKILL" if kill_t else "are present after restart"
+    check(c, f"all {len(acked)} acknowledged swarm sends {recovery}", acked and not lost,
           f"lost={lost[:10]}")
     arm.start()
     extra.update({
         "agents_registered": len(agents), "load_secs": round(load_secs, 1),
-        "kill_at_s": round(clock["kill_t"] - started, 1) if clock["kill_t"] else None,
-        "restart_s": (round(clock["restarted_t"] - clock["kill_t"], 2)
-                      if clock["kill_t"] and clock["restarted_t"] else None),
-        "acked_sends": len(acked), "sends_per_s": round(len(acked) / load_secs, 2),
+        "sends_per_s": round(len(acked) / load_secs, 2),
         "tools": stats, "tool_error_samples": error_samples, "sqlite_fds_max": fds_max,
         "send_workload": send_workload,
         "zombies_max": zombies_max, "wbq_samples": [len(s) for s in segments],
@@ -1600,7 +1695,7 @@ def run_arm(name: str, binary: Path, out: Path, *, archive_contention: bool = Fa
         version = subprocess.run([str(binary), "--version"], capture_output=True, text=True,
                                  timeout=60, env=arm.env())
         result["binary_version"] = (version.stdout or version.stderr).strip()[:200]
-        arm.start()
+        arm.start(wait_for_readiness=True)
         result["server_exe_sha256"] = sha256(Path(f"/proc/{arm.pid()}/exe"))
         soft, hard = Path(f"/proc/{arm.pid()}/limits").read_text().split("Max open files")[1].split()[:2]
         result["server_nofile_soft_hard"] = [soft, hard]

@@ -69,8 +69,10 @@ pub mod query_assistance;
 pub mod query_plan_diagnostics;
 pub mod reconstruct;
 mod reconstruct_delivery;
+pub mod reconstruct_state;
 pub mod recovery_breaker;
 pub mod recovery_retention;
+pub mod recovery_state;
 pub mod retry;
 pub mod s3fifo;
 pub mod schema;
@@ -263,7 +265,8 @@ pub use mailbox_verdict::{
     DURABILITY_TRANSITIONS, DurabilityState, DurabilityTransition, MailboxArchiveDriftState,
     MailboxArchiveDriftVerdict, MailboxHealthVerdict, MailboxSqlitePathVerdict, MailboxState,
     ProbeResult, ProbeSeverity, VerdictOptions, compute_mailbox_verdict,
-    validate_durability_transition, verdict_prefers_archive_snapshot_reads,
+    inspect_mailbox_archive_drift, validate_durability_transition,
+    verdict_prefers_archive_snapshot_reads,
     verdict_prefers_archive_snapshot_reads_for_primary_read_surface,
 };
 pub use migrate::{

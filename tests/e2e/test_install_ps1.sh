@@ -10,7 +10,7 @@ e2e_init_artifacts
 e2e_banner "PowerShell Installer Helper Suite"
 
 if ! command -v pwsh >/dev/null 2>&1; then
-    if [ "${AM_E2E_INSTALL_PS1_REQUIRE_PWSH:-0}" = "1" ]; then
+    if [ "${AM_E2E_INSTALL_PS1_REQUIRE_PWSH:-0}" = "1" ] || [ -n "${AM_E2E_INSTALL_PS1_PORTABLE_VERSION:-}" ]; then
         e2e_case_banner "0) PowerShell runtime is available"
         e2e_fail "pwsh is required for the strict install.ps1 lane"
         e2e_summary
@@ -30,7 +30,7 @@ run_pwsh_case() {
     local body="$3"
     local ps_file="${WORK}/${case_id}.ps1"
     local out_file="${WORK}/${case_id}.out"
-    local out rc
+    local out rc last_line
 
     cat > "${ps_file}" <<'PS_SCRIPT'
 param([string]$InstallPath)
@@ -38,6 +38,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 PS_SCRIPT
     printf '%s\n' "$body" >> "${ps_file}"
+    # pwsh -File can exit zero on Ctrl+C before the assertions finish.
+    printf '%s\n' 'Write-Output "AM_INSTALL_PS1_CASE_COMPLETED"' >> "${ps_file}"
 
     set +e
     pwsh -NoLogo -NoProfile -File "${ps_file}" "${INSTALL_PS1}" >"${out_file}" 2>&1
@@ -47,13 +49,16 @@ PS_SCRIPT
     out="$(cat "${out_file}" 2>/dev/null || true)"
     e2e_save_artifact "${case_id}.out.txt" "${out}"
 
-    if [ "$rc" -eq 0 ]; then
-        e2e_pass "${case_title}"
-    else
+    last_line="${out##*$'\n'}"
+    if [ "$rc" -ne 0 ]; then
         e2e_fail "${case_title}" "pwsh exit 0" "pwsh exit ${rc}"
         if [ -n "$out" ]; then
             printf '%s\n' "$out"
         fi
+    elif [ "${last_line%$'\r'}" != AM_INSTALL_PS1_CASE_COMPLETED ]; then
+        e2e_fail "${case_title}" "completed PowerShell case" "exit 0 without completion marker"
+    else
+        e2e_pass "${case_title}"
     fi
 }
 
@@ -503,7 +508,8 @@ $artifact = Join-Path $root $assetName
 [System.IO.File]::WriteAllText($artifact, "signed installer fixture", $utf8)
 $manifest = Join-Path $global:MinisignFixtureDir "SHA256SUMS"
 $signature = "$manifest.minisig"
-$manifestText = "$(Get-Sha256Hex -FilePath $artifact)  $assetName`n"
+$archiveDigest = Get-Sha256Hex -FilePath $artifact
+$manifestText = "$archiveDigest  $assetName`n"
 [System.IO.File]::WriteAllText($manifest, $manifestText, $utf8)
 $requestedTag = "v9.8.7-rc.1"
 $global:MinisignExpectedBase = "https://example.invalid/releases/download/$requestedTag"
@@ -553,6 +559,25 @@ foreach ($suffix in @("SHA256SUMS", $commit, "source $commit SHA256SUMS")) {
     Verify-Fixture
     $accepted += 1
 }
+
+$differentDigest = "0" * 64
+foreach ($additionalRow in @(
+    "$archiveDigest  $assetName",
+    "$differentDigest *./$assetName",
+    "invalid  ./$assetName"
+)) {
+    [System.IO.File]::WriteAllText($manifest, "$archiveDigest  $assetName`r`n$additionalRow`r`n", $utf8)
+    Sign-Fixture "mcp_agent_mail_rust $requestedTag SHA256SUMS"
+    Assert-Rejected "multiple checksums for $assetName"
+}
+[System.IO.File]::WriteAllText($manifest, "$archiveDigest  $assetName.minisig`r`n$archiveDigest *./$assetName`r`n", $utf8)
+Sign-Fixture "mcp_agent_mail_rust $requestedTag SHA256SUMS"
+Verify-Fixture
+$accepted += 1
+[System.IO.File]::WriteAllText($manifest, "$archiveDigest`r`n$assetName`r`n", $utf8)
+Sign-Fixture "mcp_agent_mail_rust $requestedTag SHA256SUMS"
+Assert-Rejected "has no entry for $assetName"
+[System.IO.File]::WriteAllText($manifest, $manifestText, $utf8)
 
 foreach ($comment in @(
     "mcp_agent_mail_rust v9.8.6 SHA256SUMS",
@@ -667,12 +692,20 @@ try {
             throw "trust environment was not restored: $($entry.Key)"
         }
     }
-    $cosignArgs = $global:ObservedCosignArgs -join [Environment]::NewLine
-    if ($cosignArgs -notmatch "(?m)^--new-bundle-format$") {
+    $cosignArgs = $global:ObservedCosignArgs
+    if ($cosignArgs -cnotcontains "--new-bundle-format") {
         throw "cosign did not receive --new-bundle-format"
     }
-    if ($cosignArgs -notmatch [regex]::Escape($global:CosignIdentity)) {
-        throw "cosign did not receive the exact certificate identity"
+    $bindings = @{
+        "--certificate-identity" = $global:CosignIdentity
+        "--certificate-oidc-issuer" = $global:CosignOidcIssuer
+    }
+    foreach ($binding in $bindings.GetEnumerator()) {
+        $index = [Array]::IndexOf($cosignArgs, $binding.Key)
+        if ($index -lt 0 -or $index + 1 -ge $cosignArgs.Count -or
+            $cosignArgs[$index + 1] -cne $binding.Value) {
+            throw "cosign did not receive the expected value for $($binding.Key)"
+        }
     }
 } finally {
     if ([Environment]::GetEnvironmentVariable("AM_E2E_KEEP_TMP") -ceq "1") {
@@ -725,5 +758,75 @@ foreach ($case in $cases) {
 }
 Write-Host "All eight archive cases passed; retained $root"
 '
+
+e2e_case_banner "8) PATH updates preserve shell-local tools and deduplicate the destination"
+run_pwsh_case \
+    "case_08_install_path" \
+    "installer PATH prioritization preserves existing entries in order" \
+'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($InstallPath, [ref]$tokens, [ref]$errors)
+$fn = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-PrioritizedInstallPath"
+}, $false)
+$prioritize = $fn.Body.GetScriptBlock()
+$dest = "C:\Tools\Agent Mail"
+$path = "C:\venv\Scripts;c:\tools\agent mail\;D:\utilities;C:\Tools\Agent Mail"
+$expected = "C:\Tools\Agent Mail;C:\venv\Scripts;D:\utilities"
+if ((& $prioritize $dest $path) -cne $expected) { throw "lost or reordered session PATH entries" }
+if ((& $prioritize $dest $expected) -cne $expected) { throw "unstable repeated PATH update" }
+if ((& $prioritize $dest "") -cne $dest) { throw "empty PATH contains a spurious entry" }
+'
+
+# Opt in on a Windows release worker with minisign and access to GitHub assets.
+if [ -n "${AM_E2E_INSTALL_PS1_PORTABLE_VERSION:-}" ]; then
+    e2e_case_banner "9) Signed portable install and reinstall"
+    run_pwsh_case \
+        "case_09_portable_install" \
+        "portable install verifies both executables and preserves the user environment" \
+'
+$root = Join-Path $PSScriptRoot "portable"
+$null = New-Item -ItemType Directory -Path $root
+$dest = Join-Path $root "Agent Mail"
+$scripts = New-Item -ItemType Directory -Path (Join-Path $root "other-env\Scripts") -Force
+$launcher = Join-Path $scripts.FullName "am.exe"
+[IO.File]::WriteAllText($launcher, "existing launcher")
+$env:Path = "$($scripts.FullName);$env:Path"
+if ((Get-Command am.exe -CommandType Application | Select-Object -First 1).Source -cne $launcher) {
+    throw "The fixture launcher must be first on the session PATH"
+}
+$sessionPath = $env:Path
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$release = $env:AM_E2E_INSTALL_PS1_PORTABLE_VERSION
+$expectedVersion = $release.TrimStart("v")
+$firstHashes = @{}
+foreach ($attempt in 1..2) {
+    & $InstallPath -Version $release -Dest $dest -Portable
+    foreach ($name in @("am", "mcp-agent-mail")) {
+        $exe = Join-Path $dest "$name.exe"
+        $actualVersion = & $exe --version
+        if ($LASTEXITCODE -ne 0 -or $actualVersion -cne "$name $expectedVersion") {
+            throw "Unexpected installed version for $exe"
+        }
+        $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        if ($attempt -eq 1) {
+            $firstHashes[$name] = $hash
+        } elseif ($hash -cne $firstHashes[$name]) {
+            throw "Reinstall changed authenticated bytes for $exe"
+        }
+    }
+    if ($sessionPath -cne $env:Path -or $userPath -cne [Environment]::GetEnvironmentVariable("Path", "User")) {
+        throw "Portable install modified PATH"
+    }
+    if ([IO.File]::ReadAllText($launcher) -cne "existing launcher" -or @(Get-ChildItem -LiteralPath $scripts.FullName -Force).Count -ne 1) {
+        throw "Portable install disturbed the surrounding launcher"
+    }
+}
+$serverHash = $firstHashes["mcp-agent-mail"]
+Write-Host "Verified installed SHA-256 am=$($firstHashes.am) server=$serverHash; retained $dest"
+'
+fi
 
 e2e_summary

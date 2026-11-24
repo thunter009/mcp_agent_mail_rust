@@ -31,11 +31,15 @@ pub(super) struct RetryQueue {
 }
 
 impl RetryQueue {
+    pub(super) fn next_ready_at(&self) -> Option<Instant> {
+        self.pending.iter().map(|retry| retry.ready_at).min()
+    }
+
     fn contains(&self, id: i64) -> bool {
         self.pending.iter().any(|retry| retry.id == id)
     }
 
-    fn is_full(&self) -> bool {
+    pub(super) fn is_full(&self) -> bool {
         self.pending.len() >= MAX_RETRY_IDS
     }
 
@@ -90,7 +94,8 @@ pub(super) fn transient(error: &StorageError) -> bool {
     ) || matches!(error, StorageError::Io(error)
         if matches!(error.kind(),
             ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ResourceBusy
-                | ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::OutOfMemory))
+                | ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::OutOfMemory)
+            || crate::recovery::is_file_descriptor_exhaustion(error))
 }
 
 fn finish(
@@ -177,70 +182,73 @@ fn select_ids(
         .ok()
         .filter(|limit| *limit > 0 && *limit <= PRIORITY_ROWS_PER_PAGE)
         .ok_or("invalid reservation priority candidate budget")?;
-    let conn = outcome(block_on(pool.acquire(cx)))?;
-    let mode = conn
-        .query_sync("PRAGMA query_only", &[])
-        .map_err(source_error)?;
-    if mode.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
-        return Err("query-only snapshots cannot authorize reservation archive repair".into());
-    }
-    if position.ceiling.is_none() {
-        let rows = conn
-            .query_sync("SELECT COALESCE(MAX(id), 0) FROM file_reservations", &[])
-            .map_err(source_error)?;
-        let ceiling = rows
-            .first()
-            .ok_or("reservation ID aggregate is missing")?
-            .get_as::<i64>(0)
-            .map_err(source_error)?;
-        position.ceiling = Some(ceiling);
-        position.after = 0;
-    }
-    let ceiling = position.ceiling.unwrap_or(0);
-    // Eligibility is a projection, not a WHERE predicate. One SQL snapshot
-    // supplies the bounded IDs and both hot-row/ledger release evidence.
-    // No unbounded path/reason strings are materialized during discovery.
-    let sql = format!(
-        "SELECT fr.id, CASE WHEN fr.expires_ts > ?3 AND \
+    let mut selected = ScanPosition {
+        after: position.after,
+        ceiling: position.ceiling,
+    };
+    let ids = read_discovery(cx, pool, |conn| {
+        require_writable(conn)?;
+        if selected.ceiling.is_none() {
+            let rows = discovery_query(
+                conn,
+                "SELECT COALESCE(MAX(id), 0) FROM file_reservations",
+                &[],
+            )?;
+            selected.ceiling = Some(
+                rows.first()
+                    .ok_or("reservation ID aggregate is missing")?
+                    .get_as::<i64>(0)
+                    .map_err(source_error)?,
+            );
+            selected.after = 0;
+        }
+        let ceiling = selected.ceiling.unwrap_or(0);
+        // Eligibility is a projection, not a WHERE predicate. One SQL snapshot
+        // supplies the bounded IDs and both hot-row/ledger release evidence.
+        // No unbounded path/reason strings are materialized during discovery.
+        let sql = format!(
+            "SELECT fr.id, CASE WHEN fr.expires_ts > ?3 AND \
          (fr.released_ts IS NOT NULL OR EXISTS \
           (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)) \
          THEN 1 ELSE 0 END AS eligible \
          FROM file_reservations fr WHERE fr.id > ?1 AND fr.id <= ?2 \
          ORDER BY fr.id LIMIT {PRIORITY_ROWS_PER_PAGE}"
-    );
-    let rows = conn
-        .query_sync(
+        );
+        let rows = discovery_query(
+            conn,
             &sql,
             &[
-                position.after.into(),
+                selected.after.into(),
                 ceiling.into(),
                 mcp_agent_mail_db::now_micros().into(),
             ],
-        )
-        .map_err(source_error)?;
-    if rows.is_empty() {
-        position.ceiling = None;
-        return Ok(Vec::new());
-    }
-    let mut ids = Vec::new();
-    let mut last = position.after;
-    for row in &rows {
-        let id = row.get_named::<i64>("id").map_err(source_error)?;
-        let eligible = row.get_named::<i64>("eligible").map_err(source_error)?;
-        if id <= last || id > ceiling || !matches!(eligible, 0 | 1) {
-            return Err("reservation priority page contains invalid selection evidence".into());
+        )?;
+        if rows.is_empty() {
+            selected.ceiling = None;
+            return Ok(Vec::new());
         }
-        last = id;
-        if eligible == 1 && ids.len() < limit {
-            ids.push(id);
+        let mut ids = Vec::new();
+        let mut last = selected.after;
+        for row in &rows {
+            let id = row.get_named::<i64>("id").map_err(source_error)?;
+            let eligible = row.get_named::<i64>("eligible").map_err(source_error)?;
+            if id <= last || id > ceiling || !matches!(eligible, 0 | 1) {
+                return Err("reservation priority page contains invalid selection evidence".into());
+            }
+            last = id;
+            if eligible == 1 && ids.len() < limit {
+                ids.push(id);
+            }
         }
-    }
-    // An entirely nonmatching page has no publication/retry debt to retain.
-    // Otherwise leave advancement to the existing per-ID execution loop:
-    // even a two-write budget break cannot consume the unprocessed page tail.
-    if ids.is_empty() && !cx.checkpoint().is_err() {
-        advance(position, last);
-    }
+        // An entirely nonmatching page has no publication/retry debt to retain.
+        // Otherwise leave advancement to the existing per-ID execution loop:
+        // even a two-write budget break cannot consume the unprocessed page tail.
+        if ids.is_empty() && !cx.checkpoint().is_err() {
+            advance(&mut selected, last);
+        }
+        Ok(ids)
+    })?;
+    *position = selected;
     Ok(ids)
 }
 
@@ -256,6 +264,7 @@ fn attempt(
 ) -> Result<bool, PassFailure> {
     let activity = admit_source(pool, config, Some(control.identity))?;
     let mut attempted = false;
+    let mut archive_state = ReservationArchiveState::default();
     // Failed checkout/query operations retain retry debt. Validated malformed
     // identity or missing holder evidence still remains a conflict; neither
     // outcome can authorize publication without a fresh live source read.
@@ -267,6 +276,14 @@ fn attempt(
             {
                 // This ID belonged to a different pass binding. Refuse the
                 // whole pass without consuming its scan position or retry.
+                drop(activity);
+                log_release_decision(
+                    &source,
+                    &archive_state,
+                    &Err(ReleaseFailure::from(
+                        "reservation reconciliation source generation changed; rescan required",
+                    )),
+                );
                 return Err(PassFailure::Source(
                     "reservation reconciliation source generation changed; rescan required".into(),
                 ));
@@ -278,6 +295,7 @@ fn attempt(
                 &source,
                 ReleaseTargets::WithOwnedAliases,
                 &mut attempted,
+                &mut archive_state,
             );
             (Some(source), result)
         }
@@ -290,11 +308,18 @@ fn attempt(
     #[cfg(test)]
     tests::observe_boundary(tests::Boundary::Attempt(id));
     if let Some(source) = source {
-        tracing::info!(target: "maintenance", event = "reservation_release_reconcile",
-            reservation_id = id, project = %source.project_slug,
-            generation = ?source.generation, db_state = "released",
-            action = "verify_terminal_release", outcome = ?result,
-            "reservation archive release reconciliation decision");
+        log_release_decision(&source, &archive_state, &result);
+    } else {
+        super::super::log_reservation_source_decision(
+            id,
+            if result.is_err() {
+                "unavailable"
+            } else {
+                "not_terminal"
+            },
+            "verify_terminal_release",
+            &result,
+        );
     }
     report.attempted += usize::from(attempted);
     if control.stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
@@ -362,21 +387,28 @@ pub(super) fn run(
     // the same writable-source admission before touching any archive path.
     {
         let _admission = admit_source(pool, config, None)?;
-        let conn = outcome(block_on(pool.acquire(cx)))?;
-        let mode = conn
-            .query_sync("PRAGMA query_only", &[])
-            .map_err(source_error)?;
-        if mode.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
-            return Err("query-only snapshots cannot authorize reservation archive repair".into());
-        }
+        read_discovery(cx, pool, require_writable)?;
         let identity = pool.sqlite_identity_key();
         if identity != cursor.source_identity {
-            let checkpoint_enabled = cursor.retries.checkpoint.enabled;
-            *cursor = ReservationReconcileCursor {
-                source_identity: identity,
-                ..Default::default()
-            };
-            cursor.retries.checkpoint.enabled = checkpoint_enabled;
+            // Pool turnover alone must not release checkpoint ownership or
+            // discard unsaved retry debt. An empty key is explicit source
+            // invalidation, while unknown/changed bindings still require the
+            // ordinary reset before any retained ID can be attempted.
+            if !cursor.source_identity.is_empty()
+                && cursor
+                    .retries
+                    .checkpoint
+                    .matches_live_source(cx, pool, config)?
+            {
+                cursor.source_identity = identity;
+            } else {
+                let checkpoint_enabled = cursor.retries.checkpoint.enabled;
+                *cursor = ReservationReconcileCursor {
+                    source_identity: identity,
+                    ..Default::default()
+                };
+                cursor.retries.checkpoint.enabled = checkpoint_enabled;
+            }
         }
     }
     // Checkpoint staging, decision logging and the gaps between items retain
@@ -483,6 +515,7 @@ fn run_batch(
             }
         };
         discovery_progress |= before_selection != (position.after, position.ceiling);
+        report.scan_advanced |= before_selection != (position.after, position.ceiling);
         #[cfg(test)]
         tests::observe_boundary(tests::Boundary::Selection(unexpired_only));
         selected_count += i64::try_from(ids.len()).expect("bounded selection");
@@ -496,6 +529,7 @@ fn run_batch(
             if seen.contains(&id) || cursor.retries.contains(id) {
                 advance(position, id);
                 discovery_progress = true;
+                report.scan_advanced = true;
                 continue;
             }
             if report.attempted >= repair_limit || cursor.retries.is_full() {
@@ -524,6 +558,7 @@ fn run_batch(
             }
             seen.insert(id);
             advance(position, id);
+            report.scan_advanced = true;
         }
     }
     // Consuming a healthy page is discovery progress, not proof that the
@@ -535,7 +570,10 @@ fn run_batch(
     // one round while the other ends, hot-scanning a fully healthy mailbox.
     // Conflicts do not accelerate discovery, and history completion returns
     // to idle unless actual publication limits or retry debt require more work.
-    if report.deferred == 0 && report.scanned > 0 && cursor.history.ceiling.is_some() {
+    if report.deferred == 0
+        && (report.scanned > 0 || report.scan_advanced)
+        && cursor.history.ceiling.is_some()
+    {
         report.budget_exhausted = true;
     }
     Ok(finish(report, &cursor.retries))
@@ -754,6 +792,10 @@ mod tests {
     fn resource_pressure_is_retryable_without_trusting_error_text() {
         use std::io::{Error, ErrorKind};
 
+        #[cfg(any(unix, windows))]
+        for error in crate::recovery::descriptor_exhaustion_errors() {
+            assert!(transient(&error.into()));
+        }
         for kind in [
             ErrorKind::WouldBlock,
             ErrorKind::TimedOut,
@@ -941,6 +983,7 @@ mod tests {
                     &source,
                     ReleaseTargets::WithOwnedAliases,
                     &mut attempted,
+                    &mut ReservationArchiveState::default(),
                 );
                 assert!(
                     !attempted,
@@ -1457,6 +1500,7 @@ mod tests {
                     &source,
                     ReleaseTargets::WithOwnedAliases,
                     &mut false,
+                    &mut ReservationArchiveState::default(),
                 )
                 .unwrap()
             );
@@ -1627,6 +1671,8 @@ mod tests {
             assert_eq!(report.attempted, 0);
             assert_eq!(report.retry_len, MAX_RETRY_IDS);
             assert!(report.budget_exhausted);
+            assert!(!cursor.has_retry_capacity());
+            assert_eq!(cursor.next_retry_at(), Some(now + MAX_BACKOFF));
             assert_eq!(cursor.history.after, 0);
             assert!(!config.storage_root.join("projects").exists());
         });

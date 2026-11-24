@@ -1,9 +1,10 @@
-//! Reconstruct missing stable ACTIVE reservation artifacts without client traffic.
+//! Reconstruct missing or incompletely renewed ACTIVE reservation artifacts.
 //!
-//! Publication is create-only: ordinary reservation writers do not all take the
-//! project lock, so an active repair must never replace an existing file. A
-//! concurrent release/renewal wins the destination instead. Only generation-
-//! stamped stable paths are repaired; reusable digest aliases are never written.
+//! Missing files use create-only publication. An existing generation-stamped
+//! artifact can advance its expiry or a durable intent revision, with matching
+//! owner, creation and live database authority. Ordinary writers and repair hold the
+//! same publication fence and project locks; a published terminal release or
+//! newer revision or expiry always wins. Reusable digest aliases are never written.
 //! Transient failures retain bounded ID-only retry debt, independently of the
 //! finite discovery round. Retrying never restores a captured ACTIVE payload.
 
@@ -25,9 +26,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::agent_reconcile::{committed_artifact, head_tree, read_artifact};
+use super::{ReservationArchiveState, reservation_artifact_state};
 use retry::RetryQueue;
 
 const IDS_PER_PASS: i64 = 32;
+const DISCOVERY_ROWS_PER_PASS: usize = 128;
 const WRITES_PER_PASS: usize = 4;
 const SOURCE_BYTES: i64 = 32 * 1024;
 const ARTIFACT_BYTES: usize = 128 * 1024;
@@ -65,40 +68,27 @@ pub fn record_progress(
     storage_root: &Path,
     progress: &ActiveReservationProgress,
 ) -> std::io::Result<()> {
-    let dir = storage_root.join("doctor");
-    match fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "{} is not a plain directory",
-                dir.display()
-            )));
+    super::record_reconcile_progress(storage_root, PROGRESS_FILE, || {
+        let mut merged = progress.clone();
+        if let Some(previous) = read_progress(storage_root) {
+            let previous_repair = previous
+                .last_repair_us
+                .filter(|ts_us| *ts_us <= progress.pass_us.saturating_add(PROGRESS_CLOCK_SKEW_US));
+            merged.last_repair_us = merged.last_repair_us.max(previous_repair);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
-        Err(error) => return Err(error),
-    }
-    let mut merged = progress.clone();
-    if let Some(previous) = read_progress(storage_root) {
-        let previous_repair = previous
-            .last_repair_us
-            .filter(|ts_us| *ts_us <= progress.pass_us.saturating_add(PROGRESS_CLOCK_SKEW_US));
-        merged.last_repair_us = merged.last_repair_us.max(previous_repair);
-    }
-    let body = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
-    let tmp = dir.join(format!(".{PROGRESS_FILE}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, progress_path(storage_root))
+        serde_json::to_vec(&merged).map_err(std::io::Error::other)
+    })
 }
 
 /// The last recorded progress; `None` when absent, oversized, or unreadable.
 #[must_use]
 pub fn read_progress(storage_root: &Path) -> Option<ActiveReservationProgress> {
-    let path = progress_path(storage_root);
-    let metadata = fs::symlink_metadata(&path).ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_PROGRESS_BYTES {
-        return None;
-    }
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        &progress_path(storage_root),
+        MAX_PROGRESS_BYTES,
+    )
+    .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Read-only candidate view used by `reservation_parity` to check whether a
@@ -115,6 +105,7 @@ pub struct ActiveReservationCandidate<'a> {
     pub path_pattern: &'a str,
     pub reason: &'a str,
     pub exclusive: i64,
+    pub revision: i64,
     pub created_ts: i64,
     pub expires_ts: i64,
     pub hot_release_ts: Option<i64>,
@@ -165,6 +156,7 @@ pub fn is_reconcilable_missing_active_reservation(
         || Path::new(pattern).is_absolute()
         || !compiled.is_matchable()
         || !matches!(candidate.exclusive, 0 | 1)
+        || candidate.revision < 0
         || candidate.created_ts <= 0
         || candidate.expires_ts <= candidate.created_ts
         || candidate.expires_ts <= now_us
@@ -223,6 +215,9 @@ pub struct ActiveReservationReport {
     pub deferred: usize,
     pub deferred_transient: usize,
     pub retry_len: usize,
+    /// The finite metadata scan advanced, even when no eligible lease needed
+    /// a payload read. This is not a repair or permission to skip a candidate.
+    pub discovery_advanced: bool,
     /// Discovery has more candidates, or retained retry debt still exists.
     /// Cooling retries remain debt even when this pass scans no payloads.
     pub more: bool,
@@ -277,7 +272,8 @@ impl From<crate::StorageError> for RepairFailure {
                         | std::io::ErrorKind::ResourceBusy
                         | std::io::ErrorKind::StorageFull
                         | std::io::ErrorKind::QuotaExceeded
-                        | std::io::ErrorKind::OutOfMemory));
+                        | std::io::ErrorKind::OutOfMemory)
+                    || crate::recovery::is_file_descriptor_exhaustion(error));
         // AlreadyExists can be a concurrent create-only publisher. A retry
         // revalidates its file; it never changes noclobber into replacement.
         // Resource pressure likewise proves no conflicting lease. Every
@@ -369,23 +365,8 @@ fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<Option<Source>, Repair
 fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, RepairFailure> {
     // One SQL snapshot supplies the holder, generation and both release stores.
     // The size predicate bounds materialized strings, not the SQL engine's work.
-    let rows = conn.query_sync(
-        "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
-                fr.created_ts, fr.expires_ts, CAST(fr.released_ts AS TEXT) AS hot_release, \
-                rr.released_ts AS ledger_release, p.slug, p.human_key, a.name, d.generation_id \
-         FROM file_reservations fr JOIN projects p ON p.id = fr.project_id \
-         JOIN agents a ON a.id = fr.agent_id AND a.project_id = fr.project_id \
-         LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
-         LEFT JOIN db_identity d ON d.singleton = 0 \
-         WHERE fr.id = ? AND length(CAST(fr.path_pattern AS BLOB)) + length(CAST(fr.reason AS BLOB)) + \
-               length(CAST(p.slug AS BLOB)) + length(CAST(p.human_key AS BLOB)) + length(CAST(a.name AS BLOB)) + \
-               length(CAST(fr.created_ts AS BLOB)) + length(CAST(fr.expires_ts AS BLOB)) + \
-               length(CAST(fr.\"exclusive\" AS BLOB)) + \
-               COALESCE(length(CAST(fr.released_ts AS BLOB)), 0) + \
-               COALESCE(length(CAST(rr.released_ts AS BLOB)), 0) + \
-               COALESCE(length(CAST(d.generation_id AS BLOB)), 0) <= ?",
-        &[id.into(), SOURCE_BYTES.into()],
-    ).map_err(RepairFailure::source_unavailable)?;
+    let rows = super::query_reservation_source(conn, id, SOURCE_BYTES)
+        .map_err(RepairFailure::source_unavailable)?;
     let [row] = rows.as_slice() else {
         return Err(
             "active reservation source missing, oversized, or without holder authority".into(),
@@ -437,6 +418,7 @@ fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, Repa
     let pattern = text("path_pattern")?;
     let compiled = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(pattern.trim());
     let exclusive = integer("exclusive")?;
+    let revision = integer("revision")?;
     if id <= 0
         || integer("id")? != id
         || integer("project_id")? <= 0
@@ -447,6 +429,7 @@ fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, Repa
         || Path::new(pattern.trim()).is_absolute()
         || !compiled.is_matchable()
         || !matches!(exclusive, 0 | 1)
+        || revision < 0
         || created <= 0
         || expires <= created
         || [created, expires]
@@ -463,7 +446,7 @@ fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, Repa
         generation: generation.clone(),
         artifact: json!({
             "id": id, "project": key, "agent": name, "path_pattern": pattern.trim(),
-            "exclusive": exclusive != 0, "reason": text("reason")?,
+            "exclusive": exclusive != 0, "reason": text("reason")?, "revision": revision,
             "created_ts": mcp_agent_mail_db::micros_to_iso(created),
             "expires_ts": mcp_agent_mail_db::micros_to_iso(expires),
             "db_generation": generation,
@@ -472,19 +455,26 @@ fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, Repa
 }
 
 fn validate_evidence(source: &Source, value: &Value) -> crate::Result<()> {
-    for field in [
-        "id",
-        "project",
-        "agent",
-        "path_pattern",
-        "exclusive",
-        "db_generation",
-    ] {
+    // Share ordinary writers' lifecycle checks, including the guard's
+    // agent_name/path aliases. The stricter checks below also require every
+    // canonical identity field before recovery can replace existing evidence.
+    crate::validate_reservation_publication_version(source.id, &source.artifact, value)?;
+    for field in ["id", "project", "agent", "path_pattern", "db_generation"] {
         if value.get(field) != source.artifact.get(field) {
             return Err(invalid(format!(
                 "active reservation {field} conflicts; evidence preserved"
             )));
         }
+    }
+    let newer_revision = crate::reservation_publication_revision(source.id, &source.artifact)?
+        > crate::reservation_publication_revision(source.id, value)?;
+    if value["exclusive"].as_bool().is_none()
+        || (!newer_revision && value["exclusive"] != source.artifact["exclusive"])
+        || (!newer_revision && value["reason"] != source.artifact["reason"])
+    {
+        return Err(invalid(
+            "active reservation intent conflicts without a newer revision; evidence preserved",
+        ));
     }
     if timestamp(&value["created_ts"]) != timestamp(&source.artifact["created_ts"]) {
         return Err(invalid(
@@ -537,6 +527,7 @@ fn repair_one(
     original: &Source,
     attempted: &mut bool,
     stop: &AtomicBool,
+    archive_state: &mut ReservationArchiveState,
 ) -> Result<bool, RepairFailure> {
     checkpoint(cx, stop)?;
     // An exhausted pool may be owned by a borrower that needs this archive
@@ -608,20 +599,38 @@ fn repair_one(
             ));
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
         let working = read_artifact(&path)?;
+        archive_state.working = reservation_artifact_state(working.as_ref().map(|a| &a.value));
         let committed = committed_artifact(&repo, tree.as_ref(), &relative)?;
+        archive_state.committed = reservation_artifact_state(committed.as_ref().map(|a| &a.value));
         for artifact in [working.as_ref(), committed.as_ref()].into_iter().flatten() {
             validate_evidence(original, &artifact.value)?;
         }
         let bytes = if let Some(working) = &working {
-            // Existing files are never rewritten, even to extend an old expiry.
-            for field in ["expires_ts", "reason"] {
-                if working.value[field] != original.artifact[field] {
-                    return Err(invalid(
-                        "existing active artifact differs; create-only repair refused",
-                    ));
-                }
+            // A newer durable revision orders intent changes even when the
+            // expiry stayed fixed. Preserve unknown surviving fields while
+            // restoring every authoritative field from the same DB snapshot.
+            if timestamp(&working.value["expires_ts"])
+                == timestamp(&original.artifact["expires_ts"])
+                && crate::reservation_publication_revision(original.id, &working.value)?
+                    == crate::reservation_publication_revision(original.id, &original.artifact)?
+            {
+                working.bytes.clone()
+            } else {
+                // validate_evidence checked both working and committed
+                // snapshots against the same source revision before staging.
+                let mut renewed = working.value.clone();
+                renewed
+                    .as_object_mut()
+                    .expect("validated artifact object")
+                    .extend(
+                        original
+                            .artifact
+                            .as_object()
+                            .expect("source object")
+                            .clone(),
+                    );
+                serde_json::to_vec_pretty(&renewed)?
             }
-            working.bytes.clone()
         } else {
             let mut value = committed
                 .as_ref()
@@ -642,9 +651,28 @@ fn repair_one(
         if bytes.len() > ARTIFACT_BYTES {
             return Err(invalid("active reservation artifact exceeds byte bound"));
         }
-        if working.is_some() && committed.as_ref().is_some_and(|a| a.bytes == bytes) {
+        if working.as_ref().is_some_and(|a| a.bytes == bytes)
+            && committed.as_ref().is_some_and(|a| a.bytes == bytes)
+        {
             return Ok(false);
         }
+        let staged_renewal = if working.as_ref().is_some_and(|a| a.bytes != bytes) {
+            // All ordinary grant/renew/release writers converge on
+            // publish_reservation_writes, which takes this same fence, process
+            // mutex and .archive.lock before its renames. Stage within that
+            // ownership, then recheck the live source and exact destination
+            // after the potentially slow fsync. A cancelled or superseded
+            // candidate drops its private stage without publishing it.
+            checkpoint(cx, stop)?;
+            *attempted = true;
+            let staged = crate::StagedArchiveWrites::stage(vec![(path.clone(), bytes.clone())])?;
+            #[cfg(test)]
+            tests::after_renewal_stage(conn.as_ref().expect("retained source connection"), &path);
+            Some(staged)
+        } else {
+            None
+        };
+        checkpoint(cx, stop)?;
         if read_source_connection(
             conn.as_ref().expect("retained source connection"),
             original.id,
@@ -663,19 +691,27 @@ fn repair_one(
         // Publication needs the outer generation lease, not a pool slot.
         // Release capacity before filesystem syncs and Git commit work.
         drop(conn.take());
+        if read_artifact(&path)?.as_ref().map(|a| &a.bytes) != working.as_ref().map(|a| &a.bytes) {
+            return Err(invalid(
+                "active reservation artifact changed during verification; preserved",
+            ));
+        }
         checkpoint(cx, stop)?;
         *attempted = true;
-        if working.is_none() {
+        if let Some(staged) = staged_renewal {
+            staged.publish()?;
+            #[cfg(unix)]
+            fs::File::open(path.parent().expect("reservation parent"))?.sync_all()?;
+        } else if working.is_none() {
             publish_missing(&path, &bytes)?;
         }
-        // The commit helper reads the current file, not the captured ACTIVE
-        // payload. A racing terminal writer can therefore only supersede it;
-        // no stale active WriteOp is ever queued for a later overwrite.
+        // The commit helper reads the current file under the same project
+        // ownership. No captured ACTIVE WriteOp is queued for later overwrite.
         checkpoint(cx, stop)?;
         crate::commit_paths_with_retry(
             repo_root,
             config,
-            &format!("repair: missing active reservation {}", original.id),
+            &format!("repair: active reservation {} coverage", original.id),
             &[relative.as_str()],
         )?;
         let verified = Repository::open(repo_root)?;
@@ -724,14 +760,23 @@ fn checkpoint(cx: &Cx, stop: &AtomicBool) -> crate::Result<()> {
     Ok(())
 }
 
+struct ActiveSelection {
+    ids: Vec<i64>,
+    started_after: i64,
+    ineligible_prefix: i64,
+    examined_through: i64,
+    more: bool,
+}
+
 // The caller owns database admission throughout source binding and selection.
-// Keep the existing finite ID window and all active/grace/release predicates.
+// Bound the primary-key page before applying eligibility: a LIMIT on matching
+// leases alone can scan an entire released history while holding admission.
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
     config: &Config,
     cursor: &mut ActiveReservationCursor,
-) -> Result<Vec<i64>, String> {
+) -> Result<ActiveSelection, String> {
     validate_source(cx, pool, config)?;
     let identity = pool.sqlite_identity_key();
     if cursor.identity != identity {
@@ -741,34 +786,74 @@ fn select_ids(
         };
     }
     let conn = outcome(block_on(pool.acquire(cx)))?;
-    if cursor.ceiling.is_none() {
+    let (after, ceiling) = if let Some(ceiling) = cursor.ceiling {
+        (cursor.after, ceiling)
+    } else {
         let rows = conn
             .query_sync("SELECT COALESCE(MAX(id), 0) FROM file_reservations", &[])
             .map_err(source_error)?;
-        cursor.ceiling = Some(
+        (
+            0,
             rows.first()
                 .ok_or("reservation ID aggregate missing")?
                 .get_as::<i64>(0)
                 .map_err(source_error)?,
-        );
-        cursor.after = 0;
-    }
+        )
+    };
+    let now = mcp_agent_mail_db::now_micros();
     let rows = conn.query_sync(
-        "SELECT id FROM file_reservations WHERE id > ? AND id <= ? AND expires_ts > ? \
-         AND created_ts <= ? AND (released_ts IS NULL OR released_ts <= 0) \
+        "SELECT id, CASE WHEN expires_ts > ?3 AND created_ts <= ?4 \
+         AND (released_ts IS NULL OR released_ts <= 0) \
          AND NOT EXISTS (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = file_reservations.id) \
-         ORDER BY id LIMIT ?",
-        &[cursor.after.into(), cursor.ceiling.unwrap_or(0).into(),
-          mcp_agent_mail_db::now_micros().into(),
-          mcp_agent_mail_db::now_micros().saturating_sub(GRANT_GRACE_US).into(), IDS_PER_PASS.into()],
+         THEN 1 ELSE 0 END AS eligible \
+         FROM file_reservations WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?5",
+        &[after.into(), ceiling.into(), now.into(),
+          now.saturating_sub(GRANT_GRACE_US).into(),
+          i64::try_from(DISCOVERY_ROWS_PER_PASS).expect("small discovery bound").into()],
     ).map_err(source_error)?;
-    rows.iter()
-        .map(|row| row.get_named::<i64>("id").map_err(source_error))
-        .collect()
+    let mut ids = Vec::new();
+    let mut last = after;
+    let mut ineligible_prefix = after;
+    let mut examined_through = after;
+    let mut truncated = false;
+    for row in &rows {
+        let id = row.get_named::<i64>("id").map_err(source_error)?;
+        let eligible = row.get_named::<i64>("eligible").map_err(source_error)?;
+        if id <= last || id > ceiling || !matches!(eligible, 0 | 1) {
+            return Err("active reservation page contains invalid selection evidence".into());
+        }
+        last = id;
+        if truncated {
+            continue;
+        }
+        if eligible == 1 {
+            if ids.len() == usize::try_from(IDS_PER_PASS).expect("small ID bound") {
+                truncated = true;
+                continue;
+            }
+            ids.push(id);
+        } else if ids.is_empty() {
+            ineligible_prefix = id;
+        }
+        examined_through = id;
+    }
+    // Publish a new round only after the complete metadata page decoded. Its
+    // eligible IDs remain unconsumed until the ordinary source/publication loop.
+    cursor.after = after;
+    cursor.ceiling = Some(ceiling);
+    Ok(ActiveSelection {
+        ids,
+        started_after: after,
+        ineligible_prefix,
+        examined_through,
+        more: truncated || (rows.len() == DISCOVERY_ROWS_PER_PASS && last < ceiling),
+    })
 }
 
-/// Repair missing generation-stamped stable artifacts for settled active leases.
-/// The pass never modifies database rows or overwrites an occupied destination.
+/// Repair missing artifacts and lost mutations for settled active leases.
+/// The pass never modifies database rows. Existing generation-stamped artifacts
+/// may advance their expiry or durable revision while preserving lease identity;
+/// terminal, newer, malformed or conflicting evidence remains untouched.
 /// Thirty-second-old grants are eligible; expired, released, unversioned and
 /// ambiguous sources remain untouched. Row selection and writes are bounded,
 /// but this is not a hard deadline on SQLite, Git or filesystem operations.
@@ -795,15 +880,23 @@ pub fn reconcile_active_reservations(
     if corruption_circuit_breaker().is_tripped() {
         return Err("active reservation repair refused: corruption breaker open".into());
     }
-    let ids = {
+    let selected = {
         let _selection = mcp_agent_mail_db::write_barrier::try_begin_write_activity().ok_or(
             "active reservation repair deferred: recovery promotion or admission contention",
         )?;
         select_ids(cx, pool, config, cursor)?
     };
+    if checkpoint(cx, stop).is_err() {
+        report.interrupted = true;
+        report.retry_len = cursor.retries.len();
+        report.more = true;
+        return Ok(report);
+    }
     let selected_identity = cursor.identity.clone();
-    let mut scan_more = ids.len() == usize::try_from(IDS_PER_PASS).expect("small ID bound");
-    let mut scan = ids.into_iter().peekable();
+    let mut scan_more = selected.more;
+    let last_selected = selected.ids.last().copied();
+    cursor.after = selected.ineligible_prefix;
+    let mut scan = selected.ids.into_iter().peekable();
     let mut retries = cursor.retries.due(Instant::now()).into_iter();
     let mut seen = HashSet::new();
     loop {
@@ -862,13 +955,44 @@ pub fn reconcile_active_reservations(
             );
         }
         let mut attempted = false;
-        let result = read_source(cx, pool, id).and_then(|source| {
-            source.map_or(Ok(false), |source| {
-                repair_one(cx, pool, config, &source, &mut attempted, stop)
-            })
-        });
+        let mut archive_state = ReservationArchiveState::default();
+        let (source, result) = match read_source(cx, pool, id) {
+            Ok(Some(source)) => {
+                let result = repair_one(
+                    cx,
+                    pool,
+                    config,
+                    &source,
+                    &mut attempted,
+                    stop,
+                    &mut archive_state,
+                );
+                (Some(source), result)
+            }
+            Ok(None) => (None, Ok(false)),
+            Err(error) => (None, Err(error)),
+        };
         // Do not retain source/promotion authority across outer diagnostics.
         drop(activity);
+        if let Some(source) = source {
+            tracing::info!(target: "maintenance", event = "active_reservation_reconcile",
+                reservation_id = source.id, project = %source.slug,
+                generation = %source.generation, db_state = "active",
+                archive_state = ?archive_state,
+                action = "verify_active_reservation", outcome = ?result,
+                "active reservation archive reconciliation decision");
+        } else {
+            super::log_reservation_source_decision(
+                id,
+                if result.is_err() {
+                    "unavailable"
+                } else {
+                    "not_active"
+                },
+                "verify_active_reservation",
+                &result,
+            );
+        }
         report.attempted += usize::from(attempted);
         if checkpoint(cx, stop).is_err() {
             report.interrupted = true;
@@ -908,6 +1032,13 @@ pub fn reconcile_active_reservations(
             cursor.after = id;
         }
     }
+    // Only a fully consumed eligible prefix permits skipping its following
+    // ineligible metadata. A write/payload limit must retain every unvisited
+    // eligible ID, including one already taken from the iterator before yield.
+    if !report.interrupted && last_selected.is_none_or(|id| cursor.after >= id) {
+        cursor.after = selected.examined_through;
+    }
+    report.discovery_advanced = cursor.after > selected.started_after;
     // Discovery wraps independently of retry debt. A cooling retry must not
     // pin a completed round or restart it early while there are unvisited IDs.
     if !scan_more && !report.interrupted {
@@ -920,13 +1051,57 @@ pub fn reconcile_active_reservations(
 
 #[cfg(test)]
 mod tests {
+    use super::super::RESERVATION_SOURCE_SQL as SOURCE_SQL;
     use super::*;
+    use mcp_agent_mail_db::sqlmodel_core::Value as SqlValue;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    // Keep the pre-GH#354 projection as a runtime equivalence oracle. These
+    // tests execute both statements against the same real FrankenSQLite DB;
+    // timing is deliberately not a unit-test assertion.
+    const PREVIOUS_SOURCE_SQL: &str = "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
+                fr.created_ts, fr.expires_ts, CAST(fr.released_ts AS TEXT) AS hot_release, \
+                rr.released_ts AS ledger_release, p.slug, p.human_key, a.name, d.generation_id, fr.revision \
+         FROM file_reservations fr JOIN projects p ON p.id = fr.project_id \
+         JOIN agents a ON a.id = fr.agent_id AND a.project_id = fr.project_id \
+         LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
+         LEFT JOIN db_identity d ON d.singleton = 0 \
+         WHERE fr.id = ? AND length(CAST(fr.path_pattern AS BLOB)) + length(CAST(fr.reason AS BLOB)) + \
+               length(CAST(p.slug AS BLOB)) + length(CAST(p.human_key AS BLOB)) + length(CAST(a.name AS BLOB)) + \
+               length(CAST(fr.created_ts AS BLOB)) + length(CAST(fr.expires_ts AS BLOB)) + \
+               length(CAST(fr.\"exclusive\" AS BLOB)) + length(CAST(fr.revision AS BLOB)) + \
+               COALESCE(length(CAST(fr.released_ts AS BLOB)), 0) + \
+               COALESCE(length(CAST(rr.released_ts AS BLOB)), 0) + \
+               COALESCE(length(CAST(d.generation_id AS BLOB)), 0) <= ?";
+
+    fn assert_source_projection_unchanged(conn: &DbConn, id: i64) {
+        let project = |sql| -> Vec<Vec<SqlValue>> {
+            conn.query_sync(sql, &[id.into(), SOURCE_BYTES.into()])
+                .unwrap()
+                .iter()
+                .map(|row| row.values().cloned().collect())
+                .collect()
+        };
+        assert_eq!(project(SOURCE_SQL), project(PREVIOUS_SOURCE_SQL), "id={id}");
+    }
+
+    type RenewalStageHook = Box<dyn FnOnce(&DbConn, &Path)>;
 
     std::thread_local! {
         static CHECKOUT_PENDING: std::cell::RefCell<Option<mpsc::Sender<()>>> =
             const { std::cell::RefCell::new(None) };
+        static AFTER_RENEWAL_STAGE: std::cell::RefCell<Option<RenewalStageHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    // Observe the actual fsynced candidate before its final source/destination
+    // checks. The hook changes real SQL/files; it never supplies a source read
+    // or replaces the archive publication result.
+    pub(super) fn after_renewal_stage(conn: &DbConn, path: &Path) {
+        if let Some(hook) = AFTER_RENEWAL_STAGE.with(|slot| slot.borrow_mut().take()) {
+            hook(conn, path);
+        }
     }
 
     // Observe a real blocked checkout without substituting its outcome.
@@ -967,6 +1142,7 @@ mod tests {
                     &source,
                     &mut attempted,
                     &worker_stop,
+                    &mut ReservationArchiveState::default(),
                 );
                 (result, attempted)
             });
@@ -1022,6 +1198,7 @@ mod tests {
         for change in [
             "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(401,5000000)",
             "UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id=401",
+            "UPDATE file_reservations SET revision=revision+1 WHERE id=401",
             "UPDATE db_identity SET generation_id='ccdd' WHERE singleton=0",
         ] {
             checkout_contention(Some(change), false);
@@ -1035,14 +1212,25 @@ mod tests {
 
     // These tests deliberately hold process-global admission locks. Isolate
     // them from unrelated libtests, while bounding a regressed child's life.
-    fn isolated() -> bool {
+    fn isolated(case: Option<usize>) -> bool {
         const CHILD: &str = "AM_TEST_ACTIVE_RESERVATION_ADMISSION_CHILD";
+        const CASE: &str = "AM_TEST_ACTIVE_RESERVATION_ADMISSION_CASE";
         let thread = std::thread::current();
         let name = thread.name().expect("named libtest thread");
         if std::env::var(CHILD).as_deref() == Ok(name) {
+            if let (Some(index), Ok(selected)) = (case, std::env::var(CASE)) {
+                return index != selected.parse::<usize>().expect("isolated fixture index");
+            }
             return false;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        if let Some(index) = case {
+            // Give each independent database and archive its own stall deadline.
+            command.env(CASE, index.to_string());
+        } else {
+            command.env_remove(CASE);
+        }
+        let mut child = command
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
             .stdout(std::process::Stdio::piped())
@@ -1063,14 +1251,14 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             !expired && output.status.success() && stdout.contains("1 passed; 0 failed"),
-            "isolated {name} failed (timeout={expired}): {stdout}\n{}",
+            "isolated {name} case={case:?} failed (timeout={expired}): {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
         true
     }
 
     fn fixture(test: impl FnOnce(&Cx, &DbPool, &Config)) {
-        if isolated() {
+        if isolated(None) {
             return;
         }
         mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
@@ -1130,6 +1318,220 @@ mod tests {
     }
 
     #[test]
+    fn active_source_point_lookup_preserves_projection_with_unrelated_history() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let expires = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+            conn.execute_sync(
+                "UPDATE file_reservations SET expires_ts = ? WHERE id = 401",
+                &[expires.into()],
+            )
+            .unwrap();
+            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', '/other-project', 1)").unwrap();
+            conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'RedFox', 'test', 'test', 1, 1)").unwrap();
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            for start in (1_000..3_048).step_by(128) {
+                let reservations = (start..start + 128)
+                    .map(|id| {
+                        format!(
+                            "({id},72,82,'other/*.rs',1,'unrelated history',1000000,9000000,NULL)"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,\"exclusive\",reason,created_ts,expires_ts,released_ts) VALUES {reservations}"
+                )).unwrap();
+                let releases = (start..start + 128)
+                    .step_by(2)
+                    .map(|id| format!("({id},5000000)"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES {releases}"
+                )).unwrap();
+            }
+            conn.execute_raw("COMMIT").unwrap();
+
+            for id in [401, 1_000, 1_001, 3_047, 9_999] {
+                assert_source_projection_unchanged(&conn, id);
+            }
+            let source = read_source_connection(&conn, 401).unwrap().unwrap();
+            assert_eq!(
+                (source.id, source.project_id, source.agent_id),
+                (401, 71, 81)
+            );
+            assert_eq!(source.slug, "project");
+            assert_eq!(source.generation, "aabb");
+            assert_eq!(
+                source.artifact,
+                json!({
+                    "id": 401, "project": "/project", "agent": "BlueLake",
+                    "path_pattern": "src/*.rs", "exclusive": true, "reason": "active-test", "revision": 0,
+                    "created_ts": mcp_agent_mail_db::micros_to_iso(1_000_000),
+                    "expires_ts": mcp_agent_mail_db::micros_to_iso(expires),
+                    "db_generation": "aabb",
+                })
+            );
+            assert!(read_source_connection(&conn, 1_000).unwrap().is_none());
+            assert!(read_source_connection(&conn, 1_001).unwrap().is_none());
+            assert!(!read_source_connection(&conn, 9_999).unwrap_err().transient);
+            assert!(!config.storage_root.join(".git").exists());
+        });
+    }
+
+    #[test]
+    fn active_source_point_lookup_preserves_byte_bound_holder_and_release_authority() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let expires = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+            conn.execute_sync(
+                "UPDATE file_reservations SET expires_ts = ? WHERE id = 401",
+                &[expires.into()],
+            )
+            .unwrap();
+            // Account for every projected source byte independently of the
+            // SQL expression. A multibyte prefix distinguishes BLOB length
+            // from character count at the exact inclusive boundary.
+            let fixed_bytes = [
+                "src/*.rs", "project", "/project", "BlueLake", "1000000", "1", "aabb", "0",
+            ]
+            .into_iter()
+            .map(str::len)
+            .sum::<usize>()
+                + expires.to_string().len();
+            let reason_bytes = usize::try_from(SOURCE_BYTES).unwrap() - fixed_bytes;
+            let mut reason = format!("é{}", "x".repeat(reason_bytes - "é".len()));
+            conn.execute_sync(
+                "UPDATE file_reservations SET reason = ? WHERE id = 401",
+                &[reason.clone().into()],
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert_eq!(
+                read_source_connection(&conn, 401)
+                    .unwrap()
+                    .unwrap()
+                    .artifact["reason"],
+                reason
+            );
+            reason.push('x');
+            conn.execute_sync(
+                "UPDATE file_reservations SET reason = ? WHERE id = 401",
+                &[reason.into()],
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            let oversized = read_source_connection(&conn, 401).unwrap_err();
+            assert!(!oversized.transient);
+            assert!(oversized.detail.contains("oversized"));
+            conn.execute_raw("UPDATE file_reservations SET reason = 'active-test' WHERE id = 401")
+                .unwrap();
+
+            // The agent exists, but belongs to another project. Neither the
+            // old nor new join can authorize it as this reservation's holder.
+            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', '/other-project', 1)").unwrap();
+            conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'RedFox', 'test', 'test', 1, 1)").unwrap();
+            conn.execute_raw("UPDATE file_reservations SET agent_id = 82 WHERE id = 401")
+                .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert!(!read_source_connection(&conn, 401).unwrap_err().transient);
+            conn.execute_raw(
+                "UPDATE file_reservations SET agent_id = 81, released_ts = 5000000 WHERE id = 401",
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert!(read_source_connection(&conn, 401).unwrap().is_none());
+            conn.execute_raw("UPDATE file_reservations SET released_ts = 'invalid' WHERE id = 401")
+                .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert!(
+                read_source_connection(&conn, 401)
+                    .unwrap_err()
+                    .detail
+                    .contains("malformed reservation release timestamp")
+            );
+            conn.execute_raw("UPDATE file_reservations SET released_ts = NULL WHERE id = 401")
+                .unwrap();
+            conn.execute_raw("INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(401,5000000)").unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert!(read_source_connection(&conn, 401).unwrap().is_none());
+            conn.execute_raw(
+                "UPDATE file_reservation_releases SET released_ts = 0 WHERE reservation_id = 401",
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert!(
+                read_source_connection(&conn, 401)
+                    .unwrap_err()
+                    .detail
+                    .contains("malformed reservation release ledger")
+            );
+            assert!(!config.storage_root.join(".git").exists());
+        });
+    }
+
+    #[test]
+    fn mailbox_scale_active_repair_converges_with_bounded_source_queries() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            super::super::tests::seed_reservation_history(&conn, 71, 81, 401);
+            let active = [401, 1024, 2048, 3072, 4096, 5120, 6144, 8192, 9482];
+            let expires = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+            conn.execute_raw(&format!(
+                "UPDATE file_reservations SET expires_ts={expires} \
+                 WHERE id IN (1024,2048,3072,4096,5120,6144,8192,9482)"
+            ))
+            .unwrap();
+            drop(conn);
+            let mut cursor = ActiveReservationCursor::default();
+            for round in 0..2 {
+                super::super::tests::reset_reservation_source_queries();
+                let started = Instant::now();
+                let (mut passes, mut scanned, mut repaired, mut unchanged) = (0, 0, 0, 0);
+                loop {
+                    let report = reconcile_active_reservations(
+                        cx,
+                        pool,
+                        config,
+                        &mut cursor,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                    passes += 1;
+                    scanned += report.scanned;
+                    repaired += report.repaired;
+                    unchanged += report.unchanged;
+                    assert_eq!((report.deferred, report.retry_len), (0, 0), "{report:?}");
+                    assert!(report.scanned <= IDS_PER_PASS as usize);
+                    assert!(report.attempted <= WRITES_PER_PASS);
+                    assert!(passes <= 80, "finite discovery round did not converge");
+                    if !report.more {
+                        break;
+                    }
+                }
+                let queries = super::super::tests::reservation_source_queries();
+                assert_eq!(scanned, active.len());
+                assert_eq!(repaired, if round == 0 { active.len() } else { 0 });
+                assert_eq!(unchanged, if round == 0 { 0 } else { active.len() });
+                // Initial observation plus two fresh publication rechecks for
+                // repairs; already committed rows need only the first recheck.
+                // Expired history must never cause a source payload lookup.
+                assert_eq!(queries, active.len() * if round == 0 { 3 } else { 2 });
+                eprintln!(
+                    "GH354 active round={round} reservations=9482 passes={passes} \
+                     source_queries={queries} repaired={repaired} unchanged={unchanged} \
+                     wall_us={}",
+                    started.elapsed().as_micros()
+                );
+                for id in active {
+                    assert_committed(cx, pool, config, id);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn active_failed_source_queries_replace_reader_and_resume_real_publication() {
         fixture(|cx, pool, config| {
             let source = read_source(cx, pool, 401).unwrap().unwrap();
@@ -1157,6 +1559,7 @@ mod tests {
                         &source,
                         &mut attempted,
                         &AtomicBool::new(false),
+                        &mut ReservationArchiveState::default(),
                     )
                     .unwrap_err()
                 } else {
@@ -1306,6 +1709,7 @@ mod tests {
         for change in [
             "INSERT INTO file_reservation_releases(reservation_id, released_ts) VALUES(401, 5000000)",
             "UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id=401",
+            "UPDATE file_reservations SET revision=revision+1 WHERE id=401",
             "UPDATE db_identity SET generation_id='ccdd' WHERE singleton=0",
         ] {
             fixture(|cx, pool, config| {
@@ -1321,7 +1725,8 @@ mod tests {
                         config,
                         &captured,
                         &mut attempted,
-                        &AtomicBool::new(false)
+                        &AtomicBool::new(false),
+                        &mut ReservationArchiveState::default(),
                     )
                     .is_err()
                 );
@@ -1376,10 +1781,10 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_publication_is_committed_but_existing_expiry_is_never_rewritten() {
+    fn interrupted_publication_and_lost_renewal_both_converge_without_client_traffic() {
         fixture(|cx, pool, config| {
             let source = read_source(cx, pool, 401).unwrap().unwrap();
-            crate::ensure_archive(config, &source.slug).unwrap();
+            let archive = crate::ensure_archive(config, &source.slug).unwrap();
             let path = target(config);
             let mut value = source.artifact.clone();
             value["operator_note"] = json!("retain exact surviving formatting");
@@ -1393,9 +1798,602 @@ mod tests {
             )
             .unwrap();
             drop(conn);
+            let renewed = read_source(cx, pool, 401).unwrap().unwrap();
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let before = repo.head().unwrap().target().unwrap();
             let report = pass(cx, pool, config);
-            assert_eq!((report.repaired, report.deferred), (0, 1));
-            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(
+                (report.attempted, report.repaired, report.deferred),
+                (1, 1, 0)
+            );
+            value["expires_ts"] = renewed.artifact["expires_ts"].clone();
+            let repaired = read_artifact(&path).unwrap().unwrap();
+            assert_eq!(repaired.value, value, "renewal changes only the expiry");
+            assert_ne!(repaired.bytes, bytes);
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            let tree = head_tree(&repo).unwrap().unwrap();
+            assert_eq!(
+                committed_artifact(&repo, Some(&tree), &relative)
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                repaired.bytes,
+            );
+            assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), renewed);
+            let repaired_head = repo.head().unwrap().target().unwrap();
+            assert_ne!(repaired_head, before);
+            let repeated = pass(cx, pool, config);
+            assert_eq!((repeated.unchanged, repeated.repaired), (1, 0));
+            assert_eq!(repo.head().unwrap().target().unwrap(), repaired_head);
+
+            // A renewed HEAD alone is not complete when the working artifact
+            // still has its pre-renewal bytes (for example after restoration).
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(pass(cx, pool, config).repaired, 1);
+            assert_eq!(fs::read(path).unwrap(), repaired.bytes);
+        });
+    }
+
+    #[test]
+    fn lost_intent_revisions_converge_at_the_same_expiry_and_reject_delayed_writers() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET \"exclusive\"=0, reason='observing', revision=1 WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            let first = read_source(cx, pool, 401).unwrap().unwrap();
+            let archive = crate::ensure_archive(config, &first.slug).unwrap();
+            let path = target(config);
+            let mut value = first.artifact.clone();
+            value["operator_note"] = json!("keep independent metadata");
+            publish_missing(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(pass(cx, pool, config).repaired, 1);
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET \"exclusive\"=1, reason='editing', revision=2 WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            let exclusive = read_source(cx, pool, 401).unwrap().unwrap();
+            assert_eq!(
+                exclusive.artifact["expires_ts"],
+                first.artifact["expires_ts"]
+            );
+            let report = pass(cx, pool, config);
+            assert_eq!(
+                (report.attempted, report.repaired, report.deferred),
+                (1, 1, 0)
+            );
+            let repaired = read_artifact(&path).unwrap().unwrap();
+            assert_eq!(repaired.value["revision"], 2);
+            assert_eq!(repaired.value["exclusive"], true);
+            assert_eq!(repaired.value["reason"], "editing");
+            assert_eq!(repaired.value["expires_ts"], first.artifact["expires_ts"]);
+            assert_eq!(repaired.value["operator_note"], "keep independent metadata");
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let tree = head_tree(&repo).unwrap().unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            assert_eq!(
+                committed_artifact(&repo, Some(&tree), &relative)
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                repaired.bytes,
+            );
+            assert!(
+                crate::write_file_reservation_record(&archive, config, &first.artifact).is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), repaired.bytes);
+            let repeated = pass(cx, pool, config);
+            assert_eq!((repeated.unchanged, repeated.repaired), (1, 0));
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET \"exclusive\"=0, reason='observing again', revision=3 WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            assert_eq!(pass(cx, pool, config).repaired, 1);
+            let downgraded = read_artifact(&path).unwrap().unwrap();
+            assert_eq!(downgraded.value["revision"], 3);
+            assert_eq!(downgraded.value["exclusive"], false);
+            assert_eq!(downgraded.value["reason"], "observing again");
+            assert_eq!(downgraded.value["expires_ts"], first.artifact["expires_ts"]);
+            assert_eq!(
+                downgraded.value["operator_note"],
+                "keep independent metadata"
+            );
+            assert!(
+                crate::write_file_reservation_record(&archive, config, &exclusive.artifact)
+                    .is_err()
+            );
+            assert_eq!(fs::read(path).unwrap(), downgraded.bytes);
+        });
+    }
+
+    #[test]
+    fn active_repair_preserves_equal_newer_and_malformed_revision_evidence() {
+        for (index, revision) in [json!(2), json!(3), json!(-1), json!("1"), Value::Null]
+            .into_iter()
+            .enumerate()
+        {
+            if isolated(Some(index)) {
+                continue;
+            }
+            fixture(|cx, pool, config| {
+                let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                conn.execute_raw("UPDATE file_reservations SET revision=2 WHERE id=401")
+                    .unwrap();
+                drop(conn);
+                let source = read_source(cx, pool, 401).unwrap().unwrap();
+                let archive = crate::ensure_archive(config, &source.slug).unwrap();
+                let path = target(config);
+                let mut value = source.artifact.clone();
+                value["exclusive"] = json!(false);
+                value["reason"] = json!("unproven intent");
+                value["revision"] = revision.clone();
+                let bytes = serde_json::to_vec(&value).unwrap();
+                publish_missing(&path, &bytes).unwrap();
+                let repo = Repository::open(&archive.repo_root).unwrap();
+                let head = repo.head().ok().and_then(|head| head.target());
+                let report = pass(cx, pool, config);
+                assert_eq!(
+                    (report.attempted, report.repaired, report.deferred),
+                    (0, 0, 1)
+                );
+                assert_eq!(fs::read(path).unwrap(), bytes, "{revision}");
+                assert_eq!(repo.head().ok().and_then(|head| head.target()), head);
+                assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), source);
+            });
+        }
+    }
+
+    fn seed_lost_renewal(cx: &Cx, pool: &DbPool, config: &Config) -> Source {
+        let source = read_source(cx, pool, 401).unwrap().unwrap();
+        let archive = crate::ensure_archive(config, &source.slug).unwrap();
+        let path = target(config);
+        publish_missing(&path, &serde_json::to_vec(&source.artifact).unwrap()).unwrap();
+        let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+        crate::commit_paths_with_retry(
+            &archive.repo_root,
+            config,
+            "fixture: original grant",
+            &[&relative],
+        )
+        .unwrap();
+        let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+        conn.execute_raw("UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id=401")
+            .unwrap();
+        drop(conn);
+        read_source(cx, pool, 401).unwrap().unwrap()
+    }
+
+    #[test]
+    fn lost_renewals_share_the_four_write_budget_and_finish_the_round() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            for id in 402..=409 {
+                conn.execute_raw(&format!("INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) SELECT {id}, project_id, agent_id, 'src/{id}.rs', \"exclusive\", reason, created_ts, expires_ts, NULL FROM file_reservations WHERE id=401")).unwrap();
+            }
+            drop(conn);
+            let archive = crate::ensure_archive(config, "project").unwrap();
+            let mut paths = Vec::new();
+            for id in 401..=409 {
+                let source = read_source(cx, pool, id).unwrap().unwrap();
+                let path = archive
+                    .root
+                    .join("file_reservations")
+                    .join(reservation_artifact_filename(Some("aabb"), id));
+                publish_missing(&path, &serde_json::to_vec(&source.artifact).unwrap()).unwrap();
+                paths.push(crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap());
+            }
+            crate::commit_paths_with_retry(
+                &archive.repo_root,
+                config,
+                "fixture: original grant batch",
+                &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id BETWEEN 401 AND 409")
+                .unwrap();
+            drop(conn);
+            let mut cursor = ActiveReservationCursor::default();
+            for expected in [4, 4, 1] {
+                let report = reconcile_active_reservations(
+                    cx,
+                    pool,
+                    config,
+                    &mut cursor,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                assert_eq!(
+                    (report.attempted, report.repaired, report.deferred),
+                    (expected, expected, 0)
+                );
+                assert!(report.scanned <= usize::try_from(IDS_PER_PASS).unwrap());
+                assert_eq!(report.more, expected == 4);
+            }
+            for id in 401..=409 {
+                assert_committed(cx, pool, config, id);
+            }
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let head = repo.head().unwrap().target().unwrap();
+            let repeated = pass(cx, pool, config);
+            assert_eq!(
+                (repeated.unchanged, repeated.attempted, repeated.repaired),
+                (9, 0, 0)
+            );
+            assert_eq!(repo.head().unwrap().target().unwrap(), head);
+        });
+    }
+
+    #[test]
+    fn renewal_refuses_terminal_newer_foreign_or_conflicting_surviving_evidence() {
+        for (index, field) in [
+            "released_ts",
+            "expires_ts",
+            "db_generation",
+            "project",
+            "agent",
+            "agent_name",
+            "path_pattern",
+            "created_ts",
+            "exclusive",
+            "reason",
+            "missing_expiry",
+            "malformed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if isolated(Some(index)) {
+                continue;
+            }
+            fixture(|cx, pool, config| {
+                let source = seed_lost_renewal(cx, pool, config);
+                let path = target(config);
+                let mut value = read_artifact(&path).unwrap().unwrap().value;
+                match field {
+                    "released_ts" => value[field] = json!("1970-01-01T00:00:05Z"),
+                    "expires_ts" => {
+                        value[field] = json!(timestamp(&source.artifact[field]).unwrap() + 1)
+                    }
+                    "db_generation" => value[field] = json!("ccdd"),
+                    "project" => value[field] = json!("/other-project"),
+                    "agent" | "agent_name" => value[field] = json!("RedFox"),
+                    "path_pattern" => value[field] = json!("other/*.rs"),
+                    "created_ts" => value[field] = json!(2_000_000),
+                    "exclusive" => value[field] = json!(false),
+                    "reason" => value[field] = json!("different reservation intent"),
+                    "missing_expiry" => value["expires_ts"] = Value::Null,
+                    "malformed" => {}
+                    _ => unreachable!(),
+                }
+                let bytes = if field == "malformed" {
+                    b"{not valid reservation JSON".to_vec()
+                } else {
+                    serde_json::to_vec(&value).unwrap()
+                };
+                fs::write(&path, &bytes).unwrap();
+                let repo = Repository::open(&config.storage_root).unwrap();
+                let head = repo.head().unwrap().target().unwrap();
+                let report = pass(cx, pool, config);
+                assert_eq!(
+                    (report.attempted, report.repaired, report.deferred),
+                    (0, 0, 1),
+                    "{field}"
+                );
+                assert_eq!(fs::read(path).unwrap(), bytes, "{field}");
+                assert_eq!(repo.head().unwrap().target().unwrap(), head, "{field}");
+                assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), source);
+            });
+        }
+    }
+
+    #[test]
+    fn renewal_preserves_conflicting_intent_that_survives_only_in_head() {
+        fixture(|cx, pool, config| {
+            let source = seed_lost_renewal(cx, pool, config);
+            let archive = crate::ensure_archive(config, &source.slug).unwrap();
+            let path = target(config);
+            let working = read_artifact(&path).unwrap().unwrap();
+            let mut conflicting = working.value;
+            conflicting["reason"] = json!("different committed reservation intent");
+            fs::write(&path, serde_json::to_vec(&conflicting).unwrap()).unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            crate::commit_paths_with_retry(
+                &archive.repo_root,
+                config,
+                "fixture: committed intent conflicts",
+                &[&relative],
+            )
+            .unwrap();
+            fs::write(&path, &working.bytes).unwrap();
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let head = repo.head().unwrap().target().unwrap();
+            let report = pass(cx, pool, config);
+            assert_eq!(
+                (report.attempted, report.repaired, report.deferred),
+                (0, 0, 1)
+            );
+            assert_eq!(fs::read(path).unwrap(), working.bytes);
+            assert_eq!(repo.head().unwrap().target().unwrap(), head);
+            assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), source);
+        });
+    }
+
+    #[test]
+    fn staged_renewal_observes_independent_source_commits_and_preserves_archive_winners() {
+        for (index, change) in [
+            "release",
+            "renewal",
+            "revision",
+            "generation",
+            "terminal_file",
+            "newer_file",
+            "cancel",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if isolated(Some(index)) {
+                continue;
+            }
+            fixture(|cx, pool, config| {
+                let source = seed_lost_renewal(cx, pool, config);
+                let path = target(config);
+                let before = fs::read(&path).unwrap();
+                let repo = Repository::open(&config.storage_root).unwrap();
+                let head = repo.head().unwrap().target().unwrap();
+                let mut winner = source.artifact.clone();
+                if change == "terminal_file" {
+                    winner["released_ts"] = json!("1970-01-01T00:00:05Z");
+                } else {
+                    winner["expires_ts"] =
+                        json!(timestamp(&source.artifact["expires_ts"]).unwrap() + 1);
+                }
+                let winner_bytes = serde_json::to_vec(&winner).unwrap();
+                let expected = if change.ends_with("_file") {
+                    winner_bytes.clone()
+                } else {
+                    before
+                };
+                let database = pool.sqlite_path().to_string();
+                let stop = std::sync::Arc::new(AtomicBool::new(false));
+                let stop_after_stage = std::sync::Arc::clone(&stop);
+                AFTER_RENEWAL_STAGE.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |held, path| {
+                        // The repair already read through this retained native
+                        // connection. An independent writer must invalidate that
+                        // observation before the final publication check.
+                        assert!(read_source_connection(held, 401).unwrap().is_some());
+                        if change == "cancel" {
+                            stop_after_stage.store(true, Ordering::Release);
+                            return;
+                        }
+                        if change.ends_with("_file") {
+                            fs::write(path, &winner_bytes).unwrap();
+                            return;
+                        }
+                        let writer = DbConn::open_file(&database).unwrap();
+                        writer.execute_raw("BEGIN IMMEDIATE").unwrap();
+                        writer.execute_raw(match change {
+                            "release" => "INSERT INTO file_reservation_releases(reservation_id, released_ts) VALUES(401, 5000000)",
+                            "renewal" => "UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id=401",
+                            "revision" => "UPDATE file_reservations SET revision=revision+1 WHERE id=401",
+                            "generation" => "UPDATE db_identity SET generation_id='ccdd' WHERE singleton=0",
+                            _ => unreachable!(),
+                        }).unwrap();
+                        writer.execute_raw("COMMIT").unwrap();
+                        mcp_agent_mail_db::close_db_conn(writer, "independent renewal race writer");
+                    }));
+                });
+                let mut attempted = false;
+                let result = repair_one(
+                    cx,
+                    pool,
+                    config,
+                    &source,
+                    &mut attempted,
+                    &stop,
+                    &mut ReservationArchiveState::default(),
+                );
+                assert!(
+                    result.is_err(),
+                    "stale renewal published after {change}: {result:?}"
+                );
+                assert!(attempted, "the native renewal stage must have been reached");
+                AFTER_RENEWAL_STAGE.with(|slot| assert!(slot.borrow().is_none()));
+                assert_eq!(fs::read(path).unwrap(), expected, "{change}");
+                assert_eq!(repo.head().unwrap().target().unwrap(), head, "{change}");
+                assert!(
+                    fs::read_dir(target(config).parent().unwrap())
+                        .unwrap()
+                        .all(|entry| !entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".tmp-")),
+                    "a refused {change} must discard only its private stage"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn renewal_and_ordinary_terminal_writer_share_publication_ownership() {
+        fixture(|cx, pool, config| {
+            let source = seed_lost_renewal(cx, pool, config);
+            let archive = crate::ensure_archive(config, &source.slug).unwrap();
+            let mut terminal = source.artifact.clone();
+            terminal["released_ts"] = json!("1970-01-01T00:00:05Z");
+            let writer_archive = archive.clone();
+            let writer_config = config.clone();
+            let writer_record = terminal.clone();
+            AFTER_RENEWAL_STAGE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, path| {
+                    let before = fs::read(path).unwrap();
+                    let blocked = crate::write_file_reservation_record(
+                        &writer_archive,
+                        &writer_config,
+                        &writer_record,
+                    );
+                    assert!(
+                        matches!(blocked, Err(crate::StorageError::LockContention { .. })),
+                        "{blocked:?}"
+                    );
+                    assert_eq!(fs::read(path).unwrap(), before);
+                }));
+            });
+            assert_eq!(pass(cx, pool, config).repaired, 1);
+            AFTER_RENEWAL_STAGE.with(|slot| assert!(slot.borrow().is_none()));
+            // Once repair returns ownership, the real ordinary terminal writer
+            // wins. Later recovery cannot resurrect the still-active DB row.
+            crate::write_file_reservation_record(&archive, config, &terminal).unwrap();
+            let published = fs::read(target(config)).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&published).unwrap(),
+                terminal
+            );
+            let report = pass(cx, pool, config);
+            assert_eq!(
+                (report.attempted, report.repaired, report.deferred),
+                (0, 0, 1)
+            );
+            assert_eq!(fs::read(target(config)).unwrap(), published);
+        });
+    }
+
+    #[test]
+    fn sparse_active_discovery_bounds_history_and_retains_unpublished_eligible_ids() {
+        fixture(|cx, pool, config| {
+            let future = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE file_reservations SET expires_ts=9000000 WHERE id=401")
+                .unwrap();
+            for id in 402..=610 {
+                conn.execute_raw(&format!("INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) SELECT {id}, project_id, agent_id, 'src/{id}.rs', \"exclusive\", reason, created_ts, expires_ts, NULL FROM file_reservations WHERE id=401")).unwrap();
+            }
+            conn.execute_raw(&format!(
+                "UPDATE file_reservations SET expires_ts={future}, released_ts=5000000 WHERE id=500"
+            ))
+            .unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE file_reservations SET expires_ts={future} WHERE id=501 OR id BETWEEN 600 AND 605"
+            ))
+            .unwrap();
+            conn.execute_raw("INSERT INTO file_reservation_releases(reservation_id, released_ts) VALUES(501, 5000000)").unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE file_reservations SET created_ts={future}, expires_ts={} WHERE id=502",
+                future + 3_600_000_000,
+            ))
+            .unwrap();
+            let before = conn
+                .query_sync("SELECT id, created_ts, expires_ts, released_ts FROM file_reservations WHERE id <= 610 ORDER BY id", &[])
+                .unwrap()
+                .into_iter()
+                .map(|row| (
+                    row.get_named::<i64>("id").unwrap(),
+                    row.get_named::<i64>("created_ts").unwrap(),
+                    row.get_named::<i64>("expires_ts").unwrap(),
+                    row.get_named::<Option<i64>>("released_ts").unwrap(),
+                ))
+                .collect::<Vec<_>>();
+            drop(conn);
+            let stop = AtomicBool::new(false);
+            let mut cursor = ActiveReservationCursor::default();
+            let first =
+                reconcile_active_reservations(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((first.scanned, first.attempted, first.repaired), (0, 0, 0));
+            assert_eq!(
+                cursor.after, 528,
+                "discovery must stop after 128 metadata rows"
+            );
+            assert_eq!(cursor.ceiling, Some(610));
+            assert!(first.discovery_advanced && first.more);
+
+            // New arrivals cannot expand the captured round. This lease must
+            // remain untouched while the old sparse history catches up.
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) SELECT 900, project_id, agent_id, 'new.rs', \"exclusive\", reason, created_ts, expires_ts, NULL FROM file_reservations WHERE id=600").unwrap();
+            drop(conn);
+            let second =
+                reconcile_active_reservations(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (second.scanned, second.attempted, second.repaired),
+                (4, 4, 4)
+            );
+            assert_eq!(
+                cursor.after, 603,
+                "a metadata page cannot consume an unpublished lease"
+            );
+            assert!(second.discovery_advanced && second.more);
+            let third =
+                reconcile_active_reservations(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((third.scanned, third.attempted, third.repaired), (2, 2, 2));
+            assert_eq!(cursor.after, 610);
+            assert!(cursor.ceiling.is_none());
+            assert!(third.discovery_advanced && !third.more);
+            for id in 600..=605 {
+                assert_committed(cx, pool, config, id);
+            }
+            for id in [401, 500, 501, 502, 900] {
+                assert!(
+                    !config
+                        .storage_root
+                        .join(format!(
+                            "projects/project/file_reservations/id-{id}-gaabb.json"
+                        ))
+                        .exists()
+                );
+            }
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let after = conn
+                .query_sync("SELECT id, created_ts, expires_ts, released_ts FROM file_reservations WHERE id <= 610 ORDER BY id", &[])
+                .unwrap()
+                .into_iter()
+                .map(|row| (
+                    row.get_named::<i64>("id").unwrap(),
+                    row.get_named::<i64>("created_ts").unwrap(),
+                    row.get_named::<i64>("expires_ts").unwrap(),
+                    row.get_named::<Option<i64>>("released_ts").unwrap(),
+                ))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                after, before,
+                "discovery and repair must not mutate source rows"
+            );
+        });
+    }
+
+    #[test]
+    fn active_discovery_caps_candidates_without_consuming_the_metadata_page_tail() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            for id in 402..=440 {
+                conn.execute_raw(&format!("INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) SELECT {id}, project_id, agent_id, 'src/{id}.rs', \"exclusive\", reason, created_ts, expires_ts, NULL FROM file_reservations WHERE id=401")).unwrap();
+            }
+            drop(conn);
+            let mut cursor = ActiveReservationCursor::default();
+            let first = select_ids(cx, pool, config, &mut cursor).unwrap();
+            assert_eq!(first.ids, (401..=432).collect::<Vec<_>>());
+            assert_eq!(first.ineligible_prefix, 0);
+            assert_eq!(first.examined_through, 432);
+            assert!(first.more);
+            assert_eq!(
+                cursor.after, 0,
+                "selection alone cannot consume eligible IDs"
+            );
+            cursor.after = first.examined_through;
+            let rest = select_ids(cx, pool, config, &mut cursor).unwrap();
+            assert_eq!(rest.ids, (433..=440).collect::<Vec<_>>());
+            assert_eq!(rest.examined_through, 440);
+            assert!(!rest.more);
         });
     }
 
@@ -1916,6 +2914,10 @@ mod tests {
 
     #[test]
     fn retry_classification_does_not_turn_conflicts_or_permissions_into_contention() {
+        #[cfg(any(unix, windows))]
+        for error in crate::recovery::descriptor_exhaustion_errors() {
+            assert!(RepairFailure::from(crate::StorageError::Io(error)).transient);
+        }
         for kind in [
             std::io::ErrorKind::WouldBlock,
             std::io::ErrorKind::TimedOut,
@@ -1949,6 +2951,78 @@ mod tests {
                 message: "publication fence busy".to_string(),
             })
             .transient
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_progress_preserves_legacy_staging_symlink_and_foreign_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let sentinel = elsewhere.path().join("operator-data");
+        fs::write(&sentinel, b"keep operator data intact").unwrap();
+        let doctor = root.path().join("doctor");
+        fs::create_dir(&doctor).unwrap();
+        let legacy_stage = doctor.join(format!(".{PROGRESS_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &legacy_stage).unwrap();
+        let progress = ActiveReservationProgress {
+            pid: 1,
+            pass_us: 100,
+            last_repair_us: Some(90),
+        };
+
+        record_progress(root.path(), &progress).unwrap();
+
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep operator data intact");
+        assert_eq!(fs::read_link(&legacy_stage).unwrap(), sentinel);
+        assert!(
+            fs::symlink_metadata(progress_path(root.path()))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(read_progress(root.path()), Some(progress));
+    }
+
+    #[test]
+    fn active_progress_defers_locked_merge_and_preserves_other_owner_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let repaired = ActiveReservationProgress {
+            pid: 1,
+            pass_us: 100,
+            last_repair_us: Some(90),
+        };
+        record_progress(root.path(), &repaired).unwrap();
+        let before = fs::read(progress_path(root.path())).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(progress_path(root.path()).with_extension("json.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let idle = ActiveReservationProgress {
+            pid: 2,
+            pass_us: 200,
+            last_repair_us: None,
+        };
+
+        let error = record_progress(root.path(), &idle).expect_err("another owner holds the merge");
+        assert_eq!(
+            error.raw_os_error(),
+            fs2::lock_contended_error().raw_os_error()
+        );
+        assert_eq!(fs::read(progress_path(root.path())).unwrap(), before);
+        assert_eq!(read_progress(root.path()), Some(repaired));
+        drop(lock);
+
+        record_progress(root.path(), &idle).unwrap();
+        assert_eq!(
+            read_progress(root.path()),
+            Some(ActiveReservationProgress {
+                last_repair_us: Some(90),
+                ..idle
+            })
         );
     }
 

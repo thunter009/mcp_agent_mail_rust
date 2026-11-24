@@ -17,7 +17,7 @@ members = [
 exclude = ["experimental/*", "crates/mcp-agent-mail-dashboard-wasm"]
 
 [workspace.package]
-version = "0.3.39"
+version = "0.3.41"
 edition = "2024"
 license = "LicenseRef-MIT-Rider"
 license-file = "LICENSE"
@@ -34,19 +34,20 @@ fastmcp-transport = "0.13.0"
 fastmcp-protocol = "0.13.0"
 
 # br-5lgwn: the mailbox engine, SQLModel and FastMCP share Asupersync 0.5.
-# The embedded Beads library retains its older private runtime graph.
 asupersync = { version = "=0.5.0", features = ["tls-webpki-roots"] }
-fsqlite = "=0.4.10"
-fsqlite-types = "=0.4.10"
+# GH#372: 0.4.13 fixes descending-key index page amplification in persisted
+# tool metrics. Existing bloated mailboxes need an explicit offline VACUUM.
+fsqlite = "=0.4.13"
+fsqlite-types = "=0.4.13"
 
-sqlmodel = "=0.5.0"
-sqlmodel-core = "=0.5.0"
-sqlmodel-query = "=0.5.0"
-sqlmodel-schema = "=0.5.0"
-sqlmodel-session = "=0.5.0"
-sqlmodel-pool = "=0.5.0"
-sqlmodel-frankensqlite = "=0.5.0"
-sqlmodel-sqlite = "=0.5.0"
+sqlmodel = "=0.5.1"
+sqlmodel-core = "=0.5.1"
+sqlmodel-query = "=0.5.1"
+sqlmodel-schema = "=0.5.1"
+sqlmodel-session = "=0.5.1"
+sqlmodel-pool = "=0.5.1"
+sqlmodel-frankensqlite = "=0.5.1"
+sqlmodel-sqlite = "=0.5.1"
 
 ftui = { version = "0.7.0", default-features = false, features = ["runtime", "extras"] }
 ftui-runtime = { version = "0.7.0" }
@@ -55,11 +56,13 @@ ftui-widgets = { version = "0.7.0", features = ["debug-overlay", "regex-search"]
 ftui-tty = "0.7.0"
 ftui-harness = "0.7.0"
 ftui-render = "0.7.0"
-beads_rust = { version = "=0.6.0", default-features = false }
 toon = { version = "0.2.4", package = "tru" }
 # GH#161: global allocator for the long-running serve-http daemon to avoid
 # glibc per-thread arena fragmentation (multi-GB retained RSS under load).
-mimalloc = "0.1"
+# GH#372: do not request transparent huge pages for sparsely touched allocator
+# arenas. On Linux with THP=madvise, five small database connections otherwise
+# fault in tens of MiB of extra 2 MiB pages. This leaves host THP policy alone.
+mimalloc = { version = "0.1", features = ["no_thp"] }
 
 # Internal workspace crates
 mcp-agent-mail-core = { path = "crates/mcp-agent-mail-core" }
@@ -87,9 +90,9 @@ json5 = "1.3.1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 web-time = "1.1.0"
-comrak = { version = "0.56.0", default-features = false }
+comrak = { version = "1.1.0", default-features = false }
 include_dir = "0.7.4"
-minijinja = "2.15.1"
+minijinja = { version = "3.1.0", features = ["serde"] }
 ammonia = "4.2.0"
 regex = "1"
 unicode-normalization = "0.1"
@@ -114,11 +117,11 @@ age = { version = "=0.11.3", default-features = false, features = ["armor"] }
 rpassword = "=7.4.0"
 zeroize = "1.9.0"
 blake2 = "0.11"
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 loom = "0.7"
 proptest = "1"
-jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 fs2 = "0.4"
 walkdir = "2"
 # Tantivy 0.26.1 pins lru 0.16.x, which is affected by RUSTSEC-2026-0253.
@@ -126,7 +129,7 @@ walkdir = "2"
 # FrankenSearch still has its separate registry Tantivy dependency.
 tantivy = { git = "https://github.com/quickwit-oss/tantivy", rev = "1f32c1a8af0eb9d68bd3f5576caf20941364b657" }
 indexmap = "2"
-nix = "0.31.3"
+nix = "0.32.0"
 rustix = { version = "1.1.5", features = ["fs"] }
 url = "2.5.8"
 signal-hook = "0.4.4"
@@ -203,41 +206,39 @@ strip = "symbols"        # Remove debug symbols from production binary
 inherits = "release"     # Benchmarks use same optimizations as release
 
 [patch.crates-io]
-# beads_rust 0.6.0 still embeds the 0.3 engine. Preserve its qualified WAL,
-# read-only snapshot, DDL, prepared binding and Windows identity fixes.
-# The mailbox uses registry FrankenSQLite 0.4.10 (no patch).
-fsqlite = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-ast = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-btree = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-error = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-ext-fts5 = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-ext-icu = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-ext-json = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-ext-misc = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-ext-rtree = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-func = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-mvcc = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-observability = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-parser = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-planner = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-types = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-vdbe = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-vfs = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-fsqlite-wal = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "2633b38a26bde68db23172b12aa402ed698cc309" }
-# The mailbox runtime uses registry Asupersync 0.5.0, SQLModel 0.5.0,
-# registry FrankenSQLite 0.4.10 and registry FastMCP 0.13.0.
+# br-wyfa9: return HTTP errors before closing malformed request heads. Keep
+# all consumers on one Asupersync 0.5 identity; the registry 0.5.0 predates
+# this upstream repair, while 0.6 changes the shared Cx type graph.
+# Include the upstream resume-factory Send repair required by our toolchain.
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2946438a5d2bd164c9aee73a5ea079afe0c13907" }
+# br-kp1in.52: bind VACUUM's headers to its schema/row hydration transaction.
+# GH#387 / FrankenSQLite#537: recover bounded zero-filled WAL certificate tails.
+# Validate enclosing records before rejecting false EOF boundaries in those tails.
+# This core-only backport preserves the existing 0.4.14 package and dependencies;
+# the other 19 engine packages stay on their locked registry versions.
+fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f" }
+# br-kp1in.87 / br-oiok2: retain cancellation-safe waiter accounting and
+# acquisition/retirement deadlines. Pin core, pool and the FrankenSQLite
+# driver together for one Connection trait and consuming synchronous driver
+# retirement, avoiding a temporary runtime for each SQLite close.
+sqlmodel-pool = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
+sqlmodel-core = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
+sqlmodel-frankensqlite = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
+# Beads directory discovery and queries use the installed br CLI. Do not embed
+# a separate storage engine for filesystem discovery: its old Git source
+# carried a submodule that prevented strict clean-source releases (br-kp1in.45).
+# The mailbox runtime uses pinned Asupersync 0.5.0, SQLModel 0.5.1
+# (core/pool/FrankenSQLite driver pinned above for lifecycle cleanup),
+# registry FrankenSQLite 0.4.13 and registry FastMCP 0.13.0.
 # 0.4.9 carries the AM SQL-compatibility, NOCASE, INSERT SELECT UPSERT and
 # Linux descriptor repairs the former db458bfb patch backported to 0.4.4, plus
 # the short-record decoder fix for rows made short by ADD COLUMN (br-2hpuk).
 # 0.4.10 adds the b-tree insert-in-transaction (bd-obwsy) and retried-fsync
 # (bd-alyrn) integrity fixes and max-rowid parity (br-9pnpe).
+# 0.4.13 adds balanced descending index splits, including promoted dividers
+# and minimum-size cells (FrankenSQLite GH#521; Agent Mail GH#372).
 # No mutable sibling checkout is required.
 #
-# beads_rust =0.6.0 is published and resolves from crates.io. Do not patch it
-# to a mutable sibling: even an unused patch adds that checkout to remote
-# source discovery, and a matching sibling version changes locked resolution.
 # ftui 0.7.0, franken-agent-detection 0.3.7, and tru 0.2.5 resolve from
 # crates.io. Their former path patches made builds depend on whatever state
 # each machine's sibling checkout happened to be in.

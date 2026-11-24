@@ -2,39 +2,15 @@
 #
 # Multi-stage Dockerfile for MCP Agent Mail (Rust).
 #
-# Mirrors the sibling-clone build pattern from .github/workflows/dist.yml.
-# The current workspace has exactly two out-of-tree path authorities:
-# frankensearch through workspace dependencies and beads_rust through
-# `[patch.crates-io]`. The build clones both as siblings of
-# /build/mcp_agent_mail_rust so Cargo resolves those paths correctly.
+# Cargo.lock and immutable Git revisions select the dependency sources.
+# No sibling checkout is required by the current workspace.
 #
 # Build arguments
 # ---------------
-#   AM_REF       Git ref of mcp_agent_mail_rust to build (default: main).
-#                Pass a tag, branch, or commit SHA.
-#   SIBLING_REF  Preferred Git ref for the beads_rust sibling (default: main).
-#                Release builds pass the release tag here first, so a sibling
-#                repo with a matching tag is pinned instead of floating.
-#   SIBLING_FALLBACK_REF
-#                Fallback ref when SIBLING_REF is a branch/tag that a sibling
-#                repo does not publish yet (default: main).
-#   FRANKENSEARCH_COMMIT
-#                Immutable frankensearch revision this workspace builds
-#                against. Cargo and container builds must use the same
-#                reviewed source, so its default here must stay identical to
-#                `FRANKENSEARCH_COMMIT` in .github/workflows/dist.yml
-#                (tests/docs_drift_ci.rs pins the two together).
+#   AM_REF       Full lowercase commit SHA of mcp_agent_mail_rust to build.
+#                Resolve branches and tags before starting the build.
 #
-# Examples
-# --------
-#   # Build the current tip of main:
-#   docker build -t mcp-agent-mail-rust:dev .
-#
-#   # Build a tagged release:
-#   docker build --build-arg AM_REF=v0.3.6 -t mcp-agent-mail-rust:v0.3.6 .
-#
-#   # Build a specific commit (e.g. between releases):
-#   docker build --build-arg AM_REF=abc1234 -t mcp-agent-mail-rust:dev .
+# See the README for the local source build and image tag commands.
 #
 # Runtime
 # -------
@@ -46,8 +22,8 @@
 # interactive operator console, override CMD with `am tui` and run with
 # `-it -e TUI_ENABLED=true`.
 
-# ─── Stage 1: builder ────────────────────────────────────────────────────────
-FROM debian:bookworm-slim AS builder
+# ─── Build toolchain and pinned source ───────────────────────────────────────
+FROM debian:bookworm-slim AS build-base
 
 # rustup is installed instead of FROM rust:<version>-slim because this
 # workspace pins a specific nightly via rust-toolchain.toml; rustup will
@@ -70,118 +46,37 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+RUN curl --proto '=https' --tlsv1.2 -sSf \
+    --user-agent 'OpenAI File Downloader, XaiImageApiFetch/1.0' https://sh.rustup.rs \
     | sh -s -- -y --default-toolchain none --no-modify-path \
     && chmod -R a+rwX "$RUSTUP_HOME" "$CARGO_HOME"
 
-WORKDIR /build
+FROM build-base AS source
+WORKDIR /build/mcp_agent_mail_rust
+ARG AM_REF
 
-ARG AM_REF=main
-ARG SIBLING_REF=main
-ARG SIBLING_FALLBACK_REF=main
-# Keep in lock-step with FRANKENSEARCH_COMMIT in .github/workflows/dist.yml.
-ARG FRANKENSEARCH_COMMIT=616c9a7a6bdada97d81f760808996911ba3be294
-
-# Clone the sibling checkouts that /Cargo.toml still resolves through a `path`,
-# so they're cached separately from the project source layer.
-#
-# GH#256: this list must track the out-of-tree `path` entries in /Cargo.toml and
-# nothing else. It used to clone ten repos, which is how the image went stale at
-# v0.3.13 — most of that universe moved to crates.io (asupersync, the sqlmodel
-# and fsqlite families, fastmcp, ftui, franken-agent-detection, tru, rich_rust),
-# but the clone list kept trying to satisfy patches that no longer existed while
-# the two that *do* still need a sibling failed for unrelated reasons. As of the
-# 2026-08-22 registry adoption exactly two remain:
-#
-#   frankensearch  — [workspace.dependencies] path = "../frankensearch-rel-0332/..."
-#                    (gated clone name; the pinned commit is cloned under it)
-#   beads_rust     — [patch.crates-io] path = "../beads_rust"
-#                    (registry 0.3.2 pins asupersync =0.4.4, unsatisfiable in
-#                     the =0.4.9 universe; drops out when 0.4.x publishes)
-#
-# The `sibling path deps` guard below fails the build the next time that
-# invariant breaks, naming the sibling, instead of letting cargo fail late with
-# a bare "No such file or directory (os error 2)".
-#
-# `git clone --depth 1 --branch <ref>` only accepts branch/tag names — passing
-# a commit SHA fails with "Remote branch <sha> not found in upstream origin".
-# `clone_at` detects full 40-char SHAs and falls back to init+fetch+checkout.
-# GitHub's smart-http upload-pack honors full SHAs (via
-# uploadpack.allowReachableSHA1InWant) but NOT abbreviated/short SHAs —
-# `git fetch origin abc1234` errors out with "couldn't find remote ref".
-# Pass the full 40-char SHA, a branch, or a tag; short SHAs are rejected.
-#
-# `--sparse` is a clone-only flag; the SHA path explicitly initializes
-# sparse-checkout before the fetch instead of passing it through `git fetch`
-# (which doesn't accept `--sparse`).
-#
-# `set -eu` (no `x`) keeps logs readable; per-clone `echo` provides progress.
-# Any failure aborts the build immediately rather than silently dropping a
-# dependency (same guarantee as dist.yml).
+# Fetch by commit and confirm the actual detached checkout before using it.
 RUN set -eu; \
-    clone_at() { \
-      url="$1"; ref="$2"; dest="$3"; shift 3; \
-      echo "+ clone_at $url @ $ref -> $dest $*"; \
-      sparse=0; \
-      pass_args=""; \
-      for arg in "$@"; do \
-        case "$arg" in \
-          --sparse) sparse=1 ;; \
-          *) pass_args="$pass_args $arg" ;; \
-        esac; \
-      done; \
-      if printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then \
-        git init -q "$dest"; \
-        ( cd "$dest" \
-          && git remote add origin "$url" \
-          && if [ "$sparse" = 1 ]; then git sparse-checkout init --no-cone; fi \
-          && git fetch --depth 1 $pass_args origin "$ref" \
-          && git checkout -q FETCH_HEAD ); \
-      else \
-        selected_ref="$ref"; \
-        if ! git ls-remote --exit-code "$url" "refs/heads/$ref" "refs/tags/$ref" >/dev/null 2>&1; then \
-          if [ -n "${SIBLING_FALLBACK_REF:-}" ] && [ "$ref" != "$SIBLING_FALLBACK_REF" ]; then \
-            echo "+ sibling ref $ref not found for $url; falling back to $SIBLING_FALLBACK_REF"; \
-            selected_ref="$SIBLING_FALLBACK_REF"; \
-          else \
-            echo "sibling ref $ref not found for $url and no fallback is available" >&2; \
-            exit 1; \
-          fi; \
-        fi; \
-        git clone --depth 1 --branch "$selected_ref" "$@" "$url" "$dest"; \
-      fi; \
-    }; \
-    clone_at https://github.com/Dicklesworthstone/frankensearch.git "${FRANKENSEARCH_COMMIT}" /build/frankensearch-rel-0332; \
-    clone_at https://github.com/Dicklesworthstone/beads_rust.git    "${SIBLING_REF}" /build/beads_rust
-
-# Clone the project source at the requested ref. We clone (rather than COPY
-# the build context) so the image is reproducible from `docker build .` with
-# no local working tree: passing AM_REF=v0.3.6 produces the exact same image
-# from any checkout. CI passes ${{ github.sha }} for tagged releases.
-#
-# Same SHA-vs-ref handling as the sibling clones above — see the `clone_at`
-# helper for why `--branch <sha>` doesn't work and what we do instead.
-RUN set -eu; \
-    if printf '%s' "${AM_REF}" | grep -Eq '^[0-9a-f]{40}$'; then \
-      git init -q /build/mcp_agent_mail_rust; \
-      cd /build/mcp_agent_mail_rust; \
-      git remote add origin https://github.com/Dicklesworthstone/mcp_agent_mail_rust.git; \
-      git fetch --depth 1 origin "${AM_REF}"; \
-      git checkout -q FETCH_HEAD; \
-    else \
-      git clone --depth 1 --branch "${AM_REF}" \
-        https://github.com/Dicklesworthstone/mcp_agent_mail_rust.git \
-        /build/mcp_agent_mail_rust; \
+    revision="${AM_REF:-}"; \
+    if [ "${#revision}" -ne 40 ] || ! printf '%s' "$revision" | grep -Eq '^[0-9a-f]{40}$'; then \
+      echo "AM_REF must be a full lowercase commit SHA" >&2; \
+      exit 1; \
+    fi; \
+    git init -q; \
+    git remote add origin https://github.com/Dicklesworthstone/mcp_agent_mail_rust.git; \
+    git fetch --depth 1 origin "${AM_REF}"; \
+    git checkout -q --detach FETCH_HEAD; \
+    if [ "$(git rev-parse HEAD)" != "${AM_REF}" ]; then \
+      echo "Fetched source does not match AM_REF" >&2; \
+      exit 1; \
     fi
 
-WORKDIR /build/mcp_agent_mail_rust
-
-# GH#256 drift guard: every out-of-tree `path` in /Cargo.toml must have been
-# cloned above. Without this the failure mode is cargo dying deep into the build
+# GH#256 drift guard: reject missing out-of-tree paths before Cargo starts.
+# Otherwise the failure mode is cargo dying deep into the build
 # with "failed to load source for dependency <x>: No such file or directory
 # (os error 2)", which is what kept the published image at v0.3.13 across five
 # tagged releases. Fail here instead, naming the missing sibling and the line
-# that wants it, so the fix is one clone_at away.
+# that wants it. Dependencies must resolve within this checkout or through Cargo.
 #
 # Matches `path = "../..."` anywhere in the manifest (both
 # [workspace.dependencies] and [patch.crates-io] use the same spelling), then
@@ -204,11 +99,16 @@ RUN set -eu; \
       echo "Cargo.toml declares out-of-tree path dependencies this image does not clone:" >&2; \
       printf '%s\n' "$missing" | sed 's/^/  - /' >&2; \
       echo "" >&2; \
-      echo "Add a matching clone_at line to the sibling-clone step above, or move the" >&2; \
-      echo "dependency to crates.io. See GH#256." >&2; \
+      echo "Use a registry dependency or an immutable Cargo Git revision. See GH#256." >&2; \
       exit 1; \
     fi; \
     echo "+ every out-of-tree path dependency is present"
+
+FROM source AS builder
+ARG CARGO_BUILD_JOBS
+ARG TARGETARCH
+# Use the same Git client for locked Git dependencies as the source checkout.
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 # Pre-install the pinned nightly toolchain so the build step's diagnostics
 # don't interleave a toolchain download with cargo output. `rustup show` is
@@ -219,19 +119,23 @@ RUN rustup show active-toolchain || rustup show
 #   --no-default-features --features portable excludes the hybrid/fastembed
 #   ONNX runtime (its AVX2-only static libs SIGILL on older x86 CPUs).
 #   Portable retains s3fifo + tantivy-engine.
+# Keep the mutable target cache scoped to the verified commit and architecture.
+# Cached source layers can be older than artifacts from a different checkout.
 #
 # strip is applied here (in addition to the workspace `strip = "symbols"`
 # release profile) for belt-and-braces — keeps the runtime image small even
 # if the profile is ever relaxed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/build/mcp_agent_mail_rust/target,sharing=locked \
-    cargo build --release \
+    --mount=type=cache,id=am-target-${TARGETARCH}-${AM_REF},target=/build/mcp_agent_mail_rust/target,sharing=locked \
+    cargo build --release --locked \
         -p mcp-agent-mail -p mcp-agent-mail-cli \
         --no-default-features --features portable \
     && mkdir -p /out \
     && cp target/release/mcp-agent-mail /out/mcp-agent-mail \
     && cp target/release/am             /out/am \
+    && printf 'revision=%s\n' "$(git rev-parse HEAD)" > /out/source-provenance \
+    && sha256sum Cargo.lock rust-toolchain.toml >> /out/source-provenance \
     && strip /out/mcp-agent-mail /out/am
 
 # Surface verification: refuse to ship if the two binaries got swapped or
@@ -277,6 +181,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /out/mcp-agent-mail /usr/local/bin/mcp-agent-mail
 COPY --from=builder /out/am             /usr/local/bin/am
+COPY --from=builder /out/source-provenance /usr/share/mcp-agent-mail/source-provenance
 
 # Environment defaults
 #   HTTP_HOST=0.0.0.0  — bind all interfaces (the in-container default of
@@ -317,8 +222,10 @@ ENTRYPOINT ["/usr/bin/tini", "--", "mcp-agent-mail"]
 CMD ["serve", "--no-tui"]
 
 # OCI labels — discoverable via `docker inspect` and shown on the GHCR page.
+ARG AM_REF
 LABEL org.opencontainers.image.title="MCP Agent Mail (Rust)" \
       org.opencontainers.image.description="Multi-agent coordination via MCP — Rust rewrite. Ships mcp-agent-mail (server) and am (operator CLI)." \
       org.opencontainers.image.source="https://github.com/Dicklesworthstone/mcp_agent_mail_rust" \
+      org.opencontainers.image.revision="${AM_REF}" \
       org.opencontainers.image.licenses="LicenseRef-MIT-Rider" \
       org.opencontainers.image.vendor="Jeff Emanuel"

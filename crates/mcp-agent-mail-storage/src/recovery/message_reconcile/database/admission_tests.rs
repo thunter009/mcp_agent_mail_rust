@@ -162,7 +162,7 @@ fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) 
                 enqueued_at: Instant::now().checked_sub(age).unwrap(),
                 op: Box::new(op),
             }),
-            Some(&wbq.lifecycle),
+            Some(wbq),
         )
         .is_ok()
     );
@@ -185,6 +185,51 @@ fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) 
     assert_eq!(crate::wbq_flush_status(), crate::WbqFlushOutcome::Drained);
     crate::wbq_shutdown();
     assert_eq!(crate::archive_lag_snapshot().oldest_unmaterialized_us, 0);
+}
+
+#[test]
+fn unavailable_archive_queue_defers_without_consuming_cursor_then_repairs() {
+    if isolated() {
+        return;
+    }
+    for checkpointed in [false, true] {
+        fixture(|cx, pool, config| {
+            let before = database_evidence(cx, pool);
+            let mut cursor = if checkpointed {
+                ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros())
+            } else {
+                ReconcileCursor::default()
+            };
+            let cursor_before = format!("{cursor:?}");
+            let stop = AtomicBool::new(false);
+
+            // Hold the actual global queue on this thread. A blocking sampler
+            // would deadlock here and hit the unchanged nextest watchdog.
+            let queue = crate::ARCHIVE_BACKLOG.queue.lock().unwrap();
+            let error = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap_err();
+            assert_eq!(
+                error,
+                "message reconciliation deferred: recovery promotion or admission contention"
+            );
+            assert_eq!(format!("{cursor:?}"), cursor_before);
+            assert_eq!(database_evidence(cx, pool), before);
+
+            stop.store(true, Ordering::Release);
+            let interrupted =
+                reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(interrupted.interrupted);
+            assert_eq!((interrupted.scanned, interrupted.repaired), (0, 0));
+            assert_eq!(format!("{cursor:?}"), cursor_before);
+            drop(queue);
+
+            stop.store(false, Ordering::Release);
+            let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((report.repaired, report.deferred), (2, 0));
+            assert_recovered(cx, pool, config, 901, false);
+            assert_recovered(cx, pool, config, 902, false);
+            assert_eq!(database_evidence(cx, pool), before);
+        });
+    }
 }
 
 #[test]
@@ -968,6 +1013,196 @@ fn optimistic_epoch_drift_frees_saturated_retry_capacity_for_a_crash_orphan() {
 }
 
 #[test]
+fn active_git_index_writer_does_not_pin_healthy_retries_or_a_crash_orphan() {
+    fixture(|cx, pool, config| {
+        let prepared = prepare_message(cx, pool, 901).unwrap();
+        reconcile_prepared(config, &prepared).unwrap();
+        crate::flush_async_commits();
+        let before = database_evidence(cx, pool);
+        let mut cursor = ReconcileCursor {
+            source_identity: pool.sqlite_identity_key(),
+            ..Default::default()
+        };
+        cursor.defer_transient(901, Instant::now());
+        let lock_path = config.storage_root.join(".git/index.lock");
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        let owned = tempfile::NamedTempFile::from_parts(
+            held,
+            tempfile::TempPath::try_from_path(lock_path.clone()).unwrap(),
+        );
+        fs::write(&lock_path, b"external writer's unpublished index").unwrap();
+        assert!(matches!(
+            crate::archive_epoch_read_stamp(&config.storage_root),
+            Err(crate::StorageError::LockContention { .. })
+        ));
+
+        // This is the real guarded path, not a forged successful observation:
+        // it verifies the healthy retry and publishes the missing bundle with
+        // the ordinary project lock, no-clobber checks and exact HEAD proof.
+        let mut repaired = 0;
+        let mut unchanged = 0;
+        let mut retry_len = cursor.retries.len();
+        for _ in 0..4 {
+            let report =
+                reconcile_message_batch(cx, pool, config, &mut cursor, &AtomicBool::new(false))
+                    .unwrap();
+            assert_eq!(report.deferred, 0, "{report:?}");
+            repaired += report.repaired;
+            unchanged += report.unchanged;
+            retry_len = report.retry_len;
+            if repaired == 1 && retry_len == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            repaired, 1,
+            "the missing bundle must converge under the held index lock"
+        );
+        assert!(unchanged > 0, "the healthy retry must be verified");
+        assert_eq!(retry_len, 0);
+        assert_eq!(
+            fs::read(&lock_path).unwrap(),
+            b"external writer's unpublished index"
+        );
+        assert_recovered(cx, pool, config, 901, false);
+        assert_recovered(cx, pool, config, 902, false);
+        assert_eq!(database_evidence(cx, pool), before);
+
+        // Repeated passes cannot redeliver, duplicate files or create repair
+        // commits merely because the unrelated Git writer is still active.
+        let repo = git2::Repository::open(&config.storage_root).unwrap();
+        let head = repo.head().unwrap().target();
+        let mut replay = ReconcileCursor::default();
+        let mut verified = 0;
+        for _ in 0..4 {
+            let next =
+                reconcile_message_batch(cx, pool, config, &mut replay, &AtomicBool::new(false))
+                    .unwrap();
+            assert_eq!((next.repaired, next.deferred), (0, 0));
+            verified += next.unchanged;
+            assert_eq!(repo.head().unwrap().target(), head);
+            assert_eq!(database_evidence(cx, pool), before);
+        }
+        assert!(
+            verified >= 2,
+            "restarted passes must revisit both complete bundles"
+        );
+        drop(owned);
+    });
+}
+
+#[test]
+fn busy_index_stamp_still_refuses_conflicting_staged_authority() {
+    fixture(|cx, pool, config| {
+        let prepared = prepare_message(cx, pool, 901).unwrap();
+        reconcile_prepared(config, &prepared).unwrap();
+        crate::flush_async_commits();
+        let archive = crate::open_archive(config, "project").unwrap().unwrap();
+        let paths = crate::message_paths_for_bundle(
+            &archive,
+            &prepared.message,
+            &prepared.sender,
+            &prepared.recipients,
+        )
+        .unwrap()
+        .0;
+        let original = fs::read(&paths.canonical).unwrap();
+        let mut conflicting = prepared.message.clone();
+        conflicting["reply_to"] = json!(701);
+        fs::write(
+            &paths.canonical,
+            crate::render_message_bundle_content(&conflicting, &prepared.body).unwrap(),
+        )
+        .unwrap();
+        let repo = git2::Repository::open(&archive.repo_root).unwrap();
+        let mut index = repo.index().unwrap();
+        let relative =
+            crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical).unwrap();
+        index.add_path(Path::new(&relative)).unwrap();
+        index.write().unwrap();
+        fs::write(&paths.canonical, &original).unwrap();
+        let before_index = fs::read(repo.path().join("index")).unwrap();
+        let before_head = repo.head().unwrap().target();
+        let lock_path = repo.path().join("index.lock");
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        let owned = tempfile::NamedTempFile::from_parts(
+            lock,
+            tempfile::TempPath::try_from_path(lock_path.clone()).unwrap(),
+        );
+        let stop = AtomicBool::new(false);
+        let error = reconcile_prepared_inner(
+            config,
+            &prepared,
+            Some(RepairControl { cx, stop: &stop }),
+            false,
+        )
+        .unwrap_err();
+        assert!(!error.transient, "{error:?}");
+        assert!(
+            error.detail.contains("staged canonical payload conflicts"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), before_index);
+        assert_eq!(repo.head().unwrap().target(), before_head);
+        assert_eq!(fs::read(&paths.canonical).unwrap(), original);
+        assert!(
+            lock_path.exists(),
+            "never break the active Git writer's lock"
+        );
+        drop(owned);
+    });
+}
+
+#[test]
+fn slow_repair_yields_the_batch_without_consuming_the_next_message() {
+    fixture(|cx, pool, config| {
+        crate::ensure_archive(config, "project").unwrap();
+        crate::ensure_archive(config, "other").unwrap();
+        let before = database_evidence(cx, pool);
+        let fired = std::sync::Arc::new(AtomicBool::new(false));
+        let observed = fired.clone();
+        super::super::SCAN_HOOK.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "git root" && !observed.swap(true, Ordering::AcqRel) {
+                    // Stand in only for a slow individual filesystem read;
+                    // DB selection, authority and all publication remain real.
+                    std::thread::sleep(MAX_BATCH_TURN);
+                }
+            }));
+        });
+        let mut cursor = ReconcileCursor::default();
+        let first = reconcile_message_batch(cx, pool, config, &mut cursor, &AtomicBool::new(false));
+        super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));
+        let first = first.unwrap();
+        assert!(fired.load(Ordering::Acquire));
+        assert_eq!((first.scanned, first.repaired, first.deferred), (1, 1, 0));
+        assert!(first.budget_exhausted);
+        assert_eq!(cursor.tail_after, Some(901));
+        assert_eq!(cursor.backfill_ceiling, None);
+        assert_recovered(cx, pool, config, 901, false);
+        assert_eq!(database_evidence(cx, pool), before);
+
+        let resumed =
+            reconcile_message_batch(cx, pool, config, &mut cursor, &AtomicBool::new(false))
+                .unwrap();
+        assert_eq!(resumed.repaired, 1, "{resumed:?}");
+        assert_eq!(resumed.deferred, 0);
+        assert_recovered(cx, pool, config, 901, false);
+        assert_recovered(cx, pool, config, 902, false);
+        assert_eq!(database_evidence(cx, pool), before);
+    });
+}
+
+#[test]
 fn optimistic_head_drift_still_requires_publication_admission() {
     fixture(|cx, pool, config| {
         let prepared = prepare_message(cx, pool, 901).unwrap();
@@ -1136,6 +1371,201 @@ fn large_retained_lock_refusals_cannot_starve_fresh_mail_for_another_project() {
         assert!(!archive.root.join("messages").exists());
         assert_eq!(database_evidence(cx, pool), before);
         drop(owner);
+    });
+}
+
+#[test]
+fn slow_fence_refusal_cools_from_completion_while_other_mail_progresses() {
+    fixture(|cx, pool, config| {
+        let before = database_evidence(cx, pool);
+        let started = Instant::now();
+        let completed = started + MAX_BATCH_TURN * 2;
+        let stop = AtomicBool::new(false);
+        let mut cursor = ReconcileCursor {
+            source_identity: pool.sqlite_identity_key(),
+            tail_after: Some(900),
+            backfill_ceiling: Some(900),
+            next_lane_is_retry: true,
+            ..Default::default()
+        };
+        cursor.defer_transient(901, started);
+        let mut first_sample = true;
+        let refused = crate::with_archive_snapshot_publication_fence(|| {
+            reconcile_message_batch_with_clock(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &stop,
+                mcp_agent_mail_db::now_micros(),
+                || {
+                    // Advance only the monotonic observation across a real
+                    // native-fence refusal. No sleep or relaxed turn is needed.
+                    if std::mem::replace(&mut first_sample, false) {
+                        started
+                    } else {
+                        completed
+                    }
+                },
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            (
+                refused.scanned,
+                refused.repaired,
+                refused.deferred_transient,
+                refused.retry_len
+            ),
+            (1, 0, 1, 1)
+        );
+        assert!(
+            refused.budget_exhausted,
+            "the slow attempt must still spend the original turn"
+        );
+        assert_eq!(
+            cursor.tail_after,
+            Some(900),
+            "the next scan item was not consumed"
+        );
+        assert_eq!(cursor.retries[0].attempts, 1);
+        let retry_at = completed + Duration::from_secs(1);
+        assert_eq!(cursor.next_retry_at(), Some(retry_at));
+        assert!(!config.storage_root.join(".git").exists());
+        assert_eq!(database_evidence(cx, pool), before);
+
+        let cooling = reconcile_message_batch_with_clock(
+            cx,
+            pool,
+            config,
+            &mut cursor,
+            &stop,
+            mcp_agent_mail_db::now_micros(),
+            || retry_at.checked_sub(Duration::from_nanos(1)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (cooling.repaired, cooling.deferred, cooling.retry_len),
+            (1, 0, 1)
+        );
+        assert_eq!(cursor.next_retry_at(), Some(retry_at));
+        assert_recovered(cx, pool, config, 902, false);
+        assert!(crate::open_archive(config, "project").unwrap().is_none());
+
+        let resumed = reconcile_message_batch_with_clock(
+            cx,
+            pool,
+            config,
+            &mut cursor,
+            &stop,
+            mcp_agent_mail_db::now_micros(),
+            || retry_at,
+        )
+        .unwrap();
+        assert_eq!(
+            (resumed.repaired, resumed.deferred, resumed.retry_len),
+            (1, 0, 0)
+        );
+        assert_eq!(cursor.next_retry_at(), None);
+        assert_recovered(cx, pool, config, 901, false);
+        assert_recovered(cx, pool, config, 902, false);
+        assert_eq!(database_evidence(cx, pool), before);
+    });
+}
+
+#[test]
+fn slow_conflict_keeps_its_full_cooldown_without_blocking_other_mail() {
+    fixture(|cx, pool, config| {
+        let prepared = prepare_message(cx, pool, 901).unwrap();
+        let (path, _) = seed_outbox(config, &prepared);
+        let conflict =
+            crate::render_message_bundle_content(&prepared.message, "conflicting body").unwrap();
+        fs::write(&path, &conflict).unwrap();
+        crate::flush_async_commits();
+        let before = database_evidence(cx, pool);
+        let started = Instant::now();
+        let completed = started + MAX_BATCH_TURN * 2;
+        let stop = AtomicBool::new(false);
+        let mut cursor = ReconcileCursor {
+            source_identity: pool.sqlite_identity_key(),
+            tail_after: Some(900),
+            backfill_ceiling: Some(900),
+            ..Default::default()
+        };
+        let mut first_sample = true;
+        let refused = reconcile_message_batch_with_clock(
+            cx,
+            pool,
+            config,
+            &mut cursor,
+            &stop,
+            mcp_agent_mail_db::now_micros(),
+            || {
+                if std::mem::replace(&mut first_sample, false) {
+                    started
+                } else {
+                    completed
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                refused.scanned,
+                refused.repaired,
+                refused.deferred_conflict,
+                refused.retry_len
+            ),
+            (1, 0, 1, 0)
+        );
+        assert!(refused.budget_exhausted);
+        assert_eq!(cursor.tail_after, Some(901));
+        let retry_at = completed + MAX_RETRY_BACKOFF;
+        assert_eq!(cursor.conflict_backoff, VecDeque::from([(901, retry_at)]));
+        assert_eq!(fs::read(&path).unwrap(), conflict.as_bytes());
+
+        let cooling = reconcile_message_batch_with_clock(
+            cx,
+            pool,
+            config,
+            &mut cursor,
+            &stop,
+            mcp_agent_mail_db::now_micros(),
+            || retry_at.checked_sub(Duration::from_nanos(1)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (cooling.repaired, cooling.deferred, cooling.retry_len),
+            (1, 0, 0)
+        );
+        assert_eq!(cursor.conflict_backoff, VecDeque::from([(901, retry_at)]));
+        assert_recovered(cx, pool, config, 902, false);
+        assert_eq!(fs::read(&path).unwrap(), conflict.as_bytes());
+
+        // Preserve the ordinary empty boundary pass before history wraps.
+        // At the deadline the real conflict becomes eligible exactly once.
+        let mut conflicts = 0;
+        for _ in 0..2 {
+            let resumed = reconcile_message_batch_with_clock(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &stop,
+                mcp_agent_mail_db::now_micros(),
+                || retry_at,
+            )
+            .unwrap();
+            conflicts += resumed.deferred_conflict;
+            assert_eq!(resumed.retry_len, 0);
+        }
+        assert_eq!(conflicts, 1);
+        assert_eq!(
+            cursor.conflict_backoff,
+            VecDeque::from([(901, retry_at + MAX_RETRY_BACKOFF)])
+        );
+        assert_eq!(fs::read(&path).unwrap(), conflict.as_bytes());
+        assert_eq!(database_evidence(cx, pool), before);
     });
 }
 

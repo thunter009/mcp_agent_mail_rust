@@ -5,10 +5,11 @@
 //! keyboard-first navigation.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asupersync::Cx;
@@ -32,22 +33,29 @@ use ftui_widgets::textarea::TextArea;
 use ftui_widgets::virtualized::{RenderItem, VirtualizedList, VirtualizedListState};
 
 use mcp_agent_mail_db::DbConn;
-use mcp_agent_mail_db::pool::DbPoolConfig;
-use mcp_agent_mail_db::sqlmodel_core::Value;
+use mcp_agent_mail_db::mail_explorer::ExplorerQuery;
+use mcp_agent_mail_db::pool::{DbPoolConfig, SyncQuery};
+use mcp_agent_mail_db::sqlmodel_core::{Error as SqlError, Row, Value};
 use mcp_agent_mail_db::timestamps::micros_to_iso;
 use serde::Deserialize;
 
 use crate::tui_action_menu::{ActionEntry, ActionKind, messages_actions, messages_batch_actions};
 use crate::tui_bridge::{KeyboardMoveSnapshot, MessageDragSnapshot, TuiSharedState};
+use crate::tui_compose::OVERSEER_AGENT_NAME as COMPOSE_SENDER_NAME;
 use crate::tui_events::MailEvent;
 use crate::tui_layout::{DockLayout, DockPosition};
+use crate::tui_operator_message::{
+    ComposeAgent, active_compose_agent_names, ensure_compose_sender_on_connection,
+    open_live_mutation_db_connection, open_live_recipient_connection, query_compose_agent_rows,
+    require_active_compose_recipient, verify_form_mailbox_source,
+};
 use crate::tui_persist::{
     ScreenFilterPresetStore, configured_console_persist_path,
     load_screen_filter_presets_or_default, save_screen_filter_presets, screen_filter_presets_path,
 };
 use crate::tui_screens::{
-    DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SelectionState, operator_result,
-    operator_tool_context,
+    DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
+    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -69,7 +77,6 @@ const SHIMMER_MAX_ROWS: usize = 5;
 const SHIMMER_HIGHLIGHT_WIDTH: usize = 5;
 const COMPOSE_BODY_MIN_ROWS: u16 = 10;
 const QUICK_REPLY_BODY_MIN_ROWS: u16 = 8;
-const COMPOSE_SENDER_NAME: &str = "HumanOverseer";
 const COMPOSE_IMPORTANCE_LEVELS: [&str; 3] = ["normal", "high", "urgent"];
 const MESSAGE_DRAG_HOLD_DELAY: Duration = Duration::from_millis(200);
 const MESSAGE_DOCK_HIDE_HEIGHT_THRESHOLD: u16 = 8;
@@ -886,9 +893,71 @@ struct ComposePayload {
     ack_required: bool,
 }
 
+fn query_compose_agents(
+    query: impl FnMut(&str, &[Value]) -> Result<Vec<Row>, SqlError>,
+    project_slug: &str,
+    name: Option<&str>,
+) -> Result<Vec<ComposeAgent>, String> {
+    let (project, mut params) = synthetic_project_id(project_slug).map_or_else(
+        || {
+            (
+                "(SELECT id FROM projects WHERE slug = ? LIMIT 1)",
+                vec![Value::Text(project_slug.to_string())],
+            )
+        },
+        |project_id| ("?", vec![Value::BigInt(project_id)]),
+    );
+    let name_filter = name.map_or("", |name| {
+        params.push(Value::Text(name.to_string()));
+        " AND name = ? COLLATE NOCASE"
+    });
+    query_compose_agent_rows(
+        query,
+        &format!("project_id = {project}{name_filter}"),
+        &params,
+    )
+}
+
+/// A cross-project message lives in the recipient's project but retains the
+/// original sender's ID. Check that exact identity, never a local namesake.
+/// Bind the message scope and lifecycle read in one statement; backend reply
+/// routing still resolves the sender's home project and approved contact link.
+fn query_quick_reply_recipient(
+    query: impl FnMut(&str, &[Value]) -> Result<Vec<Row>, SqlError>,
+    project_slug: &str,
+    message_id: i64,
+) -> Result<ComposeAgent, String> {
+    let mut params = vec![Value::BigInt(message_id)];
+    let project_filter = if let Some(project_id) = synthetic_project_id(project_slug) {
+        params.push(Value::BigInt(project_id));
+        params.push(Value::Text(project_slug.to_string()));
+        "m.project_id = ? AND NOT EXISTS \
+         (SELECT 1 FROM projects p WHERE p.id = m.project_id AND p.slug <> ?)"
+    } else {
+        params.push(Value::Text(project_slug.to_string()));
+        "m.project_id = (SELECT id FROM projects WHERE slug = ? LIMIT 1)"
+    };
+    let source_filter = format!(
+        "id = (SELECT m.sender_id FROM messages m \
+               WHERE m.id = ? AND {project_filter} LIMIT 1)"
+    );
+    let sender = query_compose_agent_rows(query, &source_filter, &params)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            format!(
+                "Message #{message_id} or its original sender is unavailable in project \
+                 '{project_slug}'. Reload the message before replying."
+            )
+        })?;
+    sender.require_active()?;
+    Ok(sender)
+}
+
 #[derive(Debug, Clone)]
 struct ComposeFormState {
     project_slug: String,
+    mailbox_source: Option<(String, PathBuf)>,
     to_input: TextInput,
     cc_input: TextInput,
     subject_input: TextInput,
@@ -901,6 +970,13 @@ struct ComposeFormState {
     suggestions: Vec<String>,
     suggestion_cursor: usize,
     errors: ComposeValidationErrors,
+    pending: Option<PendingOperatorTask>,
+    submit_feedback: Option<Arc<OnceLock<ComposeSubmitFeedback>>>,
+}
+
+#[derive(Debug)]
+struct ComposeSubmitFeedback {
+    available_agents: Vec<String>,
 }
 
 impl ComposeFormState {
@@ -911,6 +987,7 @@ impl ComposeFormState {
     ) -> Self {
         let mut form = Self {
             project_slug,
+            mailbox_source: None,
             to_input: TextInput::new()
                 .with_placeholder("Recipient agent (comma-separated)")
                 .with_focused(true),
@@ -929,6 +1006,8 @@ impl ComposeFormState {
             suggestions: Vec::new(),
             suggestion_cursor: 0,
             errors: ComposeValidationErrors::default(),
+            pending: None,
+            submit_feedback: None,
         };
         if let Some(to) = prefill_to {
             form.to_input.set_value(&to);
@@ -940,6 +1019,12 @@ impl ComposeFormState {
 
     const fn importance(&self) -> &'static str {
         COMPOSE_IMPORTANCE_LEVELS[self.importance_idx]
+    }
+
+    fn is_submitting(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(PendingOperatorTask::is_active)
     }
 
     fn update_focus(&mut self) {
@@ -1059,10 +1144,13 @@ impl ComposeFormState {
 #[derive(Debug, Clone)]
 struct QuickReplyFormState {
     context: QuickReplyContext,
+    mailbox_source: Option<(String, PathBuf)>,
+    from_archive_snapshot: bool,
     body_input: TextArea,
     ack_required: bool,
     focus: QuickReplyField,
     errors: QuickReplyValidationErrors,
+    pending: Option<PendingOperatorTask>,
 }
 
 impl QuickReplyFormState {
@@ -1070,6 +1158,8 @@ impl QuickReplyFormState {
         let context = QuickReplyContext::from_entry(entry)?;
         let mut form = Self {
             context,
+            mailbox_source: None,
+            from_archive_snapshot: false,
             body_input: TextArea::new()
                 .with_placeholder("Reply body (Markdown)...")
                 .with_soft_wrap(true)
@@ -1077,9 +1167,16 @@ impl QuickReplyFormState {
             ack_required: entry.ack_required,
             focus: QuickReplyField::Body,
             errors: QuickReplyValidationErrors::default(),
+            pending: None,
         };
         form.update_focus();
         Some(form)
+    }
+
+    fn is_submitting(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(PendingOperatorTask::is_active)
     }
 
     fn update_focus(&mut self) {
@@ -1150,6 +1247,9 @@ pub struct MessageBrowserScreen {
     search_dirty: bool,
     /// Lazy-opened DB connection for message queries.
     db_conn: Option<DbConn>,
+    /// Live mailbox authority behind the displayed connection or snapshot.
+    /// Operator tools use the process config, which must name this same source.
+    mailbox_source: Option<(String, PathBuf)>,
     /// Holds the temp snapshot directory alive when this screen binds to an archive snapshot.
     _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
     /// Whether we attempted to open the DB connection.
@@ -1171,8 +1271,6 @@ pub struct MessageBrowserScreen {
     last_local_project: Option<String>,
     /// Reduced-motion mode forces static urgency badges.
     reduced_motion: bool,
-    /// Small animation phase for header/status flourish.
-    ui_phase: u8,
     /// Resizable results/detail layout.
     dock: DockLayout,
     /// Current drag state while resizing dock split.
@@ -1193,6 +1291,8 @@ pub struct MessageBrowserScreen {
     quick_reply_form: Option<QuickReplyFormState>,
     /// Message compose modal state (when active).
     compose_form: Option<ComposeFormState>,
+    /// Shared by compose and reply so a late completion cannot own a new form.
+    form_request_id: u64,
     /// Cache for rendered message body with inline images:
     detail_cache: RefCell<Option<MessageDetailRenderCache>>,
     /// Per-selection collapsible JSON tree interaction state.
@@ -1250,6 +1350,7 @@ impl MessageBrowserScreen {
             debounce_remaining: 0,
             search_dirty: true, // Initial load
             db_conn: None,
+            mailbox_source: None,
             _db_snapshot_dir: None,
             db_conn_attempted: false,
             total_results: 0,
@@ -1260,7 +1361,6 @@ impl MessageBrowserScreen {
             inbox_mode: InboxMode::Global,
             last_local_project: None,
             reduced_motion: reduced_motion_enabled(),
-            ui_phase: 0,
             dock: DockLayout::right_40(),
             dock_drag: DockDragState::Idle,
             message_drag: MessageDragState::Idle,
@@ -1271,6 +1371,7 @@ impl MessageBrowserScreen {
             last_data_gen: super::DataGeneration::stale(),
             quick_reply_form: None,
             compose_form: None,
+            form_request_id: 0,
             detail_cache: RefCell::new(None),
             json_tree_state: RefCell::new(crate::tui_markdown::JsonTreeViewState::default()),
             focused_sync_cursor: usize::MAX,
@@ -1304,11 +1405,15 @@ impl MessageBrowserScreen {
         storage_root: &std::path::Path,
         context: &str,
     ) {
+        // A failed rebind may leave earlier rows visible. It must not relabel
+        // their numeric IDs as belonging to the attempted mailbox.
+        self.mailbox_source = None;
         match crate::open_observability_sync_db_connection(database_url, storage_root, context) {
             Ok(Some(db)) => {
                 let (conn, _, snapshot_dir) = db.into_parts();
                 self.db_conn = Some(conn);
                 self._db_snapshot_dir = snapshot_dir;
+                self.mailbox_source = Some((database_url.to_string(), storage_root.to_path_buf()));
             }
             Ok(None) => {}
             Err(error) => {
@@ -1394,30 +1499,37 @@ impl MessageBrowserScreen {
         let Some(conn) = &self.db_conn else {
             return Err("Database connection unavailable".to_string());
         };
-        let (sql, params) = synthetic_project_id(project_slug).map_or_else(
-            || {
-                (
-                    "SELECT a.name AS name \
-                 FROM agents a \
-                 WHERE a.project_id = (SELECT id FROM projects WHERE slug = ? LIMIT 1) \
-                 ORDER BY a.name",
-                    vec![Value::Text(project_slug.to_string())],
-                )
-            },
-            |project_id| {
-                (
-                    "SELECT name FROM agents WHERE project_id = ? ORDER BY name",
-                    vec![Value::BigInt(project_id)],
-                )
-            },
-        );
-        conn.query_sync(sql, &params)
-            .map_err(|err| format!("Failed to load agents for compose: {err}"))
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| row.get_named::<String>("name").ok())
-                    .collect()
-            })
+        query_compose_agents(
+            |sql, params| conn.query_sync(sql, params),
+            project_slug,
+            None,
+        )
+        .map(|agents| active_compose_agent_names(&agents))
+    }
+
+    fn live_compose_agents(
+        project_slug: &str,
+        name: Option<&str>,
+        config: &mcp_agent_mail_core::Config,
+    ) -> Result<Vec<ComposeAgent>, String> {
+        let conn = open_live_recipient_connection(config)?;
+        query_compose_agents(
+            |sql, params| conn.query_sync(sql, params),
+            project_slug,
+            name,
+        )
+    }
+
+    fn live_quick_reply_recipient(
+        context: &QuickReplyContext,
+        config: &mcp_agent_mail_core::Config,
+    ) -> Result<ComposeAgent, String> {
+        let conn = open_live_recipient_connection(config)?;
+        query_quick_reply_recipient(
+            |sql, params| conn.query_sync(sql, params),
+            &context.project_slug,
+            context.message_id,
+        )
     }
 
     fn open_compose_error_form(
@@ -1427,6 +1539,7 @@ impl MessageBrowserScreen {
         error: String,
     ) {
         let mut form = ComposeFormState::new(project_slug, prefill_to, Vec::new());
+        form.mailbox_source.clone_from(&self.mailbox_source);
         form.errors.general = Some(error);
         self.quick_reply_form = None;
         self.compose_form = Some(form);
@@ -1478,9 +1591,10 @@ impl MessageBrowserScreen {
             }
         };
         let mut form = ComposeFormState::new(project_slug, prefill_to, agents);
+        form.mailbox_source.clone_from(&self.mailbox_source);
         if form.available_agents.is_empty() {
             form.errors.general = Some(
-                "No registered agents found in this project. Register agents before composing."
+                "No active agents found in this project. Register or unretire an agent before composing."
                     .to_string(),
             );
         }
@@ -1517,17 +1631,6 @@ impl MessageBrowserScreen {
         })
     }
 
-    fn open_live_mutation_db_connection(state: Option<&TuiSharedState>) -> Result<DbConn, String> {
-        let config = Self::runtime_config_from_state(state);
-        let sqlite_path = crate::resolve_server_database_url_sqlite_path(&config.database_url)
-            .ok_or_else(|| "Database connection unavailable".to_string())?;
-        if !sqlite_path.exists() {
-            return Err("Database connection unavailable".to_string());
-        }
-        crate::open_interactive_sync_db_connection(sqlite_path.to_string_lossy().as_ref())
-            .map_err(|e| format!("Database connection unavailable: {e}"))
-    }
-
     fn fetch_message_entry_by_id(
         &mut self,
         message_id: i64,
@@ -1555,9 +1658,21 @@ impl MessageBrowserScreen {
     }
 
     fn open_quick_reply_modal_for_entry(&mut self, entry: &MessageEntry) -> Result<(), String> {
-        let Some(form) = QuickReplyFormState::from_entry(entry) else {
+        let Some(mut form) = QuickReplyFormState::from_entry(entry) else {
             return Err("Selected message is missing required reply context".to_string());
         };
+        // Numeric message IDs only identify the database that produced them.
+        // Preserve that provenance even if the browser rebinds while drafting.
+        form.mailbox_source.clone_from(&self.mailbox_source);
+        form.from_archive_snapshot = self._db_snapshot_dir.is_some();
+        if let Some(conn) = &self.db_conn {
+            form.errors.general = query_quick_reply_recipient(
+                |sql, params| conn.query_sync(sql, params),
+                &form.context.project_slug,
+                form.context.message_id,
+            )
+            .err();
+        }
         self.quick_reply_form = Some(form);
         self.compose_form = None;
         Ok(())
@@ -1581,15 +1696,14 @@ impl MessageBrowserScreen {
     }
 
     fn ensure_compose_sender(
-        &self,
         project_slug: &str,
-        state: Option<&TuiSharedState>,
+        config: &mcp_agent_mail_core::Config,
     ) -> Result<(), String> {
         // This helper can create/update both the live agent row and its archive
         // profile. Freeze recovery promotion before opening the raw live fd and
         // retain the lease until both durable representations are complete.
         let _write_activity = mcp_agent_mail_db::write_barrier::begin_write_activity();
-        let conn = Self::open_live_mutation_db_connection(state)?;
+        let conn = open_live_mutation_db_connection(config)?;
         let project_id = if let Some(project_id) = synthetic_project_id(project_slug) {
             ensure_synthetic_project_row(&conn, project_id, project_slug)?
         } else {
@@ -1602,72 +1716,24 @@ impl MessageBrowserScreen {
                 .ok_or_else(|| format!("Project not found: {project_slug}"))?
         };
 
-        let existing_sender = conn
-            .query_sync(
-                "SELECT id, inception_ts FROM agents WHERE project_id = ? AND name = ? LIMIT 1",
-                &[
-                    Value::BigInt(project_id),
-                    Value::Text(COMPOSE_SENDER_NAME.to_string()),
-                ],
-            )
-            .map_err(|e| format!("Failed to check compose sender: {e}"))?
-            .into_iter()
-            .next();
-        let now = unix_epoch_micros_now().unwrap_or(0);
-        let inception_ts = if let Some(row) = existing_sender {
-            let existing_inception = row.get_named::<i64>("inception_ts").unwrap_or(now);
-            conn.execute_sync(
-                "UPDATE agents SET last_active_ts = ? WHERE project_id = ? AND name = ?",
-                &[
-                    Value::BigInt(now),
-                    Value::BigInt(project_id),
-                    Value::Text(COMPOSE_SENDER_NAME.to_string()),
-                ],
-            )
-            .map_err(|e| format!("Failed to update compose sender activity: {e}"))?;
-            existing_inception
-        } else {
-            conn.execute_sync(
-                "INSERT INTO agents \
-                 (project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    Value::BigInt(project_id),
-                    Value::Text(COMPOSE_SENDER_NAME.to_string()),
-                    Value::Text("am-tui".to_string()),
-                    Value::Text("human".to_string()),
-                    Value::Text("Human operator composing messages in TUI".to_string()),
-                    Value::BigInt(now),
-                    Value::BigInt(now),
-                    Value::Text("auto".to_string()),
-                    Value::Text("auto".to_string()),
-                ],
-            )
-            .map_err(|e| format!("Failed to create compose sender: {e}"))?;
-            now
-        };
+        ensure_compose_sender_on_connection(&conn, config, project_id, project_slug)
+    }
 
-        let config = Self::runtime_config_from_state(state);
-        if let Ok(Some(archive)) = mcp_agent_mail_storage::open_archive(&config, project_slug) {
-            let agent_json = serde_json::json!({
-                "name": COMPOSE_SENDER_NAME,
-                "program": "am-tui",
-                "model": "human",
-                "task_description": "Human operator composing messages in TUI",
-                "inception_ts": micros_to_iso(inception_ts),
-                "last_active_ts": micros_to_iso(now),
-                "attachments_policy": "auto",
-            });
-            let _ = mcp_agent_mail_storage::write_agent_profile_with_config(
-                &archive,
-                &config,
-                &agent_json,
-            );
-        }
-        Ok(())
+    fn next_form_request_id(&mut self) -> Result<u64, String> {
+        self.form_request_id = self.form_request_id.checked_add(1).ok_or_else(|| {
+            "Form request limit reached; restart the console before submitting again".to_string()
+        })?;
+        Ok(self.form_request_id)
     }
 
     fn submit_compose_form(&mut self, state: Option<&TuiSharedState>) -> Cmd<MailScreenMsg> {
+        if self
+            .compose_form
+            .as_ref()
+            .is_some_and(ComposeFormState::is_submitting)
+        {
+            return Cmd::None;
+        }
         let (payload, errors) = match self.compose_form.as_ref() {
             Some(form) => match validate_compose_form(form) {
                 Ok(payload) => (Some(payload), ComposeValidationErrors::default()),
@@ -1684,57 +1750,81 @@ impl MessageBrowserScreen {
         let Some(mut payload) = payload else {
             return Cmd::None;
         };
-        if payload.thread_id.is_none() {
-            let micros = unix_epoch_micros_now().unwrap_or(0);
-            payload.thread_id = Some(format!("tui-{micros}"));
-        }
-
-        if let Err(err) = self.ensure_compose_sender(&payload.project_slug, state) {
-            if let Some(form) = self.compose_form.as_mut() {
-                form.errors.general = Some(err.clone());
+        let request_id = match self.next_form_request_id() {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(form) = self.compose_form.as_mut() {
+                    form.errors.general = Some(error.clone());
+                }
+                return Cmd::msg(MailScreenMsg::ActionExecute(
+                    "compose_result:error".to_string(),
+                    error,
+                ));
             }
-            return Cmd::msg(MailScreenMsg::ActionExecute(
-                "compose_result:error".to_string(),
-                err,
-            ));
+        };
+        let config = Self::runtime_config_from_state(state);
+        let displayed_source = self
+            .compose_form
+            .as_ref()
+            .and_then(|form| form.mailbox_source.clone());
+        let feedback = Arc::new(OnceLock::new());
+        let (pending, mut start_guard) = PendingOperatorTask::new(request_id);
+        if let Some(form) = self.compose_form.as_mut() {
+            form.pending = Some(pending);
+            form.submit_feedback = Some(Arc::clone(&feedback));
+            form.errors = ComposeValidationErrors::default();
         }
+        operator_task(
+            MailScreenId::Messages,
+            &format!("compose:{request_id}"),
+            move || {
+                start_guard.started();
+                // An archive-backed browser is only a draft source. Resolve the
+                // live roster before touching the sender or attempting delivery.
+                let agents = Self::live_compose_agents(&payload.project_slug, None, &config)?;
+                let _ = feedback.set(ComposeSubmitFeedback {
+                    available_agents: active_compose_agent_names(&agents),
+                });
+                for name in payload.to.iter().chain(&payload.cc) {
+                    require_active_compose_recipient(&agents, name)?;
+                }
+                verify_form_mailbox_source(&config, displayed_source.as_ref())?;
+                Self::ensure_compose_sender(&payload.project_slug, &config)?;
+                if payload.thread_id.is_none() {
+                    let micros = unix_epoch_micros_now().unwrap_or(0);
+                    payload.thread_id = Some(format!("tui-{micros}"));
+                }
 
-        // Borrow the runtime-backed ambient Cx<cap::All> installed by
-        // `Runtime::block_on` (INFINITE budget) instead of the test-only
-        // `Cx::for_testing()` constructor, which is gated behind
-        // `test-internals`. The Cx is Arc-backed and remains valid for the
-        // McpContext used by the send below.
-        let cx = block_on(async {
-            Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-        });
-        let ctx = McpContext::new(cx, 1);
-        let result = block_on(mcp_agent_mail_tools::messaging::send_message(
-            &ctx,
-            payload.project_slug.clone(),
-            COMPOSE_SENDER_NAME.to_string(),
-            payload.to.clone(),
-            payload.subject.clone(),
-            payload.body_md.clone(),
-            if payload.cc.is_empty() {
-                None
-            } else {
-                Some(payload.cc.clone())
-            },
-            None,
-            None,
-            None,
-            Some(payload.importance.clone()),
-            Some(payload.ack_required),
-            payload.thread_id.clone(),
-            None,
-            None,
-            None,
-            None,
-            None, // idempotency_key
-        ));
-
-        match result {
-            Ok(_) => {
+                let cx = block_on(async {
+                    Cx::current()
+                        .expect("Runtime::block_on installs an ambient Cx for the polled future")
+                });
+                let ctx = McpContext::new(cx, 1);
+                block_on(mcp_agent_mail_tools::messaging::send_message(
+                    &ctx,
+                    payload.project_slug.clone(),
+                    COMPOSE_SENDER_NAME.to_string(),
+                    payload.to.clone(),
+                    payload.subject.clone(),
+                    payload.body_md.clone(),
+                    if payload.cc.is_empty() {
+                        None
+                    } else {
+                        Some(payload.cc.clone())
+                    },
+                    None,
+                    None,
+                    None,
+                    Some(payload.importance.clone()),
+                    Some(payload.ack_required),
+                    payload.thread_id.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None, // idempotency_key
+                ))
+                .map_err(|error| error.to_string())?;
                 let to_summary = if payload.to.is_empty() {
                     if let Some(first) = payload.cc.first() {
                         if payload.cc.len() == 1 {
@@ -1750,93 +1840,135 @@ impl MessageBrowserScreen {
                 } else {
                     format!("{} (+{})", payload.to[0], payload.to.len() - 1)
                 };
-                let thread = payload.thread_id.unwrap_or_else(|| "n/a".to_string());
-                self.compose_form = None;
-                self.search_dirty = true;
-                self.debounce_remaining = 0;
-                Cmd::msg(MailScreenMsg::ActionExecute(
-                    "compose_result:ok".to_string(),
-                    format!("to {to_summary} · thread {thread}"),
-                ))
-            }
-            Err(err) => {
-                let message = err.to_string();
-                if let Some(form) = self.compose_form.as_mut() {
-                    form.errors.general = Some(message.clone());
-                }
-                Cmd::msg(MailScreenMsg::ActionExecute(
-                    "compose_result:error".to_string(),
-                    message,
-                ))
-            }
-        }
+                let thread = payload.thread_id.as_deref().unwrap_or("n/a");
+                Ok(OperatorTaskResult {
+                    summary: format!("to {to_summary} · thread {thread}"),
+                    data: serde_json::Value::Null,
+                })
+            },
+        )
     }
 
     /// Acknowledge (or mark read) each listed message for every one of its
     /// recipients, as the operator.
-    fn receipt_for_recipients(&mut self, ids: &[i64], acknowledge: bool) -> Result<String, String> {
+    fn receipt_for_recipients(
+        &self,
+        ids: &[i64],
+        acknowledge: bool,
+        operation: &str,
+    ) -> Result<Cmd<MailScreenMsg>, String> {
         if ids.is_empty() {
             return Err("no message selected".to_string());
         }
-        let ctx = operator_tool_context();
-        let mut receipts = 0_usize;
+        let mut selected = Vec::with_capacity(ids.len());
         for &id in ids {
             let entry = self
                 .results
                 .iter()
                 .find(|entry| entry.id == id)
                 .ok_or_else(|| format!("message #{id} is no longer listed"))?;
-            let project = entry.project_slug.clone();
-            let recipients: Vec<String> = entry
-                .to_agents
-                .split(", ")
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .collect();
-            if project.is_empty() || recipients.is_empty() {
-                return Err(format!(
-                    "message #{id} has no recorded project or recipients"
-                ));
-            }
-            for agent in recipients {
-                let result = if acknowledge {
-                    block_on(mcp_agent_mail_tools::messaging::acknowledge_message(
-                        &ctx,
-                        project.clone(),
-                        agent.clone(),
-                        id,
-                        None,
-                    ))
-                } else {
-                    block_on(mcp_agent_mail_tools::messaging::mark_message_read(
-                        &ctx,
-                        project.clone(),
-                        agent.clone(),
-                        id,
-                    ))
-                };
-                result.map_err(|err| format!("#{id} for {agent}: {err}"))?;
-                receipts += 1;
-            }
+            selected.push((id, entry.project_slug.clone()));
         }
-        // Re-query so the list shows the new read and ack state.
-        self.search_dirty = true;
-        self.debounce_remaining = 0;
-        let verb = if acknowledge {
-            "acknowledged"
-        } else {
-            "marked read"
+        if self._db_snapshot_dir.is_some() {
+            return Err(
+                "These messages come from an archive snapshot whose message IDs may differ from the live mailbox; recover the live mailbox and refresh before recording receipts".to_string(),
+            );
+        }
+        let Some(mailbox_source) = self.mailbox_source.clone() else {
+            return Err("Cannot verify the mailbox behind the displayed messages; refresh before recording receipts".to_string());
         };
-        Ok(match ids {
-            [id] => format!("#{id} {verb} for {receipts} recipient(s)"),
-            _ => format!(
-                "{} messages {verb} ({receipts} recipient receipts)",
-                ids.len()
-            ),
-        })
+
+        Ok(operator_task(
+            MailScreenId::Messages,
+            operation,
+            move || {
+                // Configuration may have changed while this task was queued.
+                // Display names and snapshot-local IDs never authorize writes.
+                let config = mcp_agent_mail_core::Config::get();
+                Self::verify_receipt_mailbox_source(&mailbox_source, &config)?;
+                // Resolve every selected delivery before the first write, then
+                // drop the read connection before entering tool write admission.
+                let plans = {
+                    let conn = open_live_recipient_connection(&config)?;
+                    with_message_delivery_snapshot(&conn, || {
+                        selected
+                            .iter()
+                            .map(|(id, project)| message_receipt_targets(&conn, *id, project))
+                            .collect::<Result<Vec<_>, _>>()
+                    })?
+                };
+                let ctx = operator_tool_context();
+                let mut receipts = 0_usize;
+                for plan in plans {
+                    let id = plan.message_id;
+                    for agent in plan.recipients {
+                        let project = plan.project_key.clone();
+                        let result = if acknowledge {
+                            block_on(mcp_agent_mail_tools::messaging::acknowledge_message(
+                                &ctx,
+                                project,
+                                agent.clone(),
+                                id,
+                                None,
+                            ))
+                        } else {
+                            block_on(mcp_agent_mail_tools::messaging::mark_message_read(
+                                &ctx,
+                                project,
+                                agent.clone(),
+                                id,
+                            ))
+                        };
+                        result.map_err(|err| {
+                            format!(
+                                "#{id} for {agent}: {err} ({receipts} receipt(s) already recorded)"
+                            )
+                        })?;
+                        receipts += 1;
+                    }
+                }
+                let verb = if acknowledge {
+                    "acknowledged"
+                } else {
+                    "marked read"
+                };
+                let summary = match selected.as_slice() {
+                    [(id, _)] => format!("#{id} {verb} for {receipts} recipient(s)"),
+                    _ => format!(
+                        "{} messages {verb} ({receipts} recipient receipts)",
+                        selected.len()
+                    ),
+                };
+                Ok(OperatorTaskResult {
+                    summary,
+                    data: serde_json::Value::Null,
+                })
+            },
+        ))
+    }
+
+    fn verify_receipt_mailbox_source(
+        (database_url, storage_root): &(String, PathBuf),
+        config: &mcp_agent_mail_core::Config,
+    ) -> Result<(), String> {
+        let displayed = crate::resolve_server_database_url_sqlite_path(database_url);
+        let current = crate::resolve_server_database_url_sqlite_path(&config.database_url);
+        if displayed.is_none() || displayed != current || storage_root != &config.storage_root {
+            return Err(
+                "Displayed messages belong to a different mailbox than the operator tools; refresh with the same database and storage configuration before recording receipts".to_string(),
+            );
+        }
+        Ok(())
     }
 
     fn submit_quick_reply_form(&mut self, state: Option<&TuiSharedState>) -> Cmd<MailScreenMsg> {
+        if self
+            .quick_reply_form
+            .as_ref()
+            .is_some_and(QuickReplyFormState::is_submitting)
+        {
+            return Cmd::None;
+        }
         let (body_md, errors) = match self.quick_reply_form.as_ref() {
             Some(form) => match validate_quick_reply_form(form) {
                 Ok(body) => (Some(body), QuickReplyValidationErrors::default()),
@@ -1853,82 +1985,120 @@ impl MessageBrowserScreen {
         let Some(body_md) = body_md else {
             return Cmd::None;
         };
-        let Some(context) = self
-            .quick_reply_form
-            .as_ref()
-            .map(|form| form.context.clone())
+        let Some((context, displayed_source, from_snapshot)) =
+            self.quick_reply_form.as_ref().map(|form| {
+                (
+                    form.context.clone(),
+                    form.mailbox_source.clone(),
+                    form.from_archive_snapshot,
+                )
+            })
         else {
             return Cmd::None;
         };
 
-        self.ensure_modal_db_conn(state);
-        if let Err(err) = self.ensure_compose_sender(&context.project_slug, state) {
-            if let Some(form) = self.quick_reply_form.as_mut() {
-                form.errors.general = Some(err.clone());
+        let request_id = match self.next_form_request_id() {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(form) = self.quick_reply_form.as_mut() {
+                    form.errors.general = Some(error.clone());
+                }
+                return Cmd::msg(MailScreenMsg::ActionExecute(
+                    "quick_reply_result:error".to_string(),
+                    error,
+                ));
             }
-            return Cmd::msg(MailScreenMsg::ActionExecute(
-                "quick_reply_result:error".to_string(),
-                err,
-            ));
-        }
-
+        };
         let ack_required = self.quick_reply_form.as_ref().map(|form| form.ack_required);
+        let config = Self::runtime_config_from_state(state);
+        let (pending, mut start_guard) = PendingOperatorTask::new(request_id);
+        if let Some(form) = self.quick_reply_form.as_mut() {
+            form.pending = Some(pending);
+            form.errors = QuickReplyValidationErrors::default();
+        }
+        operator_task(
+            MailScreenId::Messages,
+            &format!("quick_reply:{request_id}"),
+            move || {
+                start_guard.started();
+                if from_snapshot {
+                    return Err(
+                        "This message comes from an archive snapshot whose message IDs may differ from the live mailbox; recover the live mailbox and reload before replying".to_string(),
+                    );
+                }
+                let displayed_source = displayed_source.as_ref().ok_or_else(|| {
+                    "This message has no verified live mailbox source; reload the mailbox before replying".to_string()
+                })?;
+                Self::live_quick_reply_recipient(&context, &config)?;
+                verify_form_mailbox_source(&config, Some(displayed_source))?;
+                Self::ensure_compose_sender(&context.project_slug, &config)?;
 
-        // Borrow the runtime-backed ambient Cx<cap::All> installed by
-        // `Runtime::block_on` instead of the test-only `Cx::for_testing()`
-        // constructor (gated behind `test-internals`).
-        let cx = block_on(async {
-            Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-        });
-        let ctx = McpContext::new(cx, 1);
-        let result = block_on(mcp_agent_mail_tools::messaging::reply_message(
-            &ctx,
-            context.project_slug.clone(),
-            context.message_id,
-            COMPOSE_SENDER_NAME.to_string(),
-            body_md,
-            None,
-            None,
-            None,
-            None,
-            None,
-            ack_required,
-            None,
-            None,
-            None, // sender_token
-            None, // idempotency_key
-        ));
-
-        match result {
-            Ok(_) => {
+                let cx = block_on(async {
+                    Cx::current()
+                        .expect("Runtime::block_on installs an ambient Cx for the polled future")
+                });
+                let ctx = McpContext::new(cx, 1);
+                block_on(mcp_agent_mail_tools::messaging::reply_message(
+                    &ctx,
+                    context.project_slug.clone(),
+                    context.message_id,
+                    COMPOSE_SENDER_NAME.to_string(),
+                    body_md,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ack_required,
+                    None,
+                    None,
+                    None, // sender_token
+                    None, // idempotency_key
+                ))
+                .map_err(|error| error.to_string())?;
                 let thread = context.thread_id.as_deref().unwrap_or("derived");
-                let ack = if self
-                    .quick_reply_form
-                    .as_ref()
-                    .is_some_and(|form| form.ack_required)
-                {
+                let ack = if ack_required == Some(true) {
                     "required"
                 } else {
                     "optional"
                 };
-                self.quick_reply_form = None;
-                self.search_dirty = true;
-                self.debounce_remaining = 0;
-                Cmd::msg(MailScreenMsg::ActionExecute(
-                    "quick_reply_result:ok".to_string(),
-                    format!("to {} · thread {thread} · ack {ack}", context.to_agent),
-                ))
-            }
-            Err(err) => {
-                let message = err.to_string();
-                if let Some(form) = self.quick_reply_form.as_mut() {
-                    form.errors.general = Some(message.clone());
-                }
-                Cmd::msg(MailScreenMsg::ActionExecute(
-                    "quick_reply_result:error".to_string(),
-                    message,
-                ))
-            }
+                Ok(OperatorTaskResult {
+                    summary: format!("to {} · thread {thread} · ack {ack}", context.to_agent),
+                    data: serde_json::Value::Null,
+                })
+            },
+        )
+    }
+
+    fn dismiss_quick_reply_form(&mut self) -> Cmd<MailScreenMsg> {
+        let pending = self
+            .quick_reply_form
+            .take()
+            .is_some_and(|form| form.is_submitting());
+        if pending {
+            Cmd::msg(MailScreenMsg::ActionExecute(
+                "quick_reply_result:pending".to_string(),
+                "Reply continues in the background; dismissing the form does not cancel it"
+                    .to_string(),
+            ))
+        } else {
+            Cmd::None
+        }
+    }
+
+    fn dismiss_compose_form(&mut self) -> Cmd<MailScreenMsg> {
+        let pending = self
+            .compose_form
+            .take()
+            .is_some_and(|form| form.is_submitting());
+        if pending {
+            Cmd::msg(MailScreenMsg::ActionExecute(
+                "compose_result:pending".to_string(),
+                "Send continues in the background; dismissing the form does not cancel it"
+                    .to_string(),
+            ))
+        } else {
+            Cmd::None
         }
     }
 
@@ -1944,7 +2114,7 @@ impl MessageBrowserScreen {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 let modal_area = quick_reply_modal_rect(self.screen_area());
                 if !point_in_rect(modal_area, mouse.x, mouse.y) {
-                    self.quick_reply_form = None;
+                    return self.dismiss_quick_reply_form();
                 }
             }
             // Quick reply modal traps pointer input.
@@ -1960,7 +2130,13 @@ impl MessageBrowserScreen {
         let ctrl_enter =
             key.modifiers.contains(Modifiers::CTRL) && matches!(key.code, KeyCode::Enter);
         if matches!(key.code, KeyCode::Escape) {
-            self.quick_reply_form = None;
+            return self.dismiss_quick_reply_form();
+        }
+        if self
+            .quick_reply_form
+            .as_ref()
+            .is_some_and(QuickReplyFormState::is_submitting)
+        {
             return Cmd::None;
         }
         if ctrl_enter || matches!(key.code, KeyCode::F(5)) {
@@ -2009,7 +2185,7 @@ impl MessageBrowserScreen {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 let modal_area = compose_modal_rect(self.screen_area());
                 if !point_in_rect(modal_area, mouse.x, mouse.y) {
-                    self.compose_form = None;
+                    return self.dismiss_compose_form();
                 }
             }
             // Compose modal traps pointer input.
@@ -2025,7 +2201,13 @@ impl MessageBrowserScreen {
         let ctrl_enter =
             key.modifiers.contains(Modifiers::CTRL) && matches!(key.code, KeyCode::Enter);
         if matches!(key.code, KeyCode::Escape) {
-            self.compose_form = None;
+            return self.dismiss_compose_form();
+        }
+        if self
+            .compose_form
+            .as_ref()
+            .is_some_and(ComposeFormState::is_submitting)
+        {
             return Cmd::None;
         }
         if ctrl_enter || matches!(key.code, KeyCode::F(5)) {
@@ -3524,7 +3706,6 @@ impl MailScreen for MessageBrowserScreen {
 
     fn tick(&mut self, tick_count: u64, state: &TuiSharedState) {
         self.update_urgent_pulse(tick_count);
-        self.ui_phase = (tick_count % 16) as u8;
         self.promote_pending_message_drag_if_due(state);
         // Debounce search execution
         if self.search_dirty {
@@ -3572,8 +3753,66 @@ impl MailScreen for MessageBrowserScreen {
             }
             _ => return Cmd::None,
         };
-        let result = self.receipt_for_recipients(&ids, name.ends_with("acknowledge"));
-        operator_result(name, result)
+        self.receipt_for_recipients(&ids, name.ends_with("acknowledge"), name)
+            .unwrap_or_else(|error| operator_result(name, Err(error)))
+    }
+
+    fn handle_operator_result(
+        &mut self,
+        operation: &str,
+        result: &Result<OperatorTaskResult, String>,
+    ) {
+        if let Some((kind @ ("compose" | "quick_reply"), request_id)) = operation.split_once(':')
+            && let Ok(request_id) = request_id.parse::<u64>()
+        {
+            // A failed send can still have committed mailbox state. Refresh
+            // results on either outcome, even if its original form was closed.
+            self.search_dirty = true;
+            self.debounce_remaining = 0;
+            if kind == "compose" {
+                let Some(form) = self.compose_form.as_mut().filter(|form| {
+                    form.pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id() == request_id)
+                }) else {
+                    return;
+                };
+                form.pending = None;
+                if let Some(feedback) = form.submit_feedback.take()
+                    && let Some(feedback) = feedback.get()
+                {
+                    form.available_agents.clone_from(&feedback.available_agents);
+                    form.refresh_suggestions();
+                }
+                match result {
+                    Ok(_) => self.compose_form = None,
+                    Err(error) => form.errors.general = Some(error.clone()),
+                }
+            } else {
+                let Some(form) = self.quick_reply_form.as_mut().filter(|form| {
+                    form.pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id() == request_id)
+                }) else {
+                    return;
+                };
+                form.pending = None;
+                match result {
+                    Ok(_) => self.quick_reply_form = None,
+                    Err(error) => form.errors.general = Some(error.clone()),
+                }
+            }
+            return;
+        }
+        if matches!(
+            operation,
+            "acknowledge" | "mark_read" | "batch_acknowledge" | "batch_mark_read"
+        ) {
+            // A failed later recipient does not undo earlier writes. Refresh
+            // on either outcome, including when this screen is inactive.
+            self.search_dirty = true;
+            self.debounce_remaining = 0;
+        }
     }
 
     fn focused_event(&self) -> Option<&crate::tui_events::MailEvent> {
@@ -3695,7 +3934,7 @@ impl MailScreen for MessageBrowserScreen {
                 self.hidden_system_count
             );
         }
-        let telemetry = runtime_telemetry_line(state, self.ui_phase);
+        let telemetry = runtime_telemetry_line(state);
         render_search_bar(
             frame,
             search_area,
@@ -3706,8 +3945,6 @@ impl MailScreen for MessageBrowserScreen {
             preset_label,
             &mode_label,
             &layout_label,
-            self.ui_phase,
-            MESSAGE_URGENT_PULSE_ON.load(Ordering::Relaxed),
             &telemetry,
         );
 
@@ -4313,6 +4550,221 @@ fn project_slugs_by_id(
     slugs
 }
 
+const MESSAGE_DELIVERY_LOOKUP_BATCH: usize = 256;
+const MESSAGE_DELIVERY_SAVEPOINT: &str = "SAVEPOINT am_tui_message_deliveries";
+const MESSAGE_DELIVERY_RELEASE: &str = "RELEASE SAVEPOINT am_tui_message_deliveries";
+
+struct MessageDeliverySnapshot<'a, C: SyncQuery> {
+    conn: &'a C,
+    active: bool,
+}
+
+impl<C: SyncQuery> Drop for MessageDeliverySnapshot<'_, C> {
+    fn drop(&mut self) {
+        if self.active
+            && let Err(error) = self.conn.execute_raw(MESSAGE_DELIVERY_RELEASE)
+        {
+            tracing::warn!(%error, "TUI message delivery snapshot cleanup failed");
+        }
+    }
+}
+
+fn with_message_delivery_snapshot<C: SyncQuery, T>(
+    conn: &C,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    conn.execute_raw(MESSAGE_DELIVERY_SAVEPOINT)
+        .map_err(|error| format!("Message delivery snapshot: {error}"))?;
+    let mut snapshot = MessageDeliverySnapshot { conn, active: true };
+    let result = read();
+    conn.execute_raw(MESSAGE_DELIVERY_RELEASE)
+        .map_err(|error| format!("Message delivery snapshot release: {error}"))?;
+    snapshot.active = false;
+    result
+}
+
+/// One displayed address for each shared delivery, including deliveries with
+/// no currently eligible viewers. The Threads screen uses the same projection
+/// as Messages; neither view turns the address into a list of agents.
+pub(super) fn shared_message_addresses(
+    conn: &impl SyncQuery,
+    message_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let mut addresses = std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(addresses);
+    }
+    with_message_delivery_snapshot(conn, || {
+        if !ExplorerQuery::shared_mailbox_schema_available(conn)
+            .map_err(|error| format!("Message delivery schema: {error}"))?
+        {
+            return Ok(addresses);
+        }
+        let ids: Vec<_> = message_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in ids.chunks(MESSAGE_DELIVERY_LOOKUP_BATCH) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
+            let rows = conn
+                .query_sync(
+                    &format!(
+                        "SELECT d.message_id, d.project_id, p.slug AS project_slug \
+                         FROM project_mailbox_deliveries d \
+                         JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
+                         LEFT JOIN projects p ON p.id = d.project_id \
+                         WHERE d.message_id IN ({placeholders})"
+                    ),
+                    &params,
+                )
+                .map_err(|error| format!("Shared message addresses: {error}"))?;
+            for row in rows {
+                let id = row
+                    .get_named::<i64>("message_id")
+                    .map_err(|error| format!("Shared message identity: {error}"))?;
+                let project_id = row
+                    .get_named::<i64>("project_id")
+                    .map_err(|error| format!("Shared message project: {error}"))?;
+                let slug = row
+                    .get_named::<Option<String>>("project_slug")
+                    .map_err(|error| format!("Shared message project name: {error}"))?
+                    .filter(|slug| !slug.trim().is_empty())
+                    .unwrap_or_else(|| unknown_project_label(project_id));
+                let address = mcp_agent_mail_db::project_mailbox::project_mailbox_address(&slug);
+                if chunk.binary_search(&id).is_err() || addresses.insert(id, address).is_some() {
+                    return Err("Shared message lookup returned an unexpected identity".to_string());
+                }
+            }
+        }
+        Ok(addresses)
+    })
+}
+
+/// An operator considers a shared message unread when an eligible viewer has
+/// not read it. `m` is the caller's message row. Direct delivery wins inside the
+/// canonical predicate, even when a stale shared receipt says otherwise.
+pub(super) fn shared_message_unread_sql() -> String {
+    let visible = ExplorerQuery::shared_delivery_visibility_sql();
+    format!(
+        "EXISTS (SELECT 1 FROM project_mailbox_deliveries d \
+         JOIN agents viewer ON viewer.project_id = d.project_id \
+         LEFT JOIN project_mailbox_receipts pr \
+                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+         WHERE d.message_id = m.id AND pr.read_ts IS NULL AND {visible})"
+    )
+}
+
+struct MessageReceiptTargets {
+    message_id: i64,
+    project_key: String,
+    recipients: Vec<String>,
+}
+
+/// Resolve write targets under the caller's live read snapshot. Display text,
+/// denormalized recipients_json and stale screen connections are never write
+/// authority. The tools recheck each current recipient when storing a receipt.
+fn message_receipt_targets(
+    conn: &impl SyncQuery,
+    message_id: i64,
+    project_slug: &str,
+) -> Result<MessageReceiptTargets, String> {
+    let shared = ExplorerQuery::shared_mailbox_schema_available(conn)
+        .map_err(|error| format!("Message delivery schema: {error}"))?;
+    let projects = conn
+        .query_sync(
+            "SELECT m.project_id, p.human_key FROM messages m \
+             JOIN projects p ON p.id = m.project_id WHERE m.id = ? AND p.slug = ?",
+            &[
+                Value::BigInt(message_id),
+                Value::Text(project_slug.to_string()),
+            ],
+        )
+        .map_err(|error| format!("Cannot verify message #{message_id}: {error}"))?;
+    let [project] = projects.as_slice() else {
+        return Err(format!(
+            "message #{message_id} is no longer in the listed project '{project_slug}'"
+        ));
+    };
+    let project_id = project
+        .get_named::<i64>("project_id")
+        .map_err(|error| format!("Message #{message_id} project identity: {error}"))?;
+    let project_key = project
+        .get_named::<String>("human_key")
+        .map_err(|error| format!("Message #{message_id} project key: {error}"))?;
+    if project_key.trim().is_empty() {
+        return Err(format!(
+            "message #{message_id} has no authoritative project key"
+        ));
+    }
+    let mut rows = conn
+        .query_sync(
+            "SELECT direct.agent_id, a.name AS agent_name, a.project_id AS agent_project_id \
+             FROM message_recipients direct LEFT JOIN agents a ON a.id = direct.agent_id \
+             WHERE direct.message_id = ? ORDER BY direct.agent_id",
+            &[Value::BigInt(message_id)],
+        )
+        .map_err(|error| format!("Cannot read message #{message_id} recipients: {error}"))?;
+    if shared {
+        let visible = ExplorerQuery::shared_delivery_visibility_sql();
+        rows.extend(
+            conn.query_sync(
+                &format!(
+                    "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
+                     viewer.project_id AS agent_project_id \
+                     FROM project_mailbox_deliveries d JOIN messages m ON m.id = d.message_id \
+                     JOIN agents viewer ON viewer.project_id = d.project_id \
+                     WHERE d.message_id = ? AND d.project_id = ? AND {visible} \
+                     ORDER BY viewer.id"
+                ),
+                &[Value::BigInt(message_id), Value::BigInt(project_id)],
+            )
+            .map_err(|error| {
+                format!("Cannot read message #{message_id} shared viewers: {error}")
+            })?,
+        );
+    }
+    let mut recipients = BTreeMap::new();
+    let mut names = HashSet::new();
+    for row in rows {
+        let agent_id = row
+            .get_named::<i64>("agent_id")
+            .map_err(|error| format!("Message #{message_id} recipient identity: {error}"))?;
+        let name = row
+            .get_named::<String>("agent_name")
+            .map_err(|error| format!("Message #{message_id} recipient #{agent_id}: {error}"))?;
+        let agent_project = row.get_named::<i64>("agent_project_id").map_err(|error| {
+            format!("Message #{message_id} recipient #{agent_id} project: {error}")
+        })?;
+        if agent_project != project_id || name.is_empty() || name.trim() != name {
+            return Err(format!(
+                "message #{message_id} recipient #{agent_id} has no unambiguous project identity"
+            ));
+        }
+        if recipients.contains_key(&agent_id) {
+            continue;
+        }
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(format!(
+                "message #{message_id} has ambiguous recipient names"
+            ));
+        }
+        recipients.insert(agent_id, name);
+    }
+    if recipients.is_empty() {
+        return Err(format!(
+            "message #{message_id} has no current eligible recipients"
+        ));
+    }
+    Ok(MessageReceiptTargets {
+        message_id,
+        project_key,
+        recipients: recipients.into_values().collect(),
+    })
+}
+
 fn recipient_names_by_message(
     conn: &DbConn,
     message_ids: &[i64],
@@ -4337,7 +4789,8 @@ fn recipient_names_by_message(
          mr.agent_id ASC"
     );
     let params: Vec<Value> = dedup.into_iter().map(Value::BigInt).collect();
-    conn.query_sync(&sql, &params)
+    let mut names: std::collections::HashMap<i64, String> = conn
+        .query_sync(&sql, &params)
         .ok()
         .map(|rows| {
             let mut grouped: std::collections::HashMap<i64, Vec<String>> =
@@ -4363,7 +4816,20 @@ fn recipient_names_by_message(
                 .map(|(message_id, names)| (message_id, names.join(", ")))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    match shared_message_addresses(conn, message_ids) {
+        Ok(addresses) => {
+            for (id, address) in addresses {
+                let recipients = names.entry(id).or_default();
+                if !recipients.is_empty() {
+                    recipients.push_str(", ");
+                }
+                recipients.push_str(&address);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "messages screen shared recipient lookup failed"),
+    }
+    names
 }
 
 fn query_raw_message_rows(conn: &DbConn, sql: &str, params: &[Value]) -> Vec<RawMessageRow> {
@@ -4416,6 +4882,11 @@ fn message_entries_from_rows(
     let project_ids: Vec<i64> = rows.iter().map(|row| row.project_id).collect();
     let sender_name_map = agent_names_by_id(conn, &sender_ids);
     let project_slug_map = project_slugs_by_id(conn, &project_ids);
+    let message_ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    let shared_addresses = shared_message_addresses(conn, &message_ids).unwrap_or_else(|error| {
+        tracing::warn!(%error, "messages screen shared recipient lookup failed");
+        std::collections::HashMap::new()
+    });
 
     rows.into_iter()
         .map(|row| MessageEntry {
@@ -4426,7 +4897,23 @@ fn message_entries_from_rows(
                 .get(&row.sender_id)
                 .cloned()
                 .unwrap_or_else(|| unknown_agent_label(row.sender_id)),
-            to_agents: recipient_names_from_json(&row.recipients_json),
+            to_agents: {
+                let names = recipient_names_from_json(&row.recipients_json);
+                if let Some(address) = shared_addresses.get(&row.id) {
+                    let mut names: Vec<_> = names
+                        .split(", ")
+                        .filter(|name| {
+                            !name.is_empty()
+                                && mcp_agent_mail_db::project_mailbox::parse_project_mailbox_address(name)
+                                    .is_none()
+                        })
+                        .collect();
+                    names.push(address);
+                    names.join(", ")
+                } else {
+                    names
+                }
+            },
             project_slug: project_slug_map
                 .get(&row.project_id)
                 .cloned()
@@ -4554,15 +5041,12 @@ fn render_search_bar(
     preset_label: &str,
     mode_label: &str,
     layout_label: &str,
-    ui_phase: u8,
-    pulse_on: bool,
     telemetry: &str,
 ) {
-    let spinner = spinner_glyph(ui_phase);
     let mut title = if focused {
-        format!("{spinner} Search ({total_results} results) [EDITING]")
+        format!("Search ({total_results} results) [EDITING]")
     } else {
-        format!("{spinner} Search ({total_results} results)")
+        format!("Search ({total_results} results)")
     };
     // Append search method for explainability
     if !method_label.is_empty() {
@@ -4615,13 +5099,9 @@ fn render_search_bar(
         let input_area = Rect::new(content_inner.x, content_inner.y, content_inner.width, 1);
         input.render(input_area, frame);
         if content_inner.height > 1 {
-            let pulse = if pulse_on { "\u{25cf}" } else { "\u{25cb}" };
-            let meter = pulse_meter(ui_phase, 10);
-            let hint = format!(
-                "{pulse} {meter}  Mouse: click/select, wheel preset/scroll, drag split border   Ops: / j k J(toggle tree) K"
-            );
+            let hint = "Mouse: click/select, wheel preset/scroll, drag split border   Ops: / j k J(toggle tree) K";
             let hint_area = Rect::new(content_inner.x, content_inner.y + 1, content_inner.width, 1);
-            Paragraph::new(truncate_str(&hint, content_inner.width as usize))
+            Paragraph::new(truncate_str(hint, content_inner.width as usize))
                 .style(crate::tui_theme::text_hint(&tp))
                 .render(hint_area, frame);
         }
@@ -5769,7 +6249,11 @@ fn render_compose_modal(frame: &mut Frame<'_>, area: Rect, form: &ComposeFormSta
     }
 
     let footer_y = bottom.saturating_sub(1);
-    let footer = "Tab/Shift+Tab fields • ↑/↓ suggestions • F5 or Ctrl+Enter submit • Esc cancel";
+    let footer = if form.is_submitting() {
+        "Sending… editing paused • Esc dismisses; send continues in background"
+    } else {
+        "Tab/Shift+Tab fields • ↑/↓ suggestions • F5 or Ctrl+Enter submit • Esc cancel"
+    };
     Paragraph::new(truncate_str(footer, inner.width as usize))
         .style(crate::tui_theme::text_hint(&tp))
         .render(Rect::new(inner.x, footer_y, inner.width, 1), frame);
@@ -5964,49 +6448,29 @@ fn render_quick_reply_modal(frame: &mut Frame<'_>, area: Rect, form: &QuickReply
     }
 
     let footer_y = bottom.saturating_sub(1);
-    let footer = "Tab/Shift+Tab field • Space/Enter toggles Ack • Ctrl+Enter submits • Esc cancel";
+    let footer = if form.is_submitting() {
+        "Sending reply… editing paused • Esc dismisses; reply continues in background"
+    } else {
+        "Tab/Shift+Tab field • Space/Enter toggles Ack • Ctrl+Enter submits • Esc cancel"
+    };
     Paragraph::new(truncate_str(footer, inner.width as usize))
         .style(crate::tui_theme::text_hint(&tp))
         .render(Rect::new(inner.x, footer_y, inner.width, 1), frame);
 }
 
-const fn spinner_glyph(phase: u8) -> &'static str {
-    match phase % 8 {
-        0 | 4 => "\u{25d0}",
-        1 | 5 => "\u{25d3}",
-        2 | 6 => "\u{25d1}",
-        _ => "\u{25d2}",
-    }
-}
-
-fn pulse_meter(phase: u8, width: usize) -> String {
-    const BARS: [char; 8] = [
-        '\u{2581}', '\u{2582}', '\u{2583}', '\u{2584}', '\u{2585}', '\u{2586}', '\u{2587}',
-        '\u{2588}',
-    ];
-    let w = width.max(4);
-    let mut out = String::with_capacity(w);
-    for idx in 0..w {
-        let pos = (usize::from(phase) + idx) % BARS.len();
-        out.push(BARS[pos]);
-    }
-    out
-}
-
-fn runtime_telemetry_line(state: &TuiSharedState, ui_phase: u8) -> String {
+fn runtime_telemetry_line(state: &TuiSharedState) -> String {
     let counters = state.request_counters();
     // Server faults only (5xx), matching the dashboard "Error %" tile.
     let err = counters.status_5xx;
     let spark_raw = state.sparkline_snapshot();
     let spark = crate::tui_screens::dashboard::render_sparkline(&spark_raw, 12);
-    let meter = pulse_meter(ui_phase, 6);
     let sparkline = if spark.is_empty() {
         "......".to_string()
     } else {
         spark
     };
     format!(
-        "{meter} req:{} ok:{} err:{} avg:{}ms spark:{}",
+        "req:{} ok:{} err:{} avg:{}ms spark:{}",
         counters.total,
         counters.status_2xx,
         err,
@@ -6032,7 +6496,10 @@ fn parse_recipient_list(raw: &str) -> Vec<String> {
         if name.is_empty() {
             continue;
         }
-        if out.iter().all(|existing| existing != name) {
+        if out
+            .iter()
+            .all(|existing: &String| !existing.eq_ignore_ascii_case(name))
+        {
             out.push(name.to_string());
         }
     }
@@ -6073,15 +6540,10 @@ fn validate_compose_form(
     let mut errors = ComposeValidationErrors::default();
     let to = parse_recipient_list(form.to_input.value());
     let cc = parse_recipient_list(form.cc_input.value());
-    let known_agents: std::collections::HashSet<&str> =
-        form.available_agents.iter().map(String::as_str).collect();
+    // Suggestions can be stale while the draft is open. Membership and
+    // lifecycle are checked against the live roster inside the submit task.
     if to.is_empty() {
         errors.to = Some("At least one recipient is required.".to_string());
-    } else if let Some(invalid) = to.iter().find(|name| !known_agents.contains(name.as_str())) {
-        errors.to = Some(format!("Unknown recipient: {invalid}"));
-    }
-    if let Some(invalid) = cc.iter().find(|name| !known_agents.contains(name.as_str())) {
-        errors.cc = Some(format!("Unknown CC recipient: {invalid}"));
     }
 
     let subject = form.subject_input.value().trim().to_string();
@@ -6494,9 +6956,11 @@ first body
             "screen should be in archive-snapshot mode for this regression"
         );
 
-        screen
-            .ensure_compose_sender("ahead-project", Some(&state))
-            .expect("ensure compose sender");
+        MessageBrowserScreen::ensure_compose_sender(
+            "ahead-project",
+            &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
+        )
+        .expect("ensure compose sender");
 
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
@@ -6562,11 +7026,11 @@ first body
             storage_root,
             ..Default::default()
         });
-        let screen = MessageBrowserScreen::new();
-
-        screen
-            .ensure_compose_sender("[unknown-project-77]", Some(&state))
-            .expect("ensure compose sender");
+        MessageBrowserScreen::ensure_compose_sender(
+            "[unknown-project-77]",
+            &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
+        )
+        .expect("ensure compose sender");
 
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
@@ -6612,11 +7076,11 @@ first body
             storage_root,
             ..Default::default()
         });
-        let screen = MessageBrowserScreen::new();
-
-        let err = screen
-            .ensure_compose_sender("[unknown-project-77]", Some(&state))
-            .expect_err("placeholder id must not attach to the wrong project");
+        let err = MessageBrowserScreen::ensure_compose_sender(
+            "[unknown-project-77]",
+            &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
+        )
+        .expect_err("placeholder id must not attach to the wrong project");
         assert_eq!(
             err,
             "Placeholder project id 77 belongs to project 'real-project', not '[unknown-project-77]'"
@@ -7154,6 +7618,413 @@ first body
         assert_eq!(form.errors.body.as_deref(), Some("Reply body is required."));
     }
 
+    fn valid_compose_draft(project: &str, body: &str) -> ComposeFormState {
+        // Suggestions deliberately omit the recipient: only the worker's
+        // current live roster may decide whether a recipient is admissible.
+        let mut form =
+            ComposeFormState::new(project.to_string(), Some("BlueLake".into()), Vec::new());
+        form.subject_input.set_value("Operator follow-up");
+        form.body_input.set_text(body);
+        form
+    }
+
+    #[test]
+    fn dropped_form_tasks_allow_retry_and_stale_errors_do_not_replace_new_drafts() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.compose_form = Some(valid_compose_draft("proj", "First compose draft"));
+        let queued = screen.submit_compose_form(Some(&state));
+        assert!(matches!(&queued, Cmd::Task(..)));
+        assert!(screen.compose_form.as_ref().unwrap().is_submitting());
+        drop(queued);
+        assert!(!screen.compose_form.as_ref().unwrap().is_submitting());
+
+        let retry = screen.submit_compose_form(Some(&state));
+        assert_eq!(screen.form_request_id, 2);
+        let dismissed =
+            screen.handle_compose_event(&Event::Key(ftui::KeyEvent::new(KeyCode::Escape)), &state);
+        assert!(
+            matches!(dismissed, Cmd::Msg(MailScreenMsg::ActionExecute(ref op, ref text))
+            if op == "compose_result:pending" && text.contains("does not cancel"))
+        );
+        screen.compose_form = Some(valid_compose_draft("proj", "Replacement compose draft"));
+        screen.handle_operator_result("compose:2", &Err("Late send failure".into()));
+        let form = screen.compose_form.as_ref().unwrap();
+        assert_eq!(form.body_input.text(), "Replacement compose draft");
+        assert!(form.errors.general.is_none());
+        drop(retry);
+
+        let entry = test_message_entry(41, "thread-41", "Reply target");
+        screen.quick_reply_form = QuickReplyFormState::from_entry(&entry);
+        screen
+            .quick_reply_form
+            .as_mut()
+            .unwrap()
+            .body_input
+            .set_text("First reply draft");
+        let queued = screen.submit_quick_reply_form(Some(&state));
+        assert!(matches!(&queued, Cmd::Task(..)));
+        drop(queued);
+        assert!(!screen.quick_reply_form.as_ref().unwrap().is_submitting());
+        let retry = screen.submit_quick_reply_form(Some(&state));
+        assert_eq!(
+            screen.form_request_id, 4,
+            "compose and reply share one request sequence"
+        );
+        let dismissed = screen
+            .handle_quick_reply_event(&Event::Key(ftui::KeyEvent::new(KeyCode::Escape)), &state);
+        assert!(
+            matches!(dismissed, Cmd::Msg(MailScreenMsg::ActionExecute(ref op, ref text))
+            if op == "quick_reply_result:pending" && text.contains("does not cancel"))
+        );
+        screen.quick_reply_form = QuickReplyFormState::from_entry(&entry);
+        screen
+            .quick_reply_form
+            .as_mut()
+            .unwrap()
+            .body_input
+            .set_text("Replacement reply draft");
+        for result in [
+            Err("Late reply failure".into()),
+            Ok(OperatorTaskResult {
+                summary: "Late reply success".into(),
+                data: serde_json::Value::Null,
+            }),
+        ] {
+            screen.handle_operator_result("quick_reply:4", &result);
+            let form = screen.quick_reply_form.as_ref().unwrap();
+            assert_eq!(form.body_input.text(), "Replacement reply draft");
+            assert!(form.errors.general.is_none());
+        }
+        drop(retry);
+    }
+
+    #[test]
+    fn compose_submission_defers_delivery_preserves_payload_and_protects_reopened_form() {
+        use crate::tui_screens::{
+            complete_operator_task, seed_operator_test_project, with_operator_test_conn,
+        };
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            let slug = seed_operator_test_project(project_key, &["BlueLake", "RedFox"]);
+            let config = MessageBrowserScreen::runtime_config_from_state(None);
+            let state = TuiSharedState::new(&config);
+            let mut screen = MessageBrowserScreen::new();
+            let mut form = valid_compose_draft(&slug, "Complete\noperator message");
+            form.mailbox_source = Some((config.database_url.clone(), config.storage_root));
+            form.cc_input.set_value("RedFox");
+            form.thread_id_input.set_value("operator-thread");
+            form.importance_idx = 2;
+            form.ack_required = true;
+            form.set_focus(ComposeField::Body);
+            screen.compose_form = Some(form);
+            let queued = screen.submit_compose_form(Some(&state));
+            assert!(matches!(&queued, Cmd::Task(..)));
+            assert!(matches!(
+                screen.submit_compose_form(Some(&state)),
+                Cmd::None
+            ));
+            let _ = screen
+                .handle_compose_event(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('x'))), &state);
+            assert_eq!(
+                screen.compose_form.as_ref().unwrap().body_input.text(),
+                "Complete\noperator message"
+            );
+            assert_eq!(screen.form_request_id, 1);
+            with_operator_test_conn(|conn| {
+                assert!(
+                    conn.query_sync("SELECT id FROM messages", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            });
+
+            let _ = screen.dismiss_compose_form();
+            screen.compose_form = Some(valid_compose_draft(&slug, "New unsent draft"));
+            let replacement = screen.submit_compose_form(Some(&state));
+            let (status, operation, text) = complete_operator_task(&mut screen, queued);
+            assert_eq!(
+                (status.as_str(), operation.as_str()),
+                ("ok", "compose:1"),
+                "{text}"
+            );
+            let form = screen
+                .compose_form
+                .as_ref()
+                .expect("late success retains the new form");
+            assert_eq!(form.body_input.text(), "New unsent draft");
+            assert!(
+                form.is_submitting(),
+                "late success retains the newer pending request"
+            );
+            assert_eq!(form.pending.as_ref().unwrap().request_id(), 2);
+            drop(replacement);
+            with_operator_test_conn(|conn| {
+                let rows = conn.query_sync(
+                    "SELECT m.id, m.subject, m.body_md, m.thread_id, m.importance, m.ack_required, a.name \
+                     FROM messages m JOIN agents a ON a.id = m.sender_id", &[],
+                ).unwrap();
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(
+                    row.get_named::<String>("subject").unwrap(),
+                    "Operator follow-up"
+                );
+                assert_eq!(
+                    row.get_named::<String>("body_md").unwrap(),
+                    "Complete\noperator message"
+                );
+                assert_eq!(
+                    row.get_named::<String>("thread_id").unwrap(),
+                    "operator-thread"
+                );
+                assert_eq!(row.get_named::<String>("importance").unwrap(), "urgent");
+                assert_eq!(row.get_named::<i64>("ack_required").unwrap(), 1);
+                assert_eq!(
+                    row.get_named::<String>("name").unwrap(),
+                    COMPOSE_SENDER_NAME
+                );
+                let recipients = conn.query_sync(
+                    "SELECT a.name, r.kind FROM message_recipients r JOIN agents a ON a.id = r.agent_id \
+                     WHERE r.message_id = ? ORDER BY a.name",
+                    &[Value::BigInt(row.get_named::<i64>("id").unwrap())],
+                ).unwrap();
+                let recipients: Vec<_> = recipients
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.get_named::<String>("name").unwrap(),
+                            row.get_named::<String>("kind").unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    recipients,
+                    [
+                        ("BlueLake".to_string(), "to".to_string()),
+                        ("RedFox".to_string(), "cc".to_string())
+                    ]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn quick_reply_submission_defers_delivery_and_keeps_default_direct_and_shared_routing() {
+        use crate::tui_screens::{
+            complete_operator_task, seed_operator_test_project, with_operator_test_conn,
+        };
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            let slug =
+                seed_operator_test_project(project_key, &["GreenCastle", "BlueLake", "RedFox"]);
+            let direct = send_to_bluelake_cc_redfox(project_key, "Direct original");
+            let shared = send_to_shared_mailbox(project_key, &slug, "Shared original", false);
+            let config = MessageBrowserScreen::runtime_config_from_state(None);
+            let state = TuiSharedState::new(&config);
+            for id in [direct, shared] {
+                let mut screen = MessageBrowserScreen::new();
+                let entry = screen.fetch_message_entry_by_id(id, Some(&state)).unwrap();
+                assert!(
+                    screen._db_snapshot_dir.is_none(),
+                    "fixture must use live IDs"
+                );
+                screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+                let body = format!("Operator reply to {id}");
+                let form = screen.quick_reply_form.as_mut().unwrap();
+                form.body_input.set_text(&body);
+                form.ack_required = false;
+                let queued = screen.submit_quick_reply_form(Some(&state));
+                assert!(matches!(&queued, Cmd::Task(..)));
+                assert!(matches!(
+                    screen.submit_quick_reply_form(Some(&state)),
+                    Cmd::None
+                ));
+                let _ = screen.handle_quick_reply_event(
+                    &Event::Key(ftui::KeyEvent::new(KeyCode::Char('x'))),
+                    &state,
+                );
+                assert_eq!(
+                    screen.quick_reply_form.as_ref().unwrap().body_input.text(),
+                    body
+                );
+                with_operator_test_conn(|conn| {
+                    assert!(
+                        conn.query_sync(
+                            "SELECT id FROM messages WHERE body_md = ?",
+                            &[Value::Text(body.clone())]
+                        )
+                        .unwrap()
+                        .is_empty()
+                    );
+                });
+                let (status, operation, text) = complete_operator_task(&mut screen, queued);
+                assert_eq!(
+                    (status.as_str(), operation.as_str()),
+                    ("ok", "quick_reply:1"),
+                    "{text}"
+                );
+                assert!(screen.quick_reply_form.is_none());
+                let reply_id = with_operator_test_conn(|conn| {
+                    let rows = conn.query_sync(
+                        "SELECT id, subject, thread_id, importance, ack_required FROM messages WHERE body_md = ?",
+                        &[Value::Text(body.clone())],
+                    ).unwrap();
+                    assert_eq!(rows.len(), 1);
+                    let row = &rows[0];
+                    assert_eq!(
+                        row.get_named::<String>("subject").unwrap(),
+                        prefixed_reply_subject(&entry.subject)
+                    );
+                    assert_eq!(
+                        row.get_named::<String>("thread_id").unwrap(),
+                        if entry.thread_id.is_empty() {
+                            id.to_string()
+                        } else {
+                            entry.thread_id.clone()
+                        }
+                    );
+                    assert_eq!(
+                        row.get_named::<String>("importance").unwrap(),
+                        entry.importance
+                    );
+                    assert_eq!(row.get_named::<i64>("ack_required").unwrap(), 0);
+                    let reply_id = row.get_named::<i64>("id").unwrap();
+                    assert!(conn.query_sync("SELECT message_id FROM project_mailbox_deliveries WHERE message_id = ?", &[Value::BigInt(reply_id)]).unwrap().is_empty(), "default reply does not turn into a shared delivery");
+                    reply_id
+                });
+                assert_eq!(
+                    recipient_receipts(reply_id),
+                    [("GreenCastle".to_string(), false, false)]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn form_submission_keeps_origin_mailbox_authority_after_screen_rebind() {
+        use crate::tui_screens::{
+            complete_operator_task, seed_operator_test_project, with_operator_test_conn,
+        };
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            let slug =
+                seed_operator_test_project(project_key, &["GreenCastle", "BlueLake", "RedFox"]);
+            let id = send_to_bluelake_cc_redfox(project_key, "Original mailbox");
+            let config = MessageBrowserScreen::runtime_config_from_state(None);
+            let state = TuiSharedState::new(&config);
+            let live_source = Some((config.database_url.clone(), config.storage_root.clone()));
+            let other_source = Some((
+                "sqlite:///different-mailbox.sqlite3".to_string(),
+                config.storage_root,
+            ));
+            let mut screen = MessageBrowserScreen::new();
+            let entry = screen.fetch_message_entry_by_id(id, Some(&state)).unwrap();
+            for source in [None, other_source.clone()] {
+                screen.mailbox_source = source;
+                screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+                screen
+                    .quick_reply_form
+                    .as_mut()
+                    .unwrap()
+                    .body_input
+                    .set_text("Keep source-bound reply");
+                screen.mailbox_source.clone_from(&live_source);
+                let queued = screen.submit_quick_reply_form(Some(&state));
+                let (status, _, error) = complete_operator_task(&mut screen, queued);
+                assert_eq!(status, "error");
+                assert!(error.contains("mailbox"), "{error}");
+                let form = screen.quick_reply_form.as_ref().unwrap();
+                assert_eq!(form.body_input.text(), "Keep source-bound reply");
+                assert!(!form.is_submitting());
+            }
+            screen.quick_reply_form = None;
+            let mut form = valid_compose_draft(&slug, "Keep source-bound compose");
+            form.mailbox_source = other_source;
+            screen.compose_form = Some(form);
+            let queued = screen.submit_compose_form(Some(&state));
+            let (status, _, error) = complete_operator_task(&mut screen, queued);
+            assert_eq!(status, "error");
+            assert!(error.contains("different mailbox"), "{error}");
+            assert_eq!(
+                screen.compose_form.as_ref().unwrap().body_input.text(),
+                "Keep source-bound compose"
+            );
+            with_operator_test_conn(|conn| {
+                assert_eq!(
+                    conn.query_sync("SELECT id FROM messages", &[])
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(
+                    conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn quick_reply_snapshot_draft_stays_untrusted_after_browser_returns_to_live_database() {
+        let snapshot_root = tempdir().unwrap();
+        let (storage_root, db_path) = write_archive_ahead_fixture(snapshot_root.path());
+        let snapshot_state = TuiSharedState::new(&mcp_agent_mail_core::Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root,
+            ..Default::default()
+        });
+        let mut screen = MessageBrowserScreen::new();
+        let entry = screen
+            .fetch_message_entry_by_id(1, Some(&snapshot_state))
+            .unwrap();
+        assert!(screen._db_snapshot_dir.is_some());
+        screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+        screen
+            .quick_reply_form
+            .as_mut()
+            .unwrap()
+            .body_input
+            .set_text("Keep snapshot reply draft");
+
+        let (_live_root, live_config, live_conn) = compose_lifecycle_fixture();
+        let before = compose_history_values(&live_conn);
+        let live_state = TuiSharedState::new(&live_config);
+        screen.bind_observability_db(
+            &live_config.database_url,
+            &live_config.storage_root,
+            "snapshot reply rebind regression",
+        );
+        assert!(
+            screen._db_snapshot_dir.is_none(),
+            "browser has a live connection again"
+        );
+        assert_eq!(
+            screen.mailbox_source.as_ref().unwrap().0,
+            live_config.database_url
+        );
+        let queued = screen.submit_quick_reply_form(Some(&live_state));
+        let (status, _, error) = crate::tui_screens::complete_operator_task(&mut screen, queued);
+        assert_eq!(status, "error");
+        assert!(error.contains("archive snapshot"), "{error}");
+        let form = screen
+            .quick_reply_form
+            .as_ref()
+            .expect("snapshot draft remains available");
+        assert_eq!(form.body_input.text(), "Keep snapshot reply draft");
+        assert!(!form.is_submitting());
+        assert_eq!(compose_history_values(&live_conn), before);
+        assert!(
+            live_conn
+                .query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn set_cursor_from_results_click_ignores_bottom_border_row() {
         let mut screen = MessageBrowserScreen::new();
@@ -7660,8 +8531,6 @@ first body
             "",
             "", // mode_label
             "",
-            0,
-            false,
             "",
         );
     }
@@ -8159,6 +9028,635 @@ first body
             .load_agent_names_for_project("proj")
             .expect_err("expected missing-connection error");
         assert_eq!(err, "Database connection unavailable");
+    }
+
+    fn compose_lifecycle_fixture() -> (tempfile::TempDir, mcp_agent_mail_core::Config, DbConn) {
+        let dir = tempdir().expect("fixture directory");
+        let db_path = dir.path().join("compose-lifecycle.sqlite3");
+        let config = mcp_agent_mail_core::Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: dir.path().join("archive"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&config.storage_root).expect("archive directory");
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("real database");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("mailbox schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (77, 'proj', '/proj', 1), (88, 'other', '/other', 1); \
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 77, 'BlueLake', 'test', 'test', 1, 1), \
+                    (2, 77, 'GreenStone', 'test', 'test', 1, 1), \
+                    (3, 77, 'bluelake', 'test', 'test', 2, 2), \
+                    (4, 88, 'BlueLake', 'test', 'test', 1, 1), \
+                    (5, 77, 'OldPine', 'test', 'test', 1, 1); \
+             UPDATE agents SET task_description = '[DEREGISTERED at 2026-08-24T00:00:00Z] legacy' \
+             WHERE id = 5; \
+             INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+             VALUES (41, 77, 1, 'history-41', 'Original subject', 'Original historical body', 1); \
+             INSERT INTO message_recipients (message_id, agent_id, read_ts, ack_ts) \
+             VALUES (41, 2, 10, 11);",
+        )
+        .expect("populated lifecycle fixture");
+        (dir, config, conn)
+    }
+
+    fn compose_history_values(conn: &DbConn) -> Vec<Vec<Value>> {
+        [
+            "SELECT * FROM messages ORDER BY id",
+            "SELECT * FROM message_recipients ORDER BY message_id, agent_id",
+        ]
+        .into_iter()
+        .flat_map(|sql| conn.query_sync(sql, &[]).expect("retained transcript"))
+        .map(|row| row.values().cloned().collect())
+        .collect()
+    }
+
+    #[test]
+    fn compose_roster_canonicalizes_before_lifecycle_filtering_and_preserves_history() {
+        let (_dir, _config, conn) = compose_lifecycle_fixture();
+        let history = compose_history_values(&conn);
+        let mut screen = MessageBrowserScreen::new();
+        screen.db_conn = Some(conn);
+        let names = |screen: &MessageBrowserScreen, project| {
+            screen
+                .load_agent_names_for_project(project)
+                .expect("roster")
+        };
+        assert_eq!(names(&screen, "proj"), ["BlueLake", "GreenStone"]);
+        assert_eq!(names(&screen, "other"), ["BlueLake"]);
+
+        for (change, expected) in [
+            (
+                "UPDATE agents SET retired_at = 20 WHERE id = 1",
+                vec!["GreenStone"],
+            ),
+            (
+                "UPDATE agents SET retired_at = NULL WHERE id = 1",
+                vec!["BlueLake", "GreenStone"],
+            ),
+            (
+                "INSERT INTO agent_deregistrations VALUES (1, 30)",
+                vec!["GreenStone"],
+            ),
+        ] {
+            screen
+                .db_conn
+                .as_ref()
+                .unwrap()
+                .execute_raw(change)
+                .expect("lifecycle transition");
+            assert_eq!(names(&screen, "proj"), expected);
+            assert_eq!(names(&screen, "other"), ["BlueLake"], "project boundary");
+            assert_eq!(
+                compose_history_values(screen.db_conn.as_ref().unwrap()),
+                history
+            );
+        }
+
+        let conn = screen.db_conn.as_ref().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = OFF; DELETE FROM projects WHERE id = 77;")
+            .expect("orphaned imported project");
+        assert_eq!(names(&screen, "proj"), Vec::<String>::new());
+        assert_eq!(names(&screen, "[unknown-project-77]"), ["GreenStone"]);
+        let historical = screen
+            .fetch_message_entry_by_id(41, None)
+            .expect("historical message");
+        assert_eq!(historical.from_agent, "BlueLake");
+        assert_eq!(historical.body_md, "Original historical body");
+    }
+
+    #[test]
+    fn compose_roster_respects_legacy_deregistration_without_modifying_schema() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy-compose.sqlite3");
+        let conn = DbConn::open_file(path.to_string_lossy().as_ref()).unwrap();
+        conn.execute_raw(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT); \
+             CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, task_description TEXT); \
+             INSERT INTO projects VALUES (1, 'legacy'); \
+             INSERT INTO agents VALUES (1, 1, 'OldPine', '[DEREGISTERED at 2026-08-24T00:00:00Z] old'), \
+                                       (2, 1, 'BlueLake', 'active task');",
+        ).unwrap();
+        let agents =
+            query_compose_agents(|sql, params| conn.query_sync(sql, params), "legacy", None)
+                .expect("legacy roster");
+        assert_eq!(active_compose_agent_names(&agents), ["BlueLake"]);
+        assert!(
+            require_active_compose_recipient(&agents, "OldPine")
+                .unwrap_err()
+                .contains("deregistered")
+        );
+        assert!(
+            conn.query_sync("SELECT * FROM agent_deregistrations", &[])
+                .is_err()
+        );
+        assert!(
+            conn.query_sync("SELECT retired_at FROM agents", &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compose_submit_rechecks_live_lifecycle_and_preserves_draft_on_refusal_or_read_failure() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let state = TuiSharedState::new(&config);
+        let history = compose_history_values(&conn);
+        let mut screen = MessageBrowserScreen::new();
+        let (stale_dir, _stale_config, stale_conn) = compose_lifecycle_fixture();
+        screen.db_conn = Some(stale_conn);
+        screen._db_snapshot_dir = Some(crate::SnapshotDirGuard {
+            path: stale_dir.keep(),
+        });
+        let mut form = ComposeFormState::new(
+            "proj".into(),
+            Some("BlueLake".into()),
+            vec!["BlueLake".into()],
+        );
+        form.cc_input.set_value("GreenStone");
+        form.subject_input.set_value("Keep this subject");
+        form.thread_id_input.set_value("draft-thread");
+        form.body_input
+            .set_text("Keep this complete\nmultiline draft.");
+        form.importance_idx = 2;
+        form.ack_required = true;
+        screen.compose_form = Some(form);
+        conn.execute_raw("UPDATE agents SET retired_at = 20 WHERE id = 1")
+            .unwrap();
+        assert_eq!(
+            screen.load_agent_names_for_project("proj").unwrap(),
+            ["BlueLake", "GreenStone"]
+        );
+
+        let cmd = screen.submit_compose_form(Some(&state));
+        assert!(screen.compose_form.as_ref().unwrap().is_submitting());
+        assert!(
+            screen
+                .compose_form
+                .as_ref()
+                .unwrap()
+                .errors
+                .general
+                .is_none()
+        );
+        let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
+        assert_eq!(status, "error");
+        let form = screen
+            .compose_form
+            .as_ref()
+            .expect("draft survives retirement");
+        assert!(form.errors.general.as_deref().unwrap().contains("retired"));
+        assert_eq!(form.available_agents, ["GreenStone"]);
+        assert_eq!(form.to_input.value(), "BlueLake");
+        assert_eq!(form.cc_input.value(), "GreenStone");
+        assert_eq!(form.subject_input.value(), "Keep this subject");
+        assert_eq!(form.thread_id_input.value(), "draft-thread");
+        assert_eq!(
+            form.body_input.text(),
+            "Keep this complete\nmultiline draft."
+        );
+        assert_eq!(form.importance(), "urgent");
+        assert!(form.ack_required);
+
+        conn.execute_raw(
+            "ALTER TABLE agent_deregistrations RENAME TO preserved_deregistrations; \
+             CREATE TABLE agent_deregistrations (unexpected TEXT);",
+        )
+        .unwrap();
+        let cmd = screen.submit_compose_form(Some(&state));
+        let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
+        assert_eq!(status, "error");
+        let form = screen
+            .compose_form
+            .as_ref()
+            .expect("draft survives unavailable lifecycle");
+        assert!(
+            form.errors
+                .general
+                .as_deref()
+                .unwrap()
+                .contains("Failed to load agents")
+        );
+        assert_eq!(
+            form.body_input.text(),
+            "Keep this complete\nmultiline draft."
+        );
+        assert_eq!(form.available_agents, ["GreenStone"]);
+        assert_eq!(compose_history_values(&conn), history);
+        assert!(
+            conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn quick_reply_refuses_deregistered_live_recipient_without_losing_transcript_or_draft() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let state = TuiSharedState::new(&config);
+        let history = compose_history_values(&conn);
+        let mut screen = MessageBrowserScreen::new();
+        screen.db_conn = Some(conn);
+        screen.mailbox_source = Some((config.database_url.clone(), config.storage_root));
+        let entry = screen.fetch_message_entry_by_id(41, None).unwrap();
+        screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+        screen
+            .quick_reply_form
+            .as_mut()
+            .unwrap()
+            .body_input
+            .set_text("Keep my reply.");
+        screen
+            .db_conn
+            .as_ref()
+            .unwrap()
+            .execute_raw("INSERT INTO agent_deregistrations VALUES (1, 30)")
+            .unwrap();
+
+        let cmd = screen.submit_quick_reply_form(Some(&state));
+        assert!(screen.quick_reply_form.as_ref().unwrap().is_submitting());
+        assert!(
+            screen
+                .quick_reply_form
+                .as_ref()
+                .unwrap()
+                .errors
+                .general
+                .is_none()
+        );
+        let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
+        assert_eq!(status, "error");
+        let form = screen
+            .quick_reply_form
+            .as_ref()
+            .expect("reply draft retained");
+        assert!(
+            form.errors
+                .general
+                .as_deref()
+                .unwrap()
+                .contains("deregistered")
+        );
+        assert_eq!(form.body_input.text(), "Keep my reply.");
+        assert_eq!(form.context.to_agent, "BlueLake");
+        assert_eq!(form.context.original_from_agent, "BlueLake");
+        assert_eq!(form.context.original_body_md, "Original historical body");
+        assert_eq!(form.context.thread_id.as_deref(), Some("history-41"));
+        assert_eq!(
+            compose_history_values(screen.db_conn.as_ref().unwrap()),
+            history
+        );
+        assert!(
+            screen
+                .db_conn
+                .as_ref()
+                .unwrap()
+                .query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn quick_reply_admission_follows_remote_sender_id_instead_of_local_namesake() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        conn.execute_raw(
+            "UPDATE messages SET sender_id = 4 WHERE id = 41; \
+             UPDATE agents SET retired_at = 20 WHERE id = 1; \
+             INSERT INTO agent_deregistrations VALUES (1, 30);",
+        )
+        .unwrap();
+        let history = compose_history_values(&conn);
+        let state = TuiSharedState::new(&config);
+        let mut screen = MessageBrowserScreen::new();
+        screen.db_conn = Some(conn);
+        screen.mailbox_source = Some((config.database_url.clone(), config.storage_root.clone()));
+        let entry = screen.fetch_message_entry_by_id(41, None).unwrap();
+        screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+        let form = screen.quick_reply_form.as_mut().unwrap();
+        assert!(
+            form.errors.general.is_none(),
+            "inactive local namesake is unrelated"
+        );
+        assert_eq!(form.context.project_slug, "proj");
+        assert_eq!(form.context.to_agent, "BlueLake");
+        form.body_input.set_text("Reply to the remote sender.");
+        let context = form.context.clone();
+        assert_eq!(
+            MessageBrowserScreen::live_quick_reply_recipient(&context, &config)
+                .unwrap()
+                .id,
+            4
+        );
+
+        screen
+            .db_conn
+            .as_ref()
+            .unwrap()
+            .execute_raw(
+                "UPDATE agents SET name = 'LocalLake' WHERE id = 1; \
+             UPDATE agents SET name = 'LocalVariant' WHERE id = 3;",
+            )
+            .unwrap();
+        assert_eq!(
+            MessageBrowserScreen::live_quick_reply_recipient(&context, &config)
+                .unwrap()
+                .id,
+            4,
+            "the remote sender need not be registered in the message's project"
+        );
+        screen
+            .db_conn
+            .as_ref()
+            .unwrap()
+            .execute_raw(
+                "UPDATE agents SET name = 'BlueLake', retired_at = NULL WHERE id = 1; \
+             DELETE FROM agent_deregistrations WHERE agent_id = 1;",
+            )
+            .unwrap();
+
+        for (transition, refusal) in [
+            (
+                "UPDATE agents SET retired_at = 20 WHERE id = 4",
+                Some("retired"),
+            ),
+            ("UPDATE agents SET retired_at = NULL WHERE id = 4", None),
+            (
+                "INSERT INTO agent_deregistrations VALUES (4, 30)",
+                Some("deregistered"),
+            ),
+            (
+                "DELETE FROM agent_deregistrations WHERE agent_id = 4; \
+                 UPDATE agents SET task_description = '[DEREGISTERED at 2026-08-24T00:00:00Z] legacy' WHERE id = 4",
+                Some("deregistered"),
+            ),
+        ] {
+            screen
+                .db_conn
+                .as_ref()
+                .unwrap()
+                .execute_raw(transition)
+                .unwrap();
+            let admission = MessageBrowserScreen::live_quick_reply_recipient(&context, &config);
+            if let Some(reason) = refusal {
+                assert!(admission.unwrap_err().contains(reason));
+                let cmd = screen.submit_quick_reply_form(Some(&state));
+                let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
+                assert_eq!(status, "error");
+                let form = screen
+                    .quick_reply_form
+                    .as_ref()
+                    .expect("reply draft retained");
+                assert!(form.errors.general.as_deref().unwrap().contains(reason));
+                assert_eq!(form.body_input.text(), "Reply to the remote sender.");
+                assert_eq!(form.context.original_body_md, "Original historical body");
+                assert_eq!(form.context.thread_id.as_deref(), Some("history-41"));
+            } else {
+                assert_eq!(
+                    admission.unwrap().id,
+                    4,
+                    "unretired remote sender is eligible"
+                );
+            }
+            let conn = screen.db_conn.as_ref().unwrap();
+            assert_eq!(compose_history_values(conn), history);
+            assert!(
+                conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn quick_reply_refuses_missing_or_moved_live_message_and_preserves_draft() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let state = TuiSharedState::new(&config);
+        let mut screen = MessageBrowserScreen::new();
+        screen.db_conn = Some(conn);
+        screen.mailbox_source = Some((config.database_url.clone(), config.storage_root));
+        let entry = screen.fetch_message_entry_by_id(41, None).unwrap();
+        screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+        screen
+            .quick_reply_form
+            .as_mut()
+            .unwrap()
+            .body_input
+            .set_text("Keep this reply draft.");
+
+        for change in [
+            "UPDATE messages SET project_id = 88 WHERE id = 41",
+            "DELETE FROM message_recipients WHERE message_id = 41; DELETE FROM messages WHERE id = 41;",
+        ] {
+            screen
+                .db_conn
+                .as_ref()
+                .unwrap()
+                .execute_raw(change)
+                .unwrap();
+            let before = compose_history_values(screen.db_conn.as_ref().unwrap());
+            let cmd = screen.submit_quick_reply_form(Some(&state));
+            let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
+            assert_eq!(status, "error");
+            let form = screen
+                .quick_reply_form
+                .as_ref()
+                .expect("reply draft retained");
+            let error = form.errors.general.as_deref().unwrap();
+            assert!(error.contains("Message #41"), "{error}");
+            assert!(error.contains("project 'proj'"), "{error}");
+            assert_eq!(form.body_input.text(), "Keep this reply draft.");
+            assert_eq!(form.context.original_from_agent, "BlueLake");
+            assert_eq!(form.context.original_body_md, "Original historical body");
+            assert_eq!(form.context.thread_id.as_deref(), Some("history-41"));
+            let conn = screen.db_conn.as_ref().unwrap();
+            assert_eq!(compose_history_values(conn), before);
+            assert!(
+                conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn quick_reply_admission_preserves_orphan_scope_and_refuses_missing_sender() {
+        let (_dir, _config, conn) = compose_lifecycle_fixture();
+        let recipient = |project, message_id| {
+            query_quick_reply_recipient(
+                |sql, params| conn.query_sync(sql, params),
+                project,
+                message_id,
+            )
+        };
+        assert_eq!(recipient("proj", 41).unwrap().id, 1);
+        assert!(recipient("other", 41).unwrap_err().contains("unavailable"));
+        assert!(recipient("proj", 999).unwrap_err().contains("unavailable"));
+        assert!(
+            recipient("[unknown-project-77]", 41)
+                .unwrap_err()
+                .contains("unavailable")
+        );
+        conn.execute_raw("PRAGMA foreign_keys = OFF; DELETE FROM projects WHERE id = 77;")
+            .unwrap();
+        assert_eq!(recipient("[unknown-project-77]", 41).unwrap().id, 1);
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (77, '[unknown-project-77]', '[unknown-project-77]', 1);",
+        )
+        .unwrap();
+        assert_eq!(recipient("[unknown-project-77]", 41).unwrap().id, 1);
+        conn.execute_raw("UPDATE messages SET sender_id = 999 WHERE id = 41")
+            .unwrap();
+        assert!(
+            recipient("[unknown-project-77]", 41)
+                .unwrap_err()
+                .contains("original sender")
+        );
+    }
+
+    fn commit_compose_profile_fixture(
+        repo: &git2::Repository,
+        relative: &Path,
+        bytes: &[u8],
+    ) -> git2::Oid {
+        let path = repo.workdir().unwrap().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(relative).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+        let parents: Vec<_> = parent.iter().collect();
+        let signature =
+            git2::Signature::now("Lifecycle fixture", "fixture@example.invalid").unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "retained operator profile",
+            &tree,
+            &parents,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compose_sender_heartbeat_preserves_committed_profile_and_refuses_inactive_identity() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let token = "synthetic-operator-registration-secret"; // ubs:ignore -- synthetic token confined to this cfg(test) temporary DB fixture; never a deployed credential.
+        conn.execute_sync(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+             inception_ts, last_active_ts, contact_policy, reaper_exempt, registration_token) \
+             VALUES (10, 77, 'HumanOverseer', 'retained-program', 'retained-model', \
+                     '[deregistered note] ordinary operator task', 1, 1, 'contacts_only', 1, ?)",
+            &[Value::Text(token.into())],
+        )
+        .unwrap();
+        let repo = git2::Repository::init(&config.storage_root).unwrap();
+        let relative = Path::new("projects/proj/agents/HumanOverseer/profile.json");
+        let mut profile = serde_json::json!({
+            "name": "HumanOverseer",
+            "program": "retained-program",
+            "model": "retained-model",
+            "task_description": "[deregistered note] ordinary operator task",
+            "inception_ts": "2026-01-01T00:00:00Z",
+            "last_active_ts": "2026-01-02T00:00:00Z",
+            "contact_policy": "contacts_only",
+            "reaper_exempt": true,
+            "extensions": {"keep": ["all", "operator", "metadata"]}
+        });
+        for (transition, retired, deregistered, refusal) in [
+            (None, false, false, None),
+            (
+                Some("UPDATE agents SET retired_at = 20 WHERE id = 10"),
+                true,
+                false,
+                Some("retired"),
+            ),
+            (
+                Some("UPDATE agents SET retired_at = NULL WHERE id = 10"),
+                false,
+                false,
+                None,
+            ),
+            (
+                Some("INSERT INTO agent_deregistrations VALUES (10, 30)"),
+                false,
+                true,
+                Some("deregistered"),
+            ),
+        ] {
+            if let Some(sql) = transition {
+                conn.execute_raw(sql).unwrap();
+            }
+            profile["retired_at"] = if retired {
+                serde_json::json!("2026-01-03T00:00:00Z")
+            } else {
+                serde_json::Value::Null
+            };
+            profile["deregistered_at"] = if deregistered {
+                serde_json::json!("2026-01-04T00:00:00Z")
+            } else {
+                serde_json::Value::Null
+            };
+            let bytes = serde_json::to_vec_pretty(&profile).unwrap();
+            let head = commit_compose_profile_fixture(&repo, relative, &bytes);
+            let profile_sql = "SELECT id, project_id, name, program, model, task_description, inception_ts, \
+                               attachments_policy, contact_policy, reaper_exempt, registration_token, retired_at \
+                               FROM agents WHERE id = 10";
+            let before: Vec<_> = conn.query_sync(profile_sql, &[]).unwrap()[0]
+                .values()
+                .cloned()
+                .collect();
+            let previous_activity = conn
+                .query_sync("SELECT last_active_ts FROM agents WHERE id = 10", &[])
+                .unwrap()[0]
+                .get_named::<i64>("last_active_ts")
+                .unwrap();
+            let result = MessageBrowserScreen::ensure_compose_sender("proj", &config);
+            if let Some(reason) = refusal {
+                assert!(result.unwrap_err().contains(reason));
+                assert_eq!(
+                    conn.query_sync("SELECT last_active_ts FROM agents WHERE id = 10", &[])
+                        .unwrap()[0]
+                        .get_named::<i64>("last_active_ts")
+                        .unwrap(),
+                    previous_activity
+                );
+            } else {
+                result.expect("active operator heartbeat");
+                assert!(
+                    conn.query_sync("SELECT last_active_ts FROM agents WHERE id = 10", &[])
+                        .unwrap()[0]
+                        .get_named::<i64>("last_active_ts")
+                        .unwrap()
+                        >= previous_activity
+                );
+            }
+            let after: Vec<_> = conn.query_sync(profile_sql, &[]).unwrap()[0]
+                .values()
+                .cloned()
+                .collect();
+            assert_eq!(before, after, "heartbeat owns only last_active_ts");
+            assert_eq!(
+                std::fs::read(config.storage_root.join(relative)).unwrap(),
+                bytes
+            );
+            assert_eq!(repo.head().unwrap().target(), Some(head));
+            let committed = repo
+                .find_commit(head)
+                .unwrap()
+                .tree()
+                .unwrap()
+                .get_path(relative)
+                .unwrap()
+                .id();
+            assert_eq!(repo.find_blob(committed).unwrap().content(), bytes);
+            assert!(!String::from_utf8(bytes).unwrap().contains(token));
+        }
     }
 
     #[test]
@@ -8798,8 +10296,6 @@ first body
             "Urgent",
             "", // mode_label
             "Right 40%",
-            3,
-            true,
             "req:1 ok:1 err:0 avg:1ms spark:......",
         );
     }
@@ -8819,8 +10315,6 @@ first body
             "",
             "",
             "",
-            0,
-            false,
             "",
         );
     }
@@ -9339,6 +10833,151 @@ first body
         );
     }
 
+    fn shared_message_delivery_fixture() -> DbConn {
+        let conn = DbConn::open_memory().expect("shared delivery fixture");
+        conn.execute_raw(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT); \
+             CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, \
+                 inception_ts INTEGER, retired_at INTEGER, contact_policy TEXT); \
+             CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY, deregistered_at INTEGER); \
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, sender_id INTEGER, created_ts INTEGER); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, kind TEXT, read_ts INTEGER, ack_ts INTEGER); \
+             CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER, kind TEXT, delivered_ts INTEGER); \
+             CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id,agent_id)); \
+             INSERT INTO projects VALUES (1,'alpha','/alpha'),(2,'beta','/beta'); \
+             INSERT INTO agents VALUES \
+                 (10,1,'GreenCastle',1,NULL,'open'), \
+                 (11,1,'BlueLake',1,NULL,'open'), \
+                 (12,1,'RedFox',1,NULL,'auto'), \
+                 (13,1,'LateFox',1000,NULL,'open'), \
+                 (14,1,'BlockedFox',1,NULL,'block_all'), \
+                 (15,1,'RetiredFox',1,50,'open'), \
+                 (16,1,'GoneFox',1,NULL,'open'), \
+                 (20,2,'GoldHawk',1,NULL,'open'), \
+                 (21,2,'BlueLake',1,NULL,'open'); \
+             INSERT INTO agent_deregistrations VALUES (16,50); \
+             INSERT INTO messages VALUES (100,1,10,100),(101,1,10,110),(200,2,20,100),(201,2,20,100); \
+             INSERT INTO message_recipients VALUES (101,11,'to',NULL,NULL); \
+             INSERT INTO project_mailbox_deliveries VALUES (100,1,'to',100),(101,1,'cc',110),(200,2,'to',100),(201,1,'to',100); \
+             INSERT INTO project_mailbox_receipts VALUES (101,11,7,8),(100,21,9,10);",
+        )
+        .expect("seed shared delivery fixture");
+        conn
+    }
+
+    #[test]
+    fn shared_message_addresses_and_receipt_targets_follow_delivery_authority() {
+        let conn = shared_message_delivery_fixture();
+        let receipt_rows = || {
+            conn.query_sync(
+                "SELECT * FROM project_mailbox_receipts ORDER BY message_id, agent_id",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+        };
+        let before = receipt_rows();
+        let addresses = shared_message_addresses(&conn, &[100, 101, 200, 201, 100]).unwrap();
+        assert_eq!(addresses.len(), 3);
+        assert_eq!(addresses[&100], "project:alpha");
+        assert_eq!(addresses[&200], "project:beta");
+        assert!(
+            !addresses.contains_key(&201),
+            "a foreign-project delivery is not an address"
+        );
+        let names = recipient_names_by_message(&conn, &[100, 101]);
+        assert_eq!(names[&100], "project:alpha");
+        assert_eq!(names[&101], "BlueLake, project:alpha");
+        for id in [100, 101] {
+            let targets = with_message_delivery_snapshot(&conn, || {
+                message_receipt_targets(&conn, id, "alpha")
+            })
+            .unwrap();
+            assert_eq!(targets.project_key, "/alpha");
+            assert_eq!(targets.recipients, ["BlueLake", "RedFox"]);
+        }
+        let beta = message_receipt_targets(&conn, 200, "beta").unwrap();
+        assert_eq!(beta.project_key, "/beta");
+        assert_eq!(beta.recipients, ["BlueLake"]);
+        assert!(message_receipt_targets(&conn, 100, "beta").is_err());
+        assert!(message_receipt_targets(&conn, 201, "beta").is_err());
+        assert_eq!(
+            receipt_rows(),
+            before,
+            "all display and targeting reads preserve lazy and foreign receipt state"
+        );
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS count FROM message_recipients", &[])
+                .unwrap()[0]
+                .get_named::<i64>("count")
+                .unwrap(),
+            1,
+            "shared reads never fan out direct deliveries"
+        );
+        conn.execute_raw("UPDATE agents SET retired_at=200 WHERE id IN (11,12)")
+            .unwrap();
+        let error = message_receipt_targets(&conn, 100, "alpha").err().unwrap();
+        assert!(error.contains("no current eligible recipients"), "{error}");
+        assert_eq!(
+            shared_message_addresses(&conn, &[100]).unwrap()[&100],
+            "project:alpha"
+        );
+        assert_eq!(
+            message_receipt_targets(&conn, 101, "alpha")
+                .unwrap()
+                .recipients,
+            ["BlueLake"],
+            "a historical direct delivery keeps precedence over shared eligibility"
+        );
+    }
+
+    #[test]
+    fn shared_message_targets_refuse_foreign_recipients_and_incomplete_schema() {
+        let conn = shared_message_delivery_fixture();
+        conn.execute_raw("INSERT INTO message_recipients VALUES (100,21,'to',NULL,NULL)")
+            .unwrap();
+        let error = message_receipt_targets(&conn, 100, "alpha").err().unwrap();
+        assert!(error.contains("unambiguous project identity"), "{error}");
+        conn.execute_raw("ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts")
+            .unwrap();
+        assert!(message_receipt_targets(&conn, 101, "alpha").is_err());
+        assert!(shared_message_addresses(&conn, &[100, 101]).is_err());
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS count FROM retained_receipts", &[])
+                .unwrap()[0]
+                .get_named::<i64>("count")
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn recent_message_projection_canonicalizes_shared_addresses_without_expanding_viewers() {
+        let conn = shared_message_delivery_fixture();
+        let entries = message_entries_from_rows(
+            &conn,
+            vec![RawMessageRow {
+                id: 100,
+                subject: "shared".to_string(),
+                topic: None,
+                body_md: "body".to_string(),
+                thread_id: "thread".to_string(),
+                importance: "normal".to_string(),
+                ack_required: true,
+                created_ts: 100,
+                sender_id: 10,
+                project_id: 1,
+                recipients_json: r#"{"to":["project:/alpha"],"cc":[],"bcc":[]}"#.to_string(),
+            }],
+            true,
+        );
+        assert_eq!(entries[0].to_agents, "project:alpha");
+        assert_eq!(entries[0].from_agent, "GreenCastle");
+        assert_eq!(entries[0].project_slug, "alpha");
+    }
+
     #[test]
     fn message_entries_from_rows_preserve_unknown_sender_and_project_labels() {
         let conn = DbConn::open_memory().expect("open memory sqlite");
@@ -9471,9 +11110,17 @@ first body
         })
     }
 
+    fn complete_message_action(
+        screen: &mut MessageBrowserScreen,
+        operation: &str,
+    ) -> (String, String, String) {
+        let cmd = screen.handle_action(operation, "");
+        crate::tui_screens::complete_operator_task(screen, cmd)
+    }
+
     #[test]
     fn action_menu_message_receipts_reach_the_mailbox() {
-        use crate::tui_screens::{expect_operator_result, seed_operator_test_project};
+        use crate::tui_screens::seed_operator_test_project;
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug =
                 seed_operator_test_project(project_key, &["GreenCastle", "BlueLake", "RedFox"]);
@@ -9483,6 +11130,12 @@ first body
             let second = send("second");
             let untouched = send("untouched");
             let mut screen = MessageBrowserScreen::new();
+            let config = MessageBrowserScreen::runtime_config_from_state(None);
+            screen.bind_observability_db(
+                &config.database_url,
+                &config.storage_root,
+                "operator receipt test",
+            );
             for (id, subject) in [
                 (first, "first"),
                 (second, "second"),
@@ -9495,8 +11148,18 @@ first body
                 });
             }
 
-            let (status, op, text) =
-                expect_operator_result(screen.handle_action(&format!("acknowledge:{first}"), ""));
+            let cmd = screen.handle_action(&format!("acknowledge:{first}"), "");
+            assert!(matches!(&cmd, Cmd::Task(..)));
+            assert!(
+                receipts(first).iter().all(|r| !r.1 && !r.2),
+                "scheduling an action does not perform the receipt inline"
+            );
+            // The captured first message remains the target while the
+            // operator is free to move to another row and select it.
+            screen.cursor = 1;
+            screen.selected_message_ids.select(untouched);
+            screen.search_dirty = false;
+            let (status, op, text) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
             assert_eq!(
                 (status.as_str(), op.as_str()),
                 ("ok", "acknowledge"),
@@ -9505,11 +11168,14 @@ first body
             assert!(text.contains("2 recipient"), "{text}");
             let acked: Vec<bool> = receipts(first).iter().map(|r| r.2).collect();
             assert_eq!(acked, [true, true], "both recipients acknowledged");
+            assert!(screen.search_dirty, "completion refreshes receipt state");
+            assert_eq!(screen.cursor, 1, "completion preserves navigation");
+            assert!(screen.selected_message_ids.contains(&untouched));
+            screen.clear_message_selection();
 
             screen.selected_message_ids.select(first);
             screen.selected_message_ids.select(second);
-            let (status, op, text) =
-                expect_operator_result(screen.handle_action("batch_mark_read", "batch:"));
+            let (status, op, text) = complete_message_action(&mut screen, "batch_mark_read");
             assert_eq!(
                 (status.as_str(), op.as_str()),
                 ("ok", "batch_mark_read"),
@@ -9534,8 +11200,7 @@ first body
                 "an unselected message is left alone"
             );
 
-            let (status, _, text) =
-                expect_operator_result(screen.handle_action("mark_read:999999", ""));
+            let (status, _, text) = complete_message_action(&mut screen, "mark_read:999999");
             assert_eq!(status, "error");
             assert!(text.contains("no longer listed"), "{text}");
         });
@@ -9551,6 +11216,285 @@ first body
             ("error", "batch_acknowledge")
         );
         assert_eq!(text, "no message selected");
+    }
+
+    fn send_to_shared_mailbox(
+        project_key: &str,
+        slug: &str,
+        subject: &str,
+        include_direct: bool,
+    ) -> i64 {
+        let mut recipients = vec![mcp_agent_mail_db::project_mailbox::project_mailbox_address(
+            slug,
+        )];
+        if include_direct {
+            recipients.push("BlueLake".to_string());
+        }
+        let sent: serde_json::Value = serde_json::from_str(
+            &block_on(mcp_agent_mail_tools::messaging::send_message(
+                &operator_tool_context(),
+                project_key.to_string(),
+                "GreenCastle".to_string(),
+                recipients,
+                subject.to_string(),
+                "body".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ))
+            .expect("send shared message"),
+        )
+        .expect("shared send JSON");
+        sent["deliveries"][0]["payload"]["id"]
+            .as_i64()
+            .expect("shared message id")
+    }
+
+    fn shared_recipient_receipts(id: i64) -> Vec<(String, Option<i64>, Option<i64>)> {
+        crate::tui_screens::with_operator_test_conn(|conn| {
+            conn.query_sync(
+                "SELECT a.name, r.read_ts, r.ack_ts FROM project_mailbox_receipts r \
+                 JOIN agents a ON a.id = r.agent_id WHERE r.message_id = ? ORDER BY a.name",
+                &[Value::BigInt(id)],
+            )
+            .expect("shared receipts")
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named::<String>("name").unwrap(),
+                    row.get_named::<Option<i64>>("read_ts").unwrap(),
+                    row.get_named::<Option<i64>>("ack_ts").unwrap(),
+                )
+            })
+            .collect()
+        })
+    }
+
+    #[test]
+    fn shared_message_actions_create_only_eligible_lazy_receipts_and_keep_direct_precedence() {
+        use crate::tui_screens::{seed_operator_test_project, with_operator_test_conn};
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            let slug =
+                seed_operator_test_project(project_key, &["GreenCastle", "BlueLake", "RedFox"]);
+            let shared = send_to_shared_mailbox(project_key, &slug, "shared", false);
+            let overlap = send_to_shared_mailbox(project_key, &slug, "overlap", true);
+            let untouched = send_to_shared_mailbox(project_key, &slug, "untouched", false);
+            let direct = send_to_bluelake_cc_redfox(project_key, "direct before ineligible shared");
+            with_operator_test_conn(|conn| {
+                conn.execute_sync(
+                    "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts) \
+                     SELECT ?, id, 7, 8 FROM agents WHERE name = 'BlueLake'",
+                    &[Value::BigInt(overlap)],
+                )
+                .unwrap();
+                let names = recipient_names_by_message(conn, &[shared, overlap]);
+                assert_eq!(names[&shared], format!("project:{slug}"));
+                assert_eq!(names[&overlap], format!("BlueLake, project:{slug}"));
+            });
+            assert_eq!(
+                shared_recipient_receipts(shared),
+                Vec::<(String, Option<i64>, Option<i64>)>::new()
+            );
+            assert_eq!(
+                shared_recipient_receipts(untouched),
+                Vec::<(String, Option<i64>, Option<i64>)>::new()
+            );
+            assert_eq!(
+                recipient_receipts(shared),
+                Vec::<(String, bool, bool)>::new()
+            );
+            assert_eq!(
+                recipient_receipts(overlap),
+                [("BlueLake".to_string(), false, false)]
+            );
+            let mut screen = MessageBrowserScreen::new();
+            let config = MessageBrowserScreen::runtime_config_from_state(None);
+            screen.bind_observability_db(
+                &config.database_url,
+                &config.storage_root,
+                "shared receipt test",
+            );
+            for id in [shared, overlap, untouched, direct] {
+                screen.results.push(MessageEntry {
+                    // Display text is deliberately stale and must not become
+                    // mutation authority or accidentally acknowledge the sender.
+                    to_agents: "GreenCastle, project:unrelated".to_string(),
+                    project_slug: slug.clone(),
+                    ..test_message_entry(id, "shared-thread", "shared")
+                });
+            }
+            let (status, _, text) =
+                complete_message_action(&mut screen, &format!("acknowledge:{shared}"));
+            assert_eq!(status, "ok", "{text}");
+            assert!(text.contains("2 recipient"), "{text}");
+            let first = shared_recipient_receipts(shared);
+            assert_eq!(
+                first.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+                ["BlueLake", "RedFox"]
+            );
+            assert!(first.iter().all(|r| r.1.is_some() && r.2.is_some()));
+            let (status, _, text) =
+                complete_message_action(&mut screen, &format!("acknowledge:{shared}"));
+            assert_eq!(status, "ok", "{text}");
+            assert_eq!(
+                shared_recipient_receipts(shared),
+                first,
+                "repeated ACK preserves timestamps"
+            );
+
+            let (status, _, text) =
+                complete_message_action(&mut screen, &format!("mark_read:{overlap}"));
+            assert_eq!(status, "ok", "{text}");
+            assert_eq!(
+                recipient_receipts(overlap),
+                [("BlueLake".to_string(), true, false)]
+            );
+            let shared_overlap = shared_recipient_receipts(overlap);
+            assert_eq!(shared_overlap.len(), 2);
+            assert_eq!(
+                shared_overlap[0],
+                ("BlueLake".to_string(), Some(7), Some(8))
+            );
+            assert_eq!(shared_overlap[1].0, "RedFox");
+            assert!(shared_overlap[1].1.is_some());
+            assert_eq!(shared_overlap[1].2, None);
+            assert!(
+                recipient_receipts(shared).is_empty(),
+                "ACK does not fan out direct deliveries"
+            );
+            assert_eq!(
+                shared_recipient_receipts(untouched),
+                Vec::<(String, Option<i64>, Option<i64>)>::new()
+            );
+
+            with_operator_test_conn(|conn| {
+                conn.execute_raw(
+                    "UPDATE agents SET contact_policy = 'block_all' WHERE name IN ('BlueLake', 'RedFox')",
+                )
+                .unwrap();
+            });
+            screen.selected_message_ids.select(direct);
+            screen.selected_message_ids.select(untouched);
+            screen.search_dirty = false;
+            let (status, _, error) = complete_message_action(&mut screen, "batch_acknowledge");
+            assert_eq!(status, "error");
+            assert!(screen.search_dirty, "failure also refreshes the screen");
+            assert!(error.contains("no current eligible recipients"), "{error}");
+            assert_eq!(
+                recipient_receipts(direct),
+                [
+                    ("BlueLake".to_string(), false, false),
+                    ("RedFox".to_string(), false, false),
+                ],
+                "all selected deliveries are checked before the first write"
+            );
+            assert_eq!(
+                shared_recipient_receipts(untouched),
+                Vec::<(String, Option<i64>, Option<i64>)>::new()
+            );
+        });
+    }
+
+    #[test]
+    fn message_receipt_actions_refuse_unknown_or_different_mailbox_sources() {
+        use crate::tui_screens::seed_operator_test_project;
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            let slug =
+                seed_operator_test_project(project_key, &["GreenCastle", "BlueLake", "RedFox"]);
+            let id = send_to_bluelake_cc_redfox(project_key, "source identity");
+            let config = MessageBrowserScreen::runtime_config_from_state(None);
+            let mut screen = MessageBrowserScreen::new();
+            screen.results.push(MessageEntry {
+                to_agents: "BlueLake, RedFox".to_string(),
+                project_slug: slug,
+                ..test_message_entry(id, "source-thread", "source identity")
+            });
+            for source in [
+                None,
+                Some((
+                    "sqlite:///different-mailbox.sqlite3".to_string(),
+                    config.storage_root.clone(),
+                )),
+                Some((
+                    config.database_url.clone(),
+                    config.storage_root.join("different-storage"),
+                )),
+            ] {
+                screen.mailbox_source = source;
+                let (status, _, text) =
+                    complete_message_action(&mut screen, &format!("acknowledge:{id}"));
+                assert_eq!(status, "error", "{text}");
+                assert!(text.contains("mailbox"), "{text}");
+                assert_eq!(
+                    recipient_receipts(id),
+                    [
+                        ("BlueLake".to_string(), false, false),
+                        ("RedFox".to_string(), false, false),
+                    ]
+                );
+            }
+            screen.bind_observability_db(
+                &config.database_url,
+                &config.storage_root,
+                "receipt source test",
+            );
+            assert!(screen.db_conn.is_some());
+            for unavailable in ["sqlite:///:memory:", "postgresql://unsupported"] {
+                screen.bind_observability_db(
+                    unavailable,
+                    &config.storage_root,
+                    "failed receipt source rebind test",
+                );
+                assert!(
+                    screen.db_conn.is_some(),
+                    "the previous read connection remains"
+                );
+                assert!(
+                    screen.mailbox_source.is_none(),
+                    "a failed rebind invalidates receipt authority"
+                );
+                let (status, _, text) =
+                    complete_message_action(&mut screen, &format!("acknowledge:{id}"));
+                assert_eq!(status, "error", "{text}");
+                assert!(text.contains("Cannot verify the mailbox"), "{text}");
+                assert!(recipient_receipts(id).iter().all(|r| !r.1 && !r.2));
+            }
+            screen.bind_observability_db(
+                &config.database_url,
+                &config.storage_root,
+                "recovered receipt source test",
+            );
+            let snapshot = tempfile::tempdir().expect("receipt snapshot provenance");
+            screen._db_snapshot_dir = Some(crate::SnapshotDirGuard {
+                path: snapshot.keep(),
+            });
+            let (status, _, text) =
+                complete_message_action(&mut screen, &format!("acknowledge:{id}"));
+            assert_eq!(status, "error", "{text}");
+            assert!(text.contains("archive snapshot"), "{text}");
+            assert_eq!(
+                recipient_receipts(id),
+                [
+                    ("BlueLake".to_string(), false, false),
+                    ("RedFox".to_string(), false, false),
+                ],
+                "a reconstructed numeric ID never authorizes a live receipt"
+            );
+            screen._db_snapshot_dir = None;
+            let (status, _, text) =
+                complete_message_action(&mut screen, &format!("acknowledge:{id}"));
+            assert_eq!(status, "ok", "{text}");
+            assert!(recipient_receipts(id).iter().all(|r| r.1 && r.2));
+        });
     }
 
     #[test]

@@ -50,6 +50,7 @@ use mcp_agent_mail_core::disk::{
     classify_sqlite_recovery_candidate_name, sqlite_file_path_from_database_url,
     sqlite_url_from_path,
 };
+use mcp_agent_mail_core::setup;
 use mcp_agent_mail_core::{
     AgentDetectError, AgentDetectOptions, ArchiveScanDedupeRule, ArchiveScanDiagnostic,
     ArchiveScanScope, ArchiveScanSeverityBucket, ArchiveScanSummary, ArtifactPointer, Config,
@@ -1147,6 +1148,9 @@ pub enum AtcCommand {
         /// Decision ID from `atc_experiences.decision_id`.
         #[arg(value_name = "decision_id", value_parser = parse_positive_u64_arg)]
         decision_id: u64,
+        /// Select a decision trace when its numeric ID was reused after restart.
+        #[arg(long, value_name = "trace_id")]
+        trace_id: Option<String>,
         /// Output JSON instead of human-readable text.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -2127,6 +2131,18 @@ pub enum MailCommand {
     Status {
         project_path: PathBuf,
     },
+    /// Count a project's messages in the configured mailbox without changing it.
+    Count {
+        /// Project key (slug or human_key).
+        #[arg(long = "project", short = 'p')]
+        project_key: String,
+        /// Output format: table, json, or toon (default: table).
+        #[arg(long, value_parser)]
+        format: Option<output::CliOutputFormat>,
+        /// Output JSON (shorthand for --format json).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Send a message to one or more agents.
     Send {
         /// Project key (slug or human_key).
@@ -2590,6 +2606,11 @@ pub enum AgentCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum DoctorCommand {
+    /// Report mailbox diagnostics without changing state.
+    ///
+    /// Table output exits 1 when healthy is false. JSON and TOON output exit 0
+    /// after generating the report; inspect the healthy field for mailbox health.
+    /// Use `am doctor health` when scripts need findings to produce a nonzero exit.
     Check {
         project: Option<String>,
         #[arg(long, short = 'v')]
@@ -2678,6 +2699,11 @@ pub enum DoctorCommand {
         /// Auto-confirm (skip interactive prompt).
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Accept unavailable or incomplete coordination state during recovery:
+        /// read/ack receipts, contacts, delivery cursors, and identity continuity.
+        /// --yes alone never authorizes this loss. Prefer restoring a healthy backup.
+        #[arg(long)]
+        allow_state_loss: bool,
         /// Output JSON (shorthand for machine-readable output).
         #[arg(long)]
         json: bool,
@@ -2909,16 +2935,18 @@ pub enum DoctorCommand {
         json: bool,
     },
 
-    /// Reclaim orphaned pages INSIDE the live database (VACUUM + ANALYZE).
+    /// Compact the mailbox database offline (verified backup, VACUUM + ANALYZE).
     ///
     /// GH#289: an archive reconstruct can leave the promoted database with a
     /// large share of orphaned pages (`Page N: never used`, freelist_count=0)
     /// — pure space-accounting waste that keeps `am doctor health` degraded
     /// forever with no supported reclaim path. This verb runs the
-    /// drain/ownership protocol (same guard as `repair`), then VACUUMs and
+    /// drain/ownership protocol, retains a verified backup, then VACUUMs and
     /// ANALYZEs the mailbox in place and reports the before/after integrity
-    /// class and page counts. Default (no `--yes`) previews. Refuses while a
-    /// live owner holds the mailbox unless `--allow-live-owner`.
+    /// class and page counts. Also rebuilds the sparse metrics index left by
+    /// FrankenSQLite before 0.4.13 (GH#372), even if integrity_check is clean.
+    /// Stop the server first and keep it stopped until completion. Default
+    /// (no `--yes`) previews; applying holds exclusive mailbox locks.
     Vacuum {
         /// Preview: report page counts and integrity class, mutate nothing.
         #[arg(long)]
@@ -2929,10 +2957,10 @@ pub enum DoctorCommand {
         /// Output JSON (shorthand for machine-readable output).
         #[arg(long)]
         json: bool,
-        /// Proceed even if a live owner currently holds the mailbox (unsafe).
+        /// Unsupported for VACUUM: stop the server first (kept for a clear error).
         #[arg(long)]
         allow_live_owner: bool,
-        /// Supervised takeover of a provably dead owner before vacuuming.
+        /// Unsupported for VACUUM: stop all owners without replacing their locks.
         #[arg(long)]
         take_ownership: bool,
     },
@@ -3160,6 +3188,9 @@ pub enum AgentsCommand {
         /// Attachments policy: auto, inline, file, none.
         #[arg(long, default_value = "auto")]
         attachments_policy: String,
+        /// Include the registration token in output. By default it is stored privately for mail send.
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
         /// Output format: table, json, or toon (default: table, piped or not).
         #[arg(long, value_parser)]
         format: Option<output::CliOutputFormat>,
@@ -3187,7 +3218,51 @@ pub enum AgentsCommand {
         /// Attachments policy: auto, inline, file, none.
         #[arg(long, default_value = "auto")]
         attachments_policy: String,
+        /// Include the registration token in output. By default it is stored privately for mail send.
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
         /// Output format: table, json, or toon (default: table, piped or not).
+        #[arg(long, value_parser)]
+        format: Option<output::CliOutputFormat>,
+        /// Output JSON (shorthand for --format json).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Replace an existing agent's sender token without changing its profile.
+    /// The current token is required and the replacement is saved privately.
+    RotateToken {
+        /// Existing project key (slug or human_key / absolute path).
+        #[arg(long = "project", short = 'p')]
+        project_key: String,
+        /// Existing agent name (case-insensitive).
+        #[arg(long)]
+        agent: String,
+        /// Read the current token from this file; otherwise use AGENT_MAIL_SENDER_TOKEN or private identity state.
+        #[arg(long = "sender-token-file", value_name = "PATH")]
+        sender_token_file: Option<PathBuf>,
+        /// Include the replacement token in output instead of only saving it privately.
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
+        /// Output format: table, json, or toon (default: table).
+        #[arg(long, value_parser)]
+        format: Option<output::CliOutputFormat>,
+        /// Output JSON (shorthand for --format json).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Revoke an existing sender token without retiring the agent or deleting mail.
+    /// Existing MCP session bindings and trusted-local access are unchanged.
+    RevokeToken {
+        /// Existing project key (slug or human_key / absolute path).
+        #[arg(long = "project", short = 'p')]
+        project_key: String,
+        /// Existing agent name (case-insensitive).
+        #[arg(long)]
+        agent: String,
+        /// Read the current token from this file; otherwise use AGENT_MAIL_SENDER_TOKEN or private identity state.
+        #[arg(long = "sender-token-file", value_name = "PATH")]
+        sender_token_file: Option<PathBuf>,
+        /// Output format: table, json, or toon (default: table).
         #[arg(long, value_parser)]
         format: Option<output::CliOutputFormat>,
         /// Output JSON (shorthand for --format json).
@@ -3647,7 +3722,11 @@ pub enum ServiceCommand {
     /// Remove the service configuration and stop the running service.
     Uninstall,
     /// Check if the service is running, show PID, uptime, and port.
-    Status,
+    Status {
+        /// Emit native supervisor state and TCP reachability as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Tail service logs (journalctl --user on Linux, log show on macOS).
     Logs {
         /// Number of recent log lines to show (default: 50).
@@ -3855,6 +3934,7 @@ fn mail_command_is_read_only(action: &MailCommand) -> bool {
         action,
         // `Read` is absent: it marks a message read, a write like `Ack`.
         MailCommand::Status { .. }
+            | MailCommand::Count { .. }
             | MailCommand::Inbox { .. }
             | MailCommand::Search { .. }
             | MailCommand::SummarizeThread { .. }
@@ -3955,7 +4035,7 @@ fn command_requires_trusted_user_env(command: Option<&Commands>) -> bool {
                 }
                 | Commands::Setup { .. }
                 | Commands::Service {
-                    action: ServiceCommand::Status
+                    action: ServiceCommand::Status { .. }
                         | ServiceCommand::Logs { .. }
                         | ServiceCommand::Restart,
                 }
@@ -4936,8 +5016,10 @@ fn systemd_service_configured_bind() -> Option<ManagedServiceBinding> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn parse_systemd_environment_value(content: &str, key: &str) -> Option<String> {
+fn parse_systemd_environment_value(content: &str, key: &str) -> CliResult<Option<String>> {
     let needle = format!("{key}=");
+    let mut matched = None;
+    let invalid = || CliError::Other(format!("cannot parse systemd {key} value"));
     for line in content.lines() {
         let trimmed = line.trim();
         let Some(value) = trimmed
@@ -4946,28 +5028,77 @@ fn parse_systemd_environment_value(content: &str, key: &str) -> Option<String> {
         else {
             continue;
         };
-        let value = value.trim().trim_matches('"').trim_matches('\'');
+        let value = value.trim();
+        if value.is_empty() {
+            matched = None;
+            continue;
+        }
+        let value = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.strip_suffix('"').ok_or_else(invalid)?
+        } else if let Some(quoted) = value.strip_prefix('\'') {
+            quoted.strip_suffix('\'').ok_or_else(invalid)?
+        } else {
+            value
+        };
         let Some(rest) = value.strip_prefix(&needle) else {
             continue;
         };
-        let token = rest.trim().trim_matches('"').trim_matches('\'');
-        if !token.is_empty() {
-            return Some(token.to_string());
+        // Decode the C-style escapes and literal percent specifiers emitted
+        // by systemd_environment_line, including paths with spaces or quotes.
+        let mut decoded = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next().ok_or_else(invalid)? {
+                    '\\' => decoded.push('\\'),
+                    '"' => decoded.push('"'),
+                    '\'' => decoded.push('\''),
+                    'n' => decoded.push('\n'),
+                    'r' => decoded.push('\r'),
+                    't' => decoded.push('\t'),
+                    's' => decoded.push(' '),
+                    _ => return Err(invalid()),
+                },
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    decoded.push('%');
+                }
+                _ => decoded.push(ch),
+            }
         }
+        matched = Some(decoded);
     }
-    None
+    Ok(matched)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_bearer_token_from_unit(content: &str) -> CliResult<Option<String>> {
+    if let Some(path) = parse_systemd_environment_value(content, "HTTP_BEARER_TOKEN_FILE")? {
+        return mcp_agent_mail_core::config::read_http_bearer_token_file(Path::new(&path))
+            .map(Some)
+            .map_err(CliError::Io);
+    }
+    // Preserve the credential when reinstalling a unit from before GH#405.
+    Ok(
+        parse_systemd_environment_value(content, "HTTP_BEARER_TOKEN")?
+            .filter(|token| !token.is_empty()),
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_service_bearer_token() -> Option<String> {
-    let unit_path = systemd_unit_path()?;
-    let content = std::fs::read_to_string(unit_path).ok()?;
-    parse_systemd_environment_value(&content, "HTTP_BEARER_TOKEN")
+fn systemd_service_bearer_token() -> CliResult<Option<String>> {
+    let Some(unit_path) = systemd_unit_path() else {
+        return Ok(None);
+    };
+    let Some(content) = mcp_agent_mail_core::config::read_env_authority_text(&unit_path)? else {
+        return Ok(None);
+    };
+    systemd_bearer_token_from_unit(&content)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn systemd_service_bearer_token() -> Option<String> {
-    None
+fn systemd_service_bearer_token() -> CliResult<Option<String>> {
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -5023,27 +5154,48 @@ fn launchd_service_configured_bind() -> Option<ManagedServiceBinding> {
 }
 
 #[cfg(target_os = "macos")]
-fn launchd_service_bearer_token() -> Option<String> {
-    let plist_path = launchd_plist_path()?;
-    let value = plist::Value::from_file(&plist_path).ok()?;
-    value
-        .as_dictionary()?
-        .get("EnvironmentVariables")?
-        .as_dictionary()?
-        .get("HTTP_BEARER_TOKEN")?
-        .as_string()
-        .map(str::trim)
+fn launchd_service_bearer_token() -> CliResult<Option<String>> {
+    let Some(plist_path) = launchd_plist_path() else {
+        return Ok(None);
+    };
+    let Some(content) = mcp_agent_mail_core::config::read_env_authority_text(&plist_path)? else {
+        return Ok(None);
+    };
+    let value = plist::Value::from_reader_xml(content.as_bytes())
+        .map_err(|_| CliError::Other("cannot parse LaunchAgent plist".to_string()))?;
+    let Some(env) = value
+        .as_dictionary()
+        .and_then(|dict| dict.get("EnvironmentVariables"))
+        .and_then(plist::Value::as_dictionary)
+    else {
+        return Ok(None);
+    };
+    if let Some(path) = env.get("HTTP_BEARER_TOKEN_FILE") {
+        let path = path.as_string().ok_or_else(|| {
+            CliError::Other("LaunchAgent HTTP_BEARER_TOKEN_FILE must be a path".to_string())
+        })?;
+        return mcp_agent_mail_core::config::read_http_bearer_token_file(Path::new(path))
+            .map(Some)
+            .map_err(CliError::Io);
+    }
+    // Legacy plists are read only for migration; new plists never embed secrets.
+    Ok(env
+        .get("HTTP_BEARER_TOKEN")
+        .and_then(plist::Value::as_string)
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn launchd_service_bearer_token() -> Option<String> {
-    None
+fn launchd_service_bearer_token() -> CliResult<Option<String>> {
+    Ok(None)
 }
 
-fn managed_service_bearer_token() -> Option<String> {
-    systemd_service_bearer_token().or_else(launchd_service_bearer_token)
+fn managed_service_bearer_token() -> CliResult<Option<String>> {
+    match systemd_service_bearer_token()? {
+        Some(token) => Ok(Some(token)),
+        None => launchd_service_bearer_token(),
+    }
 }
 
 // ── Unified process-owner model (br-bvq1x.9.4 / I4) ──────────────────────
@@ -8818,15 +8970,22 @@ fn auto_reclaim_recovery_debris_after_heal(database_url: &str, storage_root: &Pa
     let dest = storage_root.join("doctor").join("reclaimable").join(&ts);
     match rr::consolidate_debris(&plan, &dest) {
         Ok(outcome) => {
-            output::info(&format!(
-                "Consolidated {} stale recovery artifact(s) ({}) from the resolved incident into {} (moved, never deleted; remove that directory to free the disk)",
-                outcome.moved,
-                format_bytes(outcome.moved_bytes),
-                dest.display()
-            ));
+            if outcome.moved > 0 {
+                let destination_label = if outcome.failures.is_empty() {
+                    "Quarantine"
+                } else {
+                    "Requested quarantine"
+                };
+                output::info(&format!(
+                    "Consolidated {} stale recovery artifact(s) ({}). {destination_label} at {}",
+                    outcome.moved,
+                    format_bytes(outcome.moved_bytes),
+                    dest.display()
+                ));
+            }
             for (path, error) in &outcome.failures {
                 output::warn(&format!(
-                    "post-heal reclaim could not move {}: {error}",
+                    "post-heal reclaim incomplete for {}: {error}",
                     path.display()
                 ));
             }
@@ -8854,6 +9013,7 @@ fn run_startup_database_self_heal(config: &Config) -> CliResult<()> {
                 Some(&storage_root),
                 false,
                 true,
+                false,
                 false,
                 false,
             )
@@ -9030,7 +9190,9 @@ fn run_setup_self_heal_for_server(config: &Config) -> CliResult<()> {
         None
     } else {
         Some(
-            setup::resolve_token_for_save(None, &config_env_file)
+            // Client setup must use the credential this server actually
+            // requires, including one read from HTTP_BEARER_TOKEN_FILE.
+            setup::resolve_token_for_save(config.http_bearer_token.as_deref(), &config_env_file)
                 .map_err(|e| CliError::Other(format!("setup token resolution failed: {e}")))?,
         )
     };
@@ -9530,16 +9692,31 @@ fn sender_identity_key(project_key: &str, agent_name: &str) -> (String, String) 
 }
 
 /// Persist a registered agent's sender token so `mail send` can reuse it without
-/// the operator re-supplying it. Best-effort: failures are logged, not fatal.
+/// the operator re-supplying it. Report save failures before any success output:
+/// a transcript-safe registration must not silently discard its credential.
 fn persist_sender_identity_token(
     config: &Config,
     project_key: &str,
     agent_name: &str,
     sender_token: &str,
-) {
+) -> CliResult<()> {
     if sender_token.is_empty() || project_key.is_empty() || agent_name.is_empty() {
-        return;
+        return Ok(());
     }
+    write_sender_identity_token_record(config, project_key, agent_name, sender_token)
+        .map_err(|error| CliError::Other(format!(
+            "Agent registration completed, but its sender credential could not be saved privately: {error}. Fix the identity-state path and re-register. The credential was not printed."
+        )))
+}
+
+/// Write private credential state, including a tokenless record after revocation.
+/// Keeping the record avoids deleting files and prevents reuse of the old secret.
+fn write_sender_identity_token_record(
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    sender_token: &str,
+) -> CliResult<()> {
     let (project, agent) = sender_identity_key(project_key, agent_name);
     let path = sender_identity_state_path(config, &project, &agent);
     let record = SenderIdentityState {
@@ -9547,14 +9724,20 @@ fn persist_sender_identity_token(
         agent_name: agent,
         sender_token: sender_token.to_string(),
     };
-    let Ok(content) = serde_json::to_string(&record) else {
-        return;
-    };
+    let content = serde_json::to_string(&record).map_err(|error| {
+        CliError::Format(format!("could not encode sender identity state: {error}"))
+    })?;
     // The fingerprinted filename can collide across distinct (project, agent)
     // pairs only with a 64-bit hash collision; guard against a stale record for
     // a *different* pair by writing the canonical identity inside the file and
     // verifying it on read.
-    write_cache_file_if_safe(&path, &content, "sender identity state");
+    write_cache_file_atomically_if_safe(&path, content.as_bytes(), "sender identity state").map_err(
+        |error| {
+            CliError::Other(format!(
+                "could not save private sender identity state: {error}"
+            ))
+        },
+    )
 }
 
 /// Load a previously-persisted sender token for `(project_key, agent_name)`.
@@ -9578,7 +9761,7 @@ fn persist_sender_identity_token_from_agent_payload(
     config: &Config,
     project_key: &str,
     payload: &serde_json::Value,
-) {
+) -> CliResult<()> {
     // The agent object may be the payload itself or under an `agent` key.
     let agent = payload.get("agent").unwrap_or(payload);
     let name = agent
@@ -9590,8 +9773,9 @@ fn persist_sender_identity_token_from_agent_payload(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     if !name.is_empty() && !token.is_empty() {
-        persist_sender_identity_token(config, project_key, name, token);
+        persist_sender_identity_token(config, project_key, name, token)?;
     }
+    Ok(())
 }
 
 /// Resolve the `mail send` sender token without ever requiring it to be echoed
@@ -10618,23 +10802,50 @@ fn local_server_url_from_parts(host: &str, port: u16, http_path: &str) -> String
 /// Resolve the CLI endpoint, discovering this mailbox's owner if unconfigured.
 ///
 /// Never infer authority from argv text.
-pub(crate) fn local_server_url(config: &Config) -> String {
+pub(crate) fn local_server_url(config: &Config) -> CliResult<String> {
     use mcp_agent_mail_core::config::env_value;
 
     if let Some(url) = env_value("AGENT_MAIL_URL").filter(|url| !url.trim().is_empty()) {
-        return normalize_agent_mail_url(&url, &config.http_path);
+        return Ok(normalize_agent_mail_url(&url, &config.http_path));
     }
-    let (host, port) = local_server_host_port(config);
-    local_server_url_from_parts(&host, port, &config.http_path)
+    let (host, port) = local_server_host_port(config)?;
+    Ok(local_server_url_from_parts(&host, port, &config.http_path))
+}
+
+/// The port of an endpoint nothing can answer. A mailbox with no server to
+/// call gets it, so the caller's connection fails before any request or token
+/// leaves the process and the caller takes its local path (br-eos8u).
+const NO_SERVER_PORT: u16 = 0;
+
+/// The waits before each further look for a live server's listener.
+const OWNER_LISTENER_RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(300),
+];
+
+/// What discovery learned about the server that owns this mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnerDiscovery {
+    /// The owner's own listener, confirmed by the operating system.
+    Listener(String, u16),
+    /// No server owns the mailbox.
+    Unowned,
+    /// Mailbox ownership or its listener could not authorize an endpoint.
+    /// `pid` is set when ownership names exactly one process.
+    Unresolved { pid: Option<u32>, detail: String },
 }
 
 /// The daemon's host and port, ignoring `AGENT_MAIL_URL`: the configured
 /// `HTTP_HOST`/`HTTP_PORT` (process env or user config), or this mailbox's
 /// verified owner listener when neither is configured.
-pub(crate) fn local_server_host_port(config: &Config) -> (String, u16) {
+///
+/// With neither, see [`endpoint_without_owner`]. The default endpoint can
+/// belong to another mailbox's server, so it is not a safe guess for every
+/// mailbox (br-eos8u).
+pub(crate) fn local_server_host_port(config: &Config) -> CliResult<(String, u16)> {
     use mcp_agent_mail_core::config::env_value;
 
-    let configured = || (config.http_host.clone(), config.http_port);
+    let configured = (config.http_host.clone(), config.http_port);
     if ["HTTP_HOST", "HTTP_PORT"]
         .iter()
         .any(|key| env_value(key).is_some())
@@ -10642,39 +10853,147 @@ pub(crate) fn local_server_host_port(config: &Config) -> (String, u16) {
         || config.http_port != Config::default().http_port
         || mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&config.database_url)
     {
-        return configured();
+        return Ok(configured);
     }
+    let default_root = is_default_mailbox_root(&config.storage_root);
     let Ok(sqlite_path) = resolve_mailbox_activity_sqlite_path(&config.database_url) else {
-        return configured();
+        return endpoint_without_owner(
+            &OwnerDiscovery::Unresolved {
+                pid: None,
+                detail: "the configured database path could not be resolved; check DATABASE_URL"
+                    .to_string(),
+            },
+            default_root,
+            configured,
+        );
     };
-    let ownership =
-        mcp_agent_mail_db::pool::inspect_mailbox_ownership(&sqlite_path, &config.storage_root);
-    let Some(pid) = sole_proxy_mailbox_owner(&ownership) else {
-        return configured();
+    let mut discovery = discover_mailbox_owner(config, &sqlite_path);
+    for delay in OWNER_LISTENER_RETRY_DELAYS {
+        if !matches!(discovery, OwnerDiscovery::Unresolved { .. }) {
+            break;
+        }
+        std::thread::sleep(delay);
+        discovery = discover_mailbox_owner(config, &sqlite_path);
+    }
+    endpoint_without_owner(&discovery, default_root, configured)
+}
+
+/// The endpoint for a mailbox once discovery has finished.
+///
+/// Only an unowned default mailbox keeps the default endpoint. Other unowned
+/// mailboxes get [`NO_SERVER_PORT`] and the local path. An unresolved owner
+/// always prevents routing, including when its command or listener is unreadable.
+fn endpoint_without_owner(
+    discovery: &OwnerDiscovery,
+    default_root: bool,
+    configured: (String, u16),
+) -> CliResult<(String, u16)> {
+    match discovery {
+        OwnerDiscovery::Listener(host, port) => Ok((host.clone(), *port)),
+        OwnerDiscovery::Unowned if default_root => Ok(configured),
+        OwnerDiscovery::Unowned => Ok((configured.0, NO_SERVER_PORT)),
+        OwnerDiscovery::Unresolved { pid, detail } => {
+            let owner = pid.map_or_else(
+                || "owner PID is not uniquely confirmed".to_string(),
+                |pid| format!("owner PID {pid}"),
+            );
+            Err(CliError::Other(format!(
+                "this mailbox's server could not be confirmed ({owner}), so nothing was sent to \
+                 {}:{}: {detail}. Set AGENT_MAIL_URL or HTTP_PORT to reach it",
+                configured.0, configured.1
+            )))
+        }
+    }
+}
+
+/// One look at who owns this mailbox and where that owner listens.
+fn discover_mailbox_owner(config: &Config, sqlite_path: &Path) -> OwnerDiscovery {
+    use mcp_agent_mail_db::pool::inspect_mailbox_ownership;
+    use mcp_agent_mail_server::startup_checks::{
+        listener_port_holder_pids_with_hint, verified_listener_for_pid,
     };
-    let Some((host, port)) = mcp_agent_mail_server::startup_checks::verified_listener_for_pid(pid)
-    else {
-        return configured();
+
+    discover_mailbox_owner_with_probes(
+        &inspect_mailbox_ownership(sqlite_path, &config.storage_root),
+        |pid| {
+            // A different TMPDIR can hide the daemon's listener hint. The
+            // configured port is usable only when its actual holder is this PID.
+            verified_listener_for_pid(pid).or_else(|| {
+                (listener_port_holder_pids_with_hint(&config.http_host, config.http_port) == [pid])
+                    .then(|| (config.http_host.clone(), config.http_port))
+            })
+        },
+        || inspect_mailbox_ownership(sqlite_path, &config.storage_root),
+    )
+}
+
+fn unresolved_mailbox_owner(
+    ownership: &mcp_agent_mail_db::pool::MailboxOwnershipState,
+    reason: &str,
+) -> OwnerDiscovery {
+    OwnerDiscovery::Unresolved {
+        pid: match ownership.competing_pids.as_slice() {
+            [pid] => Some(*pid),
+            _ => None,
+        },
+        // Ownership detail contains process argv. Do not echo credentials that
+        // an owner may have received on its command line into a client error.
+        detail: format!(
+            "{reason}; ownership {:?}, owner PIDs {:?}",
+            ownership.disposition, ownership.competing_pids
+        ),
+    }
+}
+
+fn discover_mailbox_owner_with_probes(
+    ownership: &mcp_agent_mail_db::pool::MailboxOwnershipState,
+    listener_for_pid: impl FnOnce(u32) -> Option<(String, u16)>,
+    inspect_again: impl FnOnce() -> mcp_agent_mail_db::pool::MailboxOwnershipState,
+) -> OwnerDiscovery {
+    if !ownership.blocks_mutation() {
+        return OwnerDiscovery::Unowned;
+    }
+    let Some(pid) = sole_proxy_mailbox_owner(ownership) else {
+        return unresolved_mailbox_owner(ownership, "no single fully locked owner was confirmed");
+    };
+    let Some((host, port)) = listener_for_pid(pid) else {
+        return unresolved_mailbox_owner(ownership, "the owner's listener was not confirmed");
     };
     // Recheck mailbox ownership after listener discovery, before using the URL.
-    let current =
-        mcp_agent_mail_db::pool::inspect_mailbox_ownership(&sqlite_path, &config.storage_root);
+    let current = inspect_again();
     if sole_proxy_mailbox_owner(&current) != Some(pid) {
-        return configured();
+        return unresolved_mailbox_owner(&current, "mailbox ownership changed during discovery");
     }
-    (host, port)
+    OwnerDiscovery::Listener(host, port)
+}
+
+/// Whether `storage_root` is the mailbox a default install uses, under any
+/// spelling of its path.
+fn is_default_mailbox_root(storage_root: &Path) -> bool {
+    use mcp_agent_mail_core::config::{default_storage_root_path, is_default_storage_root};
+
+    is_default_storage_root(storage_root)
+        || matches!(
+            (
+                std::fs::canonicalize(storage_root),
+                std::fs::canonicalize(default_storage_root_path()),
+            ),
+            (Ok(root), Ok(default)) if root == default
+        )
 }
 
 /// The host and port the inbox hook commands (`check-inbox`, `mark-all-read`,
 /// `inbox-events`) probe and call: explicit `--host`/`--port` win, otherwise
-/// the same endpoint `am mail` resolves.
+/// the same endpoint `am mail` resolves. These commands never interrupt agent
+/// work, so an unconfirmed server becomes no server rather than an error.
 fn hook_server_host_port(
     config: &Config,
     host: Option<String>,
     port: Option<u16>,
 ) -> (String, u16) {
     if host.is_none() && port.is_none() {
-        return local_server_host_port(config);
+        return local_server_host_port(config)
+            .unwrap_or_else(|_| (config.http_host.clone(), NO_SERVER_PORT));
     }
     (
         host.unwrap_or_else(|| config.http_host.clone()),
@@ -10712,7 +11031,7 @@ pub(crate) fn local_server_bearer_token(config: &mcp_agent_mail_core::Config) ->
     config
         .http_bearer_token
         .clone()
-        .or_else(managed_service_bearer_token)
+        .or_else(|| managed_service_bearer_token().ok().flatten())
 }
 
 fn mcp_base_alias_path(path: &str) -> Option<&'static str> {
@@ -10844,6 +11163,7 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
         DoctorCommand::Reconstruct {
             dry_run,
             yes,
+            allow_state_loss,
             json,
             allow_live_owner,
             take_ownership,
@@ -10855,6 +11175,7 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             allow_live_owner,
             take_ownership,
             reseed_receipt_chain,
+            allow_state_loss,
         ),
         DoctorCommand::Drain { format, json } => handle_doctor_drain(format, json),
         DoctorCommand::ArchiveScan { format, json } => handle_doctor_archive_scan(format, json),
@@ -11258,6 +11579,12 @@ struct DoctorReclaimArtifact {
 }
 
 #[derive(serde::Serialize)]
+struct DoctorReclaimUnconfirmedMove {
+    source: String,
+    requested_destination: String,
+}
+
+#[derive(serde::Serialize)]
 struct DoctorReclaimReport {
     storage_root: String,
     database: String,
@@ -11272,6 +11599,7 @@ struct DoctorReclaimReport {
     reclaimable_bytes: u64,
     kept_artifacts: usize,
     reclaimable: Vec<DoctorReclaimArtifact>,
+    /// Requested quarantine path when the reclaim is incomplete.
     #[serde(skip_serializing_if = "Option::is_none")]
     moved_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11279,6 +11607,7 @@ struct DoctorReclaimReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     moved_bytes: Option<u64>,
     failures: Vec<String>,
+    unconfirmed_moves: Vec<DoctorReclaimUnconfirmedMove>,
     note: String,
 }
 
@@ -11344,8 +11673,275 @@ fn doctor_vacuum_stats(db_path: &Path) -> CliResult<DoctorVacuumStats> {
     })
 }
 
-/// `am doctor vacuum` — in-place VACUUM + ANALYZE of the live mailbox, with
-/// the same supervised-owner protocol as `repair` (GH#289).
+/// The owner census is advisory: exclusive activity locks close the race with
+/// a server starting immediately after the census. Keep both locks until the
+/// backup, compaction and post-check have finished. A live-owner override is
+/// deliberately unavailable for this whole-file rewrite (GH#372).
+fn acquire_doctor_vacuum_locks(
+    database_url: &str,
+    storage_root: &Path,
+    allow_live_owner: bool,
+    take_ownership: bool,
+) -> CliResult<CliMailboxMutationLocks> {
+    if allow_live_owner || take_ownership {
+        return Err(CliError::Usage(
+            "doctor vacuum is offline-only; --allow-live-owner and --take-ownership cannot bypass this requirement. \
+             Stop every server using this mailbox, run `am doctor drain`, then retry \
+             `am doctor vacuum --yes` without ownership overrides."
+                .to_string(),
+        ));
+    }
+    enforce_supervised_owner_guard(database_url, storage_root, "vacuum", false, false, false)?;
+    acquire_cli_mailbox_mutation_locks(database_url, Some(storage_root))
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct DoctorVacuumTableWitness {
+    rows: u64,
+    sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct DoctorVacuumContentWitness {
+    user_version: i64,
+    application_id: i64,
+    schema_sha256: String,
+    tables: BTreeMap<String, DoctorVacuumTableWitness>,
+}
+
+/// Hash the complete contents of message and identity tables, including every
+/// stored column (bodies, attachments, tokens, read/ack times). Keyset pagination
+/// bounds each materialized batch to 32 rows and avoids loading a whole mailbox
+/// into memory or repeatedly scanning growing OFFSETs. The key names below are
+/// fixed schema identifiers, never operator input. Missing newer tables remain
+/// missing on older mailboxes: compaction must not run migrations.
+fn doctor_vacuum_content_witness(db_path: &Path) -> CliResult<DoctorVacuumContentWitness> {
+    use mcp_agent_mail_db::sqlmodel_core::Value;
+    use sha2::Digest as _;
+
+    const TABLES: &[(&str, &[&str])] = &[
+        ("projects", &["id"]),
+        ("agents", &["id"]),
+        ("messages", &["id"]),
+        ("message_recipients", &["message_id", "agent_id", "kind"]),
+        ("project_mailbox_deliveries", &["message_id"]),
+        ("project_mailbox_receipts", &["message_id", "agent_id"]),
+        // AUTOINCREMENT high-water marks can exceed every surviving row ID.
+        // Reconstructing them from MAX(id) would silently permit ID reuse.
+        ("sqlite_sequence", &["name"]),
+    ];
+    let conn = mcp_agent_mail_db::pool::open_guarded_read_only_sqlite_file(
+        db_path,
+        "doctor vacuum message-content verification",
+    )
+    .map_err(|error| CliError::Other(format!("cannot verify mailbox contents: {error}")))?;
+    let header_value = |sql: &str| -> CliResult<i64> {
+        let rows = conn
+            .query_sync(sql, &[])
+            .map_err(|error| CliError::Other(format!("cannot read {sql}: {error}")))?;
+        rows.first()
+            .and_then(|row| {
+                row.values().find_map(|value| match value {
+                    Value::BigInt(value) => Some(*value),
+                    Value::Int(value) => Some(i64::from(*value)),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| CliError::Other(format!("{sql} returned no integer")))
+    };
+    let user_version = header_value("PRAGMA user_version")?;
+    let application_id = header_value("PRAGMA application_id")?;
+    // Root page numbers necessarily change during VACUUM. ANALYZE may create
+    // sqlite_stat* tables; every other table, index, view and trigger definition
+    // must remain exactly as stored, including extension schemas we do not own.
+    let schema = conn
+        .query_sync(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master \
+             WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name",
+            &[],
+        )
+        .map_err(|error| CliError::Other(format!("cannot verify mailbox schema: {error}")))?;
+    let schema_json: Vec<_> = schema.iter().map(tooling_row_to_json).collect();
+    let schema_bytes = serde_json::to_vec(&schema_json)
+        .map_err(|error| CliError::Other(format!("cannot hash mailbox schema: {error}")))?;
+    let schema_sha256 = hex::encode(sha2::Sha256::digest(&schema_bytes));
+    let mut witness = BTreeMap::new();
+    for &(table, keys) in TABLES {
+        let present = conn
+            .query_sync(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                &[Value::Text(table.to_string())],
+            )
+            .map_err(|error| CliError::Other(format!("cannot inspect {table}: {error}")))?;
+        if present.is_empty() {
+            continue;
+        }
+        let mut digest = sha2::Sha256::new();
+        let mut count = 0_u64;
+        let mut last_key: Option<Vec<Value>> = None;
+        loop {
+            let mut params = Vec::new();
+            let predicate = if let Some(last) = &last_key {
+                let mut alternatives = Vec::with_capacity(keys.len());
+                for (index, key) in keys.iter().enumerate() {
+                    let mut terms = Vec::with_capacity(index + 1);
+                    for (prefix, previous) in keys.iter().zip(last).take(index) {
+                        terms.push(format!("{prefix} = ?"));
+                        params.push(previous.clone());
+                    }
+                    terms.push(format!("{key} > ?"));
+                    params.push(last[index].clone());
+                    alternatives.push(format!("({})", terms.join(" AND ")));
+                }
+                format!("WHERE {}", alternatives.join(" OR "))
+            } else {
+                String::new()
+            };
+            let rows = conn
+                .query_sync(
+                    &format!(
+                        "SELECT * FROM {table} {predicate} ORDER BY {} LIMIT 32",
+                        keys.join(", ")
+                    ),
+                    &params,
+                )
+                .map_err(|error| CliError::Other(format!("cannot verify {table}: {error}")))?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                // Preserve SQLite storage-class distinctions, including a BLOB
+                // versus TEXT with the same printable bytes. Integer widths
+                // are normalized by the existing SQL-to-JSON conversion.
+                let fields: Vec<_> = row
+                    .column_names()
+                    .zip(row.values())
+                    .map(|(name, value)| {
+                        let kind = match value {
+                            Value::Null => "null",
+                            Value::Bytes(_) => "blob",
+                            Value::Text(_) => "text",
+                            Value::Float(_) | Value::Double(_) => "real",
+                            _ => "scalar",
+                        };
+                        (name, kind, tooling_sql_value_to_json(value.clone()))
+                    })
+                    .collect();
+                let bytes = serde_json::to_vec(&fields)
+                    .map_err(|error| CliError::Other(format!("cannot hash {table}: {error}")))?;
+                digest.update((bytes.len() as u64).to_be_bytes());
+                digest.update(bytes);
+                count += 1;
+            }
+            let last_row = &rows[rows.len() - 1];
+            let next_key = keys
+                .iter()
+                .map(|key| {
+                    last_row
+                        .column_names()
+                        .zip(last_row.values())
+                        .find_map(|(name, value)| (name == *key).then(|| value.clone()))
+                        .ok_or_else(|| {
+                            CliError::Other(format!("cannot find {table}.{key} for verification"))
+                        })
+                })
+                .collect::<CliResult<Vec<_>>>()?;
+            if last_key.as_ref() == Some(&next_key) {
+                return Err(CliError::Other(format!(
+                    "message-content verification made no progress in {table}"
+                )));
+            }
+            last_key = Some(next_key);
+        }
+        // Fail closed if an unexpected legacy key shape (NULL/duplicates) or
+        // engine scan bug skipped rows across a page boundary. A count alone
+        // cannot prove content preservation, but it proves this digest covered
+        // every row when combined with strict keyset progress.
+        let totals = conn
+            .query_sync(&format!("SELECT COUNT(*) AS total FROM {table}"), &[])
+            .map_err(|error| CliError::Other(format!("cannot count {table}: {error}")))?;
+        let total = totals
+            .first()
+            .ok_or_else(|| CliError::Other(format!("no count for {table}")))?
+            .get_named::<i64>("total")
+            .map_err(|error| CliError::Other(format!("invalid count for {table}: {error}")))?;
+        if u64::try_from(total).ok() != Some(count) {
+            return Err(CliError::Other(format!(
+                "content verification covered {count} of {total} rows in {table}; refusing compaction"
+            )));
+        }
+        witness.insert(
+            table.to_string(),
+            DoctorVacuumTableWitness {
+                rows: count,
+                sha256: hex::encode(digest.finalize()),
+            },
+        );
+    }
+    Ok(DoctorVacuumContentWitness {
+        user_version,
+        application_id,
+        schema_sha256,
+        tables: witness,
+    })
+}
+
+/// Retain an independently readable, full-schema backup before any in-place
+/// rewrite. Export includes committed WAL rows through the owning engine; a
+/// raw copy of the main file alone would silently omit them. A failed export,
+/// validation or durability barrier aborts before VACUUM touches the source.
+/// The private directory is intentionally retained on success AND failure.
+fn create_doctor_vacuum_backup(
+    db_path: &Path,
+    expected: &DoctorVacuumContentWitness,
+) -> CliResult<PathBuf> {
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let backup_dir = tempfile::Builder::new()
+        .prefix("doctor-vacuum-backup-")
+        .tempdir_in(parent)?
+        .keep();
+    let backup_path = backup_dir.join("mailbox.sqlite3");
+    let backup = || -> CliResult<()> {
+        vacuum_live_franken_sqlite_into_snapshot(
+            db_path,
+            &backup_path,
+            "doctor vacuum pre-compaction backup",
+        )?;
+        let stats = doctor_vacuum_stats(&backup_path)?;
+        if stats.structural_errors != 0 || stats.leaked_pages != 0 {
+            return Err(CliError::Other(format!(
+                "backup integrity class is {}",
+                stats.integrity_class
+            )));
+        }
+        if &doctor_vacuum_content_witness(&backup_path)? != expected {
+            return Err(CliError::Other(
+                "backup changed message, recipient, identity, schema, or header metadata"
+                    .to_string(),
+            ));
+        }
+        // FlushFileBuffers (Windows' sync_all implementation) requires write
+        // access. This is only the new private backup, never the live inode.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backup_path)?
+            .sync_all()?;
+        sync_startup_artifact_parents(&backup_dir, &backup_path)?;
+        Ok(())
+    };
+    backup().map_err(|error| {
+        CliError::Other(format!(
+            "refusing in-place VACUUM because its backup could not be verified: {error}; \
+             source was not compacted; backup attempt retained at {}",
+            backup_dir.display()
+        ))
+    })?;
+    Ok(backup_path)
+}
+
+/// `am doctor vacuum` — explicit offline compaction, never a startup migration
+/// or an automatic repair. The operator stops the server before `--yes`.
 fn handle_doctor_vacuum(
     dry_run: bool,
     yes: bool,
@@ -11373,8 +11969,20 @@ fn handle_doctor_vacuum(
         )));
     }
 
-    let before = doctor_vacuum_stats(&db_path)?;
     let apply = yes && !dry_run;
+    // On apply, refuse a live mailbox before even the expensive integrity
+    // probe: opening a badly bloated file can itself consume substantial RSS.
+    let _mutation_locks = if apply {
+        Some(acquire_doctor_vacuum_locks(
+            &database_url,
+            &config.storage_root,
+            allow_live_owner,
+            take_ownership,
+        )?)
+    } else {
+        None
+    };
+    let before = doctor_vacuum_stats(&db_path)?;
 
     if !apply {
         if before.structural_errors > 0 {
@@ -11409,6 +12017,8 @@ fn handle_doctor_vacuum(
                     "mode": "plan",
                     "before": before,
                     "would_run": ["VACUUM", "ANALYZE"],
+                    "requires_server_stopped": true,
+                    "retains_verified_backup": true,
                     "apply_command": "am doctor vacuum --yes",
                 })
             );
@@ -11422,7 +12032,11 @@ fn handle_doctor_vacuum(
                 before.file_bytes
             );
             ftui_runtime::ftui_println!(
-                "would run VACUUM + ANALYZE in place; apply with: am doctor vacuum --yes"
+                "stop every server using this mailbox first, then run: am doctor vacuum --yes; \
+                 a verified backup is retained before VACUUM + ANALYZE"
+            );
+            ftui_runtime::ftui_println!(
+                "a clean integrity_check does not rule out sparse metrics-index pages (GH#372)"
             );
         }
         return Ok(());
@@ -11437,34 +12051,61 @@ fn handle_doctor_vacuum(
         )));
     }
 
-    enforce_supervised_owner_guard(
-        &database_url,
-        &config.storage_root,
-        "vacuum",
-        false,
-        allow_live_owner,
-        take_ownership,
-    )?;
+    let content_before = doctor_vacuum_content_witness(&db_path)?;
+    let backup_path = create_doctor_vacuum_backup(&db_path, &content_before)?;
+    ftui_runtime::ftui_eprintln!(
+        "Verified pre-vacuum backup retained at {}. Keep the server stopped until verification completes.",
+        backup_path.display()
+    );
 
-    {
+    let compact = || -> CliResult<()> {
         let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
             .map_err(|e| CliError::Other(format!("cannot open {}: {e}", db_path.display())))?;
-        conn.execute_raw("VACUUM")
-            .map_err(|e| CliError::Other(format!("VACUUM failed: {e}")))?;
-        if let Err(e) = conn.execute_raw("ANALYZE") {
+        let vacuum = conn.execute_raw("VACUUM");
+        if vacuum.is_ok()
+            && let Err(e) = conn.execute_raw("ANALYZE")
+        {
             tracing::warn!(error = %e, "doctor vacuum: ANALYZE failed after successful VACUUM");
         }
-        mcp_agent_mail_db::close_db_conn(conn, "doctor vacuum");
-    }
+        let close = conn.close_sync();
+        vacuum.map_err(|e| CliError::Other(format!("VACUUM failed: {e}")))?;
+        close.map_err(|e| {
+            CliError::Other(format!("cannot flush and close compacted mailbox: {e}"))
+        })?;
+        Ok(())
+    };
+    compact().map_err(|error| {
+        CliError::Other(format!(
+            "{error}; keep the server stopped and inspect the mailbox; verified backup retained at {}",
+            backup_path.display()
+        ))
+    })?;
 
-    let after = doctor_vacuum_stats(&db_path)?;
+    let after = doctor_vacuum_stats(&db_path).map_err(|error| {
+        CliError::Other(format!(
+            "post-vacuum verification failed: {error}; keep the server stopped; verified backup retained at {}",
+            backup_path.display()
+        ))
+    })?;
+    let content_after = doctor_vacuum_content_witness(&db_path).map_err(|error| {
+        CliError::Other(format!(
+            "post-vacuum content verification failed: {error}; keep the server stopped; \
+             verified backup retained at {}",
+            backup_path.display()
+        ))
+    })?;
+    let content_preserved = content_before == content_after;
+    let healthy = after.leaked_pages == 0 && after.structural_errors == 0 && content_preserved;
     let reclaimed_pages = before.page_count.saturating_sub(after.page_count);
     if json_mode {
         ftui_runtime::ftui_println!(
             "{}",
             serde_json::json!({
-                "ok": true,
+                "ok": healthy,
                 "mode": "applied",
+                "backup_path": backup_path,
+                "message_content_preserved": content_preserved,
+                "message_content_witness": content_after,
                 "before": before,
                 "after": after,
                 "reclaimed_pages": reclaimed_pages,
@@ -11483,12 +12124,17 @@ fn handle_doctor_vacuum(
             before.file_bytes,
             after.file_bytes
         );
-    }
-    if after.leaked_pages > 0 || after.structural_errors > 0 {
         ftui_runtime::ftui_println!(
-            "warn: integrity class {} with {} leaked page(s) remain after VACUUM; next: am doctor health",
+            "message/recipient/identity contents preserved: {content_preserved}"
+        );
+    }
+    if !healthy {
+        ftui_runtime::ftui_eprintln!(
+            "warn: vacuum verification failed (integrity class {}, {} leaked page(s), contents preserved={content_preserved}); keep the server stopped; \
+             next: am doctor health; verified backup retained at {}",
             after.integrity_class,
-            after.leaked_pages
+            after.leaked_pages,
+            backup_path.display()
         );
         return Err(CliError::ExitCode(1));
     }
@@ -11545,7 +12191,8 @@ fn handle_doctor_reclaim(
     let mut moved_to = None;
     let mut moved = None;
     let mut moved_bytes = None;
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures = Vec::new();
+    let mut unconfirmed_moves = Vec::new();
 
     if apply && plan.has_reclaimable() {
         let ts = doctor_reclaim_directory_stamp();
@@ -11557,20 +12204,33 @@ fn handle_doctor_reclaim(
         moved_bytes = Some(outcome.moved_bytes);
         failures = outcome
             .failures
-            .iter()
+            .into_iter()
             .map(|(p, e)| format!("{}: {e}", p.display()))
+            .collect();
+        unconfirmed_moves = outcome
+            .unconfirmed_moves
+            .into_iter()
+            .map(|entry| DoctorReclaimUnconfirmedMove {
+                source: entry.source.display().to_string(),
+                requested_destination: entry.requested_destination.display().to_string(),
+            })
             .collect();
     }
 
-    let note = if apply {
+    let incomplete = !failures.is_empty();
+    let note = if !plan.has_reclaimable() {
+        "No stale recovery debris beyond the retention policy.".to_string()
+    } else if !apply {
+        "Preview only. Re-run with --yes to consolidate the stale debris into doctor/reclaimable/."
+            .to_string()
+    } else if incomplete {
+        "Reclaim incomplete. Keep the staged evidence and review the failures before retrying."
+            .to_string()
+    } else {
         format!(
-            "Moved {} stale artifact(s) into a reclaimable directory (nothing was deleted). Remove that directory with `rm -rf` to free the disk.",
+            "Moved {} stale artifact(s) into quarantine for review.",
             moved.unwrap_or(0)
         )
-    } else if plan.has_reclaimable() {
-        "Preview only — re-run with --yes to consolidate the stale debris into doctor/reclaimable/ (nothing is ever deleted automatically).".to_string()
-    } else {
-        "No stale recovery debris beyond the retention policy.".to_string()
     };
 
     let report = DoctorReclaimReport {
@@ -11598,7 +12258,8 @@ fn handle_doctor_reclaim(
         moved_to,
         moved,
         moved_bytes,
-        failures: failures.clone(),
+        failures,
+        unconfirmed_moves,
         note,
     };
 
@@ -11634,9 +12295,7 @@ fn handle_doctor_reclaim(
             ),
         );
         output::kv("Kept", &report.kept_artifacts.to_string());
-        if report.reclaimable.is_empty() {
-            output::emit_empty(fmt, "No stale recovery debris beyond the retention policy.");
-        } else {
+        if !report.reclaimable.is_empty() {
             ftui_runtime::ftui_println!("");
             output::section("  Reclaimable (oldest first):");
             let mut table = output::CliTable::new(vec!["CATEGORY", "SIZE", "PATH"]);
@@ -11651,7 +12310,12 @@ fn handle_doctor_reclaim(
         }
         if let Some(dest) = &report.moved_to {
             ftui_runtime::ftui_println!("");
-            output::kv("Moved to", dest);
+            let destination_label = if report.failures.is_empty() {
+                "Moved to"
+            } else {
+                "Requested quarantine"
+            };
+            output::kv(destination_label, dest);
             output::kv(
                 "Moved",
                 &format!(
@@ -11659,6 +12323,12 @@ fn handle_doctor_reclaim(
                     report.moved.unwrap_or(0),
                     format_bytes(report.moved_bytes.unwrap_or(0))
                 ),
+            );
+        }
+        if !report.unconfirmed_moves.is_empty() {
+            output::kv(
+                "Unconfirmed moves",
+                &report.unconfirmed_moves.len().to_string(),
             );
         }
         if !report.failures.is_empty() {
@@ -11672,7 +12342,7 @@ fn handle_doctor_reclaim(
         ftui_runtime::ftui_println!("{}", report.note);
     });
 
-    if !failures.is_empty() {
+    if incomplete {
         return Err(CliError::ExitCode(1));
     }
     Ok(())
@@ -12074,6 +12744,11 @@ fn is_sqlite_corruption_error_message(message: &str) -> bool {
 }
 
 fn is_sqlite_recovery_error_message(message: &str) -> bool {
+    if mcp_agent_mail_db::classify_db_error_message(message).class
+        == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption
+    {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     is_sqlite_corruption_error_message(message)
         || lower.contains("out of memory")
@@ -14614,6 +15289,15 @@ where
         Err(error @ CliError::Io(_)) => return Err(error),
         Err(e) => {
             let msg = e.to_string();
+            if mcp_agent_mail_db::classify_db_error_message(&msg).class
+                == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption
+            {
+                return Err(CliError::Other(format!(
+                    "database health probe failed for {}: {msg}; {}",
+                    selected_path.display(),
+                    mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE,
+                )));
+            }
             if is_snapshot_conflict_cli_error(&e) || is_sqlite_recovery_error_message(&msg) {
                 probe_error_was_inconclusive = true;
                 false
@@ -14644,6 +15328,15 @@ where
             Err(error @ CliError::Io(_)) => return Err(error),
             Err(e) => {
                 let msg = e.to_string();
+                if mcp_agent_mail_db::classify_db_error_message(&msg).class
+                    == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption
+                {
+                    return Err(CliError::Other(format!(
+                        "database health probe failed for absolute fallback {}: {msg}; {}",
+                        absolute_path.display(),
+                        mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE,
+                    )));
+                }
                 if is_snapshot_conflict_cli_error(&e) || is_sqlite_recovery_error_message(&msg) {
                     probe_error_was_inconclusive = true;
                 } else if mcp_agent_mail_db::is_lock_error(&msg) {
@@ -15350,6 +16043,11 @@ fn recover_sqlite_file_with_storage_root_admitted(
                     );
                     None
                 }
+                DoctorSalvageAttempt::Refused { detail, .. } => {
+                    return Err(CliError::Other(format!(
+                        "automatic archive reconstruction refused; original database is untouched: {detail}"
+                    )));
+                }
             };
             // Reconstruct into a temp file so the original is untouched on failure.
             let temp_reconstruct = next_doctor_artifact_path(path, "reconstruct", "sqlite3");
@@ -15368,7 +16066,15 @@ fn recover_sqlite_file_with_storage_root_admitted(
                     if let DoctorSalvageAttempt::Succeeded(artifact) = &salvage_attempt {
                         stats.warnings.push(artifact.detail.clone());
                     }
+                    if let Err(error) = stats.require_recovery_state() {
+                        preserve_doctor_temp_sqlite_artifact(&temp_reconstruct);
+                        return Err(CliError::Other(format!(
+                            "automatic archive reconstruction refused; original database is untouched at {}: {error}",
+                            path.display()
+                        )));
+                    }
                     ftui_runtime::ftui_println!("Reconstruction complete: {}", stats);
+                    print_doctor_reconstruct_recovery_state(&stats);
                     if !stats.warnings.is_empty() {
                         for warning in &stats.warnings {
                             ftui_runtime::ftui_eprintln!("Warning: {warning}");
@@ -16013,7 +16719,6 @@ fn open_db_sync_with_database_url_with_path(
     open_db_sync_with_database_url_and_storage_root_with_path(database_url, None)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn open_db_sync_with_database_url_and_storage_root(
     database_url: &str,
     storage_root_override: Option<&Path>,
@@ -16135,7 +16840,8 @@ fn open_db_sync_after_mutation_locks(
                 return Err(init_error);
             }
         }
-        let (reopened, resolved_path) = open_sqlite_with_fallback(&opened_path)?;
+        let (reopened, resolved_path) =
+            open_sqlite_with_fallback_and_storage_root(&opened_path, storage_root_override)?;
         return maybe_reconcile_sync_opened_sqlite_archive_drift(
             reopened,
             resolved_path,
@@ -16294,7 +17000,8 @@ struct CanonicalSnapshotSource {
     actual_path: PathBuf,
     reported_path: PathBuf,
     kind: CanonicalSnapshotSourceKind,
-    _snapshot_dir: Option<tempfile::TempDir>,
+    receipt_state_preserved: bool,
+    _snapshot_dir: Option<mcp_agent_mail_db::pool::EphemeralSnapshotTempDir>,
     _staged_family: Option<mcp_agent_mail_db::pool::SqliteHealthProbeSource>,
 }
 
@@ -16304,9 +17011,13 @@ impl std::fmt::Debug for CanonicalSnapshotSource {
             .field("actual_path", &self.actual_path)
             .field("reported_path", &self.reported_path)
             .field("kind", &self.kind)
+            .field("receipt_state_preserved", &self.receipt_state_preserved)
             .field(
                 "snapshot_dir",
-                &self._snapshot_dir.as_ref().map(tempfile::TempDir::path),
+                &self
+                    ._snapshot_dir
+                    .as_ref()
+                    .map(mcp_agent_mail_db::pool::EphemeralSnapshotTempDir::path),
             )
             .field("staged_family", &self._staged_family.is_some())
             .finish()
@@ -16348,12 +17059,29 @@ fn canonical_snapshot_tempdir_in(
         })
 }
 
+fn canonical_mailbox_snapshot_tempdir(
+    kind: mcp_agent_mail_db::pool::EphemeralSnapshotKind,
+    context: &str,
+) -> CliResult<mcp_agent_mail_db::pool::EphemeralSnapshotTempDir> {
+    let temp_root = mcp_agent_mail_db::pool::snapshot_temp_root();
+    mcp_agent_mail_db::pool::EphemeralSnapshotTempDir::new_in(kind, &temp_root).map_err(|error| {
+        CliError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "{context}: TMPDIR unusable at {}: {error}",
+                temp_root.display()
+            ),
+        ))
+    })
+}
+
 impl CanonicalSnapshotSource {
     fn live(path: PathBuf) -> Self {
         Self {
             actual_path: path.clone(),
             reported_path: path,
             kind: CanonicalSnapshotSourceKind::LiveSqlite,
+            receipt_state_preserved: true,
             _staged_family: None,
             _snapshot_dir: None,
         }
@@ -16365,7 +17093,10 @@ impl CanonicalSnapshotSource {
         live_salvage_db_path: Option<&Path>,
         context: &str,
     ) -> CliResult<Self> {
-        let snapshot_dir = canonical_snapshot_tempdir("canonical-mailbox-snapshot-", context)?;
+        let snapshot_dir = canonical_mailbox_snapshot_tempdir(
+            mcp_agent_mail_db::pool::EphemeralSnapshotKind::Mailbox,
+            context,
+        )?;
         let actual_path = snapshot_dir.path().join("mailbox.sqlite3");
         let reconstruct = live_salvage_db_path.map_or_else(
             || mcp_agent_mail_db::reconstruct_from_archive(&actual_path, storage_root),
@@ -16377,7 +17108,7 @@ impl CanonicalSnapshotSource {
                 )
             },
         );
-        reconstruct.map_err(|e| {
+        let stats = reconstruct.map_err(|e| {
             CliError::Other(format!(
                 "{context} archive snapshot reconstruction failed: {e}"
             ))
@@ -16386,6 +17117,7 @@ impl CanonicalSnapshotSource {
             actual_path,
             reported_path,
             kind: CanonicalSnapshotSourceKind::ArchiveSnapshot,
+            receipt_state_preserved: stats.has_receipt_state(),
             _staged_family: None,
             _snapshot_dir: Some(snapshot_dir),
         })
@@ -16396,13 +17128,17 @@ impl CanonicalSnapshotSource {
         source_path: &Path,
         context: &str,
     ) -> CliResult<Self> {
-        let snapshot_dir = canonical_snapshot_tempdir("canonical-mailbox-full-snapshot-", context)?;
+        let snapshot_dir = canonical_mailbox_snapshot_tempdir(
+            mcp_agent_mail_db::pool::EphemeralSnapshotKind::FullMailbox,
+            context,
+        )?;
         let actual_path = snapshot_dir.path().join("mailbox.sqlite3");
         vacuum_live_franken_sqlite_into_snapshot(source_path, &actual_path, context)?;
         Ok(Self {
             actual_path,
             reported_path,
             kind: CanonicalSnapshotSourceKind::LiveSnapshot,
+            receipt_state_preserved: true,
             _staged_family: None,
             _snapshot_dir: Some(snapshot_dir),
         })
@@ -16454,6 +17190,7 @@ impl CanonicalSnapshotSource {
             actual_path,
             reported_path,
             kind: CanonicalSnapshotSourceKind::StagedFamilyCopy,
+            receipt_state_preserved: true,
             _snapshot_dir: None,
             _staged_family: Some(staged),
         })
@@ -16469,6 +17206,33 @@ impl CanonicalSnapshotSource {
 
     fn uses_archive_snapshot(&self) -> bool {
         matches!(self.kind, CanonicalSnapshotSourceKind::ArchiveSnapshot)
+    }
+
+    fn require_receipt_state(&self) -> CliResult<()> {
+        if !self.receipt_state_preserved {
+            return Err(CliError::Other(
+                "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish read/ack state; unread and pending-ack reads are unavailable until the mailbox is recovered. Unfiltered message history remains readable."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_delivery_cursor_state(&self) -> CliResult<()> {
+        match self.kind {
+            CanonicalSnapshotSourceKind::LiveSqlite
+            | CanonicalSnapshotSourceKind::LiveSnapshot
+            | CanonicalSnapshotSourceKind::StagedFamilyCopy => Ok(()),
+            // Even complete live salvage can append archive-only deliveries
+            // to this private ledger. Their sequences have never belonged to
+            // the live mailbox. Receipt preservation does not prove cursor
+            // continuity, and publishing a rebased archive tail would make
+            // the next fallback rebuild expire the cursor we just returned.
+            CanonicalSnapshotSourceKind::ArchiveSnapshot => Err(CliError::Other(
+                "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish durable delivery cursors; recover the mailbox before polling inbox-events. Unfiltered message history remains readable."
+                    .to_string(),
+            )),
+        }
     }
 
     fn create_share_snapshot_context(
@@ -16923,13 +17687,17 @@ fn resolve_canonical_snapshot_source_with_database_url(
 
 struct CanonicalReadDb {
     conn: mcp_agent_mail_db::pool::GuardedReadOnlyConn,
-    _source: CanonicalSnapshotSource,
+    source: CanonicalSnapshotSource,
     _mailbox_read_locks: CliMailboxReadLocks,
 }
 
 impl CanonicalReadDb {
     fn conn(&self) -> &mcp_agent_mail_db::pool::GuardedReadOnlyConn {
         &self.conn
+    }
+
+    fn require_receipt_state(&self) -> CliResult<()> {
+        self.source.require_receipt_state()
     }
 }
 
@@ -16999,7 +17767,7 @@ fn open_db_sync_canonical_read_with_database_url(
     let conn = source.open_read_only(context)?;
     Ok(CanonicalReadDb {
         conn,
-        _source: source,
+        source,
         _mailbox_read_locks: mailbox_read_locks,
     })
 }
@@ -17018,7 +17786,9 @@ fn open_db_async_canonical_read_with_database_url(
     let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
     pool_cfg.database_url = sqlite_url_from_path(source.actual_path());
     pool_cfg.storage_root = Some(storage_root);
-    let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
+    // The private snapshot and its pool are command-scoped. The runtime
+    // factory retains pools between requests, outliving this directory owner.
+    let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
         .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
         .with_search_identity_path(&source.reported_path().display().to_string());
     Ok(CanonicalReadPool {
@@ -17043,7 +17813,9 @@ fn open_db_sync_async_canonical_read_with_database_url(
     let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
     pool_cfg.database_url = sqlite_url_from_path(source.actual_path());
     pool_cfg.storage_root = Some(storage_root);
-    let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
+    // Keep pooled connections under the same command-scoped owner as `conn`
+    // and the snapshot; a process-resident runtime pool would pin its files.
+    let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
         .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
         .with_search_identity_path(&source.reported_path().display().to_string());
     Ok(CanonicalReadDbPool {
@@ -17162,7 +17934,7 @@ fn open_atc_explain_read_db_with_database_url(database_url: &str) -> CliResult<C
     let conn = source.open_read_only("ATC explain snapshot")?;
     Ok(CanonicalReadDb {
         conn,
-        _source: source,
+        source,
         _mailbox_read_locks: mailbox_read_locks,
     })
 }
@@ -17174,6 +17946,14 @@ struct CanonicalReadInboxDb {
 impl CanonicalReadInboxDb {
     fn conn(&self) -> &mcp_agent_mail_db::pool::GuardedReadOnlyConn {
         self.read_db.conn()
+    }
+
+    fn require_receipt_state(&self) -> CliResult<()> {
+        self.read_db.require_receipt_state()
+    }
+
+    fn require_delivery_cursor_state(&self) -> CliResult<()> {
+        self.read_db.source.require_delivery_cursor_state()
     }
 }
 
@@ -18772,6 +19552,7 @@ struct AtcSimulateStratumSummary {
 #[derive(Debug, Clone, serde::Serialize)]
 struct AtcSimulateDecisionDelta {
     decision_id: u64,
+    trace_id: String,
     subject: String,
     project_key: Option<String>,
     created_at: String,
@@ -18996,12 +19777,16 @@ fn format_atc_json_value(value: &serde_json::Value) -> String {
 fn query_atc_decision_rows(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
     decision_id: u64,
+    trace_id: Option<&str>,
 ) -> CliResult<Vec<mcp_agent_mail_db::sqlmodel_core::Row>> {
     let sql_decision_id = i64::try_from(decision_id).map_err(|_| {
         CliError::InvalidArgument(format!(
             "decision_id exceeds SQLite INTEGER range: {decision_id}"
         ))
     })?;
+    let trace_value = trace_id.map_or(mcp_agent_mail_db::sqlmodel_core::Value::Null, |value| {
+        mcp_agent_mail_db::sqlmodel_core::Value::Text(value.to_string())
+    });
     conn.query_sync(
         "SELECT \
             experience_id, effect_id, state, subsystem, decision_class, subject, project_key, \
@@ -19011,11 +19796,13 @@ fn query_atc_decision_rows(
             resolved_ts, context_json, claim_id, evidence_id, trace_id, posterior_json, \
             non_execution_json \
          FROM atc_experiences \
-         WHERE decision_id = ? \
+         WHERE decision_id = ? AND (? IS NULL OR trace_id = ?) \
          ORDER BY experience_id ASC",
-        &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(
-            sql_decision_id,
-        )],
+        &[
+            mcp_agent_mail_db::sqlmodel_core::Value::BigInt(sql_decision_id),
+            trace_value.clone(),
+            trace_value,
+        ],
     )
     .map_err(|error| {
         CliError::Other(format!(
@@ -19028,6 +19815,16 @@ fn build_atc_explain_report(
     decision_id: u64,
     rows: &[mcp_agent_mail_db::sqlmodel_core::Row],
 ) -> CliResult<AtcExplainReport> {
+    let trace_ids = rows
+        .iter()
+        .map(|row| atc_row_text_idx(row, 27))
+        .collect::<BTreeSet<_>>();
+    if trace_ids.len() > 1 {
+        return Err(CliError::InvalidArgument(format!(
+            "ATC decision {decision_id} matches multiple traces; select one with --trace-id: {}",
+            trace_ids.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
     let latest = rows
         .last()
         .ok_or_else(|| CliError::Other(format!("ATC decision {decision_id} not found")))?;
@@ -19599,7 +20396,8 @@ fn build_atc_simulation_report(
     let subject_filter = subject.map(str::trim).filter(|value| !value.is_empty());
     let simulated_policy = bundle.candidate.as_ref().unwrap_or(&bundle.incumbent);
 
-    let mut latest_by_decision = BTreeMap::<u64, mcp_agent_mail_core::ExperienceRow>::new();
+    let mut latest_by_decision =
+        BTreeMap::<(u64, String), mcp_agent_mail_core::ExperienceRow>::new();
     let mut experiences_considered = 0usize;
     for row in rows {
         if row.created_ts_micros < since_micros {
@@ -19613,7 +20411,7 @@ fn build_atc_simulation_report(
         }
         experiences_considered += 1;
         latest_by_decision
-            .entry(row.decision_id)
+            .entry((row.decision_id, row.trace_id.clone()))
             .and_modify(|current| {
                 if row.experience_id > current.experience_id {
                     *current = row.clone();
@@ -19687,6 +20485,7 @@ fn build_atc_simulation_report(
 
         deltas.push(AtcSimulateDecisionDelta {
             decision_id: row.decision_id,
+            trace_id: row.trace_id.clone(),
             subject: row.subject.clone(),
             project_key: row.project_key.clone(),
             created_at: mcp_agent_mail_db::micros_to_iso(row.created_ts_micros),
@@ -19733,6 +20532,7 @@ fn build_atc_simulation_report(
                     .total_cmp(&left.expected_loss_delta.abs())
             })
             .then_with(|| left.decision_id.cmp(&right.decision_id))
+            .then_with(|| left.trace_id.cmp(&right.trace_id))
     });
     let notable_divergences = deltas.iter().take(10).cloned().collect::<Vec<_>>();
 
@@ -19862,8 +20662,9 @@ fn render_atc_simulate_report(report: &AtcSimulateReport) {
         ftui_runtime::ftui_println!("Notable divergences");
         for delta in &report.notable_divergences {
             ftui_runtime::ftui_println!(
-                "  decision {} {} {} -> {} (delta {:.3})",
+                "  decision {} trace {} {} {} -> {} (delta {:.3})",
                 delta.decision_id,
+                delta.trace_id,
                 delta.subject,
                 delta.recorded_action,
                 delta.proposed_action,
@@ -19893,7 +20694,11 @@ fn render_atc_simulate_report(report: &AtcSimulateReport) {
 
 fn handle_atc(action: AtcCommand) -> CliResult<()> {
     match action {
-        AtcCommand::Explain { decision_id, json } => {
+        AtcCommand::Explain {
+            decision_id,
+            trace_id,
+            json,
+        } => {
             let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
             // Preserve the precondition that the mailbox DB is openable (fail
             // fast with the usual diagnostics if not), but read ATC telemetry
@@ -19906,17 +20711,22 @@ fn handle_atc(action: AtcCommand) -> CliResult<()> {
                     mcp_agent_mail_db::pool::open_atc_sidecar_conn(&resolved.canonical_path)
                 });
             let rows = match atc_conn.as_ref() {
-                Some(conn) => query_atc_decision_rows(conn, decision_id)?,
+                Some(conn) => query_atc_decision_rows(conn, decision_id, trace_id.as_deref())?,
                 None => Vec::new(),
             };
             if rows.is_empty() {
+                let message = trace_id.as_ref().map_or_else(
+                    || format!("ATC decision not found: {decision_id}"),
+                    |trace_id| format!("ATC decision not found: {decision_id} (trace {trace_id})"),
+                );
                 let payload = serde_json::json!({
                     "decision_id": decision_id,
+                    "trace_id": trace_id,
                     "found": false,
-                    "error": format!("ATC decision not found: {decision_id}"),
+                    "error": message,
                 });
                 output::json_or_table(json, &payload, || {
-                    ftui_runtime::ftui_println!("ATC decision not found: {decision_id}");
+                    ftui_runtime::ftui_println!("{message}");
                 });
                 return Err(CliError::ExitCode(1));
             }
@@ -20555,7 +21365,7 @@ fn try_proxy_file_reservations_mutation(
 ) -> CliResult<Option<serde_json::Value>> {
     let server_config = mcp_agent_mail_core::config::Config::from_env();
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
-    let server_url = local_server_url(&server_config);
+    let server_url = local_server_url(&server_config)?;
     let bearer = local_server_bearer_token(&server_config);
 
     let Some((tool_name, command_label, arguments)) = file_reservations_proxy_request(action)
@@ -21213,6 +22023,7 @@ fn handle_acks(action: AcksCommand) -> CliResult<()> {
         Some(&config.storage_root),
         "acks",
     )?;
+    opened.require_receipt_state()?;
     handle_acks_with_conn(opened.conn(), action)
 }
 
@@ -21421,7 +22232,13 @@ fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
         let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
         let _mailbox_mutation_locks = acquire_cli_mailbox_mutation_locks(&cfg.database_url, None)?;
         let conn = open_db_sync_while_holding_mailbox_lock()?;
-        return handle_contacts_with_conn(&conn, action);
+        let root = cfg.resolved_storage_root();
+        let recovery_root = (cfg
+            .sqlite_path()
+            .map_err(|error| CliError::Other(format!("bad database URL: {error}")))?
+            != ":memory:")
+            .then_some(root.as_path());
+        return handle_contacts_with_conn_and_recovery(&conn, action, recovery_root);
     }
 
     let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
@@ -21443,6 +22260,14 @@ fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
 fn handle_contacts_with_conn(
     conn: &mcp_agent_mail_db::DbConn,
     action: ContactsCommand,
+) -> CliResult<()> {
+    handle_contacts_with_conn_and_recovery(conn, action, None)
+}
+
+fn handle_contacts_with_conn_and_recovery(
+    conn: &mcp_agent_mail_db::DbConn,
+    action: ContactsCommand,
+    recovery_root: Option<&Path>,
 ) -> CliResult<()> {
     let now_us = mcp_agent_mail_db::timestamps::now_micros();
 
@@ -21534,6 +22359,11 @@ fn handle_contacts_with_conn(
                 .and_then(|row| row.get_named::<i64>("expires_ts").ok())
                 .map(mcp_agent_mail_db::timestamps::micros_to_iso);
 
+            if let Some(root) = recovery_root {
+                mcp_agent_mail_db::recovery_state::persist_contact(conn, root, from_id, to_id)
+                    .map_err(|error| CliError::Other(error.to_string()))?;
+            }
+
             let result = serde_json::json!({
                 "from": from_agent.clone(),
                 "to": to_agent.clone(),
@@ -21599,6 +22429,11 @@ fn handle_contacts_with_conn(
                     "no contact request from `{from_agent}` to `{agent_name}` in project \
                      `{project_key}`; nothing to respond to"
                 )));
+            }
+
+            if let Some(root) = recovery_root {
+                mcp_agent_mail_db::recovery_state::persist_contact(conn, root, from_id, to_id)
+                    .map_err(|error| CliError::Other(error.to_string()))?;
             }
 
             let result = serde_json::json!({
@@ -21777,7 +22612,7 @@ fn handle_contacts_with_conn(
 fn try_proxy_contacts_mutation(action: &ContactsCommand) -> CliResult<bool> {
     let server_config = mcp_agent_mail_core::config::Config::from_env();
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
-    let server_url = local_server_url(&server_config);
+    let server_url = local_server_url(&server_config)?;
     let bearer = local_server_bearer_token(&server_config);
 
     let (tool_name, command_label, arguments) = match action {
@@ -22041,7 +22876,7 @@ async fn try_proxy_contact_handshake(
 ) -> CliResult<Option<serde_json::Value>> {
     let server_config = mcp_agent_mail_core::config::Config::from_env();
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
-    let server_url = local_server_url(&server_config);
+    let server_url = local_server_url(&server_config)?;
     let bearer = local_server_bearer_token(&server_config);
 
     let mut arguments = serde_json::Map::new();
@@ -22098,6 +22933,10 @@ async fn try_proxy_contact_handshake(
 // Beads integration
 // ---------------------------------------------------------------------------
 
+fn is_beads_dir_name(name: &std::ffi::OsStr) -> bool {
+    name == ".beads" || name == "_beads"
+}
+
 fn resolve_beads_dir(path: Option<&Path>) -> CliResult<PathBuf> {
     let start = match path {
         Some(p) => p.to_path_buf(),
@@ -22109,11 +22948,7 @@ fn resolve_beads_dir(path: Option<&Path>) -> CliResult<PathBuf> {
     // workspace, not ancestor discovery. Validate without following arbitrary
     // symlinks, and accept only a self-redirect so an explicit path cannot be
     // silently rebound to an unrelated workspace.
-    if path.is_some()
-        && start
-            .file_name()
-            .is_some_and(beads_rust::config::is_beads_dir_name)
-    {
+    if path.is_some() && start.file_name().is_some_and(is_beads_dir_name) {
         let absolute = if start.is_absolute() {
             start.clone()
         } else {
@@ -22128,10 +22963,7 @@ fn resolve_beads_dir(path: Option<&Path>) -> CliResult<PathBuf> {
                 absolute.display()
             ))
         })?;
-        if !canonical
-            .file_name()
-            .is_some_and(beads_rust::config::is_beads_dir_name)
-        {
+        if !canonical.file_name().is_some_and(is_beads_dir_name) {
             return Err(CliError::InvalidArgument(format!(
                 "explicit beads directory resolved to an invalid target: {}",
                 canonical.display()
@@ -22147,27 +22979,13 @@ fn resolve_beads_dir(path: Option<&Path>) -> CliResult<PathBuf> {
                 redirect_path.display()
             )));
         }
-        if let Some(redirect) =
-            beads_rust::config::routing::read_redirect(&canonical).map_err(|e| {
-                CliError::InvalidArgument(format!(
-                    "cannot read explicit beads redirect {}: {e}",
-                    redirect_path.display()
-                ))
-            })?
-        {
-            let redirect = std::fs::canonicalize(&redirect).map_err(|e| {
-                CliError::InvalidArgument(format!(
-                    "cannot resolve explicit beads redirect {}: {e}",
-                    redirect.display()
-                ))
-            })?;
-            if redirect != canonical {
-                return Err(CliError::InvalidArgument(format!(
-                    "explicit beads directory {} redirects to a different workspace {}; pass the target project path explicitly",
-                    canonical.display(),
-                    redirect.display()
-                )));
-            }
+        let selected = discover_beads_dir_via_cli(&canonical, Some(&canonical))?;
+        if selected != canonical {
+            return Err(CliError::InvalidArgument(format!(
+                "explicit beads directory {} redirects to a different workspace {}; pass the target project path explicitly",
+                canonical.display(),
+                selected.display()
+            )));
         }
         return Ok(canonical);
     }
@@ -22204,25 +23022,11 @@ fn resolve_beads_dir(path: Option<&Path>) -> CliResult<PathBuf> {
         )));
     }
 
-    let beads_dir = beads_rust::config::discover_beads_dir(Some(&start)).map_err(|e| {
-        CliError::InvalidArgument(format!(
-            "no beads directory found from {}: {e}",
-            start.display()
-        ))
-    })?;
-    std::fs::canonicalize(&beads_dir).map_err(|e| {
-        CliError::InvalidArgument(format!(
-            "cannot resolve beads directory {}: {e}",
-            beads_dir.display()
-        ))
-    })
+    discover_beads_dir_via_cli(&start, None)
 }
 
 fn beads_project_dir(beads_dir: &Path) -> PathBuf {
-    if beads_dir
-        .file_name()
-        .is_some_and(beads_rust::config::is_beads_dir_name)
-    {
+    if beads_dir.file_name().is_some_and(is_beads_dir_name) {
         beads_dir
             .parent()
             .map(Path::to_path_buf)
@@ -22245,19 +23049,11 @@ fn br_cli_path() -> PathBuf {
     PathBuf::from("br")
 }
 
-fn br_json_command(beads_dir: &Path, args: &[String]) -> Result<std::process::Command, String> {
-    let beads_dir_utf8 = beads_dir.to_str().ok_or_else(|| {
-        format!(
-            "cannot pin br to non-UTF-8 beads directory {}; Beads currently reads BEADS_DIR as UTF-8",
-            beads_dir.display()
-        )
-    })?;
-    let project_dir = beads_project_dir(beads_dir);
+fn br_base_command(working_dir: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(br_cli_path());
     command
-        .current_dir(project_dir)
+        .current_dir(working_dir)
         .env("RUST_LOG", "error")
-        .env("BEADS_DIR", beads_dir_utf8)
         .env_remove("BEADS_DB")
         .env_remove("BD_DB")
         .env_remove("BD_DATABASE")
@@ -22268,13 +23064,28 @@ fn br_json_command(beads_dir: &Path, args: &[String]) -> Result<std::process::Co
             "--allow-stale",
             "--no-auto-import",
             "--no-auto-flush",
-        ])
-        .args(args);
+        ]);
+    command
+}
+
+fn br_json_command(beads_dir: &Path, args: &[String]) -> Result<std::process::Command, String> {
+    let beads_dir_utf8 = beads_dir.to_str().ok_or_else(|| {
+        format!(
+            "cannot pin br to non-UTF-8 beads directory {}; Beads currently reads BEADS_DIR as UTF-8",
+            beads_dir.display()
+        )
+    })?;
+    let mut command = br_base_command(&beads_project_dir(beads_dir));
+    command.env("BEADS_DIR", beads_dir_utf8).args(args);
     Ok(command)
 }
 
 fn run_br_json(beads_dir: &Path, args: &[String]) -> Result<serde_json::Value, String> {
-    let output = br_json_command(beads_dir, args)?
+    br_command_json(br_json_command(beads_dir, args)?)
+}
+
+fn br_command_json(mut command: std::process::Command) -> Result<serde_json::Value, String> {
+    let output = command
         .output()
         .map_err(|e| format!("failed to execute br: {e}"))?;
 
@@ -22294,6 +23105,58 @@ fn run_br_json(beads_dir: &Path, args: &[String]) -> Result<serde_json::Value, S
     serde_json::from_slice(&output.stdout).map_err(|e| {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         format!("failed to parse br JSON output: {e}; output={stdout}")
+    })
+}
+
+fn discover_beads_dir_via_cli(start: &Path, pinned: Option<&Path>) -> CliResult<PathBuf> {
+    // `where` can inspect SQLite to infer a prefix, even with --no-db. Config
+    // paths need only directory/config metadata and use the same discovery and
+    // redirect rules as the installed CLI that handles every subsequent query.
+    let args = ["--no-db", "config", "path"].map(str::to_string);
+    let working_dir = pinned.map_or_else(|| start.to_path_buf(), beads_project_dir);
+    let result = (|| -> Result<PathBuf, String> {
+        let command = if let Some(beads_dir) = pinned {
+            br_json_command(beads_dir, &args)?
+        } else {
+            let mut command = br_base_command(&working_dir);
+            command.args(&args);
+            command
+        };
+        let value = br_command_json(command)?;
+        let config_path = match value.get("project_config") {
+            Some(serde_json::Value::String(path)) => path.as_str(),
+            Some(serde_json::Value::Null) => {
+                return Err(
+                    "no beads directory found; run br init in the project directory".to_string(),
+                );
+            }
+            _ => return Err("br reported no project config path".to_string()),
+        };
+        // br prints paths with Path::display(), which loses invalid UTF-8.
+        // Implicit discovery cannot distinguish that spelling from a different
+        // real workspace. Exact mode can verify even a literal U+FFFD name
+        // against the caller's canonical path before any data query.
+        if pinned.is_none() && config_path.contains('\u{fffd}') {
+            return Err(
+                "br reported a replacement character in its config path; pass an explicit UTF-8 project path so its identity can be verified"
+                    .to_string(),
+            );
+        }
+        let beads_dir = Path::new(config_path)
+            .parent()
+            .ok_or_else(|| "br reported no project config directory".to_string())?;
+        std::fs::canonicalize(working_dir.join(beads_dir)).map_err(|error| {
+            format!(
+                "cannot resolve beads directory {}: {error}",
+                beads_dir.display()
+            )
+        })
+    })();
+    result.map_err(|error| {
+        CliError::InvalidArgument(format!(
+            "cannot discover beads directory from {}: {error}",
+            start.display()
+        ))
     })
 }
 
@@ -22515,6 +23378,12 @@ fn handle_beads_show(
         .map_err(|e| CliError::Other(format!("br query failed: {e}")))?;
 
     output::emit_output(&issue, fmt, || {
+        // `br show <id>` returns a one-element array. Keep that complete wire
+        // value for JSON/TOON, but render the issue itself in the table view.
+        let issue = issue
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&issue);
         output::section(&format!(
             "{}: {}",
             issue.get("id").and_then(|v| v.as_str()).unwrap_or(&id),
@@ -22830,10 +23699,33 @@ fn migrate_format_needs_conversion_attempt(
     format.needs_migration() || migrate_format_requires_force(format)
 }
 
-fn ensure_sidecarless_sqlite_family_offline_for_format_detection(
+#[cfg(test)]
+type MigrationFormatReadObserver = Box<dyn FnMut(&Path, &'static str)>;
+
+#[cfg(test)]
+thread_local! {
+    static MIGRATION_FORMAT_READ_OBSERVER: std::cell::RefCell<Option<MigrationFormatReadObserver>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_migration_format_read(path: &Path, phase: &'static str) {
+    MIGRATION_FORMAT_READ_OBSERVER.with(|cell| {
+        if let Some(observer) = cell.borrow_mut().as_mut() {
+            observer(path, phase);
+        }
+    });
+}
+
+/// Retain the runtime's exclusive admission while a sidecarless database is
+/// read by canonical SQLite. A preflight alone cannot keep a server from
+/// entering between the ownership check and the first format query.
+/// Bare engine opens do not consult this cooperative activity authority;
+/// excluding them still requires a separate namespace reservation.
+fn acquire_migration_format_detection_locks(
     db_path: &Path,
     database_url: &str,
-) -> CliResult<()> {
+) -> CliResult<Option<CliMailboxMutationLocks>> {
     let context = "migration format detection";
     let franken_admitted = mcp_agent_mail_db::pool::is_franken_admitted_family(db_path, context)
         .map_err(|error| {
@@ -22843,7 +23735,7 @@ fn ensure_sidecarless_sqlite_family_offline_for_format_detection(
             ))
         })?;
     if franken_admitted {
-        return Ok(());
+        return Ok(None);
     }
 
     let sqlite_activity_path = resolve_mailbox_activity_sqlite_path(database_url)?;
@@ -22919,7 +23811,29 @@ fn ensure_sidecarless_sqlite_family_offline_for_format_detection(
         )));
     }
 
-    Ok(())
+    // Acquire after the read-only refusals above, then retain these guards
+    // through the canonical connection's complete lifetime. Contending
+    // startup or repair that wins the check/acquire race is refused here.
+    let storage_root_lock =
+        if should_lock_mailbox_storage_root(&sqlite_activity_path, &storage_root, None)
+            || should_lock_mailbox_storage_root(db_path, &storage_root, None)
+        {
+            acquire_doctor_mailbox_activity_lock_for_storage_root(&storage_root, false)?
+        } else {
+            None
+        };
+    // Lock the already selected source. Re-resolving DATABASE_URL here could
+    // choose a different legacy absolute fallback from the file being read.
+    let selected_path = if db_path.is_absolute() {
+        db_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(db_path)
+    };
+    let sqlite_lock = acquire_doctor_mailbox_activity_lock_for_sqlite_path(&selected_path, false)?;
+    Ok(Some(CliMailboxMutationLocks {
+        _storage_root_lock: storage_root_lock,
+        _sqlite_lock: sqlite_lock,
+    }))
 }
 
 fn handle_migrate_cmd(
@@ -22956,8 +23870,8 @@ fn handle_migrate_cmd(
         return Ok(());
     }
 
-    let mut resolved_path = resolve_sqlite_runtime_path(&path);
-    let mut db_path = PathBuf::from(&resolved_path);
+    let resolved_path = resolve_sqlite_runtime_path(&path);
+    let db_path = PathBuf::from(&resolved_path);
     if !db_path.exists() {
         if !check {
             return handle_migrate_with_database_url(&cfg.database_url);
@@ -22967,11 +23881,36 @@ fn handle_migrate_cmd(
         return Ok(());
     }
 
-    ensure_sidecarless_sqlite_family_offline_for_format_detection(&db_path, &cfg.database_url)?;
-    let (format_conn, opened_path) =
-        open_live_sqlite_read_only(&resolved_path, "migration format detection")?;
-    resolved_path = opened_path;
-    db_path = PathBuf::from(&resolved_path);
+    let format_detection_locks =
+        acquire_migration_format_detection_locks(&db_path, &cfg.database_url)?;
+    #[cfg(test)]
+    observe_migration_format_read(&db_path, "before_open");
+    // Keep the engine chosen by admission. If the namespace appears or
+    // disappears before this open, the bound opener refuses; a live
+    // Franken read must never silently fall back to an unlocked canonical
+    // read merely because its namespace disappeared.
+    let context = "migration format detection";
+    let format_conn = if format_detection_locks.is_some() {
+        mcp_agent_mail_db::pool::open_guarded_read_only_canonical_sqlite_file(&db_path, context)
+            .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::Canonical)
+    } else {
+        mcp_agent_mail_db::pool::open_guarded_read_only_franken_existing_file(&db_path, context)
+            .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::Franken)
+    }
+    .map_err(|error| {
+        CliError::Other(format!(
+            "{context}: cannot open DB at {resolved_path} read-only: {error}"
+        ))
+    })?;
+    format_conn
+        .execute_raw("PRAGMA busy_timeout = 20000;")
+        .map_err(|error| {
+            CliError::Other(format!(
+                "{context}: cannot configure DB at {resolved_path} read-only: {error}"
+            ))
+        })?;
+    #[cfg(test)]
+    observe_migration_format_read(&db_path, "read_open");
     let format = migrate::detect_timestamp_format(&format_conn)
         .map_err(|e| CliError::Other(format!("format detection failed: {e}")))?;
     drop(format_conn);
@@ -23005,7 +23944,12 @@ fn handle_migrate_cmd(
         ));
     }
 
-    let _mailbox_mutation_locks = acquire_cli_mailbox_mutation_locks(&cfg.database_url, None)?;
+    // Sidecarless detection already owns this admission. Keep it through
+    // migration instead of releasing/reacquiring or contending with ourselves.
+    let _mailbox_mutation_locks = match format_detection_locks {
+        Some(locks) => locks,
+        None => acquire_cli_mailbox_mutation_locks(&cfg.database_url, None)?,
+    };
 
     // Create a pristine backup before schema migration whenever conversion may be attempted.
     let mut backup_path = if needs_conversion_attempt {
@@ -24646,7 +25590,11 @@ fn extract_zip(archive_data: &[u8], dest_dir: &Path) -> Result<(), String> {
         let Some(enclosed_name) = file.enclosed_name() else {
             continue;
         };
-        let name = file.name().to_string(); // Keep original name for executable checks
+        // Keep original name for executable checks
+        let name = file
+            .name()
+            .map_err(|e| format!("zip entry name error: {e}"))?
+            .into_owned();
         let outpath = dest_dir.join(enclosed_name);
         if file.is_dir() {
             std::fs::create_dir_all(&outpath)
@@ -24985,6 +25933,7 @@ fn verify_install_dir_write_access(install_dir: &Path) -> Result<(), String> {
 /// Strategy: write new → rename old to .old.tmp → rename new to target (atomic).
 #[cfg(unix)]
 fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), String> {
+    refuse_symlink_replacement_target(target_path)?;
     let dir = target_path.parent().ok_or("no parent directory")?;
     let name = target_path
         .file_name()
@@ -25041,6 +25990,7 @@ fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), St
 /// new binary into place.
 #[cfg(windows)]
 fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), String> {
+    refuse_symlink_replacement_target(target_path)?;
     let dir = target_path.parent().ok_or("no parent directory")?;
     let name = target_path
         .file_name()
@@ -25078,32 +26028,115 @@ fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), St
     Ok(())
 }
 
+/// The file self-update must replace for the install path `path`.
+///
+/// A symlinked install (a stable link in a PATH directory pointing at the real
+/// binary) is updated through the link: the link's final target is replaced
+/// and the link itself is left intact. Renaming over the link instead turned
+/// it into a regular file and left the link's old target, which a supervised
+/// service may still run, on the previous version (GH#402). A link whose
+/// target is missing, or is not a regular file, is refused rather than
+/// guessed at.
+fn resolve_self_update_target(path: &Path) -> Result<PathBuf, String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(path.to_path_buf());
+        }
+        Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|error| {
+        format!(
+            "{} is a symlink whose target cannot be resolved ({error}); refusing to replace the link itself. Repair the link or reinstall with the installer.",
+            path.display()
+        )
+    })?;
+    let target_metadata = std::fs::symlink_metadata(&resolved)
+        .map_err(|error| format!("inspect symlink target {}: {error}", resolved.display()))?;
+    if !target_metadata.file_type().is_file() {
+        return Err(format!(
+            "{} is a symlink to {}, which is not a regular file; refusing to replace it",
+            path.display(),
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Replace both `am` and `mcp-agent-mail` binaries atomically.
 fn replace_binaries(release: &DownloadedRelease) -> Result<(), String> {
     let install_dir = find_install_dir()?;
+    replace_binaries_in(&install_dir, &release.am_binary, &release.server_binary)
+}
 
-    verify_install_dir_write_access(&install_dir)?;
-
+fn replace_binaries_in(
+    install_dir: &Path,
+    am_binary: &Path,
+    server_binary: &Path,
+) -> Result<(), String> {
     let (am_name, server_name) = if cfg!(windows) {
         ("am.exe", "mcp-agent-mail.exe")
     } else {
         ("am", "mcp-agent-mail")
     };
 
-    let am_target = install_dir.join(am_name);
-    let server_target = install_dir.join(server_name);
+    let am_install_path = install_dir.join(am_name);
+    let server_install_path = install_dir.join(server_name);
+    // Resolve both before replacing either, so a dangling link refuses the
+    // whole update instead of leaving the pair on different versions.
+    let am_target = resolve_self_update_target(&am_install_path)?;
+    let server_target = resolve_self_update_target(&server_install_path)?;
+
+    let mut verified_dirs: Vec<&Path> = Vec::new();
+    for target in [&am_target, &server_target] {
+        let dir = target
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+        if !verified_dirs.contains(&dir) {
+            verify_install_dir_write_access(dir)?;
+            verified_dirs.push(dir);
+        }
+    }
+
+    for (name, install_path, target) in [
+        (am_name, &am_install_path, &am_target),
+        (server_name, &server_install_path, &server_target),
+    ] {
+        if install_path == target {
+            ftui_runtime::ftui_eprintln!("Replacing {name}...");
+        } else {
+            ftui_runtime::ftui_eprintln!(
+                "{} is a symlink; updating its target {} and keeping the link",
+                install_path.display(),
+                target.display()
+            );
+        }
+    }
 
     // Replace am first
-    ftui_runtime::ftui_eprintln!("Replacing {am_name}...");
-    atomic_replace_binary(&release.am_binary, &am_target)?;
+    atomic_replace_binary(am_binary, &am_target)?;
 
     // Replace mcp-agent-mail
-    ftui_runtime::ftui_eprintln!("Replacing {server_name}...");
-    atomic_replace_binary(&release.server_binary, &server_target).map_err(|e| {
+    atomic_replace_binary(server_binary, &server_target).map_err(|e| {
         format!("{server_name} replacement failed ({e}); {am_name} was already updated")
     })?;
 
     Ok(())
+}
+
+/// Refuse to rename over a symlink: callers resolve install links first
+/// (GH#402), so a link here means it appeared after resolution.
+fn refuse_symlink_replacement_target(target_path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(target_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "refusing to replace symlink {} with a regular file; update its target instead",
+            target_path.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Full self-update: check, download, verify, and replace.
@@ -25467,6 +26500,7 @@ fn remove_storage_root_entry_for_reset(path: &Path) -> CliResult<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MailboxSupervisor {
     /// A systemd unit; `user` selects the per-user manager (`systemctl --user`).
+    #[cfg(any(test, target_os = "linux"))]
     Systemd { unit: String, user: bool },
     /// The LaunchAgent that `am service install` registers on macOS.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -25476,7 +26510,9 @@ enum MailboxSupervisor {
 impl MailboxSupervisor {
     fn display_name(&self) -> String {
         match self {
+            #[cfg(any(test, target_os = "linux"))]
             Self::Systemd { unit, user: true } => format!("{unit} (systemd user service)"),
+            #[cfg(any(test, target_os = "linux"))]
             Self::Systemd { unit, user: false } => format!("{unit} (systemd system service)"),
             Self::Launchd => format!("{LAUNCHD_LABEL} (launchd agent)"),
         }
@@ -25485,7 +26521,9 @@ impl MailboxSupervisor {
     /// The command an operator runs to start the unit by hand.
     fn manual_start_command(&self) -> String {
         match self {
+            #[cfg(any(test, target_os = "linux"))]
             Self::Systemd { unit, user: true } => format!("systemctl --user start {unit}"),
+            #[cfg(any(test, target_os = "linux"))]
             Self::Systemd { unit, user: false } => format!("sudo systemctl start {unit}"),
             Self::Launchd => "am service restart".to_string(),
         }
@@ -25581,9 +26619,11 @@ impl MailboxQuiesceHost for LiveMailboxQuiesceHost {
 
     fn stop_supervisor(&self, supervisor: &MailboxSupervisor) -> CliResult<()> {
         match supervisor {
+            #[cfg(any(test, target_os = "linux"))]
             MailboxSupervisor::Systemd { unit, user: true } => {
                 run_systemctl_user(&["stop", unit.as_str()])
             }
+            #[cfg(any(test, target_os = "linux"))]
             MailboxSupervisor::Systemd { unit, user: false } => {
                 run_cmd("systemctl", &["stop", unit.as_str()])
             }
@@ -25593,9 +26633,11 @@ impl MailboxQuiesceHost for LiveMailboxQuiesceHost {
 
     fn start_supervisor(&self, supervisor: &MailboxSupervisor) -> CliResult<()> {
         match supervisor {
+            #[cfg(any(test, target_os = "linux"))]
             MailboxSupervisor::Systemd { unit, user: true } => {
                 run_systemctl_user(&["start", unit.as_str()])
             }
+            #[cfg(any(test, target_os = "linux"))]
             MailboxSupervisor::Systemd { unit, user: false } => {
                 run_cmd("systemctl", &["start", unit.as_str()])
             }
@@ -26093,16 +27135,42 @@ struct BenchRunFailure {
 #[derive(Debug, Serialize)]
 struct BenchRunReport {
     summary: bench::BenchSummary,
+    timings: std::collections::BTreeMap<String, bench::TimingResult>,
     profile: bench::BenchProfile,
     warmup: u32,
     runs: u32,
     filter: Option<String>,
     baseline_path: Option<String>,
     save_baseline_path: Option<String>,
+    baseline_saved: bool,
     seed_report: Option<bench::BenchSeedReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seeded_database_route: Option<&'static str>,
     skipped: Vec<String>,
     failures: Vec<BenchRunFailure>,
     regression_count: usize,
+}
+
+fn write_bench_report(results_dir: &Path, timestamp: &str, encoded: &str) -> CliResult<PathBuf> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(results_dir)
+        .map_err(|err| CliError::Other(format!("failed to create benches/results: {err}")))?;
+    let report_path = results_dir.join(format!(
+        "summary_{}_{}_{}.json",
+        timestamp,
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    // Separate processes and repeated calls in one process retain distinct
+    // reports. Exclusive creation also preserves existing files on collision.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&report_path)
+        .map_err(|err| CliError::Other(format!("failed to create bench report: {err}")))?;
+    std::io::Write::write_all(&mut file, encoded.as_bytes())
+        .map_err(|err| CliError::Other(format!("failed to write bench report: {err}")))?;
+    Ok(report_path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26199,12 +27267,39 @@ fn handle_bench(
 
     let cwd = std::env::current_dir()
         .map_err(|err| CliError::Other(format!("failed to read current directory: {err}")))?;
+    let needs_seeded_db = configs.iter().any(|cfg| cfg.requires_seeded_db);
+    let condition_context = bench::BenchConditionContext {
+        stub_encoder_available: cwd.join("scripts/toon_stub_encoder.sh").is_file(),
+        seeded_database_available: needs_seeded_db,
+    };
+    let baseline_data = baseline
+        .as_ref()
+        .map(|path| {
+            bench::load_baseline(path)
+                .map_err(|err| CliError::Other(format!("failed to load baseline: {err}")))
+        })
+        .transpose()?;
+    // Admit the comparison before seeding or running any command. A missing
+    // reference must never look like a passing comparison and replace itself.
+    for cfg in &configs {
+        cfg.validate().map_err(|err| {
+            CliError::Other(format!("invalid benchmark config '{}': {err}", cfg.name))
+        })?;
+        if cfg.enabled_for(condition_context)
+            && let Some(data) = &baseline_data
+            && !data.contains_key(&cfg.name)
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "baseline has no entry for enabled benchmark '{}'",
+                cfg.name
+            )));
+        }
+    }
     let executable = std::env::current_exe()
         .map_err(|err| CliError::Other(format!("failed to resolve current executable: {err}")))?;
     let executable = executable.to_string_lossy().into_owned();
     let hardware = bench::HardwareInfo::detect();
 
-    let needs_seeded_db = configs.iter().any(|cfg| cfg.requires_seeded_db);
     let mut bench_env = std::collections::BTreeMap::new();
     let mut seed_report = None;
     let mut temp_workspace: Option<tempfile::TempDir> = None;
@@ -26231,7 +27326,8 @@ fn handle_bench(
             CliError::Other(format!("failed to create bench archive root: {err}"))
         })?;
         let database_url = format!("sqlite:///{}", db_path.display());
-        let conn = open_db_sync_with_database_url(&database_url)?;
+        let conn =
+            open_db_sync_with_database_url_and_storage_root(&database_url, Some(&storage_root))?;
         let report = bench::seed_bench_database(&conn, false)
             .map_err(|err| CliError::Other(format!("benchmark seed failed: {err}")))?;
         bench_env.insert("DATABASE_URL".to_string(), database_url);
@@ -26242,17 +27338,11 @@ fn handle_bench(
         seed_report = Some(report);
     }
 
-    let condition_context = bench::BenchConditionContext {
-        stub_encoder_available: cwd.join("scripts/toon_stub_encoder.sh").is_file(),
-        seeded_database_available: needs_seeded_db,
-    };
     let mut summary = bench::BenchSummary::new(hardware.clone());
+    let mut timings = std::collections::BTreeMap::new();
     let mut skipped = Vec::new();
     let mut failures = Vec::new();
     for cfg in &configs {
-        cfg.validate().map_err(|err| {
-            CliError::Other(format!("invalid benchmark config '{}': {err}", cfg.name))
-        })?;
         if !cfg.enabled_for(condition_context) {
             skipped.push(cfg.name.clone());
             continue;
@@ -26260,54 +27350,66 @@ fn handle_bench(
         let mut command = vec![executable.clone()];
         command.extend(cfg.command.iter().cloned());
         let command_display = command.join(" ");
+        let mut benchmark_env = bench_env.clone();
+        benchmark_env.extend(cfg.env.clone());
+        if cfg.requires_seeded_db {
+            // Use the CLI's existing no-server route for this private fixture.
+            // Inherited endpoints would otherwise select a different mailbox;
+            // the ordinary local-path ownership checks still apply.
+            benchmark_env.insert("HTTP_HOST".into(), "127.0.0.1".into());
+            benchmark_env.insert("HTTP_PORT".into(), NO_SERVER_PORT.to_string());
+            benchmark_env.insert(
+                "AGENT_MAIL_URL".into(),
+                local_server_url_from_parts("127.0.0.1", NO_SERVER_PORT, "/mcp/"),
+            );
+        }
         let params_json = serde_json::json!({
             "warmup": cfg.warmup,
             "runs": cfg.runs,
             "requires_seeded_db": cfg.requires_seeded_db,
             "conditional": cfg.conditional,
             "env": cfg.env,
+            "seeded_database_route": cfg.requires_seeded_db.then_some("local"),
         })
         .to_string();
         let signature =
             bench::fixture_signature(&cfg.name, &command_display, &params_json, &hardware);
-        let mut benchmark_env = bench_env.clone();
-        benchmark_env.extend(cfg.env.clone());
         match bench::run_timed(&command, cfg.warmup, cfg.runs, &benchmark_env, Some(&cwd)) {
-            Ok(timing) => match bench::BenchResult::from_samples(
-                cfg.name.clone(),
-                command_display,
-                &timing.samples_seconds,
-                signature,
-                None,
-            ) {
-                Ok(result) => summary.insert(result),
-                Err(err) => failures.push(BenchRunFailure {
+            Ok(timing) => {
+                match bench::BenchResult::from_timing(
+                    cfg.name.clone(),
+                    command_display,
+                    &timing,
+                    signature,
+                ) {
+                    Ok(result) => summary.insert(result),
+                    Err(err) => failures.push(BenchRunFailure {
+                        name: cfg.name.clone(),
+                        command: command.join(" "),
+                        error: err.to_string(),
+                    }),
+                }
+                timings.insert(cfg.name.clone(), timing);
+            }
+            Err(err) => {
+                let error = err.to_string();
+                if let bench::BenchTimingError::NoSuccessfulMeasurementRuns { timing, .. } = err {
+                    timings.insert(cfg.name.clone(), *timing);
+                }
+                failures.push(BenchRunFailure {
                     name: cfg.name.clone(),
                     command: command.join(" "),
-                    error: err.to_string(),
-                }),
-            },
-            Err(err) => failures.push(BenchRunFailure {
-                name: cfg.name.clone(),
-                command: command.join(" "),
-                error: err.to_string(),
-            }),
+                    error,
+                });
+            }
         }
     }
-    if summary.benchmarks.is_empty() {
+    if summary.benchmarks.is_empty() && failures.is_empty() {
         return Err(CliError::Other(
             "no benchmarks completed successfully; check failure diagnostics".to_string(),
         ));
     }
 
-    let baseline_data = if let Some(path) = baseline.as_ref() {
-        Some(
-            bench::load_baseline(path)
-                .map_err(|err| CliError::Other(format!("failed to load baseline: {err}")))?,
-        )
-    } else {
-        None
-    };
     if let Some(data) = baseline_data.as_ref() {
         bench::apply_baseline_comparison(
             &mut summary.benchmarks,
@@ -26315,38 +27417,46 @@ fn handle_bench(
             BENCH_DEFAULT_REGRESSION_THRESHOLD,
         );
     }
-    if let Some(path) = save_baseline.as_ref() {
-        bench::save_baseline(&summary.benchmarks, path)
-            .map_err(|err| CliError::Other(format!("failed to save baseline: {err}")))?;
-    }
-
     let regression_count = summary
         .benchmarks
         .values()
         .filter(|result| result.baseline.regression)
         .count();
+    let baseline_saved = if let Some(path) = save_baseline
+        .as_ref()
+        .filter(|_| failures.is_empty() && regression_count == 0)
+    {
+        bench::save_baseline(&summary.benchmarks, path)
+            .map_err(|err| CliError::Other(format!("failed to save baseline: {err}")))?;
+        true
+    } else {
+        false
+    };
+
     let report = BenchRunReport {
         summary,
+        timings,
         profile,
         warmup,
         runs,
         filter: filter.clone(),
         baseline_path: baseline.map(|path| path.to_string_lossy().into_owned()),
         save_baseline_path: save_baseline.map(|path| path.to_string_lossy().into_owned()),
+        baseline_saved,
         seed_report,
+        seeded_database_route: needs_seeded_db.then_some("local"),
         skipped,
         failures,
         regression_count,
     };
 
-    let results_dir = PathBuf::from("benches/results");
-    std::fs::create_dir_all(&results_dir)
-        .map_err(|err| CliError::Other(format!("failed to create benches/results: {err}")))?;
-    let report_path = results_dir.join(format!("summary_{}.json", report.summary.timestamp));
     let encoded = serde_json::to_string_pretty(&report)
         .map_err(|err| CliError::Other(format!("failed to encode bench report: {err}")))?;
-    std::fs::write(&report_path, &encoded)
-        .map_err(|err| CliError::Other(format!("failed to write bench report: {err}")))?;
+    let report_path = write_bench_report(
+        Path::new("benches/results"),
+        &report.summary.timestamp,
+        &encoded,
+    )?;
 
     output::emit_output(&report, fmt, || {
         ftui_runtime::ftui_println!(
@@ -26355,6 +27465,9 @@ fn handle_bench(
             report.warmup,
             report.runs
         );
+        if let Some(route) = report.seeded_database_route {
+            ftui_runtime::ftui_println!("seeded fixture route: {route}");
+        }
         ftui_runtime::ftui_println!(
             "{:<18} {:>9} {:>9} {:>9} {:>12}",
             "Benchmark",
@@ -27027,11 +28140,12 @@ fn resolve_deploy_tooling_repo_root(bundle_dir: &Path) -> CliResult<PathBuf> {
 fn git_common_dir(path: &Path) -> Option<PathBuf> {
     let value = git_output_text(path, &["rev-parse", "--git-common-dir"])?;
     let common = PathBuf::from(value);
+    // Git prints a relative common dir against the directory it ran in
+    // (`../.git` from a subdirectory), not against the repository root.
     let resolved = if common.is_absolute() {
         common
     } else {
-        let root = git_repo_root(path).unwrap_or_else(|| path.to_path_buf());
-        root.join(common)
+        path.join(common)
     };
     std::fs::canonicalize(&resolved).ok().or(Some(resolved))
 }
@@ -27359,37 +28473,25 @@ fn handle_projects_adopt_with_conn(
     );
 
     if !same_repo {
+        // GH#366: a refused plan is not an executable plan. Mark it next to
+        // the plan and exit nonzero, so a script cannot read a refusal as a
+        // planned or applied move.
+        ftui_runtime::ftui_println!("- Plan status: refused; nothing was changed");
         ftui_runtime::ftui_eprintln!(
             "Refusing to adopt: projects do not appear to belong to the same repository."
         );
-        return Ok(());
+        if source_common.is_none() || target_common.is_none() {
+            ftui_runtime::ftui_eprintln!(
+                "adopt only merges projects whose keys are checkouts of one Git repository \
+                 (same git-common-dir). A project key outside a Git repository cannot be \
+                 re-keyed; keep using its existing key."
+            );
+        }
+        return Err(CliError::ExitCode(1));
     }
 
-    // Safety contract: adoption is dry-run by default; --apply is required to mutate.
-    let effective_dry_run = !apply;
-    if effective_dry_run {
-        return Ok(());
-    }
-
-    let aliases_path = target_archive.join("aliases.json");
-    let mut alias_doc = load_project_alias_doc_for_update(&aliases_path)?;
-    let mut former_slugs: std::collections::BTreeSet<String> = alias_doc
-        .get("former_slugs")
-        .and_then(|value| value.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|value| value.as_str().map(ToString::to_string))
-                .collect::<std::collections::BTreeSet<_>>()
-        })
-        .unwrap_or_default();
-    former_slugs.insert(source_project.slug.clone());
-    alias_doc["former_slugs"] = serde_json::Value::Array(
-        former_slugs
-            .into_iter()
-            .map(serde_json::Value::String)
-            .collect(),
-    );
-
+    // --apply refuses an agent name present in both projects, so the dry run
+    // must report that plan as refused rather than executable.
     let duplicate_agent_rows = conn
         .query_sync(
             "SELECT s.name AS name FROM agents s \
@@ -27411,6 +28513,7 @@ fn handle_projects_adopt_with_conn(
         }
     }
     if !duplicate_agent_names.is_empty() {
+        ftui_runtime::ftui_println!("- Plan status: refused; nothing was changed");
         return Err(CliError::InvalidArgument(format!(
             "agent name conflicts in target project: {}",
             duplicate_agent_names
@@ -27419,6 +28522,32 @@ fn handle_projects_adopt_with_conn(
                 .join(", ")
         )));
     }
+
+    // Safety contract: adoption is dry-run by default; --apply is required to mutate.
+    let effective_dry_run = !apply;
+    if effective_dry_run {
+        ftui_runtime::ftui_println!("- Plan status: executable; rerun with --apply to perform it");
+        return Ok(());
+    }
+
+    let aliases_path = target_archive.join("aliases.json");
+    let mut alias_doc = load_project_alias_doc_for_update(&aliases_path)?;
+    let mut former_slugs: std::collections::BTreeSet<String> = alias_doc
+        .get("former_slugs")
+        .and_then(|value| value.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|value| value.as_str().map(ToString::to_string))
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    former_slugs.insert(source_project.slug.clone());
+    alias_doc["former_slugs"] = serde_json::Value::Array(
+        former_slugs
+            .into_iter()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
 
     std::fs::create_dir_all(&source_archive)?;
     std::fs::create_dir_all(&target_archive)?;
@@ -32475,45 +33604,31 @@ fn probe_local_jsonrpc_health(
 
 pub(crate) fn probe_local_jsonrpc_health_with_latency(
     config: &Config,
-) -> Option<(serde_json::Value, f64)> {
-    let urls = check_inbox_server_urls(&config.http_host, config.http_port, &config.http_path);
-    if urls.is_empty() {
-        return None;
-    }
-    let bearer = local_server_bearer_token(config);
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "doctor-health-check",
-        "method": "tools/call",
-        "params": {
-            "name": "health_check",
-            "arguments": {},
-        }
-    });
-
+) -> CliResult<Option<(serde_json::Value, f64)>> {
     context::run_async(async {
-        for url in &urls {
-            let start = std::time::Instant::now();
-            let response = post_jsonrpc_request(
-                url,
-                bearer.as_deref(),
-                &request,
+        let Some(session) =
+            reservation_read::ServerResourceSession::for_local_mailbox(config).await?
+        else {
+            return Ok(None);
+        };
+        let start = std::time::Instant::now();
+        let payload = session
+            .call_tool_with_timeout(
+                "health_check",
+                serde_json::json!({}),
                 DOCTOR_RUNTIME_JSONRPC_TIMEOUT_SECS,
             )
-            .await;
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            if let Ok(payload) = response
-                && parse_jsonrpc_error(&payload).is_none()
-                && let Some(result_payload) = payload.get("result").cloned()
-                && let Some(parsed) = coerce_tool_result_json(result_payload)
-            {
-                return Ok(Some((parsed, elapsed_ms)));
-            }
+            .await?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if !reservation_read::mailbox_config_matches(&payload, config)? {
+            return Err(CliError::Other(
+                "server health response names a different mailbox; refusing unverified health"
+                    .to_string(),
+            ));
         }
-        Ok(None)
+        session.verify_local_mailbox(config).await?;
+        Ok(Some((payload, elapsed_ms)))
     })
-    .ok()
-    .flatten()
 }
 
 fn sample_agent_mail_process_cpu(pids: &[u32]) -> (Vec<DoctorProcessSample>, Option<String>) {
@@ -33563,6 +34678,8 @@ fn is_reconstruct_promotion_refusal(err: &CliError) -> bool {
     let text = err.to_string();
     text.contains("reconstruction succeeded but final database promotion failed")
         || text.contains("would lose stable coordination keys")
+        || text.contains("reconstruction refused; original database is untouched")
+        || text.contains("automatic archive reconstruction refused")
 }
 
 fn doctor_archive_inventory_suffix(archive: &DoctorArchiveInventory) -> String {
@@ -34190,9 +35307,16 @@ fn doctor_require_recoverable_probe_error(error: &CliError) -> CliResult<()> {
         }
         _ => detail.as_str(),
     };
-    if matches!(error, CliError::Io(_))
-        || !mcp_agent_mail_db::classify_db_error_message(classification_detail).repairable
+    let classification = mcp_agent_mail_db::classify_db_error_message(classification_detail);
+    if !matches!(error, CliError::Io(_))
+        && classification.class == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption
     {
+        return Err(CliError::Other(format!(
+            "Database probe cannot validate WAL commit certificates: {detail}; {}",
+            mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE,
+        )));
+    }
+    if matches!(error, CliError::Io(_)) || !classification.repairable {
         return Err(CliError::Other(format!(
             "Database probe could not complete; automatic repair/reconstruction is not authorized by this failure: {detail}"
         )));
@@ -39101,6 +40225,24 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
 
 fn handle_mail(action: MailCommand) -> CliResult<()> {
     match action {
+        MailCommand::Count {
+            project_key,
+            format,
+            json,
+        } => {
+            let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
+            let config = Config::from_env();
+            let opened = open_db_sync_canonical_read_with_database_url(
+                &cfg.database_url,
+                Some(&config.storage_root),
+                "mail count",
+            )?;
+            handle_mail_count_sync(
+                opened.conn(),
+                &project_key,
+                output::CliOutputFormat::resolve(format, json),
+            )
+        }
         MailCommand::Status { .. } => {
             let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
             let config = Config::from_env();
@@ -39113,6 +40255,34 @@ fn handle_mail(action: MailCommand) -> CliResult<()> {
         }
         _ => context::run_async(async move { handle_mail_async(action).await }),
     }
+}
+
+fn handle_mail_count_sync(
+    conn: &impl mcp_agent_mail_db::pool::SyncQuery,
+    project_key: &str,
+    format: output::CliOutputFormat,
+) -> CliResult<()> {
+    let project = crate::context::resolve_project(conn, project_key)?;
+    let rows = conn
+        .query_sync(
+            "SELECT COUNT(*) AS cnt FROM messages WHERE project_id = ?",
+            &[sqlmodel_core::Value::BigInt(project.id)],
+        )
+        .map_err(|error| CliError::Other(format!("message count query failed: {error}")))?;
+    let count: i64 = rows
+        .first()
+        .ok_or_else(|| CliError::Other("message count query returned no row".into()))?
+        .get_named("cnt")
+        .map_err(|error| CliError::Other(format!("invalid message count: {error}")))?;
+    if count < 0 {
+        return Err(CliError::Other("message count must not be negative".into()));
+    }
+    let data = serde_json::json!({"project": project.slug, "count": count});
+    output::emit_output(&data, format, || {
+        output::kv("Project", &project.slug);
+        output::kv("Messages", &count.to_string());
+    });
+    Ok(())
 }
 
 fn archive_mail_status_counts(storage_root: &Path, slug: &str) -> Option<(i64, i64)> {
@@ -39933,11 +41103,13 @@ fn write_pending_send_receipt(
 async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
     let server_config = mcp_agent_mail_core::config::Config::from_env();
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
-    let server_url = local_server_url(&server_config);
+    let server_url = local_server_url(&server_config)?;
     let bearer = local_server_bearer_token(&server_config);
 
     match action {
-        MailCommand::Status { .. } => unreachable!("handled in sync path"),
+        MailCommand::Status { .. } | MailCommand::Count { .. } => {
+            unreachable!("handled in sync path")
+        }
 
         MailCommand::Send {
             project_key,
@@ -40662,7 +41834,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             // its worst-case fallback) snapshot + migrate + rebuild a fresh
             // Tantivy index for a single query, which scales with mailbox
             // size, not answer size.
-            let server_url = local_server_url(&server_config);
+            let server_url = local_server_url(&server_config)?;
             let bearer = local_server_bearer_token(&server_config);
             match try_call_server_tool(
                 &server_url,
@@ -40893,6 +42065,11 @@ fn build_server_register_agent_arguments(
         ("project_key".to_string(), serde_json::json!(project_key)),
         ("program".to_string(), serde_json::json!(program)),
         ("model".to_string(), serde_json::json!(model)),
+        // The CLI saves this privately before applying its output policy.
+        (
+            "return_registration_token".to_string(),
+            serde_json::json!(true),
+        ),
         (
             "attachments_policy".to_string(),
             serde_json::json!(attachments_policy),
@@ -40919,6 +42096,10 @@ fn build_server_create_agent_identity_arguments(
         ("project_key".to_string(), serde_json::json!(project_key)),
         ("program".to_string(), serde_json::json!(program)),
         ("model".to_string(), serde_json::json!(model)),
+        (
+            "return_registration_token".to_string(),
+            serde_json::json!(true),
+        ),
         (
             "attachments_policy".to_string(),
             serde_json::json!(attachments_policy),
@@ -41157,9 +42338,9 @@ fn normalize_cli_macro_agent_name_value(name: &str) -> CliResult<String> {
     let message = mcp_agent_mail_core::models::detect_agent_name_mistake(name).map_or_else(
         || {
             format!(
-                "Invalid agent name format: '{name}'. Agent names MUST be randomly generated \
-                     adjective+noun combinations (e.g., 'GreenLake', 'BlueDog'), NOT descriptive \
-                     names. Omit --agent-name to auto-generate a valid name."
+                "Invalid agent name format: '{name}'. Use an adjective+noun name \
+                     (e.g., 'GreenLake') or a safe task identifier (e.g., 'app-x-refactor', \
+                     'worker_42'). Omit --agent-name to auto-generate a valid name."
             )
         },
         |(_, message)| message,
@@ -41266,7 +42447,7 @@ fn handle_agents(action: AgentsCommand) -> CliResult<()> {
 
 async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
     let server_config = mcp_agent_mail_core::config::Config::from_env();
-    let server_url = local_server_url(&server_config);
+    let server_url = local_server_url(&server_config)?;
     let bearer = local_server_bearer_token(&server_config);
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
 
@@ -41278,6 +42459,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             name,
             task,
             attachments_policy,
+            show_token,
             format,
             json,
         } => {
@@ -41314,8 +42496,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                         &server_config,
                         &project_key,
                         &payload,
-                    );
-                    render_agent_payload(&payload, fmt);
+                    )?;
+                    render_agent_registration_payload(payload, fmt, show_token);
                     return Ok(());
                 }
                 ServerToolCall::Unavailable(message) => {
@@ -41365,6 +42547,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 None,
                 None,
                 None,
+                Some(true),
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -41373,8 +42556,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 &server_config,
                 &project_key,
                 &payload,
-            );
-            render_agent_payload(&payload, fmt);
+            )?;
+            render_agent_registration_payload(payload, fmt, show_token);
             Ok(())
         }
 
@@ -41385,6 +42568,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             name_hint,
             task,
             attachments_policy,
+            show_token,
             format,
             json,
         } => {
@@ -41420,8 +42604,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                         &server_config,
                         &project_key,
                         &payload,
-                    );
-                    render_agent_payload(&payload, fmt);
+                    )?;
+                    render_agent_registration_payload(payload, fmt, show_token);
                     return Ok(());
                 }
                 ServerToolCall::Unavailable(message) => {
@@ -41480,9 +42664,46 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 &server_config,
                 &project_key,
                 &payload,
-            );
-            render_agent_payload(&payload, fmt);
+            )?;
+            render_agent_registration_payload(payload, fmt, show_token);
             Ok(())
+        }
+
+        AgentsCommand::RotateToken {
+            project_key,
+            agent,
+            sender_token_file,
+            show_token,
+            format,
+            json,
+        } => {
+            handle_agent_token_change(
+                &server_config,
+                &project_key,
+                &agent,
+                sender_token_file.as_deref(),
+                AgentTokenChange::Rotate { show_token },
+                output::CliOutputFormat::resolve(format, json),
+            )
+            .await
+        }
+
+        AgentsCommand::RevokeToken {
+            project_key,
+            agent,
+            sender_token_file,
+            format,
+            json,
+        } => {
+            handle_agent_token_change(
+                &server_config,
+                &project_key,
+                &agent,
+                sender_token_file.as_deref(),
+                AgentTokenChange::Revoke,
+                output::CliOutputFormat::resolve(format, json),
+            )
+            .await
         }
 
         AgentsCommand::List {
@@ -41784,6 +43005,192 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             json,
         } => handle_agents_reap(stale_days, project_key.as_deref(), dry_run, format, json).await,
     }
+}
+
+#[derive(Clone, Copy)]
+enum AgentTokenChange {
+    Rotate { show_token: bool },
+    Revoke,
+}
+
+impl AgentTokenChange {
+    const fn tool_name(self) -> &'static str {
+        match self {
+            Self::Rotate { .. } => "rotate_agent_token",
+            Self::Revoke => "revoke_agent_token",
+        }
+    }
+
+    const fn command_name(self) -> &'static str {
+        match self {
+            Self::Rotate { .. } => "agents rotate-token",
+            Self::Revoke => "agents revoke-token",
+        }
+    }
+}
+
+async fn call_agent_token_tool(
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    registration_token: &str,
+    change: AgentTokenChange,
+) -> CliResult<serde_json::Value> {
+    let tool_name = change.tool_name();
+    let server_url = local_server_url(config)?;
+    let bearer = local_server_bearer_token(config);
+    let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
+    let mut arguments = serde_json::json!({
+        "project_key": project_key,
+        "agent_name": agent_name,
+        "registration_token": registration_token,
+    });
+    if matches!(change, AgentTokenChange::Rotate { .. }) {
+        // Obtain the replacement for private storage; output is separately opt-in.
+        arguments["return_registration_token"] = serde_json::Value::Bool(true);
+    }
+    match try_call_server_tool(&server_url, bearer.as_deref(), tool_name, arguments).await {
+        ServerToolCall::Success(result) => {
+            return coerce_tool_result_json_or_error(tool_name, result);
+        }
+        ServerToolCall::Unavailable(message) => {
+            reject_local_fallback_if_mailbox_owned(
+                change.command_name(),
+                &server_url,
+                &message,
+                &database_url,
+                &config.storage_root,
+            )?;
+        }
+        ServerToolCall::Rejected(message) => {
+            return Err(CliError::Other(format!(
+                "{tool_name} via server failed: {message}"
+            )));
+        }
+    }
+
+    let _mailbox_mutation_locks =
+        acquire_cli_mailbox_mutation_locks(&database_url, Some(&config.storage_root))?;
+    if !read_verb_mailbox_is_initialized(&database_url) {
+        return Err(CliError::InvalidArgument(format!(
+            "{} requires an existing, initialized mailbox",
+            change.command_name()
+        )));
+    }
+    let cx = asupersync::Cx::current().ok_or_else(|| {
+        CliError::Other(format!(
+            "{} requires an active async context",
+            change.command_name()
+        ))
+    })?;
+    let ctx = McpContext::new(cx, 1);
+    let result = match change {
+        AgentTokenChange::Rotate { .. } => {
+            mcp_agent_mail_tools::identity::rotate_agent_token(
+                &ctx,
+                project_key.to_string(),
+                agent_name.to_string(),
+                registration_token.to_string(),
+                Some(true),
+            )
+            .await
+        }
+        AgentTokenChange::Revoke => {
+            mcp_agent_mail_tools::identity::revoke_agent_token(
+                &ctx,
+                project_key.to_string(),
+                agent_name.to_string(),
+                registration_token.to_string(),
+            )
+            .await
+        }
+    }
+    .map_err(mcp_error_to_cli_error)?;
+    parse_tool_json_payload(tool_name, &result)
+}
+
+async fn handle_agent_token_change(
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    token_file: Option<&Path>,
+    change: AgentTokenChange,
+    format: output::CliOutputFormat,
+) -> CliResult<()> {
+    let project_key = project_key.trim();
+    let agent_name = agent_name.trim();
+    if project_key.is_empty() || agent_name.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--project and --agent cannot be empty".into(),
+        ));
+    }
+    let token = resolve_sender_token(config, project_key, agent_name, None, token_file)?
+        .ok_or_else(|| CliError::InvalidArgument(format!(
+            "{} requires the current sender token. Use --sender-token-file, {AGENT_MAIL_SENDER_TOKEN_ENV}, or the credential saved by agents register. If the token was lost or revoked, re-register the agent to issue a replacement.",
+            change.command_name()
+        )))?;
+    let mut payload =
+        call_agent_token_tool(config, project_key, agent_name, &token, change).await?;
+    let canonical_name = payload
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| CliError::Other(
+            "The credential change completed, but the response omitted its agent name. Private identity state was not updated; re-register the agent to recover.".into()
+        ))?
+        .to_string();
+    let rotating = matches!(change, AgentTokenChange::Rotate { .. });
+    let expected_status = if rotating { "rotated" } else { "revoked" };
+    if !canonical_name.eq_ignore_ascii_case(agent_name)
+        || payload
+            .get("token_status")
+            .and_then(serde_json::Value::as_str)
+            != Some(expected_status)
+        || payload
+            .get("registration_token_returned")
+            .and_then(serde_json::Value::as_bool)
+            != Some(rotating)
+    {
+        return Err(CliError::Other(
+            "The credential response did not match the requested identity and operation. Private identity state was not changed. Inspect the agent's state before retrying; no token was printed.".into(),
+        ));
+    }
+    let (replacement, status, show_token) = match change {
+        AgentTokenChange::Rotate { show_token } => {
+            let replacement = payload
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str)
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| CliError::Other(
+                    "Token rotation completed, but the response omitted the replacement credential. Re-register the agent to recover; no token was printed.".into()
+                ))?;
+            (replacement, "rotated", show_token)
+        }
+        AgentTokenChange::Revoke => ("", "revoked", false),
+    };
+    write_sender_identity_token_record(config, project_key, &canonical_name, replacement)
+        .map_err(|error| CliError::Other(format!(
+            "The sender token was {status}, but private identity state could not be updated: {error}. The previous token no longer authorizes requests. Fix the identity-state path and re-register if a new token is needed. No token was printed."
+        )))?;
+    if !show_token && let Some(fields) = payload.as_object_mut() {
+        fields.remove("registration_token");
+        fields.insert(
+            "registration_token_returned".into(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    output::emit_output(&payload, format, || {
+        output::success(&format!("Sender token {status} for agent {canonical_name}"));
+        output::kv("Project", project_key);
+        if show_token
+            && let Some(replacement) = payload
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str)
+        {
+            output::kv("Registration Token", replacement);
+        }
+    });
+    Ok(())
 }
 
 /// Change one operator-owned metadata flag without refreshing agent activity,
@@ -42308,6 +43715,33 @@ fn agent_payload_i64(payload: &serde_json::Value, key: &str) -> i64 {
         .unwrap_or_default()
 }
 
+/// The native tool's token has already been saved to private sender state.
+/// Redact before selecting the output format so JSON and TOON are just as
+/// safe to log as the human-readable table (GH#396).
+fn render_agent_registration_payload(
+    mut payload: serde_json::Value,
+    format: output::CliOutputFormat,
+    show_token: bool,
+) {
+    if !show_token && let Some(agent) = payload.as_object_mut() {
+        agent.remove("registration_token");
+        agent.insert(
+            "registration_token_returned".into(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    render_agent_payload(&payload, format);
+    if show_token
+        && format == output::CliOutputFormat::Table
+        && let Some(token) = payload
+            .get("registration_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+    {
+        output::kv("Registration Token", token);
+    }
+}
+
 fn render_agent_payload(payload: &serde_json::Value, format: output::CliOutputFormat) {
     output::emit_output(payload, format, || {
         output::success(&format!("Agent: {}", agent_payload_string(payload, "name")));
@@ -42501,7 +43935,7 @@ fn handle_macros(action: MacroCommand) -> CliResult<()> {
 #[allow(clippy::too_many_lines)]
 async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
     let server_config = mcp_agent_mail_core::config::Config::from_env();
-    let server_url = local_server_url(&server_config);
+    let server_url = local_server_url(&server_config)?;
     let bearer = local_server_bearer_token(&server_config);
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
 
@@ -42561,7 +43995,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                         &server_config,
                         &human_key,
                         &payload,
-                    );
+                    )?;
                     render_macro_start_session_payload(&payload, fmt, &program, &model);
                     return Ok(());
                 }
@@ -42611,7 +44045,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             .await
             .map_err(mcp_error_to_cli_error)?;
             let payload = parse_tool_json_payload("macro_start_session", &result)?;
-            persist_sender_identity_token_from_agent_payload(&server_config, &human_key, &payload);
+            persist_sender_identity_token_from_agent_payload(&server_config, &human_key, &payload)?;
             render_macro_start_session_payload(&payload, fmt, &program, &model);
             Ok(())
         }
@@ -42681,7 +44115,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     &server_config,
                     &project_key,
                     &payload,
-                );
+                )?;
                 render_macro_prepare_thread_payload(&payload, fmt);
                 return Ok(());
             }
@@ -42720,7 +44154,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 &server_config,
                 &project_key,
                 &payload,
-            );
+            )?;
             render_macro_prepare_thread_payload(&payload, fmt);
             Ok(())
         }
@@ -43111,7 +44545,7 @@ fn server_message_payload_to_cli_json(payload: serde_json::Value) -> Option<serd
         .and_then(|v| v.as_array())
         .and_then(|items| items.first())
         .and_then(|item| item.get("payload"))?;
-    Some(serde_json::json!({
+    let mut bridged = serde_json::json!({
         "id": delivery_payload.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
         "subject": delivery_payload.get("subject").and_then(|v| v.as_str()).unwrap_or_default(),
         "body_md": delivery_payload.get("body_md").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -43121,7 +44555,17 @@ fn server_message_payload_to_cli_json(payload: serde_json::Value) -> Option<serd
         "created_ts": delivery_payload.get("created_ts").and_then(|v| v.as_str()).unwrap_or_default(),
         "from": delivery_payload.get("from").and_then(|v| v.as_str()).unwrap_or_default(),
         "to": delivery_payload.get("to").cloned().unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
-    }))
+    });
+    // Whether the saved or supplied credential authenticated the sender is
+    // part of the send contract, in full and redacted receipts alike (GH#396).
+    // Carry the tool's verdict through; never infer one it did not report.
+    if let Some(verified) = payload
+        .get("verified_sender")
+        .and_then(serde_json::Value::as_bool)
+    {
+        bridged["verified_sender"] = verified.into();
+    }
+    Some(bridged)
 }
 
 fn format_iso_timestamp(iso: &str) -> String {
@@ -43778,8 +45222,8 @@ mod mail_server_cli_bridge_tests {
     fn persist_and_load_sender_identity_round_trip_is_scoped_to_pair() {
         let td = tempfile::tempdir().unwrap();
         let config = config_with_storage_root(td.path());
-        persist_sender_identity_token(&config, "/proj-a", "Agent1", "tok-a");
-        persist_sender_identity_token(&config, "/proj-b", "Agent2", "tok-b");
+        persist_sender_identity_token(&config, "/proj-a", "Agent1", "tok-a").unwrap();
+        persist_sender_identity_token(&config, "/proj-b", "Agent2", "tok-b").unwrap();
         assert_eq!(
             load_sender_identity_token(&config, "/proj-a", "Agent1").as_deref(),
             Some("tok-a")
@@ -43794,7 +45238,7 @@ mod mail_server_cli_bridge_tests {
             None
         );
         // Empty token is never persisted.
-        persist_sender_identity_token(&config, "/proj-c", "Agent3", "");
+        persist_sender_identity_token(&config, "/proj-c", "Agent3", "").unwrap();
         assert_eq!(
             load_sender_identity_token(&config, "/proj-c", "Agent3"),
             None
@@ -43811,7 +45255,7 @@ mod mail_server_cli_bridge_tests {
         let slug = mcp_agent_mail_core::resolve_project_identity(&path_key).slug;
 
         // `am macros start-session --project /abs/...` persists the token...
-        persist_sender_identity_token(&config, &path_key, "BlueLake", "tok-path");
+        persist_sender_identity_token(&config, &path_key, "BlueLake", "tok-path").unwrap();
         // ...and `am mail send --project <slug> --from bluelake` reuses it.
         assert_eq!(
             load_sender_identity_token(&config, &slug, "bluelake").as_deref(),
@@ -43834,7 +45278,7 @@ mod mail_server_cli_bridge_tests {
         let config = config_with_storage_root(td.path());
         // Flat agent object (register_agent shape).
         let flat = serde_json::json!({ "name": "FlatAgent", "registration_token": "flat-tok" });
-        persist_sender_identity_token_from_agent_payload(&config, "/flat", &flat);
+        persist_sender_identity_token_from_agent_payload(&config, "/flat", &flat).unwrap();
         assert_eq!(
             load_sender_identity_token(&config, "/flat", "FlatAgent").as_deref(),
             Some("flat-tok")
@@ -43844,14 +45288,14 @@ mod mail_server_cli_bridge_tests {
             "agent": { "name": "NestedAgent", "registration_token": "nested-tok" },
             "project": { "slug": "x" }
         });
-        persist_sender_identity_token_from_agent_payload(&config, "/nested", &nested);
+        persist_sender_identity_token_from_agent_payload(&config, "/nested", &nested).unwrap();
         assert_eq!(
             load_sender_identity_token(&config, "/nested", "NestedAgent").as_deref(),
             Some("nested-tok")
         );
         // Payload without a token persists nothing.
         let no_tok = serde_json::json!({ "name": "NoTok" });
-        persist_sender_identity_token_from_agent_payload(&config, "/notok", &no_tok);
+        persist_sender_identity_token_from_agent_payload(&config, "/notok", &no_tok).unwrap();
         assert_eq!(load_sender_identity_token(&config, "/notok", "NoTok"), None);
     }
 
@@ -44795,6 +46239,26 @@ mod mail_server_cli_bridge_tests {
                 .and_then(|v| v.as_str()),
             Some("GreenStone")
         );
+        assert!(
+            bridged.get("verified_sender").is_none(),
+            "a verdict the tool did not report must not be invented"
+        );
+    }
+
+    #[test]
+    fn server_message_payload_bridge_reports_the_sender_verification_verdict() {
+        // GH#396: a full (non-redacted) send or reply receipt must still say
+        // whether the saved or supplied credential authenticated the sender.
+        for verified in [true, false] {
+            let payload = serde_json::json!({
+                "deliveries": [{ "payload": { "id": 7, "from": "BlueLake", "to": ["BlueLake"] } }],
+                "count": 1,
+                "verified_sender": verified,
+            });
+            let bridged = server_message_payload_to_cli_json(payload).expect("bridge result");
+            assert_eq!(bridged["id"], 7);
+            assert_eq!(bridged["verified_sender"], verified);
+        }
     }
 
     #[test]
@@ -45231,7 +46695,7 @@ fn handle_service(action: ServiceCommand) -> CliResult<()> {
             no_auth,
         } => handle_service_install(host, port, no_auth),
         ServiceCommand::Uninstall => handle_service_uninstall(),
-        ServiceCommand::Status => handle_service_status(),
+        ServiceCommand::Status { json } => handle_service_status(json),
         ServiceCommand::Logs { lines, follow } => handle_service_logs(lines, follow),
         ServiceCommand::Restart => handle_service_restart(),
     }
@@ -45319,14 +46783,21 @@ fn build_systemd_exec_start(
 }
 
 fn systemd_environment_line(key: &str, value: &str) -> String {
-    let assignment = format!("{key}={value}");
+    // Environment= expands systemd specifiers, but does not expand shell
+    // variables. Keep percent signs literal and never emit a physical newline.
+    let assignment = format!("{key}={}", value.replace('%', "%%"));
     if assignment
         .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\'))
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
     {
         format!(
             "Environment=\"{}\"",
-            assignment.replace('\\', "\\\\").replace('"', "\\\"")
+            assignment
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
         )
     } else {
         format!("Environment={assignment}")
@@ -45430,7 +46901,7 @@ fn build_systemd_unit_content(
     http_host: &str,
     http_port: u16,
     http_path: &str,
-    http_bearer_token: Option<&str>,
+    http_bearer_token_file: Option<&Path>,
 ) -> String {
     // StartLimit* + longer RestartSec: if WorkingDirectory is missing or the
     // binary is broken, systemd would otherwise hammer the journal in a tight
@@ -45446,8 +46917,11 @@ fn build_systemd_unit_content(
         systemd_environment_line("HTTP_PORT", &http_port.to_string()),
         systemd_environment_line("HTTP_PATH", http_path),
     ];
-    if let Some(token) = http_bearer_token.filter(|token| !token.is_empty()) {
-        env_lines.push(systemd_environment_line("HTTP_BEARER_TOKEN", token));
+    if let Some(path) = http_bearer_token_file {
+        env_lines.push(systemd_environment_line(
+            "HTTP_BEARER_TOKEN_FILE",
+            &path.display().to_string(),
+        ));
     }
     let env_lines = env_lines.join("\n");
 
@@ -45513,6 +46987,35 @@ fn setup_endpoint_from(
     )
 }
 
+/// Persist the chosen service credential before publishing manager metadata.
+/// Managers only receive this path: the server reads the raw token itself, so
+/// systemctl/launchctl inspection never exposes it. Reinstall also migrates a
+/// legacy inline credential when no newer configured token is available.
+fn prepare_service_token_file(config: &Config, no_auth: bool) -> CliResult<Option<PathBuf>> {
+    if no_auth {
+        return Ok(None);
+    }
+    let token = match config.http_bearer_token.as_ref() {
+        Some(token) => Some(token.clone()),
+        None => managed_service_bearer_token()?,
+    };
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    if token.trim().is_empty() || token.contains(['\n', '\r', '\0']) {
+        return Err(CliError::Other(
+            "service bearer token must be nonempty and contain no newlines or NUL bytes"
+                .to_string(),
+        ));
+    }
+
+    let path = canonical_setup_config_env_path()?.with_file_name("service-token");
+    setup::transform_config_atomic(&path, 0o600, false, true, |_| Ok(token.clone())).map_err(
+        |error| CliError::Other(format!("cannot persist service bearer token: {error}")),
+    )?;
+    Ok(Some(path))
+}
+
 fn service_install_systemd(
     am_bin: &Path,
     host: Option<String>,
@@ -45557,6 +47060,8 @@ fn service_install_systemd(
     // launch can open the DB file without surprise.
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
+    ensure_real_file_target_path(&unit_path, "systemd unit")?;
+    let token_file = prepare_service_token_file(&config, no_auth)?;
     let unit_content = build_systemd_unit_content(
         &exec_args,
         &abs_storage_root,
@@ -45566,13 +47071,17 @@ fn service_install_systemd(
         listen_host,
         listen_port,
         &config.http_path,
-        (!no_auth)
-            .then_some(config.http_bearer_token.as_deref())
-            .flatten(),
+        token_file.as_deref(),
     );
 
-    ensure_real_file_target_path(&unit_path, "systemd unit")?;
-    std::fs::write(&unit_path, &unit_content)?;
+    setup::transform_config_atomic(
+        &unit_path,
+        0o600,
+        false,
+        false,
+        |_| Ok(unit_content.clone()),
+    )
+    .map_err(|error| CliError::Other(format!("cannot write systemd unit: {error}")))?;
     ftui_runtime::ftui_println!("Wrote {}", unit_path.display());
 
     // Reload, enable, and RESTART. On a re-install (which is exactly how
@@ -45605,7 +47114,7 @@ fn build_launchd_plist_content(
     http_host: &str,
     http_port: u16,
     http_path: &str,
-    http_bearer_token: Option<&str>,
+    http_bearer_token_file: Option<&Path>,
 ) -> String {
     // ThrottleInterval=30 mirrors the systemd unit's RestartSec=30 so a
     // crash-looping process doesn't hammer the logs on both macOS and Linux
@@ -45622,8 +47131,11 @@ fn build_launchd_plist_content(
         launchd_env_entry("HTTP_PORT", &http_port.to_string()),
         launchd_env_entry("HTTP_PATH", http_path),
     ];
-    if let Some(token) = http_bearer_token.filter(|token| !token.is_empty()) {
-        env_entries.push(launchd_env_entry("HTTP_BEARER_TOKEN", token));
+    if let Some(path) = http_bearer_token_file {
+        env_entries.push(launchd_env_entry(
+            "HTTP_BEARER_TOKEN_FILE",
+            &path.display().to_string(),
+        ));
     }
     let env_xml = env_entries.join("\n");
 
@@ -45712,6 +47224,8 @@ fn service_install_launchd(
     })?;
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
+    ensure_real_file_target_path(&plist_path, "LaunchAgent plist")?;
+    let token_file = prepare_service_token_file(&config, no_auth)?;
     let plist_content = build_launchd_plist_content(
         &args_xml,
         &log_dir,
@@ -45722,12 +47236,14 @@ fn service_install_launchd(
         listen_host,
         listen_port,
         &config.http_path,
-        (!no_auth)
-            .then_some(config.http_bearer_token.as_deref())
-            .flatten(),
+        token_file.as_deref(),
     );
 
-    ensure_real_file_target_path(&plist_path, "LaunchAgent plist")?;
+    setup::transform_config_atomic(&plist_path, 0o600, false, false, |_| {
+        Ok(plist_content.clone())
+    })
+    .map_err(|error| CliError::Other(format!("cannot write LaunchAgent plist: {error}")))?;
+    ftui_runtime::ftui_println!("Wrote {}", plist_path.display());
 
     // Stop existing job first (ignore errors — may not be loaded).
     let _ = run_cmd(
@@ -45738,9 +47254,6 @@ fn service_install_launchd(
             &plist_path.display().to_string(),
         ],
     );
-
-    std::fs::write(&plist_path, &plist_content)?;
-    ftui_runtime::ftui_println!("Wrote {}", plist_path.display());
 
     run_cmd(
         "launchctl",
@@ -45823,8 +47336,502 @@ fn service_uninstall_launchd() -> CliResult<()> {
 
 // -- Status -----------------------------------------------------------------
 
-fn handle_service_status() -> CliResult<()> {
+/// Machine-readable native supervisor state. This path never opens the mailbox.
+mod service_status {
+    use super::{CliError, CliResult, ManagedServiceBinding, ServiceBackend};
+    use serde::Serialize;
+
+    #[derive(Debug, Serialize)]
+    struct Report {
+        schema_version: u32,
+        manager: &'static str,
+        service: &'static str,
+        installed: Option<bool>,
+        manager_available: bool,
+        /// The manager's native state, retained when classification is unknown.
+        state: Option<String>,
+        pid: Option<u32>,
+        host: Option<String>,
+        port: Option<u16>,
+        /// A TCP connection only; it does not establish service identity or health.
+        port_reachable: Option<bool>,
+        error: Option<String>,
+    }
+
+    impl Report {
+        fn unknown(manager: &'static str, installed: Option<bool>, error: String) -> Self {
+            Self {
+                schema_version: 1,
+                manager,
+                service: "unknown",
+                // A missing generated config does not exclude a service loaded
+                // from another path when its manager cannot be queried.
+                installed: installed.filter(|present| *present),
+                manager_available: false,
+                state: None,
+                pid: None,
+                host: None,
+                port: None,
+                port_reachable: None,
+                error: Some(error),
+            }
+        }
+
+        fn not_loaded(manager: &'static str, installed: Option<bool>) -> Self {
+            Self {
+                service: match installed {
+                    Some(false) => "not_installed",
+                    Some(true) => "not_loaded",
+                    None => "unknown",
+                },
+                installed,
+                manager_available: true,
+                state: Some("not_loaded".to_string()),
+                error: None,
+                ..Self::unknown(manager, installed, String::new())
+            }
+        }
+
+        fn with_binding(mut self, binding: Option<ManagedServiceBinding>) -> Self {
+            if let Some(binding) = binding {
+                self.port_reachable = Some(super::process_owner_port_reachable(
+                    &binding.host,
+                    binding.port,
+                ));
+                self.host = Some(binding.host);
+                self.port = Some(binding.port);
+            }
+            self
+        }
+    }
+
+    fn configured(path: Option<std::path::PathBuf>) -> Option<bool> {
+        path.and_then(|path| path.try_exists().ok())
+    }
+
+    fn command_error(command: &str, stderr: &str) -> String {
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            format!("{command} did not return usable service state")
+        } else {
+            format!("{command}: {detail}")
+        }
+    }
+
+    fn systemd_report(
+        success: bool,
+        stdout: &str,
+        stderr: &str,
+        installed: Option<bool>,
+    ) -> Report {
+        let mut load_state = None;
+        let mut active_state = None;
+        let mut sub_state = None;
+        let mut pid = None;
+        for line in stdout.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "LoadState" => load_state = Some(value),
+                "ActiveState" => active_state = Some(value),
+                "SubState" => sub_state = Some(value),
+                "MainPID" => pid = value.parse::<u32>().ok().filter(|pid| *pid != 0),
+                _ => {}
+            }
+        }
+
+        // An absent user bus or executable is not evidence of an absent unit.
+        // Some systemctl versions exit nonzero for a missing unit but still
+        // provide the explicit LoadState=not-found property.
+        if load_state == Some("not-found") {
+            return Report::not_loaded("systemd", installed);
+        }
+        if !success || load_state.is_none_or(str::is_empty) {
+            return Report::unknown("systemd", installed, command_error("systemctl", stderr));
+        }
+        let mut report = Report {
+            installed: Some(true),
+            manager_available: true,
+            state: active_state
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            pid,
+            error: None,
+            ..Report::unknown("systemd", installed, String::new())
+        };
+        report.service = match (active_state, sub_state, pid) {
+            (Some("active"), Some("running"), Some(_)) => "running",
+            (Some("inactive"), _, _) | (Some("active"), Some("exited"), _) => "stopped",
+            (Some("failed"), _, _) => "failed",
+            (Some("activating"), _, _) => "starting",
+            (Some("deactivating"), _, _) => "stopping",
+            (Some("reloading"), _, Some(_)) => "reloading",
+            _ => "unknown",
+        };
+        if report.service == "unknown" {
+            report.error = Some(
+                "systemctl returned incomplete or unrecognized service properties".to_string(),
+            );
+        }
+        report
+    }
+
+    /// Read only the service object's own fields. Nested environment, resource
+    /// coalition and endpoint blocks can also contain state or pid entries.
+    fn launchd_fields(stdout: &str) -> (Option<&str>, Option<u32>) {
+        let root_suffix = format!("/{} = {{", super::LAUNCHD_LABEL);
+        let mut depth = 0_usize;
+        let mut state = None;
+        let mut pid = None;
+        for line in stdout.lines() {
+            let line = line.trim();
+            if depth == 0 {
+                if line.ends_with(&root_suffix) {
+                    depth = 1;
+                }
+                continue;
+            }
+            if line == "}" {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            if line.ends_with(" = {") || line.ends_with(" => {") {
+                depth = depth.saturating_add(1);
+                continue;
+            }
+            if depth != 1 {
+                continue;
+            }
+            let Some((key, value)) = line.split_once(" = ") else {
+                continue;
+            };
+            let value = value.trim();
+            match key {
+                "state" if !value.is_empty() => state = Some(value),
+                "pid" => pid = value.parse::<u32>().ok().filter(|pid| *pid != 0),
+                _ => {}
+            }
+        }
+        (state, pid)
+    }
+
+    fn launchd_report(
+        success: bool,
+        stdout: &str,
+        stderr: &str,
+        installed: Option<bool>,
+    ) -> Report {
+        if !success {
+            // A missing GUI domain, denied access or another launchctl error
+            // cannot establish that this specific service is not installed.
+            let missing_service = format!("Could not find service \"{}\"", super::LAUNCHD_LABEL);
+            if stderr.contains(&missing_service) {
+                return Report::not_loaded("launchd", installed);
+            }
+            return Report::unknown("launchd", installed, command_error("launchctl", stderr));
+        }
+
+        let (state, pid) = launchd_fields(stdout);
+        let mut report = Report {
+            installed: Some(true),
+            manager_available: true,
+            state: state.map(str::to_string),
+            pid,
+            error: None,
+            ..Report::unknown("launchd", installed, String::new())
+        };
+        report.service = match (state, pid) {
+            (Some("running"), Some(_)) => "running",
+            (Some("not running" | "waiting" | "exited"), _) => "stopped",
+            (Some("spawn scheduled" | "starting"), _) => "starting",
+            _ => "unknown",
+        };
+        if report.service == "unknown" {
+            report.error =
+                Some("launchctl returned incomplete or unrecognized service state".to_string());
+        }
+        report
+    }
+
+    fn systemd() -> Report {
+        let installed = configured(super::systemd_unit_path());
+        let mut command = std::process::Command::new("systemctl");
+        command.args([
+            "--user",
+            "--no-pager",
+            "--no-ask-password",
+            "show",
+            super::SYSTEMD_UNIT_NAME,
+            "--property=LoadState,ActiveState,SubState,MainPID",
+        ]);
+        command.env("LC_ALL", "C");
+        for (key, value) in super::systemd_user_env_best_effort() {
+            command.env(key, value);
+        }
+        match command.output() {
+            Ok(output) => systemd_report(
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+                installed,
+            ),
+            Err(error) => Report::unknown("systemd", installed, format!("systemctl: {error}")),
+        }
+    }
+
+    fn launchd() -> Report {
+        let installed = configured(super::launchd_plist_path());
+        let uid = match super::current_uid() {
+            Ok(uid) => uid,
+            Err(error) => {
+                return Report::unknown("launchd", installed, error.to_string());
+            }
+        };
+        match std::process::Command::new("launchctl")
+            .args(["print", &format!("gui/{uid}/{}", super::LAUNCHD_LABEL)])
+            .env("LC_ALL", "C")
+            .output()
+        {
+            Ok(output) => launchd_report(
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+                installed,
+            ),
+            Err(error) => Report::unknown("launchd", installed, format!("launchctl: {error}")),
+        }
+    }
+
+    pub(super) fn print(backend: ServiceBackend) -> CliResult<()> {
+        let report = match backend {
+            ServiceBackend::Systemd => {
+                systemd().with_binding(super::systemd_service_configured_bind())
+            }
+            ServiceBackend::Launchd => {
+                launchd().with_binding(super::launchd_service_configured_bind())
+            }
+        };
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|error| CliError::Format(format!("serialize service status: {error}")))?;
+        ftui_runtime::ftui_println!("{json}");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use clap::Parser;
+
+        #[test]
+        fn service_status_json_flag_preserves_the_human_default() {
+            for (args, expected) in [
+                (vec!["am", "service", "status"], false),
+                (vec!["am", "service", "status", "--json"], true),
+            ] {
+                let cli = crate::Cli::try_parse_from(args).expect("service status arguments");
+                assert!(!crate::command_requires_trusted_user_env(
+                    cli.command.as_ref()
+                ));
+                assert!(matches!(
+                    cli.command,
+                    Some(crate::Commands::Service {
+                        action: crate::ServiceCommand::Status { json },
+                    }) if json == expected
+                ));
+            }
+        }
+
+        #[test]
+        fn systemd_named_properties_report_running_stopped_failed_and_missing() {
+            let running = systemd_report(
+                true,
+                "MainPID=8123\nSubState=running\nLoadState=loaded\nActiveState=active\n",
+                "",
+                Some(false),
+            );
+            assert_eq!(running.service, "running");
+            assert_eq!(running.pid, Some(8123));
+            assert_eq!(running.installed, Some(true));
+            assert!(running.manager_available);
+
+            for (active, sub, expected) in [
+                ("inactive", "dead", "stopped"),
+                ("failed", "failed", "failed"),
+                ("activating", "auto-restart", "starting"),
+                ("active", "exited", "stopped"),
+            ] {
+                let report = systemd_report(
+                    true,
+                    &format!("LoadState=loaded\nActiveState={active}\nSubState={sub}\nMainPID=0\n"),
+                    "",
+                    Some(true),
+                );
+                assert_eq!(report.service, expected);
+                assert_eq!(report.pid, None);
+            }
+
+            for (installed, expected) in [
+                (Some(false), "not_installed"),
+                (Some(true), "not_loaded"),
+                (None, "unknown"),
+            ] {
+                let report = systemd_report(
+                    false,
+                    "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n",
+                    "Unit agent-mail.service could not be found.",
+                    installed,
+                );
+                assert_eq!(report.service, expected);
+                assert!(report.manager_available);
+            }
+        }
+
+        #[test]
+        fn unavailable_managers_and_malformed_output_remain_unknown() {
+            for installed in [Some(false), Some(true), None] {
+                let report = systemd_report(
+                    false,
+                    "",
+                    "Failed to connect to user scope bus: No medium found",
+                    installed,
+                );
+                assert_eq!(report.service, "unknown");
+                assert!(!report.manager_available);
+                assert_eq!(report.installed, installed.filter(|present| *present));
+                assert!(report.error.as_deref().unwrap().contains("user scope bus"));
+
+                let report = launchd_report(
+                    false,
+                    "",
+                    "Could not find domain for user gui: 501",
+                    installed,
+                );
+                assert_eq!(report.service, "unknown");
+                assert!(!report.manager_available);
+                assert_eq!(report.installed, installed.filter(|present| *present));
+            }
+            let report = systemd_report(true, "active\nrunning\n8123\n", "", Some(true));
+            assert_eq!(report.service, "unknown");
+            assert_eq!(report.pid, None);
+
+            let report = systemd_report(
+                true,
+                "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=invalid\n",
+                "",
+                Some(true),
+            );
+            assert_eq!(report.service, "unknown");
+            assert_eq!(report.pid, None);
+        }
+
+        #[test]
+        fn launchd_uses_only_top_level_service_state_and_pid() {
+            let text = r#"gui/501/com.agent-mail = {
+    active count = 1
+    environment = {
+        state = running
+        pid = 99999
+        DESCRIPTION => value with { braces }
+    }
+    state = running
+    pid = 8123
+    resource coalition = {
+        state = active
+        pid = 11111
+    }
+}
+"#;
+            let report = launchd_report(true, text, "", Some(false));
+            assert_eq!(report.service, "running");
+            assert_eq!(report.state.as_deref(), Some("running"));
+            assert_eq!(report.pid, Some(8123));
+            assert_eq!(report.installed, Some(true));
+
+            let stopped = r#"gui/501/com.agent-mail = {
+    environment = {
+        state = running
+        pid = 99999
+    }
+    state = not running
+}
+"#;
+            let report = launchd_report(true, stopped, "", Some(true));
+            assert_eq!(report.service, "stopped");
+            assert_eq!(report.pid, None);
+
+            for text in [
+                "gui/501/com.agent-mail = {\n    state = running\n    pid = 0\n}\n",
+                "environment = {\n    state = running\n    pid = 8123\n}\n",
+            ] {
+                let report = launchd_report(true, text, "", Some(true));
+                assert_eq!(report.service, "unknown");
+                assert_eq!(report.pid, None);
+            }
+        }
+
+        #[test]
+        fn launchd_missing_service_is_distinct_from_an_unavailable_manager() {
+            let stderr = "Bad request.\nCould not find service \"com.agent-mail\" in domain for user gui: 501";
+            for (installed, expected) in [
+                (Some(false), "not_installed"),
+                (Some(true), "not_loaded"),
+                (None, "unknown"),
+            ] {
+                let report = launchd_report(false, "", stderr, installed);
+                assert_eq!(report.service, expected);
+                assert!(report.manager_available);
+            }
+            let report = launchd_report(
+                false,
+                "",
+                "Could not find service \"another-service\" in domain for user gui: 501",
+                Some(false),
+            );
+            assert_eq!(report.service, "unknown");
+            assert!(!report.manager_available);
+        }
+
+        #[test]
+        fn loopback_listener_reachability_does_not_establish_service_state() {
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
+            let port = listener.local_addr().expect("listener address").port();
+            let report = systemd_report(
+                true,
+                "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n",
+                "",
+                Some(true),
+            )
+            .with_binding(Some(ManagedServiceBinding {
+                host: "0.0.0.0".to_string(),
+                port,
+            }));
+            assert_eq!(report.service, "stopped");
+            assert_eq!(report.pid, None);
+            assert_eq!(report.port_reachable, Some(true));
+            assert_eq!(report.host.as_deref(), Some("0.0.0.0"));
+            assert_eq!(report.port, Some(port));
+
+            let unknown = Report::unknown("systemd", None, "manager unavailable".to_string())
+                .with_binding(None);
+            let json = serde_json::to_value(&unknown).expect("serialize report");
+            assert_eq!(json["schema_version"], 1);
+            assert_eq!(json["service"], "unknown");
+            assert!(json["pid"].is_null());
+            assert!(json["host"].is_null());
+            assert!(json["port"].is_null());
+            assert!(json["port_reachable"].is_null());
+        }
+    }
+}
+
+fn handle_service_status(json: bool) -> CliResult<()> {
     let backend = detect_service_backend()?;
+    if json {
+        return service_status::print(backend);
+    }
     let result = match backend {
         ServiceBackend::Systemd => service_status_systemd(),
         ServiceBackend::Launchd => service_status_launchd(),
@@ -46433,7 +48440,7 @@ mod tests {
             },
         };
         let service_status = Commands::Service {
-            action: ServiceCommand::Status,
+            action: ServiceCommand::Status { json: false },
         };
         let service_logs = Commands::Service {
             action: ServiceCommand::Logs {
@@ -47153,6 +49160,49 @@ mod tests {
         );
     }
 
+    fn append_atc_decision_copy(
+        db_path: &Path,
+        storage_root: &Path,
+        decision_id: u64,
+        effect_id: u64,
+        trace_id: &str,
+    ) {
+        let pool = atc_explain_test_pool(db_path, storage_root);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build ATC fixture runtime");
+        let cx = asupersync::Cx::for_testing();
+        let stream = expect_db_outcome(
+            runtime.block_on(mcp_agent_mail_db::atc_queries::replay(
+                &cx,
+                &pool,
+                mcp_agent_mail_db::SequenceRange::default(),
+            )),
+            "read ATC fixture rows",
+        );
+        let mut row = stream
+            .rows
+            .into_iter()
+            .find(|row| row.decision_id == decision_id)
+            .expect("source decision");
+        row.experience_id = 0;
+        row.effect_id = effect_id;
+        row.trace_id = trace_id.to_string();
+        row.created_ts_micros += 10_000_000;
+        row.dispatched_ts_micros = row.dispatched_ts_micros.map(|ts| ts + 10_000_000);
+        row.executed_ts_micros = row.executed_ts_micros.map(|ts| ts + 10_000_000);
+        row.resolved_ts_micros = row.resolved_ts_micros.map(|ts| ts + 10_000_000);
+        if let Some(outcome) = row.outcome.as_mut() {
+            outcome.observed_ts_micros += 10_000_000;
+        }
+        expect_db_outcome(
+            runtime.block_on(mcp_agent_mail_db::queries::insert_experience(
+                &cx, &pool, row,
+            )),
+            "append ATC decision copy",
+        );
+    }
+
     fn write_atc_simulate_policy_bundle(
         path: &Path,
         release_losses: [f64; 3],
@@ -47486,7 +49536,7 @@ mod tests {
             "127.0.0.1",
             8765,
             "/mcp/",
-            Some("secret-token"),
+            Some(Path::new("/home/user/.config/mcp-agent-mail/service-token")),
         );
         assert!(
             unit.contains("WorkingDirectory=/home/user/projects/myapp"),
@@ -47513,9 +49563,12 @@ mod tests {
             "unit must preserve configured HTTP path"
         );
         assert!(
-            unit.contains("Environment=HTTP_BEARER_TOKEN=secret-token"),
-            "unit must preserve configured bearer token"
+            unit.contains(
+                "Environment=HTTP_BEARER_TOKEN_FILE=/home/user/.config/mcp-agent-mail/service-token"
+            ),
+            "unit must reference the private credential file"
         );
+        assert!(!unit.contains("HTTP_BEARER_TOKEN="));
     }
 
     #[test]
@@ -47526,7 +49579,9 @@ Environment=HTTP_HOST=127.0.0.1
 Environment=HTTP_BEARER_TOKEN=secret-token
 "#;
         assert_eq!(
-            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN").as_deref(),
+            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN")
+                .unwrap()
+                .as_deref(),
             Some("secret-token")
         );
     }
@@ -47538,9 +49593,60 @@ Environment=HTTP_BEARER_TOKEN=secret-token
 Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
 "#;
         assert_eq!(
-            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN").as_deref(),
+            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN")
+                .unwrap()
+                .as_deref(),
             Some("tok&en with spaces")
         );
+    }
+
+    #[test]
+    fn parse_systemd_environment_value_honors_later_assignments_and_resets() {
+        let unit = "Environment=HTTP_BEARER_TOKEN=stale\n\
+                    Environment=HTTP_BEARER_TOKEN=active\n";
+        assert_eq!(
+            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN")
+                .unwrap()
+                .as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            parse_systemd_environment_value(&format!("{unit}Environment=\n"), "HTTP_BEARER_TOKEN")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_bearer_token_follows_private_file_and_rejects_missing_authority() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("token % with \"quotes\" and \\slashes");
+        let token = "token with # $ % & < > ' \" and \\slashes";
+        setup::transform_config_atomic(&path, 0o600, false, true, |_| Ok(token.to_string()))
+            .expect("write private token");
+        let reference = systemd_environment_line("HTTP_BEARER_TOKEN_FILE", path.to_str().unwrap());
+        let unit = format!("[Service]\n{reference}\nEnvironment=HTTP_BEARER_TOKEN=stale-inline\n");
+        assert_eq!(
+            systemd_bearer_token_from_unit(&unit).unwrap().as_deref(),
+            Some(token)
+        );
+        assert!(!reference.contains(token));
+        assert!(
+            reference.contains("%%"),
+            "percent specifiers must be escaped"
+        );
+
+        for invalid_path in ["", "/nonexistent/agent-mail-gh405-token"] {
+            let invalid = format!(
+                "{}\nEnvironment=HTTP_BEARER_TOKEN=stale-inline\n",
+                systemd_environment_line("HTTP_BEARER_TOKEN_FILE", invalid_path)
+            );
+            assert!(systemd_bearer_token_from_unit(&invalid).is_err());
+        }
+        let malformed = "Environment=\"HTTP_BEARER_TOKEN_FILE=/tmp/bad\\q\"\n\
+                         Environment=HTTP_BEARER_TOKEN=stale-inline\n";
+        assert!(systemd_bearer_token_from_unit(malformed).is_err());
     }
 
     #[test]
@@ -47594,7 +49700,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "127.0.0.1",
             8765,
             "/mcp/?x=<y>",
-            Some("tok&en with spaces"),
+            Some(Path::new("/home/user name/100%/service-token")),
         );
         assert!(
             unit.contains("Environment=\"HOME=/home/user name\""),
@@ -47607,9 +49713,12 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "unit must quote DATABASE_URL with spaces: {unit}"
         );
         assert!(
-            unit.contains("Environment=\"HTTP_BEARER_TOKEN=tok&en with spaces\""),
-            "unit must quote HTTP_BEARER_TOKEN with spaces: {unit}"
+            unit.contains(
+                "Environment=\"HTTP_BEARER_TOKEN_FILE=/home/user name/100%%/service-token\""
+            ),
+            "unit must quote the credential path and escape percent specifiers: {unit}"
         );
+        assert!(!unit.contains("HTTP_BEARER_TOKEN="));
     }
 
     #[test]
@@ -47681,7 +49790,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "127.0.0.1",
             8765,
             "/mcp/",
-            Some("secret-token"),
+            Some(Path::new("/Users/dev/.config/mcp-agent-mail/service-token")),
         );
         assert!(
             plist.contains("<key>WorkingDirectory</key>"),
@@ -47724,9 +49833,12 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "plist must preserve configured HTTP path"
         );
         assert!(
-            plist.contains("<key>HTTP_BEARER_TOKEN</key>\n        <string>secret-token</string>"),
-            "plist must preserve configured bearer token"
+            plist.contains(
+                "<key>HTTP_BEARER_TOKEN_FILE</key>\n        <string>/Users/dev/.config/mcp-agent-mail/service-token</string>"
+            ),
+            "plist must reference the private credential file"
         );
+        assert!(!plist.contains("<key>HTTP_BEARER_TOKEN</key>"));
     }
 
     #[test]
@@ -47772,7 +49884,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "127.0.0.1",
             8765,
             "/mcp/?x=<y>",
-            Some("tok&en"),
+            Some(Path::new("/Users/dev/config & <private>/service-token")),
         );
         assert!(
             plist.contains("<string>/Users/dev/home &lt;dir&gt;</string>"),
@@ -47789,9 +49901,11 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "plist must XML-escape HTTP_PATH: {plist}"
         );
         assert!(
-            plist.contains("<string>tok&amp;en</string>"),
-            "plist must XML-escape HTTP_BEARER_TOKEN: {plist}"
+            plist
+                .contains("<string>/Users/dev/config &amp; &lt;private&gt;/service-token</string>"),
+            "plist must XML-escape the credential path: {plist}"
         );
+        assert!(!plist.contains("<key>HTTP_BEARER_TOKEN</key>"));
     }
 
     #[cfg(unix)]
@@ -48625,6 +50739,362 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             hook_server_host_port(&config, None, None),
             ("10.1.2.3".to_string(), 9000)
         );
+    }
+
+    fn endpoint_for(discovery: &OwnerDiscovery, default_root: bool) -> CliResult<(String, u16)> {
+        endpoint_without_owner(discovery, default_root, ("127.0.0.1".to_string(), 8765))
+    }
+
+    fn unresolved_owner(pid: Option<u32>) -> OwnerDiscovery {
+        OwnerDiscovery::Unresolved {
+            pid,
+            detail: "another Agent Mail process already owns the mailbox".to_string(),
+        }
+    }
+
+    #[test]
+    fn default_mailbox_keeps_the_default_endpoint_only_when_unowned() {
+        assert_eq!(
+            endpoint_for(&OwnerDiscovery::Unowned, true).unwrap(),
+            ("127.0.0.1".to_string(), 8765)
+        );
+        for discovery in [unresolved_owner(None), unresolved_owner(Some(7))] {
+            let refused = endpoint_for(&discovery, true).unwrap_err().to_string();
+            assert!(refused.contains("could not be confirmed"), "{refused}");
+            assert!(refused.contains("HTTP_PORT"), "{refused}");
+            assert!(refused.contains("owner PID"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn other_mailboxes_never_guess_the_default_endpoint() {
+        assert_eq!(
+            endpoint_for(&OwnerDiscovery::Unowned, false).unwrap(),
+            ("127.0.0.1".to_string(), NO_SERVER_PORT)
+        );
+        for discovery in [unresolved_owner(None), unresolved_owner(Some(7))] {
+            let refused = endpoint_for(&discovery, false).unwrap_err();
+            assert!(
+                refused.to_string().contains("nothing was sent to"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirmed_listener_wins_for_every_mailbox() {
+        let listener = OwnerDiscovery::Listener("127.0.0.1".to_string(), 9100);
+        for default_root in [true, false] {
+            assert_eq!(
+                endpoint_for(&listener, default_root).unwrap(),
+                ("127.0.0.1".to_string(), 9100)
+            );
+        }
+    }
+
+    fn proxy_mailbox_owner(
+        pid: u32,
+        command: Option<&str>,
+    ) -> mcp_agent_mail_db::pool::MailboxOwnershipState {
+        use mcp_agent_mail_db::pool::{
+            MailboxOwnershipDisposition, MailboxOwnershipProcess, MailboxOwnershipState,
+        };
+        MailboxOwnershipState {
+            disposition: MailboxOwnershipDisposition::ActiveOtherOwner,
+            storage_lock_path: String::new(),
+            sqlite_lock_path: String::new(),
+            processes: vec![MailboxOwnershipProcess {
+                pid,
+                command: command.map(str::to_string),
+                executable_path: None,
+                executable_deleted: false,
+                holds_storage_root_lock: true,
+                holds_sqlite_lock: true,
+                holds_exclusive_lock: true,
+                holds_database_file: true,
+            }],
+            competing_pids: vec![pid],
+            readers: Vec::new(),
+            supervised_restart_required: false,
+            detail: "owner command contains secret-from-owner-argv".to_string(),
+        }
+    }
+
+    #[test]
+    fn mailbox_owner_discovery_never_discards_an_owner_based_on_argv() {
+        for command in [
+            Some("/usr/local/bin/am serve-http --no-tui"),
+            Some("/usr/local/bin/mcp-agent-mail serve"),
+            Some("/usr/local/bin/am mail send"),
+            None,
+        ] {
+            let discovery = discover_mailbox_owner_with_probes(
+                &proxy_mailbox_owner(7, command),
+                |pid| {
+                    assert_eq!(pid, 7);
+                    None
+                },
+                || panic!("no listener to recheck"),
+            );
+            assert!(matches!(
+                discovery,
+                OwnerDiscovery::Unresolved { pid: Some(7), .. }
+            ));
+            for default_root in [true, false] {
+                let error = endpoint_for(&discovery, default_root)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("owner PID 7"), "{error}");
+                assert!(!error.contains("secret-from-owner-argv"), "{error}");
+                if let Some(command) = command {
+                    assert!(!error.contains(command), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mailbox_owner_discovery_rejects_unresolvable_database_path() {
+        const CHILD_FLAG: &str = "AM_TEST_UNRESOLVABLE_MAILBOX_PATH_CHILD";
+        if std::env::var(CHILD_FLAG).is_ok_and(|value| value == "1") {
+            let roots = [
+                mcp_agent_mail_core::config::default_storage_root_path(),
+                std::env::current_dir().unwrap().join("private-mailbox"),
+            ];
+            for storage_root in roots {
+                for database_url in [
+                    "sqlite:///",
+                    "sqlite:///?fixture-token=credential-must-not-appear",
+                ] {
+                    let config = Config {
+                        database_url: database_url.to_string(),
+                        storage_root: storage_root.clone(),
+                        ..Config::default()
+                    };
+                    let error = local_server_host_port(&config)
+                        .expect_err("an unknown mailbox path must never mean unowned");
+                    assert!(!server_tool_error_is_unavailable(&error));
+                    let message = error.to_string();
+                    assert!(message.contains("nothing was sent to"), "{message}");
+                    assert!(message.contains("DATABASE_URL"), "{message}");
+                    assert!(message.contains("HTTP_PORT"), "{message}");
+                    assert!(!message.contains("credential-must-not-appear"), "{message}");
+                }
+            }
+            let explicit = Config {
+                database_url: "sqlite:///".to_string(),
+                http_port: 1,
+                ..Config::default()
+            };
+            assert_eq!(
+                local_server_host_port(&explicit).unwrap(),
+                (explicit.http_host.clone(), 1)
+            );
+            return;
+        }
+        // Clear ambient endpoint settings in a child rather than mutating this
+        // process's environment. This calls only the resolver, never HTTP.
+        let scratch = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tests::mailbox_owner_discovery_rejects_unresolvable_database_path",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD_FLAG, "1")
+            .env("HOME", scratch.path())
+            .env("USERPROFILE", scratch.path())
+            .env("XDG_DATA_HOME", scratch.path().join("data"))
+            .current_dir(scratch.path());
+        for key in ["SYSTEMROOT", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                child.env(key, value);
+            }
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed;"), "{stdout}\n{stderr}");
+    }
+
+    #[test]
+    fn mailbox_owner_discovery_requires_stable_owner_after_listener_lookup() {
+        let listener = ("127.0.0.1".to_string(), 9100);
+        assert_eq!(
+            discover_mailbox_owner_with_probes(
+                &proxy_mailbox_owner(7, None),
+                |pid| {
+                    assert_eq!(pid, 7);
+                    Some(listener.clone())
+                },
+                || proxy_mailbox_owner(7, None),
+            ),
+            OwnerDiscovery::Listener(listener.0.clone(), listener.1)
+        );
+        let changed = discover_mailbox_owner_with_probes(
+            &proxy_mailbox_owner(7, None),
+            |_| Some(listener.clone()),
+            || proxy_mailbox_owner(8, None),
+        );
+        assert!(matches!(
+            changed,
+            OwnerDiscovery::Unresolved { pid: Some(8), .. }
+        ));
+        let mut unowned = proxy_mailbox_owner(7, None);
+        unowned.disposition = mcp_agent_mail_db::pool::MailboxOwnershipDisposition::Unowned;
+        unowned.competing_pids.clear();
+        unowned.processes.clear();
+        let disappeared = discover_mailbox_owner_with_probes(
+            &proxy_mailbox_owner(7, None),
+            |_| Some(listener),
+            || unowned.clone(),
+        );
+        assert!(matches!(
+            disappeared,
+            OwnerDiscovery::Unresolved { pid: None, .. }
+        ));
+        assert_eq!(
+            discover_mailbox_owner_with_probes(
+                &unowned,
+                |_| panic!("unowned mailbox has no listener to discover"),
+                || panic!("unowned mailbox needs no recheck"),
+            ),
+            OwnerDiscovery::Unowned
+        );
+    }
+
+    #[test]
+    fn mailbox_owner_discovery_refuses_ambiguous_or_incomplete_ownership() {
+        use mcp_agent_mail_db::pool::MailboxOwnershipDisposition;
+        let mut split = proxy_mailbox_owner(7, None);
+        split.disposition = MailboxOwnershipDisposition::SplitBrain;
+        split.competing_pids.push(8);
+        let mut missing_storage_lock = proxy_mailbox_owner(7, None);
+        missing_storage_lock.processes[0].holds_storage_root_lock = false;
+        let mut missing_sqlite_lock = proxy_mailbox_owner(7, None);
+        missing_sqlite_lock.processes[0].holds_sqlite_lock = false;
+        let mut no_exclusive_lock = proxy_mailbox_owner(7, None);
+        no_exclusive_lock.processes[0].holds_exclusive_lock = false;
+        let mut unknown_pid = proxy_mailbox_owner(7, None);
+        unknown_pid.competing_pids.clear();
+        for ownership in [
+            split,
+            missing_storage_lock,
+            missing_sqlite_lock,
+            no_exclusive_lock,
+            unknown_pid,
+        ] {
+            let discovery = discover_mailbox_owner_with_probes(
+                &ownership,
+                |_| panic!("ambiguous ownership cannot authorize listener discovery"),
+                || panic!("unconfirmed ownership has no verified listener"),
+            );
+            assert!(matches!(discovery, OwnerDiscovery::Unresolved { .. }));
+            assert!(endpoint_for(&discovery, true).is_err());
+            assert!(endpoint_for(&discovery, false).is_err());
+        }
+    }
+
+    #[test]
+    fn unresolved_mailbox_owner_sends_no_request_or_bearer_to_recording_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let payload = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let payload_len = serde_json::to_vec(&payload).unwrap().len();
+        for (discovery, default_root, should_send) in [
+            (OwnerDiscovery::Unowned, true, true),
+            (unresolved_owner(None), true, false),
+            (unresolved_owner(Some(7)), true, false),
+            (unresolved_owner(None), false, false),
+            (unresolved_owner(Some(7)), false, false),
+        ] {
+            // Model the configured default using an ephemeral endpoint. Never
+            // bind or contact the actual shared mailbox's default port.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let finished = AtomicBool::new(false);
+            let (result, recorded) = std::thread::scope(|scope| {
+                let recorder = scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                                stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                                let mut request = Vec::new();
+                                let mut buffer = [0_u8; 1024];
+                                loop {
+                                    let n = stream.read(&mut buffer).unwrap();
+                                    assert_ne!(n, 0, "client must send a complete request");
+                                    request.extend_from_slice(&buffer[..n]);
+                                    if find_http_header_end(&request)
+                                        .is_some_and(|end| request.len() >= end + payload_len)
+                                    {
+                                        break;
+                                    }
+                                }
+                                let body = br#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+                                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                                stream.write_all(body).unwrap();
+                                return Some(String::from_utf8(request).unwrap());
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if finished.load(Ordering::Acquire) {
+                                    return None;
+                                }
+                                assert!(Instant::now() < deadline, "client did not finish");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("recording listener failed: {error}"),
+                        }
+                    }
+                });
+                let result = endpoint_without_owner(
+                    &discovery,
+                    default_root,
+                    (addr.ip().to_string(), addr.port()),
+                )
+                .and_then(|(host, port)| {
+                    post_jsonrpc_request_blocking_http(
+                        &format!("http://{host}:{port}/mcp/"),
+                        Some("routing-regression-secret"),
+                        &payload,
+                        2,
+                    )
+                });
+                finished.store(true, Ordering::Release);
+                (result, recorder.join().unwrap())
+            });
+            if should_send {
+                assert_eq!(result.unwrap().unwrap().status, 200);
+                let request = recorded.expect("positive control must capture an actual request");
+                assert!(request.contains("POST /mcp/ HTTP/1.1"));
+                assert!(request.contains("Authorization: Bearer routing-regression-secret"));
+                assert!(request.contains("tools/list"));
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("nothing was sent to"), "{error}");
+                assert!(
+                    recorded.is_none(),
+                    "stray request leaked to default endpoint: {recorded:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_mailbox_root_is_recognised_under_another_spelling() {
+        let default = mcp_agent_mail_core::config::default_storage_root_path();
+        assert!(is_default_mailbox_root(&default));
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(!is_default_mailbox_root(scratch.path()));
     }
 
     #[test]
@@ -50279,6 +52749,350 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    fn receipt_filtered_cli_reads_refuse_archive_only_fallback_but_keep_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("missing-mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0001.md",
+            1,
+            "Alice",
+            "Retained history",
+            "normal",
+            "2026-03-22T00:00:00Z",
+            "Archive cannot establish whether this message was already handled.",
+        );
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                let error = check_inbox_direct(&CheckInboxDirectConfig {
+                    project_key: "ahead-project".to_string(),
+                    agent_name: "Alice".to_string(),
+                    limit: 10,
+                })
+                .expect_err("archive-only history cannot prove unread status");
+                assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+
+                for action in [
+                    AcksCommand::Pending {
+                        project: "ahead-project".to_string(),
+                        agent: "Alice".to_string(),
+                        limit: 10,
+                    },
+                    AcksCommand::Remind {
+                        project: "ahead-project".to_string(),
+                        agent: "Alice".to_string(),
+                        min_age_minutes: 0,
+                        limit: 10,
+                    },
+                    AcksCommand::Overdue {
+                        project: "ahead-project".to_string(),
+                        agent: "Alice".to_string(),
+                        ttl_minutes: 0,
+                        limit: 10,
+                    },
+                ] {
+                    let error = handle_acks(action)
+                        .expect_err("archive-only history cannot prove pending acknowledgements");
+                    assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                }
+
+                let history = fetch_mail_inbox_direct_with_database_url(
+                    &db_url,
+                    "ahead-project",
+                    "Alice",
+                    false,
+                    None,
+                    10,
+                    true,
+                )
+                .expect("ordinary history remains available");
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0]["subject"], "Retained history");
+                assert_eq!(
+                    history[0]["body_md"],
+                    "Archive cannot establish whether this message was already handled.\n"
+                );
+                assert!(!db_path.exists(), "reads must not promote a fresh mailbox");
+            },
+        );
+    }
+
+    #[test]
+    fn inbox_events_direct_refuses_archive_cursors_without_publishing_a_ceiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0001.md",
+            1,
+            "Alice",
+            "Retained delivery",
+            "normal",
+            "2026-03-22T00:00:00Z",
+            "History survives independently of delivery cursor identity.",
+        );
+        let cursor_path = storage_root.join("recovery-state/delivery-cursor.json");
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                for checkpoint_present in [false, true] {
+                    if checkpoint_present {
+                        // A complete receipt checkpoint and issued ceiling
+                        // still cannot identify the lost delivery ledger.
+                        let evidence = dir.path().join("offline-evidence");
+                        std::fs::create_dir_all(&evidence).unwrap();
+                        let source_path = evidence.join("original.sqlite3");
+                        mcp_agent_mail_db::reconstruct_from_archive(&source_path, &storage_root)
+                            .unwrap();
+                        let source = mcp_agent_mail_db::CanonicalDbConn::open_file(
+                            source_path.to_str().unwrap(),
+                        )
+                        .unwrap();
+                        mcp_agent_mail_db::recovery_state::ensure_checkpoint(
+                            &source,
+                            &storage_root,
+                        )
+                        .unwrap();
+                        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(
+                            &storage_root,
+                            70_000,
+                        )
+                        .unwrap();
+                        drop(source);
+                    }
+                    let cursor_before = std::fs::read(&cursor_path).ok();
+                    let mailbox_before = std::fs::read(&db_path).ok();
+                    // Cover a successful page, position-now, and the expired
+                    // and ahead branches that also publish restart cursors.
+                    for (after, position_now) in [
+                        (None, false),
+                        (None, true),
+                        (Some(0), false),
+                        (Some(i64::MAX), false),
+                    ] {
+                        let error = inbox_events_direct(&InboxEventsDirectConfig {
+                            project_key: "ahead-project".to_string(),
+                            agent_name: "Alice".to_string(),
+                            after,
+                            limit: 10,
+                            position_now,
+                        })
+                        .expect_err("a temporary archive ledger cannot issue durable cursors");
+                        let InboxEventsReadError::Other(error) = error else {
+                            panic!(
+                                "archive fallback exposed synthetic restart coordinates: {error:?}"
+                            );
+                        };
+                        let detail = error.to_string();
+                        assert!(detail.contains("RECOVERY_STATE_UNAVAILABLE"), "{detail}");
+                        assert!(detail.contains("durable delivery cursors"), "{detail}");
+                        assert_eq!(std::fs::read(&cursor_path).ok(), cursor_before);
+                        assert_eq!(std::fs::read(&db_path).ok(), mailbox_before);
+                    }
+                    let history = fetch_mail_inbox_direct_with_database_url(
+                        &db_url,
+                        "ahead-project",
+                        "Alice",
+                        false,
+                        None,
+                        10,
+                        true,
+                    )
+                    .expect("archive history remains readable without issuing a cursor");
+                    assert_eq!(history.len(), 1);
+                    assert_eq!(history[0]["subject"], "Retained delivery");
+                    assert_eq!(std::fs::read(&cursor_path).ok(), cursor_before);
+                    assert_eq!(std::fs::read(&db_path).ok(), mailbox_before);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn inbox_events_direct_refuses_archive_ahead_even_with_complete_live_salvage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0001.md",
+            1,
+            "Alice",
+            "Live delivery",
+            "normal",
+            "2026-03-22T00:00:00Z",
+            "This delivery already belongs to the live ledger.",
+        );
+        mcp_agent_mail_db::reconstruct_from_archive(&db_path, &storage_root).unwrap();
+        let source =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &storage_root).unwrap();
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&source, &storage_root).unwrap();
+        drop(source);
+        let cursor_path = storage_root.join("recovery-state/delivery-cursor.json");
+        let cursor_before = std::fs::read(&cursor_path).unwrap();
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0002.md",
+            2,
+            "Alice",
+            "Archive-only delivery",
+            "normal",
+            "2026-03-22T00:00:01Z",
+            "Its temporary replay sequence has not been committed to the live mailbox.",
+        );
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                let opened = open_db_sync_mail_inbox_with_database_url_and_path(&db_url).unwrap();
+                assert!(opened.read_db.source.uses_archive_snapshot());
+                opened
+                    .require_receipt_state()
+                    .expect("complete live salvage preserves receipt state");
+                drop(opened);
+
+                let error = inbox_events_direct(&InboxEventsDirectConfig {
+                    project_key: "ahead-project".to_string(),
+                    agent_name: "Alice".to_string(),
+                    after: None,
+                    limit: 10,
+                    position_now: false,
+                })
+                .expect_err("receipt salvage does not authorize replayed delivery cursors");
+                let InboxEventsReadError::Other(error) = error else {
+                    panic!("expected unavailable delivery state, got {error:?}");
+                };
+                assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                assert_eq!(std::fs::read(&cursor_path).unwrap(), cursor_before);
+                assert_eq!(sqlite_message_count(&db_path), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn inbox_events_direct_preserves_live_cursor_pagination_and_private_copies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        for id in 1..=2 {
+            write_archive_mailbox_message(
+                &message_dir,
+                &format!("msg-{id:04}.md"),
+                id,
+                "Alice",
+                &format!("Delivery {id}"),
+                "normal",
+                "2026-03-22T00:00:00Z",
+                "A committed live delivery.",
+            );
+        }
+        mcp_agent_mail_db::reconstruct_from_archive(&db_path, &storage_root).unwrap();
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                let mut config = InboxEventsDirectConfig {
+                    project_key: "ahead-project".to_string(),
+                    agent_name: "Alice".to_string(),
+                    after: None,
+                    limit: 1,
+                    position_now: false,
+                };
+                let first = inbox_events_direct(&config).expect("read first live delivery");
+                assert_eq!(first.events.len(), 1);
+                assert!(first.has_more);
+                config.after = Some(first.next_cursor);
+                let second = inbox_events_direct(&config).expect("resume the same live ledger");
+                assert_eq!(second.events.len(), 1);
+                assert!(!second.has_more);
+                assert_eq!(second.tail_cursor, first.tail_cursor);
+                assert_eq!(second.next_cursor, first.tail_cursor);
+                assert_ne!(
+                    first.events[0]["message_id"],
+                    second.events[0]["message_id"]
+                );
+                config.after = Some(second.next_cursor);
+                let empty = inbox_events_direct(&config).expect("poll the current live tail");
+                assert!(empty.events.is_empty());
+                assert_eq!(empty.next_cursor, first.tail_cursor);
+                config.after = None;
+                config.position_now = true;
+                let now = inbox_events_direct(&config).expect("position at the durable live tail");
+                assert!(now.events.is_empty());
+                assert_eq!(now.next_cursor, first.tail_cursor);
+                let ceiling: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(storage_root.join("recovery-state/delivery-cursor.json"))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(ceiling["issued_through"], first.tail_cursor);
+
+                // Exact private copies retain the source ledger. They must
+                // remain eligible even when the live family needs staging.
+                for snapshot in [
+                    CanonicalSnapshotSource::live_full_sqlite_snapshot(
+                        db_path.clone(),
+                        &db_path,
+                        "inbox-events cursor regression",
+                    )
+                    .unwrap(),
+                    CanonicalSnapshotSource::staged_family_copy(
+                        db_path.clone(),
+                        "inbox-events cursor regression",
+                    )
+                    .unwrap(),
+                ] {
+                    snapshot.require_delivery_cursor_state().unwrap();
+                    let copy = mcp_agent_mail_db::CanonicalDbConn::open_file(
+                        snapshot.actual_path().to_str().unwrap(),
+                    )
+                    .unwrap();
+                    let project = crate::context::resolve_project(&copy, "ahead-project").unwrap();
+                    let agent_id =
+                        resolve_agent_id_for_inbox_check(&copy, project.id, "Alice").unwrap();
+                    let page = mcp_agent_mail_db::sync::inbox_delivery_events_from_conn(
+                        &copy,
+                        project.id,
+                        agent_id,
+                        Some(first.next_cursor),
+                        1,
+                    )
+                    .unwrap();
+                    assert_eq!(page.tail_cursor, first.tail_cursor);
+                    assert_eq!(page.events.len(), 1);
+                    assert_eq!(page.events[0].seq, second.next_cursor);
+                }
+            },
+        );
+    }
+
+    #[test]
     fn resolve_agent_id_for_inbox_check_is_case_insensitive() {
         let dir = tempfile::tempdir().unwrap();
         let __storage_root_str = dir.path().display().to_string();
@@ -51762,12 +54576,46 @@ http_headers = { Authorization = "Bearer secret" }
             .expect("failed to parse atc explain");
         match cli.command.expect("expected command") {
             Commands::Atc { action } => match action {
-                AtcCommand::Explain { decision_id, json } => {
+                AtcCommand::Explain {
+                    decision_id,
+                    trace_id,
+                    json,
+                } => {
                     assert_eq!(decision_id, 77);
+                    assert_eq!(trace_id, None);
                     assert!(json);
                 }
                 other => panic!("unexpected atc action: {other:?}"),
             },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_atc_explain_trace_id() {
+        let cli = Cli::try_parse_from([
+            "am",
+            "atc",
+            "explain",
+            "77",
+            "--trace-id",
+            "trc-atc-explain-77",
+            "--json",
+        ])
+        .expect("failed to parse trace-qualified atc explain");
+        match cli.command.expect("expected command") {
+            Commands::Atc {
+                action:
+                    AtcCommand::Explain {
+                        decision_id,
+                        trace_id,
+                        json,
+                    },
+            } => {
+                assert_eq!(decision_id, 77);
+                assert_eq!(trace_id.as_deref(), Some("trc-atc-explain-77"));
+                assert!(json);
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }
@@ -51796,6 +54644,7 @@ http_headers = { Authorization = "Bearer secret" }
         let (result, output) = run_atc_cmd_with_env_capture(
             AtcCommand::Explain {
                 decision_id: 77,
+                trace_id: None,
                 json: true,
             },
             &database_url,
@@ -51842,6 +54691,7 @@ http_headers = { Authorization = "Bearer secret" }
         let (result, output) = run_atc_cmd_with_env_capture(
             AtcCommand::Explain {
                 decision_id: 999,
+                trace_id: None,
                 json: false,
             },
             &database_url,
@@ -51856,6 +54706,72 @@ http_headers = { Authorization = "Bearer secret" }
             output.contains("ATC decision not found: 999"),
             "unexpected not-found output:\n{output}"
         );
+    }
+
+    #[test]
+    fn handle_atc_explain_requires_trace_for_reused_decision_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("atc-explain-restart.sqlite3");
+        let storage_root = temp.path().join("storage");
+        std::fs::create_dir_all(&storage_root).expect("create storage root");
+        seed_atc_explain_db(&db_path, &storage_root);
+        let first_trace = "trc-atc-explain-77";
+        let second_trace = "trc-atc-explain-77-restarted";
+        append_atc_decision_copy(&db_path, &storage_root, 77, 178, second_trace);
+        let database_url = format!("sqlite:///{}", db_path.display());
+        let storage_root_text = storage_root.to_string_lossy().to_string();
+
+        let (result, _) = run_atc_cmd_with_env_capture(
+            AtcCommand::Explain {
+                decision_id: 77,
+                trace_id: None,
+                json: true,
+            },
+            &database_url,
+            &storage_root_text,
+        );
+        let error = result
+            .expect_err("numeric ID alone is ambiguous")
+            .to_string();
+        assert!(error.contains("--trace-id"));
+        assert!(error.contains(first_trace));
+        assert!(error.contains(second_trace));
+
+        for (trace_id, experience_id) in [(first_trace, 1), (second_trace, 2)] {
+            let (result, output) = run_atc_cmd_with_env_capture(
+                AtcCommand::Explain {
+                    decision_id: 77,
+                    trace_id: Some(trace_id.to_string()),
+                    json: true,
+                },
+                &database_url,
+                &storage_root_text,
+            );
+            assert!(result.is_ok(), "trace-qualified explain failed: {result:?}");
+            let parsed: serde_json::Value =
+                serde_json::from_str(extract_json_block(&output).expect("explain JSON"))
+                    .expect("parse explain JSON");
+            assert_eq!(parsed["inputs"]["trace_id"], trace_id);
+            assert_eq!(parsed["effect_count"], 1);
+            assert_eq!(parsed["latest_experience_id"], experience_id);
+            assert_eq!(parsed["ledger"][0]["experience_id"], experience_id);
+        }
+
+        let (result, output) = run_atc_cmd_with_env_capture(
+            AtcCommand::Explain {
+                decision_id: 77,
+                trace_id: Some("missing-trace".to_string()),
+                json: true,
+            },
+            &database_url,
+            &storage_root_text,
+        );
+        assert!(matches!(result, Err(CliError::ExitCode(1))));
+        let parsed: serde_json::Value =
+            serde_json::from_str(extract_json_block(&output).expect("missing trace JSON"))
+                .expect("parse missing trace JSON");
+        assert_eq!(parsed["found"], false);
+        assert_eq!(parsed["trace_id"], "missing-trace");
     }
 
     #[test]
@@ -51953,6 +54869,56 @@ http_headers = { Authorization = "Bearer secret" }
             report_path.exists(),
             "simulation artifact should be written"
         );
+    }
+
+    #[test]
+    fn handle_atc_simulate_keeps_restarted_decisions_and_deduplicates_their_effects() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("atc-sim-restart.sqlite3");
+        let storage_root = temp.path().join("storage");
+        let policy_path = temp.path().join("policy.json");
+        std::fs::create_dir_all(&storage_root).expect("create storage root");
+        seed_atc_simulate_db(&db_path, &storage_root);
+        let first_trace = "trc-atc-sim-100";
+        let second_trace = "trc-atc-sim-100-restarted";
+        append_atc_decision_copy(&db_path, &storage_root, 100, 2100, first_trace);
+        append_atc_decision_copy(&db_path, &storage_root, 100, 2101, second_trace);
+        write_atc_simulate_policy_bundle(&policy_path, [8.0, 3.0, 0.2], None);
+
+        let database_url = format!("sqlite:///{}", db_path.display());
+        let storage_root_text = storage_root.to_string_lossy().to_string();
+        let (result, output) = run_atc_cmd_with_env_capture(
+            AtcCommand::Simulate {
+                scenario_id: "restart-identity".to_string(),
+                policy: policy_path.display().to_string(),
+                since: "2025-11-01T00:00:00Z".to_string(),
+                until: Some("2027-01-01T00:00:00Z".to_string()),
+                subject: None,
+                dry_run_confidence: 0.0,
+                output: None,
+                format: Some(output::CliOutputFormat::Json),
+                json: false,
+            },
+            &database_url,
+            &storage_root_text,
+        );
+        assert!(result.is_ok(), "restart simulation failed: {result:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(extract_json_block(&output).expect("simulate JSON"))
+                .expect("parse simulate JSON");
+        assert_eq!(parsed["experiences_considered"], 5);
+        assert_eq!(parsed["decisions_evaluated"], 3);
+        assert_eq!(parsed["same_action"], 3);
+        assert_eq!(parsed["different_action"], 0);
+        assert_eq!(parsed["rows_skipped_non_liveness"], 1);
+        let traces = parsed["notable_divergences"]
+            .as_array()
+            .expect("decision deltas")
+            .iter()
+            .filter(|delta| delta["decision_id"] == 100)
+            .map(|delta| delta["trace_id"].as_str().expect("trace ID"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(traces, BTreeSet::from([first_trace, second_trace]));
     }
 
     #[test]
@@ -52315,16 +55281,8 @@ http_headers = { Authorization = "Bearer secret" }
         let dir = tempfile::tempdir().expect("tempdir");
         let _cwd = CwdGuard::chdir(dir.path());
 
-        // Skip this test if 'am' is not in PATH, as handle_bench relies on invoking the CLI binary.
-        if std::process::Command::new("am")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            println!("Skipping handle_bench test because 'am' binary is not in PATH");
-            return;
-        }
-
+        // The handler invokes current_exe, not an installed am from PATH.
+        // In this unit test its help subprocess is this test executable.
         let capture = ftui_runtime::StdioCapture::install().expect("install capture");
 
         let result = handle_bench(
@@ -52359,6 +55317,136 @@ http_headers = { Authorization = "Bearer secret" }
             .filter_map(Result::ok)
             .count();
         assert_eq!(report_files, 1, "expected one quick bench report file");
+
+        let baseline_path = dir.path().join("baseline.json");
+        let regression_baseline = b"{\"help\":0.0}\n";
+        std::fs::write(&baseline_path, regression_baseline).expect("write regression baseline");
+        for (save_path, existed) in [
+            (baseline_path.clone(), true),
+            (dir.path().join("new-baseline.json"), false),
+        ] {
+            let result = handle_bench(
+                true,
+                None,
+                true,
+                Some(baseline_path.clone()),
+                Some(save_path.clone()),
+                Some("help".to_string()),
+                false,
+                None,
+                None,
+            );
+            let output = capture.drain_to_string();
+            assert!(
+                matches!(&result, Err(CliError::ExitCode(3))),
+                "regressing benchmark must fail: {result:?}"
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(extract_json_block(&output).expect("regression report JSON"))
+                    .expect("valid regression report");
+            assert_eq!(parsed["regression_count"], 1);
+            assert_eq!(parsed["baseline_saved"], false);
+            assert!(
+                parsed["failures"]
+                    .as_array()
+                    .expect("failure list")
+                    .is_empty()
+            );
+            assert_eq!(
+                std::fs::read(&baseline_path).expect("preserved regression baseline"),
+                regression_baseline
+            );
+            assert_eq!(save_path.exists(), existed);
+        }
+
+        let passing_baseline = b"{\"help\":1000000000.0}\n";
+        std::fs::write(&baseline_path, passing_baseline).expect("write passing baseline");
+        let result = handle_bench(
+            true,
+            None,
+            true,
+            Some(baseline_path.clone()),
+            Some(baseline_path.clone()),
+            Some("help".to_string()),
+            false,
+            None,
+            None,
+        );
+        let output = capture.drain_to_string();
+        assert!(result.is_ok(), "passing benchmark must save: {result:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(extract_json_block(&output).expect("passing report JSON"))
+                .expect("valid passing report");
+        assert_eq!(parsed["regression_count"], 0);
+        assert_eq!(parsed["baseline_saved"], true);
+        assert_ne!(
+            std::fs::read(&baseline_path).expect("updated passing baseline"),
+            passing_baseline
+        );
+        assert_eq!(
+            std::fs::read_dir(&report_dir)
+                .expect("read every benchmark report")
+                .filter_map(Result::ok)
+                .count(),
+            4,
+            "passing and regressing runs must each retain a report"
+        );
+
+        let separate_output = dir.path().join("preserved-output.json");
+        let output_sentinel = b"preserve the existing output baseline verbatim\n";
+        std::fs::write(&separate_output, output_sentinel).expect("plant output baseline");
+        for (missing_baseline, save_path) in [
+            ("{}\n", baseline_path.clone()),
+            ("{\"lint\":1000000000}\n", separate_output.clone()),
+        ] {
+            std::fs::write(&baseline_path, missing_baseline).expect("write uncovered baseline");
+            let result = handle_bench(
+                true,
+                None,
+                true,
+                Some(baseline_path.clone()),
+                Some(save_path),
+                Some("help".to_string()),
+                false,
+                None,
+                None,
+            );
+            assert!(
+                matches!(&result, Err(CliError::InvalidArgument(message))
+                    if message.contains("baseline has no entry for enabled benchmark 'help'")),
+                "an uncovered comparison must fail before running: {result:?}"
+            );
+            assert!(capture.drain_to_string().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&baseline_path).expect("preserved input baseline"),
+                missing_baseline
+            );
+            assert_eq!(
+                std::fs::read(&separate_output).expect("preserved output baseline"),
+                output_sentinel
+            );
+            assert_eq!(
+                std::fs::read_dir(&report_dir)
+                    .expect("report inventory after rejected comparison")
+                    .count(),
+                4,
+                "an uncovered comparison must not execute or produce a measurement report"
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_reports_with_identical_timestamps_preserve_every_run() {
+        let dir = canonical_test_tempdir("bench-reports-");
+        let first =
+            write_bench_report(dir.path(), "same-timestamp", r#"{"run":1}"#).expect("first report");
+        let second = write_bench_report(dir.path(), "same-timestamp", r#"{"run":2}"#)
+            .expect("second report");
+
+        assert_ne!(first, second, "one report must not overwrite another");
+        assert_eq!(std::fs::read_to_string(first).unwrap(), r#"{"run":1}"#);
+        assert_eq!(std::fs::read_to_string(second).unwrap(), r#"{"run":2}"#);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -54943,7 +58031,7 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
-    fn doctor_salvage_artifact_candidates_skip_sqlite_sidecars() {
+    fn doctor_salvage_artifact_candidates_skip_sidecars_and_unpromoted_rebuilds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("storage.sqlite3");
         std::fs::write(&db_path, b"live").expect("write db");
@@ -54956,10 +58044,14 @@ http_headers = { Authorization = "Bearer secret" }
             .path()
             .join("storage.sqlite3.reconstruct-20260324_120001_000.sqlite3");
         let reconstruct_shm = sqlite_sidecar_path(&reconstruct, "-shm");
+        let refused = dir
+            .path()
+            .join("storage.sqlite3.reconstruct-failed-20260324_120002_000.sqlite3");
         std::fs::write(&quarantined, b"quarantined").expect("write quarantined");
         std::fs::write(&quarantined_wal, b"wal").expect("write wal sidecar");
         std::fs::write(&reconstruct, b"reconstruct").expect("write reconstruct");
         std::fs::write(&reconstruct_shm, b"shm").expect("write shm sidecar");
+        std::fs::write(&refused, b"refused candidate").expect("write refused rebuild");
 
         let paths: Vec<PathBuf> = doctor_salvage_artifact_candidates(&db_path)
             .into_iter()
@@ -54967,7 +58059,8 @@ http_headers = { Authorization = "Bearer secret" }
             .collect();
 
         assert!(paths.contains(&quarantined));
-        assert!(paths.contains(&reconstruct));
+        assert!(!paths.contains(&reconstruct));
+        assert!(!paths.contains(&refused));
         assert!(!paths.contains(&quarantined_wal));
         assert!(!paths.contains(&reconstruct_shm));
     }
@@ -55849,6 +58942,243 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    fn migrate_format_detection_holds_authority_across_canonical_read() {
+        const TEST_NAME: &str =
+            "tests::migrate_format_detection_holds_authority_across_canonical_read";
+        const MODE_ENV: &str = "AM_TEST_MIGRATION_FORMAT_AUTHORITY_MODE";
+        const PATH_ENV: &str = "AM_TEST_MIGRATION_FORMAT_AUTHORITY_PATH";
+        const BUSY_ENV: &str = "AM_TEST_MIGRATION_FORMAT_AUTHORITY_BUSY";
+        const CHILD_WITNESS: &str = "migration-format-contender-checked";
+        const READ_WITNESS: &str = "migration-format-read-guarded";
+
+        if std::env::var(MODE_ENV).as_deref() == Ok("contender") {
+            let path = PathBuf::from(std::env::var_os(PATH_ENV).expect("contender path"));
+            let admission = acquire_cli_mailbox_activity_lock_for_sqlite_path(
+                &path,
+                mcp_agent_mail_server::MailboxActivityLockMode::Shared,
+            );
+            if std::env::var(BUSY_ENV).as_deref() == Ok("1") {
+                let error = admission.expect_err(
+                    "a competing runtime must not enter during canonical format detection",
+                );
+                assert!(is_resource_busy_cli_error(&error), "{error}");
+            } else {
+                assert!(
+                    admission
+                        .expect("completed format detection releases admission")
+                        .is_some()
+                );
+            }
+            println!("{CHILD_WITNESS}");
+            return;
+        }
+
+        fn assert_child_admission(path: &Path, busy: bool) {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(MODE_ENV, "contender")
+            .env(PATH_ENV, path)
+            .env(BUSY_ENV, if busy { "1" } else { "0" })
+            .output()
+            .expect("run real child admission contender");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains(CHILD_WITNESS), "{stdout}\n{stderr}");
+        }
+
+        if std::env::var(MODE_ENV).as_deref() == Ok("read") {
+            let path = PathBuf::from(std::env::var_os(PATH_ENV).expect("reader path"));
+            let phases = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let observed = std::rc::Rc::clone(&phases);
+            MIGRATION_FORMAT_READ_OBSERVER.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |path, phase| {
+                    // Exercise both the OS lock and the same-process registry
+                    // at the actual handler's check/open and open/read seams.
+                    assert_child_admission(path, true);
+                    let error = acquire_cli_mailbox_activity_lock_for_sqlite_path(
+                        path,
+                        mcp_agent_mail_server::MailboxActivityLockMode::Shared,
+                    )
+                    .expect_err("same-process admission must remain exclusive");
+                    assert!(is_resource_busy_cli_error(&error), "{error}");
+                    observed.borrow_mut().push(phase);
+                }));
+            });
+            let result = handle_migrate_cmd(true, false, false, None);
+            MIGRATION_FORMAT_READ_OBSERVER.with(|cell| *cell.borrow_mut() = None);
+            result.expect("read the real sidecarless canonical timestamp format");
+            assert_eq!(*phases.borrow(), ["before_open", "read_open"]);
+            assert_child_admission(&path, false);
+            println!("{READ_WITNESS}");
+            return;
+        }
+
+        // Only the exact child receives configuration changes; parallel tests
+        // keep their own database and archive environment throughout.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("migration-authority.sqlite3");
+        let storage_root = dir.path().join("storage-root");
+        std::fs::create_dir_all(&storage_root).expect("private storage root");
+        let canonical =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(path.to_string_lossy().as_ref())
+                .expect("seed canonical source");
+        canonical
+            .execute_raw("PRAGMA journal_mode = DELETE;")
+            .expect("sidecarless fixture");
+        canonical
+            .execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("seed mailbox schema");
+        canonical
+            .execute_raw(
+                "INSERT INTO projects (slug, human_key, created_at) \
+                 VALUES ('migration-authority', '/tmp/migration-authority', '2026-01-15T10:30:00Z');",
+            )
+            .expect("seed legacy timestamp");
+        drop(canonical);
+        let source_before = std::fs::read(&path).expect("original source bytes");
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(MODE_ENV, "read")
+                .env(PATH_ENV, &path)
+                .env("DATABASE_URL", format!("sqlite:///{}", path.display()))
+                .env("STORAGE_ROOT", &storage_root)
+                .output()
+                .expect("run isolated migration reader");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(READ_WITNESS), "{stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read(&path).expect("source after check"),
+            source_before
+        );
+        for suffix in [
+            "-fsqlite-ns-gate",
+            "-fsqlite-ns-use",
+            "-wal",
+            "-shm",
+            "-journal",
+        ] {
+            assert!(
+                !sqlite_sidecar_path(&path, suffix).exists(),
+                "read-only format detection must not create engine sidecar {suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_format_detection_refuses_engine_change_after_admission() {
+        const CHILD_ENV: &str = "AM_TEST_MIGRATION_FORMAT_ENGINE_CHANGE";
+        const TEST_NAME: &str =
+            "tests::migrate_format_detection_refuses_engine_change_after_admission";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run isolated namespace-change control");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("migration-engine-changes-refused"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_root = dir.path().join("storage-root");
+        std::fs::create_dir_all(&storage_root).expect("private storage root");
+        for franken_source in [false, true] {
+            let path = dir.path().join(format!("engine-{franken_source}.sqlite3"));
+            let path_text = path.to_string_lossy().into_owned();
+            let seed = mcp_agent_mail_db::CanonicalDbConn::open_file(&path_text)
+                .expect("seed canonical source");
+            seed.execute_raw("PRAGMA journal_mode = DELETE;")
+                .expect("sidecarless fixture");
+            seed.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .expect("seed mailbox schema");
+            drop(seed);
+            if franken_source {
+                let runtime = mcp_agent_mail_db::DbConn::open_file(&path_text)
+                    .expect("admit private fixture to FrankenSQLite");
+                runtime
+                    .execute_raw("PRAGMA journal_mode = DELETE;")
+                    .expect("settle private fixture");
+                drop(runtime);
+            }
+            assert_eq!(
+                mcp_agent_mail_db::pool::is_franken_admitted_family(&path, "test")
+                    .expect("fixture namespace"),
+                franken_source
+            );
+            let source_before = std::fs::read(&path).expect("source before namespace transition");
+            let quarantine = dir.path().join(format!("namespace-{franken_source}"));
+            std::fs::create_dir(&quarantine).expect("private namespace quarantine");
+            MIGRATION_FORMAT_READ_OBSERVER.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |path, phase| {
+                    assert_eq!(
+                        phase, "before_open",
+                        "changed namespace must refuse before reading"
+                    );
+                    if franken_source {
+                        for suffix in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+                            std::fs::rename(
+                                sqlite_sidecar_path(path, suffix),
+                                quarantine.join(suffix),
+                            )
+                            .expect("retain changed namespace witnesses");
+                        }
+                    } else {
+                        std::fs::write(
+                            sqlite_sidecar_path(path, "-fsqlite-ns-gate"),
+                            b"foreign namespace appeared",
+                        )
+                        .expect("place foreign namespace witness");
+                    }
+                }));
+            });
+            let database_url = format!("sqlite:///{}", path.display());
+            let storage_text = storage_root.to_string_lossy().into_owned();
+            let result = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+                &[
+                    ("DATABASE_URL", database_url.as_str()),
+                    ("STORAGE_ROOT", storage_text.as_str()),
+                ],
+                || handle_migrate_cmd(true, false, false, None),
+            );
+            MIGRATION_FORMAT_READ_OBSERVER.with(|cell| *cell.borrow_mut() = None);
+            let error =
+                result.expect_err("a changed engine authority must not switch read engines");
+            let detail = error.to_string();
+            assert!(detail.contains("cannot open DB"), "{detail}");
+            assert!(
+                detail.contains("namespace") || detail.contains("Franken-admitted"),
+                "{detail}"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("unchanged source"),
+                source_before
+            );
+            if !franken_source {
+                assert_eq!(
+                    std::fs::read(sqlite_sidecar_path(&path, "-fsqlite-ns-gate"))
+                        .expect("foreign namespace preserved"),
+                    b"foreign namespace appeared"
+                );
+            }
+        }
+        println!("migration-engine-changes-refused");
+    }
+
+    #[test]
     fn migrate_check_and_convert_sidecarless_legacy_text_database() {
         let _lock = ARCHIVE_TEST_LOCK
             .lock()
@@ -55877,6 +59207,7 @@ http_headers = { Authorization = "Bearer secret" }
             )
             .expect("insert legacy text timestamp row");
         drop(canonical);
+        let source_before_check = std::fs::read(&db_path).expect("original legacy source bytes");
 
         assert!(
             !mcp_agent_mail_db::pool::is_franken_admitted_family(&db_path, "test")
@@ -55894,6 +59225,11 @@ http_headers = { Authorization = "Bearer secret" }
             || {
                 handle_migrate_cmd(true, false, false, None)
                     .expect("migrate --check must succeed on sidecarless legacy text DB");
+                assert_eq!(
+                    std::fs::read(&db_path).expect("legacy source after check"),
+                    source_before_check,
+                    "format detection must leave the legacy source byte-identical"
+                );
 
                 for suffix in [
                     "-fsqlite-ns-gate",
@@ -55901,7 +59237,6 @@ http_headers = { Authorization = "Bearer secret" }
                     "-wal",
                     "-shm",
                     "-journal",
-                    ".activity.lock",
                 ] {
                     let sidecar = sqlite_sidecar_path(&db_path, suffix);
                     assert!(
@@ -55910,6 +59245,18 @@ http_headers = { Authorization = "Bearer secret" }
                         sidecar.display()
                     );
                 }
+                // Safe admission needs a stable lock inode even for a pure
+                // format read. It stays on disk, unlocked, for the next owner;
+                // unlinking it would let contenders lock different inodes.
+                assert!(
+                    std::fs::symlink_metadata(sqlite_sidecar_path(&db_path, ".activity.lock"))
+                        .expect("stable migration activity lock")
+                        .file_type()
+                        .is_file()
+                );
+                let released = acquire_cli_mailbox_mutation_locks(&database_url, None)
+                    .expect("migrate --check releases both mailbox activity locks");
+                drop(released);
 
                 handle_migrate_cmd(false, false, false, Some(backup_dir.clone()))
                     .expect("migrate must convert sidecarless legacy text DB");
@@ -57465,7 +60812,7 @@ http_headers = { Authorization = "Bearer secret" }
 
             for i in 0..base_zip.len() {
                 let mut entry = base_zip.by_index(i).unwrap();
-                let name = entry.name().to_string();
+                let name = entry.name().unwrap().into_owned();
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).unwrap();
 
@@ -58147,7 +61494,7 @@ http_headers = { Authorization = "Bearer secret" }
         }
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
         for index in 0..zip.len() {
-            let name = zip.by_index(index).unwrap().name().to_string();
+            let name = zip.by_index(index).unwrap().name().unwrap().into_owned();
             assert!(!name.contains(".snapshot-namespace."));
             assert!(!name.contains("mailbox-archive-"));
         }
@@ -58370,7 +61717,7 @@ http_headers = { Authorization = "Bearer secret" }
         let mut zip = zip::ZipArchive::new(file).unwrap();
         let mut names = Vec::new();
         for i in 0..zip.len() {
-            names.push(zip.by_index(i).unwrap().name().to_string());
+            names.push(zip.by_index(i).unwrap().name().unwrap().into_owned());
         }
 
         assert!(
@@ -61046,6 +64393,7 @@ http_headers = { Authorization = "Bearer secret" }
                     DoctorCommand::Reconstruct {
                         dry_run,
                         yes,
+                        allow_state_loss,
                         json,
                         allow_live_owner,
                         take_ownership,
@@ -61054,6 +64402,7 @@ http_headers = { Authorization = "Bearer secret" }
             } => {
                 assert!(!dry_run);
                 assert!(!yes);
+                assert!(!allow_state_loss);
                 assert!(!json);
                 assert!(
                     !allow_live_owner,
@@ -61084,6 +64433,7 @@ http_headers = { Authorization = "Bearer secret" }
             "--allow-live-owner",
             "--take-ownership",
             "--reseed-receipt-chain",
+            "--allow-state-loss",
         ])
         .unwrap();
         match cli.command.unwrap() {
@@ -61092,6 +64442,7 @@ http_headers = { Authorization = "Bearer secret" }
                     DoctorCommand::Reconstruct {
                         dry_run,
                         yes,
+                        allow_state_loss,
                         json,
                         allow_live_owner,
                         take_ownership,
@@ -61104,6 +64455,29 @@ http_headers = { Authorization = "Bearer secret" }
                 assert!(allow_live_owner);
                 assert!(take_ownership);
                 assert!(reseed_receipt_chain);
+                assert!(allow_state_loss);
+            }
+            _ => panic!("expected Doctor Reconstruct"),
+        }
+    }
+
+    #[test]
+    fn parse_doctor_reconstruct_yes_does_not_accept_state_loss() {
+        let cli = Cli::try_parse_from(["am", "doctor", "reconstruct", "--yes"]).unwrap();
+        match cli.command.unwrap() {
+            Commands::Doctor {
+                action:
+                    DoctorCommand::Reconstruct {
+                        yes,
+                        allow_state_loss,
+                        ..
+                    },
+            } => {
+                assert!(yes);
+                assert!(
+                    !allow_state_loss,
+                    "confirmation must not imply loss acceptance"
+                );
             }
             _ => panic!("expected Doctor Reconstruct"),
         }
@@ -63915,6 +67289,243 @@ startup_timeout_sec = 42
         assert!(stats.file_bytes > 0);
     }
 
+    fn seed_doctor_vacuum_message_fixture(db_path: &Path) {
+        use mcp_agent_mail_db::sqlmodel_core::Value;
+
+        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_str().unwrap())
+            .expect("create offline mailbox");
+        conn.execute_raw(
+            "PRAGMA user_version = 33; PRAGMA application_id = 1095585100; \
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT, body_md TEXT, attachments TEXT, extension BLOB); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, kind TEXT, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id, kind)); \
+             CREATE INDEX idx_messages_desc ON messages(subject, id DESC); \
+             CREATE TABLE custom_extension (key TEXT PRIMARY KEY, value TEXT); \
+             INSERT INTO custom_extension VALUES ('preserve', 'not rebuilt from archive'); \
+             BEGIN",
+        )
+        .expect("create fixture schema");
+        // Cross several keyset batches, with sparse IDs and multiple recipient
+        // kinds for one agent (the legacy three-column primary key).
+        for index in 0..70_i64 {
+            let id = 10 + index * 2;
+            conn.execute_sync(
+                "INSERT INTO messages VALUES (?, ?, ?, ?, ?)",
+                &[
+                    Value::BigInt(id),
+                    Value::Text(format!("message {index} — café")),
+                    Value::Text(format!("body {index}\nsecond line\n")),
+                    Value::Text("[{\"path\":\"attachment.bin\"}]".to_string()),
+                    Value::Bytes(vec![0, 1, 127, 255]),
+                ],
+            )
+            .expect("insert message");
+            for kind in ["to", "cc"] {
+                conn.execute_sync(
+                    "INSERT INTO message_recipients VALUES (?, 7, ?, ?, ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::Text(kind.to_string()),
+                        Value::BigInt(1_700_000_000_000_000 + index),
+                        Value::Null,
+                    ],
+                )
+                .expect("insert delivery receipt");
+            }
+        }
+        conn.execute_raw(
+            "INSERT INTO messages (id, subject) VALUES (1000001, 'deleted high-water sentinel'); \
+             DELETE FROM messages WHERE id = 1000001; COMMIT",
+        )
+        .expect("retain autoincrement high-water mark above surviving rows");
+        mcp_agent_mail_db::close_db_conn(conn, "doctor vacuum fixture");
+    }
+
+    #[test]
+    fn doctor_vacuum_content_witness_detects_same_count_body_and_ack_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.sqlite3");
+        seed_doctor_vacuum_message_fixture(&path);
+        let before = doctor_vacuum_content_witness(&path).expect("source witness");
+        assert_eq!(before.tables["messages"].rows, 70);
+        assert_eq!(before.tables["message_recipients"].rows, 140);
+        assert_eq!(before.user_version, 33);
+        assert_eq!(before.application_id, 1_095_585_100);
+        assert_eq!(before.tables["sqlite_sequence"].rows, 1);
+        {
+            let conn = mcp_agent_mail_db::DbConn::open_file(path.to_str().unwrap()).unwrap();
+            conn.execute_raw(
+                "UPDATE messages SET body_md = 'changed body' WHERE id = 148; \
+                 UPDATE message_recipients SET ack_ts = 1700000000009999 WHERE message_id = 10 AND kind = 'cc'",
+            )
+            .expect("change content without changing counts");
+            mcp_agent_mail_db::close_db_conn(conn, "doctor vacuum changed-content fixture");
+        }
+        let after = doctor_vacuum_content_witness(&path).expect("changed witness");
+        assert_eq!(
+            before.tables["messages"].rows,
+            after.tables["messages"].rows
+        );
+        assert_eq!(
+            before.tables["message_recipients"].rows,
+            after.tables["message_recipients"].rows
+        );
+        assert_ne!(
+            before.tables["messages"].sha256,
+            after.tables["messages"].sha256
+        );
+        assert_ne!(
+            before.tables["message_recipients"].sha256,
+            after.tables["message_recipients"].sha256
+        );
+    }
+
+    #[test]
+    fn doctor_vacuum_backup_verifies_content_and_preserves_source_on_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.sqlite3");
+        seed_doctor_vacuum_message_fixture(&path);
+        let mut witness = doctor_vacuum_content_witness(&path).expect("source witness");
+        let backup = create_doctor_vacuum_backup(&path, &witness).expect("verified backup");
+        assert_eq!(doctor_vacuum_content_witness(&backup).unwrap(), witness);
+        let before = std::fs::read(&path).expect("source bytes");
+        witness.tables.get_mut("messages").unwrap().sha256 =
+            "deliberately wrong digest".to_string();
+        let error = create_doctor_vacuum_backup(&path, &witness)
+            .expect_err("mismatched backup must refuse mutation");
+        assert!(error.to_string().contains("backup changed message"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            backup.exists(),
+            "an earlier verified backup remains available"
+        );
+    }
+
+    #[test]
+    fn doctor_vacuum_locks_refuse_live_owner_override_and_block_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.sqlite3");
+        seed_doctor_vacuum_message_fixture(&path);
+        let database_url = format!("sqlite://{}", path.display());
+        let live = mcp_agent_mail_server::acquire_mailbox_activity_lock_for_sqlite_path(
+            &path,
+            mcp_agent_mail_server::MailboxActivityLockMode::Shared,
+        )
+        .expect("live owner lock");
+        assert!(acquire_doctor_vacuum_locks(&database_url, dir.path(), false, false).is_err());
+        assert!(matches!(
+            acquire_doctor_vacuum_locks(&database_url, dir.path(), true, false),
+            Err(CliError::Usage(message)) if message.contains("offline-only")
+        ));
+        assert!(matches!(
+            acquire_doctor_vacuum_locks(&database_url, dir.path(), false, true),
+            Err(CliError::Usage(message)) if message.contains("offline-only")
+        ));
+        drop(live);
+        let offline = acquire_doctor_vacuum_locks(&database_url, dir.path(), false, false)
+            .expect("offline ownership");
+        assert!(
+            mcp_agent_mail_server::acquire_mailbox_activity_lock_for_sqlite_path(
+                &path,
+                mcp_agent_mail_server::MailboxActivityLockMode::Shared,
+            )
+            .is_err(),
+            "a server cannot reopen the mailbox during compaction"
+        );
+        assert!(
+            mcp_agent_mail_server::acquire_mailbox_activity_lock_for_storage_root(
+                dir.path(),
+                mcp_agent_mail_server::MailboxActivityLockMode::Exclusive,
+            )
+            .is_err(),
+            "the storage-root lifetime lock also remains held"
+        );
+        drop(offline);
+    }
+
+    #[test]
+    fn doctor_vacuum_preview_is_read_only_and_apply_preserves_mailbox_and_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.sqlite3");
+        seed_doctor_vacuum_message_fixture(&path);
+        let database_url = format!("sqlite://{}", path.display());
+        let storage_root = dir.path().to_str().unwrap();
+        let before = std::fs::read(&path).expect("source bytes");
+        let contents = doctor_vacuum_content_witness(&path).expect("source witness");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", storage_root),
+            ],
+            || {
+                handle_doctor_vacuum(false, false, true, false, false).expect("default preview");
+                handle_doctor_vacuum(true, true, true, false, false).expect("explicit dry run");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                let live = mcp_agent_mail_server::acquire_mailbox_activity_lock_for_sqlite_path(
+                    &path,
+                    mcp_agent_mail_server::MailboxActivityLockMode::Shared,
+                )
+                .expect("live mailbox owner");
+                assert!(
+                    handle_doctor_vacuum(false, true, true, false, false).is_err(),
+                    "apply must refuse an actual live owner before backup or rewrite"
+                );
+                assert!(
+                    handle_doctor_vacuum(false, true, true, true, false).is_err(),
+                    "--allow-live-owner must not bypass offline admission"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                drop(live);
+                assert!(
+                    std::fs::read_dir(dir.path()).unwrap().all(|entry| !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("doctor-vacuum-backup-")),
+                    "previews and live-owner refusals must not create backup artifacts"
+                );
+                handle_doctor_vacuum(false, true, true, false, false).expect("offline compaction");
+            },
+        );
+        assert_eq!(doctor_vacuum_content_witness(&path).unwrap(), contents);
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("doctor-vacuum-backup-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let backup_path = backups[0].join("mailbox.sqlite3");
+        assert_eq!(
+            doctor_vacuum_content_witness(&backup_path).unwrap(),
+            contents
+        );
+        let backup = mcp_agent_mail_db::CanonicalDbConn::open_file(backup_path.to_str().unwrap())
+            .expect("backup readable by canonical SQLite");
+        let rows = backup
+            .query_sync(
+                "SELECT value FROM custom_extension WHERE key = 'preserve'",
+                &[],
+            )
+            .expect("custom schema survived");
+        assert_eq!(
+            rows[0].get_named::<String>("value").unwrap(),
+            "not rebuilt from archive"
+        );
+        let sequence = backup
+            .query_sync(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'messages'",
+                &[],
+            )
+            .expect("read retained AUTOINCREMENT history");
+        assert_eq!(sequence[0].get_named::<i64>("seq").unwrap(), 1_000_001);
+        assert_eq!(doctor_vacuum_stats(&path).unwrap().integrity_class, "clean");
+    }
+
     #[test]
     fn doctor_database_fix_strategy_prefers_archive_reconstruct_for_missing_db() {
         let dir = tempfile::tempdir().unwrap();
@@ -65328,43 +68939,43 @@ startup_timeout_sec = 42
             &[("DATABASE_URL", &db_url), ("STORAGE_ROOT", &storage_root_s)],
             || handle_doctor_reclaim(false, true, Some(0), Some(0), true),
         );
-        assert!(applied.is_ok(), "apply should succeed: {applied:?}");
-        assert!(!quarantine.exists(), "apply must move the quarantine out");
-        assert!(db_path.exists(), "apply must never touch the live DB");
-        assert!(
-            storage_root.join("storage.sqlite3.bak").exists(),
-            "apply must never touch the .bak"
+        assert_eq!(std::fs::read(db_path).unwrap(), b"live-db");
+        assert_eq!(
+            std::fs::read(storage_root.join("storage.sqlite3.bak")).unwrap(),
+            b"bak"
         );
         let reclaimable = storage_root.join("doctor").join("reclaimable");
-        assert!(
-            reclaimable.is_dir(),
-            "apply must create the reclaimable staging dir"
-        );
-        // The consolidated quarantine landed under reclaimable/<ts>/.
-        let found = walkdir_contains(&reclaimable, "storage.sqlite3.corrupt-20260101_000000_000");
-        assert!(
-            found,
-            "consolidated quarantine should exist under reclaimable/"
-        );
-    }
 
-    fn walkdir_contains(root: &Path, needle: &str) -> bool {
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.file_name().and_then(|n| n.to_str()) == Some(needle) {
-                    return true;
-                }
-                if path.is_dir() {
-                    stack.push(path);
-                }
-            }
+        #[cfg(unix)]
+        {
+            assert!(applied.is_ok(), "apply should succeed: {applied:?}");
+            assert!(!quarantine.exists());
+            assert!(!bundle.exists());
+            let mut runs = std::fs::read_dir(reclaimable).unwrap();
+            let run = runs.next().unwrap().unwrap().path();
+            assert!(runs.next().is_none());
+            assert_eq!(
+                std::fs::read(run.join(quarantine.file_name().unwrap())).unwrap(),
+                [0_u8; 64]
+            );
+            assert_eq!(
+                std::fs::read(run.join("repair-20260101_000000_000/sqlite/storage.sqlite3"))
+                    .unwrap(),
+                [0_u8; 128]
+            );
         }
-        false
+
+        #[cfg(not(unix))]
+        {
+            let error = applied.unwrap_err().to_string();
+            assert!(error.contains("consolidation is unsupported on this platform"));
+            assert_eq!(std::fs::read(quarantine).unwrap(), [0_u8; 64]);
+            assert_eq!(
+                std::fs::read(bundle.join("storage.sqlite3")).unwrap(),
+                [0_u8; 128]
+            );
+            assert!(!reclaimable.exists());
+        }
     }
 
     #[cfg(unix)]
@@ -67520,6 +71131,7 @@ startup_timeout_sec = 42
             true,
             false,
             false,
+            false,
         );
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -67547,6 +71159,7 @@ startup_timeout_sec = 42
             Some(&linked_storage),
             false,
             true,
+            false,
             false,
             false,
         )
@@ -67582,6 +71195,7 @@ startup_timeout_sec = 42
             Some(&storage_root),
             false,
             true,
+            false,
             false,
             false,
         )
@@ -67627,6 +71241,7 @@ startup_timeout_sec = 42
             true,
             false,
             false,
+            false,
         )
         .expect_err("symlinked destination parent should be rejected");
 
@@ -67657,6 +71272,7 @@ startup_timeout_sec = 42
             false,
             true,
             false,
+            false,
         );
         assert!(result.is_ok());
     }
@@ -67672,8 +71288,16 @@ startup_timeout_sec = 42
         let db_path = tmp.path().join("empty-json.sqlite3");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_reconstruct_with(Some(&db_path), Some(tmp.path()), true, true, true, false)
-            .expect("empty archive should emit a structured skip");
+        handle_doctor_reconstruct_with(
+            Some(&db_path),
+            Some(tmp.path()),
+            true,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("empty archive should emit a structured skip");
         let output = capture.drain_to_string();
         let payload: serde_json::Value =
             serde_json::from_str(output.trim()).expect("skip payload should be JSON");
@@ -67702,8 +71326,16 @@ startup_timeout_sec = 42
         let db_path = tmp.path().join("empty-archive-reconstruct.sqlite3");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_reconstruct_with(Some(&db_path), Some(tmp.path()), false, true, false, false)
-            .expect("empty archive should be a non-mutating skip");
+        handle_doctor_reconstruct_with(
+            Some(&db_path),
+            Some(tmp.path()),
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .expect("empty archive should be a non-mutating skip");
         let output = capture.drain_to_string();
 
         assert!(
@@ -67714,6 +71346,325 @@ startup_timeout_sec = 42
             !db_path.exists(),
             "empty archive reconstruct should not create or swap a database"
         );
+    }
+
+    #[test]
+    fn doctor_reconstruct_requires_explicit_state_loss_acceptance_across_retries() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let db_path = tmp.path().join("storage.sqlite3");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "2026-03-22T12-00-00Z__recover__1.md",
+            1,
+            "Alice",
+            "Recovered content",
+            "normal",
+            "2026-03-22T12:00:00Z",
+            "The archive cannot prove whether this message was already consumed.",
+        );
+        let damaged = b"damaged original mailbox; preserve as recovery evidence";
+        std::fs::write(&db_path, damaged).unwrap();
+
+        // The second real attempt must not treat the first rejected rebuild
+        // as readable salvage and thereby bypass the loss-acceptance gate.
+        for dry_run in [true, false, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            let error = handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                false,
+            )
+            .expect_err("--yes alone must refuse recovery without salvage or a checkpoint");
+            let output = capture.drain_to_string();
+            drop(capture);
+            assert!(error.to_string().contains("--allow-state-loss"), "{error}");
+            assert_eq!(std::fs::read(&db_path).unwrap(), damaged);
+            let payload: serde_json::Value = serde_json::from_str(
+                output
+                    .lines()
+                    .find(|line| line.starts_with('{'))
+                    .expect("JSON disclosure"),
+            )
+            .unwrap();
+            assert_eq!(payload["requires_lossy_recovery"], true);
+            assert_eq!(payload["allow_state_loss"], false);
+            assert_eq!(payload["salvage_outcome"], "archive_only");
+            assert_eq!(payload["recovery_checkpoint_present"], false);
+            assert_eq!(payload["archived_receipts"], 0);
+            assert_eq!(payload["archived_contacts"], 0);
+            assert!(payload["delivery_cursor_reset_floor"].is_null());
+            assert!(payload["recovery_state_limitations"].is_array());
+            assert!(payload["state_loss_risks"].as_array().unwrap().len() >= 4);
+            assert_eq!(payload["actions_taken"], 0);
+            if dry_run {
+                assert_eq!(payload["status"], "dry_run");
+                assert_eq!(payload["salvage"]["status"], "not_materializable");
+                assert_eq!(payload["candidate_validation"]["would_refuse"], true);
+            } else {
+                assert_eq!(payload["status"], "refused");
+                assert_eq!(payload["salvage"]["status"], "warn");
+                let candidate = Path::new(payload["candidate_path"].as_str().unwrap());
+                assert!(
+                    candidate.is_file(),
+                    "refused candidate must remain inspectable"
+                );
+                assert!(
+                    candidate
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains(".reconstruct-failed-")
+                );
+            }
+        }
+
+        for dry_run in [true, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                true,
+            )
+            .expect("explicit acceptance permits a validated archive-only rebuild");
+            let output = capture.drain_to_string();
+            drop(capture);
+            let payload: serde_json::Value = serde_json::from_str(
+                output
+                    .lines()
+                    .find(|line| line.starts_with('{'))
+                    .expect("JSON disclosure"),
+            )
+            .unwrap();
+            assert_eq!(payload["requires_lossy_recovery"], true);
+            assert_eq!(payload["allow_state_loss"], true);
+            assert_eq!(payload["salvage_outcome"], "archive_only");
+            assert_eq!(payload["recovery_checkpoint_present"], false);
+            assert_eq!(payload["archived_receipts"], 0);
+            assert_eq!(payload["archived_contacts"], 0);
+            assert!(payload["delivery_cursor_reset_floor"].is_null());
+            assert!(payload["recovery_state_limitations"].is_array());
+            assert!(output.contains("WARNING: --allow-state-loss"));
+            if dry_run {
+                assert_eq!(payload["salvage"]["status"], "not_materializable");
+                assert_eq!(payload["candidate_validation"]["would_refuse"], false);
+                assert_eq!(std::fs::read(&db_path).unwrap(), damaged);
+            } else {
+                assert_eq!(payload["status"], "ok");
+                assert_eq!(payload["salvage"]["status"], "warn");
+                assert_eq!(payload["recovered"]["messages"], 1);
+            }
+        }
+        assert!(
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry.file_name().to_string_lossy().contains(".corrupt-")
+                        && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == damaged)
+                }),
+            "explicit recovery must preserve the damaged primary"
+        );
+    }
+
+    #[test]
+    fn doctor_reconstruct_accepts_checkpoint_and_cursor_witness_without_loss_override() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let db_path = tmp.path().join("storage.sqlite3");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "checkpoint-message.md",
+            1,
+            "Alice",
+            "Checkpoint recovery",
+            "normal",
+            "2026-03-22T12:00:00Z",
+            "Read and acknowledgement state must survive without a database source.",
+        );
+        let bob = storage_root.join("projects/ahead-project/agents/Bob");
+        std::fs::create_dir_all(&bob).unwrap();
+        std::fs::write(
+            bob.join("profile.json"),
+            r#"{"name":"Bob","program":"coder","model":"test","inception_ts":"2026-03-22T00:00:00Z","last_active_ts":"2026-03-22T00:00:01Z"}"#,
+        )
+        .unwrap();
+
+        // Keep the original outside salvage discovery. The checkpoint and
+        // cursor witness must be sufficient without reading this database.
+        let evidence = tmp.path().join("offline-evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let source_path = evidence.join("original.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&source_path, &storage_root).unwrap();
+        let source =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        source
+            .execute_raw(
+                "UPDATE message_recipients SET read_ts=100, ack_ts=200 WHERE message_id=1; \
+                 INSERT INTO agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 SELECT a.project_id,a.id,b.project_id,b.id,'approved','retained contact',10,20 \
+                 FROM agents a JOIN agents b ON b.project_id=a.project_id \
+                 WHERE a.name='Alice' AND b.name='Bob';",
+            )
+            .unwrap();
+        let identity = source
+            .query_sync("SELECT id, project_id FROM agents WHERE name='Alice'", &[])
+            .unwrap();
+        let agent_id = identity[0].get_named::<i64>("id").unwrap();
+        let project_id = identity[0].get_named::<i64>("project_id").unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &storage_root).unwrap();
+        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&storage_root, 70_000).unwrap();
+        drop(source);
+        let source_before = std::fs::read(&source_path).unwrap();
+
+        for dry_run in [true, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                false,
+            )
+            .expect("validated checkpoint and cursor witness permit default recovery");
+            let output = capture.drain_to_string();
+            drop(capture);
+            let payload: serde_json::Value =
+                serde_json::from_str(output.lines().find(|line| line.starts_with('{')).unwrap())
+                    .unwrap();
+            assert_eq!(payload["salvage_outcome"], "archive_only");
+            assert_eq!(payload["requires_lossy_recovery"], false);
+            assert_eq!(payload["allow_state_loss"], false);
+            assert_eq!(payload["state_loss_risks"], serde_json::json!([]));
+            assert_eq!(payload["recovery_checkpoint_present"], true);
+            assert_eq!(payload["archived_receipts"], 1);
+            assert_eq!(payload["archived_contacts"], 1);
+            assert_eq!(payload["delivery_cursor_reset_floor"], 70_001);
+            assert!(
+                !payload["recovery_state_limitations"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "checkpoint recovery must disclose residual limitations"
+            );
+            assert!(!output.contains("WARNING: --allow-state-loss"));
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+            if dry_run {
+                assert_eq!(payload["candidate_validation"]["would_refuse"], false);
+                assert_eq!(payload["salvage"]["status"], "no_candidate");
+                assert!(!db_path.exists(), "preview must not publish the database");
+            } else {
+                assert_eq!(payload["status"], "ok");
+                assert!(payload["salvage"].is_null());
+            }
+        }
+
+        let rebuilt =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        let receipts = rebuilt
+            .query_sync(
+                "SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=1 AND agent_id=?",
+                &[mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id)],
+            )
+            .unwrap();
+        assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 100);
+        assert_eq!(receipts[0].get_named::<i64>("ack_ts").unwrap(), 200);
+        let contacts = rebuilt
+            .query_sync("SELECT status,reason FROM agent_links", &[])
+            .unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(
+            contacts[0].get_named::<String>("status").unwrap(),
+            "approved"
+        );
+        assert_eq!(
+            contacts[0].get_named::<String>("reason").unwrap(),
+            "retained contact"
+        );
+        assert!(matches!(
+            mcp_agent_mail_db::sync::inbox_delivery_events_from_conn(
+                &rebuilt,
+                project_id,
+                agent_id,
+                Some(70_000),
+                10,
+            ),
+            Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorExpired { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn doctor_reconstruct_state_loss_override_cannot_bypass_source_admission() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let db_path = tmp.path().join("storage.sqlite3");
+        seed_archive_mailbox_project(&storage_root);
+        let source = tmp
+            .path()
+            .join("storage.sqlite3.corrupt-20260324_120000_000");
+        let alias = tmp.path().join("source-hardlink.sqlite3");
+        let source_bytes = b"source requiring exclusive private admission";
+        std::fs::write(&source, source_bytes).unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+
+        for dry_run in [true, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            let error = handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                true,
+            )
+            .expect_err("loss acceptance must not weaken salvage source admission");
+            let output = capture.drain_to_string();
+            drop(capture);
+            assert!(error.to_string().contains("hard links"), "{error}");
+            assert!(
+                error.to_string().contains("cannot override source safety"),
+                "{error}"
+            );
+            assert!(
+                !db_path.exists(),
+                "source refusal must not activate a candidate"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+            assert_eq!(std::fs::read(&alias).unwrap(), source_bytes);
+            if dry_run {
+                let payload: serde_json::Value = serde_json::from_str(
+                    output.lines().find(|line| line.starts_with('{')).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(payload["salvage"]["would_refuse"], true);
+                assert!(payload["salvage_outcome"].is_null());
+                assert_eq!(payload["candidate_validation"]["would_refuse"], true);
+                assert_eq!(payload["actions_taken"], 0);
+            }
+        }
     }
 
     #[test]
@@ -67740,7 +71691,17 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", env_db_url.as_str()),
                 ("STORAGE_ROOT", env_storage_root_text.as_str()),
             ],
-            || handle_doctor_reconstruct_locked(&db_url, &storage_root, false, true, true),
+            || {
+                handle_doctor_reconstruct_locked_full(
+                    &db_url,
+                    &storage_root,
+                    false,
+                    true,
+                    true,
+                    false,
+                    true,
+                )
+            },
         );
         let output = capture.drain_to_string();
 
@@ -67909,8 +71870,15 @@ startup_timeout_sec = 42
 
         let db_path = tmp.path().join("reconstructed.db");
 
-        let result =
-            handle_doctor_reconstruct_with(Some(&db_path), Some(storage), false, true, true, false);
+        let result = handle_doctor_reconstruct_with(
+            Some(&db_path),
+            Some(storage),
+            false,
+            true,
+            true,
+            false,
+            true,
+        );
         assert!(result.is_ok(), "reconstruct failed: {result:?}");
         assert!(db_path.exists(), "reconstructed DB file should exist");
 
@@ -67984,6 +71952,7 @@ startup_timeout_sec = 42
                     true,
                     true,
                     false,
+                    false,
                 );
                 let output = capture.drain_to_string();
                 assert!(result.is_ok(), "reconstruct failed: {result:?}");
@@ -67996,6 +71965,8 @@ startup_timeout_sec = 42
                 let value: serde_json::Value =
                     serde_json::from_str(payload).expect("parse reconstruct json output");
                 assert_eq!(value["salvage"]["status"], "ok");
+                assert_eq!(value["salvage_outcome"], "merged");
+                assert_eq!(value["requires_lossy_recovery"], false);
                 // A Franken-admitted current database (namespace pair present)
                 // is exported through a guarded private snapshot; a family
                 // without namespace authority is read directly. Either way
@@ -68058,7 +72029,7 @@ startup_timeout_sec = 42
     /// GH#312: the live database still opens and its coordination tables read
     /// cleanly, but full `integrity_check` *raises* "database disk image is
     /// malformed" on a torn page instead of reporting rows. `am doctor
-    /// reconstruct --yes` used to rebuild a clean candidate and then refuse to
+    /// reconstruct --yes --allow-state-loss` used to rebuild a clean candidate and then refuse to
     /// promote it because the promotion receipt could not classify the corrupt
     /// source ("semantic snapshot succeeded but full integrity_check failed"),
     /// leaving a `reconstruct-failed-*` artifact on every retry until the
@@ -68142,6 +72113,7 @@ startup_timeout_sec = 42
                     true,
                     true,
                     false,
+                    true,
                 );
                 let output = capture.drain_to_string();
                 assert!(
@@ -68249,6 +72221,7 @@ startup_timeout_sec = 42
                     true,
                     true,
                     false,
+                    false,
                 );
                 let output = capture.drain_to_string();
                 assert!(result.is_ok(), "reconstruct failed: {result:?}");
@@ -68265,6 +72238,8 @@ startup_timeout_sec = 42
                 let value: serde_json::Value =
                     serde_json::from_str(payload).expect("parse reconstruct json output");
                 assert_eq!(value["salvage"]["status"], "ok");
+                assert_eq!(value["salvage_outcome"], "merged");
+                assert_eq!(value["requires_lossy_recovery"], false);
                 assert!(
                     value["salvage"]["detail"]
                         .as_str()
@@ -68911,6 +72886,7 @@ startup_timeout_sec = 42
             false,
             true,
             false,
+            true,
         )
         .expect("dry run should succeed");
         let output = capture.drain_to_string();
@@ -69294,7 +73270,7 @@ startup_timeout_sec = 42
                     .expect("query private salvage snapshot");
                 assert_eq!(rows.len(), 1);
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected readable salvage source, got failure: {detail}");
             }
         }
@@ -69318,7 +73294,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 assert!(
                     detail.contains("could not be opened directly")
                         || detail.contains("failed a direct sqlite probe")
@@ -69400,7 +73376,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -69444,7 +73420,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -69492,7 +73468,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -69540,7 +73516,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -70120,7 +74096,7 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root_text.as_str()),
             ],
-            || handle_doctor_reconstruct(true, true, false, true, false, false),
+            || handle_doctor_reconstruct(true, true, false, true, false, false, false),
         );
         let output = capture.drain_to_string();
 
@@ -72300,6 +76276,22 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn clap_parses_read_only_mail_count_and_requires_project() {
+        let cli = Cli::try_parse_from(["am", "mail", "count", "--project", "/tmp/proj", "--json"])
+            .expect("mail count arguments");
+        let Commands::Mail { action } = cli.command.expect("mail command") else {
+            panic!("expected mail command");
+        };
+        assert!(mail_command_is_read_only(&action));
+        assert!(matches!(
+            action,
+            MailCommand::Count { project_key, format: None, json: true }
+                if project_key == "/tmp/proj"
+        ));
+        assert!(Cli::try_parse_from(["am", "mail", "count"]).is_err());
+    }
+
+    #[test]
     fn clap_parses_mail_send_hyphen_prefixed_sender_token() {
         for token in ["-F_native-token", "--native-token", "ordinary_native-token"] {
             let cli = Cli::try_parse_from([
@@ -73967,6 +77959,7 @@ startup_timeout_sec = 42
             || {
                 handle_atc(AtcCommand::Explain {
                     decision_id: 77,
+                    trace_id: None,
                     json: true,
                 })
             },
@@ -74837,7 +78830,7 @@ startup_timeout_sec = 42
                 err.to_string().contains("no beads directory"),
                 "expected 'no beads directory' in: {err}"
             ),
-            // beads_rust discovery deliberately walks UP from the start dir,
+            // br discovery deliberately walks UP from the start dir,
             // so on hosts where a tempdir ancestor is a real beads workspace
             // (e.g. a stray /data/tmp/.beads) resolution legitimately
             // escapes the tempdir (br-51028). The invariant that must hold
@@ -74858,6 +78851,11 @@ startup_timeout_sec = 42
         let underscore_beads = dir.path().join("_beads");
         std::fs::create_dir_all(&dot_beads).expect("create .beads");
         std::fs::create_dir_all(&underscore_beads).expect("create _beads");
+        let poisoned_database = b"not a SQLite database; discovery must not open or recover it";
+        for beads_dir in [&dot_beads, &underscore_beads] {
+            std::fs::write(beads_dir.join("beads.db"), poisoned_database)
+                .expect("write poisoned discovery database");
+        }
 
         assert_eq!(
             resolve_beads_dir(Some(&dot_beads)).expect("resolve explicit .beads"),
@@ -74868,6 +78866,20 @@ startup_timeout_sec = 42
             std::fs::canonicalize(&underscore_beads).expect("canonical _beads"),
             "an explicit _beads path must not lose to a sibling .beads"
         );
+        for beads_dir in [&dot_beads, &underscore_beads] {
+            assert_eq!(
+                std::fs::read(beads_dir.join("beads.db")).expect("read discovery database"),
+                poisoned_database,
+                "directory discovery must preserve even an unreadable database"
+            );
+            assert_eq!(
+                std::fs::read_dir(beads_dir)
+                    .expect("read discovery directory")
+                    .count(),
+                1,
+                "directory discovery must not create locks, sidecars or recovery artifacts"
+            );
+        }
     }
 
     #[test]
@@ -75070,6 +79082,44 @@ startup_timeout_sec = 42
         let error = br_json_command(&path, &["status".to_string()])
             .expect_err("Beads cannot consume a non-UTF-8 BEADS_DIR pin");
         assert!(error.contains("non-UTF-8 beads directory"));
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let root_path = std::fs::canonicalize(root.path()).expect("canonical fixture root");
+        let rendered_beads = root_path.join("project-\u{fffd}/.beads");
+        std::fs::create_dir_all(&rendered_beads).expect("create valid UTF-8 workspace");
+        assert_eq!(
+            resolve_beads_dir(Some(&rendered_beads))
+                .expect("an explicit valid UTF-8 replacement-character path is verifiable"),
+            std::fs::canonicalize(&rendered_beads).expect("canonical explicit workspace")
+        );
+    }
+
+    // APFS accepts only valid UTF-8 filenames. Keep the portable checks above,
+    // and reproduce the physical raw-byte collision on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn br_discovery_rejects_lossy_non_utf8_workspace_names() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let root_path = std::fs::canonicalize(root.path()).expect("canonical fixture root");
+        let raw_project = root_path.join(std::ffi::OsString::from_vec(b"project-\xFF".to_vec()));
+        let rendered_beads = root_path.join("project-\u{fffd}/.beads");
+        std::fs::create_dir_all(raw_project.join(".beads")).expect("create non-UTF-8 workspace");
+        std::fs::create_dir_all(&rendered_beads).expect("create distinct rendered-path workspace");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("BEADS_DIR", "")],
+            || {
+                let error = discover_beads_dir_via_cli(&raw_project, None)
+                    .expect_err("lossy discovery must not select the distinct UTF-8 workspace");
+                assert!(error.to_string().contains("replacement character"));
+                assert_eq!(
+                    resolve_beads_dir(Some(&rendered_beads))
+                        .expect("an explicit valid UTF-8 replacement-character path is verifiable"),
+                    std::fs::canonicalize(&rendered_beads).expect("canonical explicit workspace")
+                );
+            },
+        );
     }
 
     #[test]
@@ -77209,6 +81259,46 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn integration_mail_count_scopes_projects_and_rejects_unknown_projects() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().expect("mail count fixture");
+        let project_path = "/tmp/mail-count-project";
+        let conn = seed_mail_status_db(&dir.path().join("count.sqlite3"), project_path);
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                sqlmodel_core::Value::BigInt(2),
+                sqlmodel_core::Value::Text("empty-project".into()),
+                sqlmodel_core::Value::Text("/tmp/empty-project".into()),
+                sqlmodel_core::Value::BigInt(1),
+            ],
+        )
+        .expect("empty project");
+        let capture = ftui_runtime::StdioCapture::install().expect("capture count output");
+        let slug = resolve_project_identity(project_path).slug;
+        for (key, expected) in [(project_path, 3), (slug.as_str(), 3), ("empty-project", 0)] {
+            handle_mail_count_sync(&conn, key, output::CliOutputFormat::Json)
+                .expect("count existing project");
+            let value: serde_json::Value =
+                serde_json::from_str(capture.drain_to_string().trim()).expect("count JSON");
+            assert_eq!(value["count"], expected);
+        }
+        let result = handle_mail_count_sync(
+            &conn,
+            "/tmp/missing-count-project' OR 1=1 --",
+            output::CliOutputFormat::Json,
+        );
+        assert!(result.is_err(), "unknown projects must not look empty");
+        assert!(capture.drain_to_string().is_empty());
+        let projects = conn
+            .query_sync("SELECT COUNT(*) AS cnt FROM projects", &[])
+            .expect("project inventory");
+        assert_eq!(projects[0].get_named::<i64>("cnt").unwrap(), 2);
+    }
+
+    #[test]
     fn integration_mail_status_shows_counts() {
         let _guard = stdio_capture_lock()
             .lock()
@@ -78916,6 +83006,63 @@ startup_timeout_sec = 42
     // ── Contacts integration tests ───────────────────────────────────────
 
     #[test]
+    fn gh404_direct_contacts_preserve_the_latest_decision() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        let conn = seed_acks_and_reservations_db(&directory.path().join("mailbox.sqlite3"));
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        let _capture = ftui_runtime::StdioCapture::install().unwrap();
+        handle_contacts_with_conn_and_recovery(
+            &conn,
+            ContactsCommand::Request {
+                project_key: "test-proj".to_string(),
+                from_agent: "BlueLake".to_string(),
+                to_agent: "RedFox".to_string(),
+                reason: "durable direct request".to_string(),
+                ttl_seconds: 3600,
+                format: None,
+                json: true,
+            },
+            Some(&root),
+        )
+        .unwrap();
+        for accept in [true, false] {
+            handle_contacts_with_conn_and_recovery(
+                &conn,
+                ContactsCommand::Respond {
+                    project_key: "test-proj".to_string(),
+                    agent_name: "RedFox".to_string(),
+                    from_agent: "BlueLake".to_string(),
+                    accept,
+                    reject: !accept,
+                    ttl_seconds: 3600,
+                    format: None,
+                    json: true,
+                },
+                Some(&root),
+            )
+            .unwrap();
+        }
+        let mut contacts = Vec::new();
+        mcp_agent_mail_db::recovery_state::visit_records(&root, |record| {
+            if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Contact(contact) = record {
+                contacts.push(contact);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].status, "blocked");
+        assert_eq!(contacts[0].from.name, "BlueLake");
+        assert_eq!(contacts[0].to.name, "RedFox");
+        assert_eq!(contacts[0].reason, "durable direct request");
+        assert!(contacts[0].expires_ts.is_some());
+    }
+
+    #[test]
     fn integration_contacts_request_creates_link() {
         let _guard = stdio_capture_lock()
             .lock()
@@ -79640,6 +83787,202 @@ startup_timeout_sec = 42
         let canonical_tmpdir = real_tmpdir.canonicalize().expect("canonicalize tempdir");
         assert_eq!(snapshot.path().parent(), Some(canonical_tmpdir.as_path()));
         assert!(snapshot.path().is_dir());
+    }
+
+    #[test]
+    fn canonical_mailbox_snapshots_clean_up_after_reads_and_errors() {
+        const CHILD_ENV: &str = "AM_TEST_CANONICAL_SNAPSHOT_CLEANUP_FIXTURE";
+        const CHILD_TEST: &str =
+            "tests::canonical_mailbox_snapshots_clean_up_after_reads_and_errors";
+        const CHILD_COMPLETE: &str = "canonical-snapshot-cleanup-child-complete";
+
+        fn exercise_private_pool(pool: &mcp_agent_mail_db::DbPool) -> PathBuf {
+            let config = mcp_agent_mail_db::DbPoolConfig {
+                database_url: sqlite_url_from_path(Path::new(pool.sqlite_path())),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                ..mcp_agent_mail_db::DbPoolConfig::from_env()
+            };
+            assert!(
+                mcp_agent_mail_db::get_cached_pool(&config).is_none(),
+                "private snapshot pools must not acquire process-resident ownership"
+            );
+            block_on_async(|cx| async move {
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let rows = conn
+                    .query_sync("SELECT COUNT(*) AS count FROM messages", &[])
+                    .unwrap();
+                assert_eq!(rows[0].get_named::<i64>("count").unwrap(), 1);
+            });
+            Path::new(pool.sqlite_path())
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        }
+
+        fn assert_private_pool_released(directory: &Path) {
+            assert!(
+                !directory.exists(),
+                "the pool owner must remove its snapshot"
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let retained: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                    .filter(|target| {
+                        let target = target.to_string_lossy();
+                        Path::new(target.strip_suffix(" (deleted)").unwrap_or(&target))
+                            .starts_with(directory)
+                    })
+                    .collect();
+                assert!(
+                    retained.is_empty(),
+                    "pool drop must close snapshot descriptors before removing their files: {retained:?}"
+                );
+            }
+        }
+
+        if let Some(fixture) = std::env::var_os(CHILD_ENV) {
+            let fixture = PathBuf::from(fixture);
+            let temp_root = fixture.join("snapshots").canonicalize().unwrap();
+            assert_eq!(mcp_agent_mail_db::pool::snapshot_temp_root(), temp_root);
+            let storage_root = fixture.join("archive");
+            let messages = seed_archive_mailbox_project(&storage_root);
+            write_archive_mailbox_message(
+                &messages,
+                "cleanup__1.md",
+                1,
+                "Alice",
+                "Snapshot cleanup witness",
+                "normal",
+                "2026-03-22T00:00:00Z",
+                "archive snapshot payload",
+            );
+            let source_path = fixture.join("live.sqlite3");
+            let source =
+                mcp_agent_mail_db::CanonicalDbConn::open_file(source_path.to_str().unwrap())
+                    .expect("create canonical live source");
+            source
+                .execute_raw(
+                    "PRAGMA journal_mode = DELETE;\n\
+                     CREATE TABLE messages(id INTEGER PRIMARY KEY);\n\
+                     INSERT INTO messages(id) VALUES (7);",
+                )
+                .expect("seed readable source with incomplete mailbox schema");
+            drop(source);
+            let source_before = sqlite_family_bytes_for_cli_open_test(&source_path);
+
+            for _ in 0..2 {
+                let archive = CanonicalSnapshotSource::archive_snapshot(
+                    source_path.clone(),
+                    &storage_root,
+                    None,
+                    "snapshot cleanup test",
+                )
+                .expect("reconstruct private archive snapshot");
+                let directory = archive.actual_path().parent().unwrap().to_path_buf();
+                assert_eq!(directory.parent(), Some(temp_root.as_path()));
+                let reader = archive.open_read_only("snapshot cleanup test").unwrap();
+                let rows = reader
+                    .query_sync("SELECT subject FROM messages", &[])
+                    .expect("read archive snapshot");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].get_named::<String>("subject").unwrap(),
+                    "Snapshot cleanup witness"
+                );
+                drop(reader);
+                drop(archive);
+                assert!(!directory.exists(), "completed archive reads must clean up");
+
+                let full = CanonicalSnapshotSource::live_full_sqlite_snapshot(
+                    source_path.clone(),
+                    &source_path,
+                    "snapshot cleanup test",
+                )
+                .expect("materialize a full private snapshot");
+                let directory = full.actual_path().parent().unwrap().to_path_buf();
+                assert_eq!(directory.parent(), Some(temp_root.as_path()));
+                let reader = full.open_read_only("snapshot cleanup test").unwrap();
+                let rows = reader.query_sync("SELECT id FROM messages", &[]).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 7);
+                drop(reader);
+                drop(full);
+                assert!(
+                    !directory.exists(),
+                    "completed full snapshots must clean up"
+                );
+
+                // This fails after both the archive directory and a full live
+                // salvage copy exist, matching the degraded CLI error path.
+                let error = CanonicalSnapshotSource::archive_snapshot(
+                    source_path.clone(),
+                    &storage_root,
+                    Some(&source_path),
+                    "snapshot cleanup test",
+                )
+                .expect_err("the incomplete live schema must refuse reconstruction");
+                assert!(
+                    error.to_string().contains("messages schema is incomplete"),
+                    "unexpected reconstruction failure: {error}"
+                );
+                assert!(
+                    std::fs::read_dir(&temp_root).unwrap().next().is_none(),
+                    "failed reads must clean up both salvage and mailbox snapshots"
+                );
+            }
+
+            let missing_source_url = sqlite_url_from_path(&fixture.join("missing-live.sqlite3"));
+            let read_pool = open_db_async_canonical_read_with_database_url(
+                &missing_source_url,
+                Some(&storage_root),
+                "snapshot pool cleanup test",
+            )
+            .expect("open private asynchronous archive reader");
+            let directory = exercise_private_pool(read_pool.pool());
+            drop(read_pool);
+            assert_private_pool_released(&directory);
+
+            let read_db_pool = open_db_sync_async_canonical_read_with_database_url(
+                &missing_source_url,
+                Some(&storage_root),
+                "snapshot pool cleanup test",
+            )
+            .expect("open private synchronous/asynchronous archive reader");
+            let directory = exercise_private_pool(read_db_pool.pool());
+            drop(read_db_pool);
+            assert_private_pool_released(&directory);
+            assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
+            assert_eq!(
+                sqlite_family_bytes_for_cli_open_test(&source_path),
+                source_before,
+                "scratch cleanup must leave the live mailbox bytes unchanged"
+            );
+            println!("{CHILD_COMPLETE}");
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let temp_root = fixture.path().join("snapshots");
+        std::fs::create_dir(&temp_root).unwrap();
+        let temp_root = temp_root.canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD_ENV, fixture.path())
+            .env("TMPDIR", &temp_root)
+            .env("TEMP", &temp_root)
+            .env("TMP", &temp_root)
+            .output()
+            .expect("run isolated canonical snapshot cleanup test");
+        assert!(
+            output.status.success(),
+            "canonical snapshot cleanup child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD_COMPLETE));
+        assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
     }
 
     #[test]
@@ -84337,6 +88680,33 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn recover_sqlite_file_refuses_archive_only_state_loss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_root = dir.path().join("storage");
+        let db_path = dir.path().join("storage.sqlite3");
+        seed_archive_mailbox_project(&storage_root);
+        let damaged = b"original unreadable mailbox with unknown DB-only state";
+        std::fs::write(&db_path, damaged).unwrap();
+
+        let error = recover_sqlite_file_with_storage_root(&db_path, Some(&storage_root))
+            .expect_err("automatic recovery must not accept loss of DB-only state");
+        assert!(error.to_string().contains("--allow-state-loss"), "{error}");
+        assert_eq!(std::fs::read(&db_path).unwrap(), damaged);
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".reconstruct-failed-")
+                }),
+            "automatic refusal must retain the unpromoted candidate"
+        );
+    }
+
+    #[test]
     fn recover_sqlite_file_fails_closed_without_backup_or_archive() {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage_root = dir.path().join("storage");
@@ -86026,7 +90396,7 @@ fn handle_verify(args: VerifyArgs) -> CliResult<()> {
         return Ok(());
     }
 
-    let server_url = local_server_url(&config);
+    let server_url = local_server_url(&config)?;
     let bearer = local_server_bearer_token(&config);
     handle_am_run_with(
         &config,
@@ -86049,7 +90419,7 @@ fn handle_verify(args: VerifyArgs) -> CliResult<()> {
 
 fn handle_am_run(args: AmRunArgs) -> CliResult<()> {
     let config = Config::from_env();
-    let server_url = local_server_url(&config);
+    let server_url = local_server_url(&config)?;
     // The same token `am mail` sends, including the managed-service fallback.
     let bearer = local_server_bearer_token(&config);
     handle_am_run_with(&config, Some(server_url.as_str()), bearer.as_deref(), args)
@@ -89671,7 +94041,10 @@ fn verify_saved_archive(
             .map_err(|error| CliError::Other(format!("archive verification failed: {error}")))?;
         // CRC covers member payloads, not central-directory names or sizes.
         // Compare the exact inventory before accepting a verified archive.
-        if member.name() != expected_name {
+        let member_name = member
+            .name()
+            .map_err(|error| CliError::Other(format!("archive verification failed: {error}")))?;
+        if member_name != expected_name {
             return Err(CliError::Other(format!(
                 "archive verification found a member name mismatch at index {index}"
             )));
@@ -89682,8 +94055,7 @@ fn verify_saved_archive(
                 "archive verification found a member size mismatch at index {index}"
             )));
         }
-        let recovery = member
-            .name()
+        let recovery = member_name
             .strip_prefix("storage_repo/")
             .is_some_and(|relative| {
                 archive_recovery_relative_path_is_excluded(Path::new(relative))
@@ -91327,7 +95699,9 @@ fn archive_restore_state<G>(
     let mut has_storage = false;
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i)
-            && file.name().starts_with(&prefix_string)
+            && file
+                .name()
+                .is_ok_and(|name| name.starts_with(&prefix_string))
         {
             has_storage = true;
             break;
@@ -92185,6 +96559,7 @@ fn handle_doctor_repair_with_options(
                 yes,
                 false,
                 false,
+                false,
             );
         }
         if dry_run {
@@ -92239,6 +96614,7 @@ fn handle_doctor_repair_with_options(
                     Some(storage_root),
                     false,
                     yes,
+                    false,
                     false,
                     false,
                 );
@@ -92320,6 +96696,7 @@ fn handle_doctor_repair_with_options(
                         yes,
                         false,
                         false,
+                        false,
                     );
                 }
                 ftui_runtime::ftui_println!(
@@ -92348,6 +96725,7 @@ fn handle_doctor_repair_with_options(
                         Some(storage_root),
                         false,
                         yes,
+                        false,
                         false,
                         false,
                     );
@@ -92439,6 +96817,7 @@ fn handle_doctor_repair_with_options(
                 yes,
                 false,
                 false,
+                false,
             );
         }
         Err(error) => {
@@ -92487,6 +96866,7 @@ fn handle_doctor_repair_with_options(
                 Some(storage_root),
                 false,
                 yes,
+                false,
                 false,
                 false,
             );
@@ -92789,6 +97169,7 @@ fn handle_doctor_reconstruct(
     allow_live_owner: bool,
     take_ownership: bool,
     reseed_receipt_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     if reseed_receipt_chain && !dry_run && !yes {
         return Err(CliError::InvalidArgument(
@@ -92818,6 +97199,7 @@ fn handle_doctor_reconstruct(
         yes,
         json,
         reseed_receipt_chain,
+        allow_state_loss,
     )
 }
 
@@ -92850,7 +97232,15 @@ fn handle_doctor_reconstruct_locked(
     yes: bool,
     json: bool,
 ) -> CliResult<()> {
-    handle_doctor_reconstruct_locked_full(database_url, storage_root, dry_run, yes, json, false)
+    handle_doctor_reconstruct_locked_full(
+        database_url,
+        storage_root,
+        dry_run,
+        yes,
+        json,
+        false,
+        false,
+    )
 }
 
 fn handle_doctor_reconstruct_locked_full(
@@ -92860,6 +97250,7 @@ fn handle_doctor_reconstruct_locked_full(
     yes: bool,
     json: bool,
     reseed_receipt_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     let db_path = doctor_reconstruct_db_path_from_database_url(database_url)?;
     handle_doctor_reconstruct_locked_with_path(
@@ -92869,6 +97260,7 @@ fn handle_doctor_reconstruct_locked_full(
         yes,
         json,
         reseed_receipt_chain,
+        allow_state_loss,
     )
 }
 
@@ -92879,6 +97271,7 @@ fn handle_doctor_reconstruct_locked_with_path(
     yes: bool,
     json: bool,
     reseed_receipt_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     let config = Config::from_env();
     let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
@@ -92928,6 +97321,7 @@ fn handle_doctor_reconstruct_locked_with_path(
         yes,
         json,
         dry_run && reseed_receipt_chain,
+        allow_state_loss,
     )
 }
 
@@ -93293,13 +97687,59 @@ struct DoctorSalvageArtifact {
     db_path: PathBuf,
     reported_path: PathBuf,
     detail: String,
-    _snapshot_source: Option<CanonicalSnapshotSource>,
+    // Boxed: the leased snapshot guard is large, and it would otherwise make
+    // `DoctorSalvageAttempt::Succeeded` several times the other variants.
+    _snapshot_source: Option<Box<CanonicalSnapshotSource>>,
 }
 
 #[derive(Debug)]
 enum DoctorSalvageAttempt {
+    /// Unrecoverable data permits an explicitly accepted archive-only rebuild.
     Failed(String),
+    /// Admission failures never authorize replacement, including with an override.
+    Refused {
+        source: PathBuf,
+        detail: String,
+    },
     Succeeded(DoctorSalvageArtifact),
+}
+
+fn doctor_salvage_source_error(
+    source: &Path,
+    operation: &str,
+    error: impl std::fmt::Display,
+) -> DoctorSalvageAttempt {
+    DoctorSalvageProbeFailure::from_error(operation, error).into_attempt(source)
+}
+
+#[derive(Debug)]
+enum DoctorSalvageProbeFailure {
+    Unrecoverable(String),
+    Refused(String),
+}
+
+impl DoctorSalvageProbeFailure {
+    fn from_error(operation: &str, error: impl std::fmt::Display) -> Self {
+        let message = error.to_string();
+        let detail = format!("{operation}: {message}");
+        if is_sqlite_corruption_error_message(&message) {
+            Self::Unrecoverable(detail)
+        } else {
+            Self::Refused(detail)
+        }
+    }
+
+    fn into_attempt(self, source: &Path) -> DoctorSalvageAttempt {
+        match self {
+            Self::Unrecoverable(detail) => {
+                DoctorSalvageAttempt::Failed(format!("{}: {detail}", source.display()))
+            }
+            Self::Refused(detail) => DoctorSalvageAttempt::Refused {
+                source: source.to_path_buf(),
+                detail,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93396,10 +97836,13 @@ fn attempt_readable_sqlite_salvage_source(
             ) {
                 Ok(source) => Some(source),
                 Err(error) => {
-                    return DoctorSalvageAttempt::Failed(format!(
-                        "{label} {} could not be materialized through guarded live FrankenSQLite access: {error}",
-                        sqlite_path.display()
-                    ));
+                    return doctor_salvage_source_error(
+                        sqlite_path,
+                        &format!(
+                            "{label} could not be materialized through guarded live FrankenSQLite access"
+                        ),
+                        error,
+                    );
                 }
             }
         }
@@ -93418,10 +97861,11 @@ fn attempt_readable_sqlite_salvage_source(
                 ) {
                     Ok(source) => Some(source),
                     Err(error) => {
-                        return DoctorSalvageAttempt::Failed(format!(
-                            "{label} {} could not be staged as a private family copy: {error}",
-                            sqlite_path.display()
-                        ));
+                        return doctor_salvage_source_error(
+                            sqlite_path,
+                            &format!("{label} could not be staged as a private family copy"),
+                            error,
+                        );
                     }
                 }
             }
@@ -93436,60 +97880,66 @@ fn attempt_readable_sqlite_salvage_source(
         match std::fs::symlink_metadata(readable_path) {
             Ok(metadata) if metadata.file_type().is_file() && metadata.nlink() == 1 => {}
             Ok(metadata) => {
-                return DoctorSalvageAttempt::Failed(format!(
-                    "{label} {} has {} hard links or is not a regular file and cannot be proven private",
-                    readable_path.display(),
-                    metadata.nlink()
-                ));
+                return DoctorSalvageAttempt::Refused {
+                    source: sqlite_path.to_path_buf(),
+                    detail: format!(
+                        "{label} {} has {} hard links or is not a regular file and cannot be proven private",
+                        readable_path.display(),
+                        metadata.nlink()
+                    ),
+                };
             }
             Err(error) => {
-                return DoctorSalvageAttempt::Failed(format!(
-                    "{label} {} could not be inspected before private canonical salvage: {error}",
-                    readable_path.display()
-                ));
+                return DoctorSalvageAttempt::Refused {
+                    source: sqlite_path.to_path_buf(),
+                    detail: format!(
+                        "{label} {} could not be inspected before private canonical salvage: {error}",
+                        readable_path.display()
+                    ),
+                };
             }
         }
     }
     let Some(readable_path_text) = readable_path.to_str() else {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} cannot be represented as an exact UTF-8 SQLite path",
-            sqlite_path.display()
-        ));
+        return DoctorSalvageAttempt::Refused {
+            source: sqlite_path.to_path_buf(),
+            detail: format!(
+                "{label} {} cannot be represented as an exact UTF-8 SQLite path",
+                sqlite_path.display()
+            ),
+        };
     };
     let config = sqlmodel_sqlite::SqliteConfig::file(readable_path_text.to_string())
         .flags(sqlmodel_sqlite::OpenFlags::read_only());
     let conn = match mcp_agent_mail_db::CanonicalDbConn::open(&config) {
         Ok(conn) => conn,
         Err(error) => {
-            return DoctorSalvageAttempt::Failed(format!(
-                "{label} {} could not be opened for private canonical salvage read: {error}",
-                readable_path.display()
-            ));
+            return doctor_salvage_source_error(
+                sqlite_path,
+                &format!("{label} could not be opened for private canonical salvage read"),
+                error,
+            );
         }
     };
     if let Err(error) = conn.execute_raw("PRAGMA query_only = ON;") {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} could not enforce private canonical query-only mode: {error}",
-            readable_path.display()
-        ));
+        return doctor_salvage_source_error(
+            sqlite_path,
+            &format!("{label} could not enforce private canonical query-only mode"),
+            error,
+        );
     }
     if let Err(error) = conn.query_sync("SELECT COUNT(*) AS cnt FROM sqlite_master", &[]) {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} failed a private canonical salvage probe: {error}",
-            readable_path.display()
-        ));
+        return doctor_salvage_source_error(
+            sqlite_path,
+            &format!("{label} failed a private canonical salvage probe"),
+            error,
+        );
     }
     if let Err(error) = probe_doctor_salvage_quick_check(&conn, sqlite_path) {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} failed a canonical salvage quick_check: {error}",
-            sqlite_path.display()
-        ));
+        return error.into_attempt(sqlite_path);
     }
     if let Err(error) = probe_doctor_salvage_tables(&conn, sqlite_path) {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} failed a canonical salvage table scan: {error}",
-            sqlite_path.display()
-        ));
+        return error.into_attempt(sqlite_path);
     }
 
     let detail = match source_kind {
@@ -93506,45 +97956,49 @@ fn attempt_readable_sqlite_salvage_source(
         db_path: readable_path.to_path_buf(),
         reported_path: sqlite_path.to_path_buf(),
         detail,
-        _snapshot_source: snapshot_source,
+        _snapshot_source: snapshot_source.map(Box::new),
     })
 }
 
 fn probe_doctor_salvage_quick_check(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
     sqlite_path: &Path,
-) -> Result<(), String> {
-    #[cfg(not(test))]
-    let _ = sqlite_path;
-
+) -> Result<(), DoctorSalvageProbeFailure> {
     #[cfg(test)]
     if should_fail_doctor_salvage_quick_check(sqlite_path) {
-        return Err("simulated quick_check corruption".to_string());
+        return Err(DoctorSalvageProbeFailure::Unrecoverable(
+            "simulated quick_check corruption".to_string(),
+        ));
     }
 
     match sqlite_conn_quick_check_ok_canonical(conn) {
         Ok(true) => Ok(()),
-        Ok(false) => Err("PRAGMA quick_check did not return ok".to_string()),
-        Err(error) => Err(error.to_string()),
+        Ok(false) => Err(DoctorSalvageProbeFailure::Unrecoverable(format!(
+            "{} failed a canonical salvage quick_check: PRAGMA quick_check did not return ok",
+            sqlite_path.display()
+        ))),
+        Err(error) => Err(DoctorSalvageProbeFailure::from_error(
+            "canonical salvage quick_check failed",
+            error,
+        )),
     }
 }
 
 fn probe_doctor_salvage_tables(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
     sqlite_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), DoctorSalvageProbeFailure> {
     #[cfg(not(test))]
     let _ = sqlite_path;
-
     let mut found_salvage_table = false;
     for table in DOCTOR_SALVAGE_PROBE_TABLES {
         let exists_sql = format!(
             "SELECT 1 AS exists_flag FROM sqlite_master \
              WHERE type = 'table' AND name = '{table}' LIMIT 1"
         );
-        let exists = conn
-            .query_sync(&exists_sql, &[])
-            .map_err(|error| format!("check {table} existence: {error}"))?;
+        let exists = conn.query_sync(&exists_sql, &[]).map_err(|error| {
+            DoctorSalvageProbeFailure::from_error(&format!("check {table} existence"), error)
+        })?;
         if exists.is_empty() {
             continue;
         }
@@ -93552,17 +98006,20 @@ fn probe_doctor_salvage_tables(
 
         #[cfg(test)]
         if should_fail_doctor_salvage_table_scan(sqlite_path, table) {
-            return Err(format!(
+            return Err(DoctorSalvageProbeFailure::Unrecoverable(format!(
                 "scan {table}: Query error: database disk image is malformed"
-            ));
+            )));
         }
 
         let scan_sql = format!("SELECT COUNT(*) AS row_count FROM {table}");
-        conn.query_sync(&scan_sql, &[])
-            .map_err(|error| format!("scan {table}: {error}"))?;
+        conn.query_sync(&scan_sql, &[]).map_err(|error| {
+            DoctorSalvageProbeFailure::from_error(&format!("scan {table}"), error)
+        })?;
     }
     if !found_salvage_table {
-        return Err("no expected Agent Mail salvage tables were present".to_string());
+        return Err(DoctorSalvageProbeFailure::Unrecoverable(
+            "no expected Agent Mail salvage tables were present".to_string(),
+        ));
     }
     Ok(())
 }
@@ -93665,11 +98122,10 @@ fn doctor_salvage_artifact_candidates(
             "standalone salvage artifact",
             os_string_with_suffix(file_name, ".salvage-"),
         ),
-        (
-            "reconstruct artifact",
-            os_string_with_suffix(file_name, ".reconstruct-"),
-        ),
     ];
+    // Unpromoted .reconstruct-* files, including .reconstruct-failed-*,
+    // cannot attest prior database-only state. Reusing a refused archive-only
+    // candidate as salvage would otherwise authorize the same loss on retry.
     let sidecar_suffixes = SQLITE_RECOVERY_SIDECAR_SUFFIXES.map(OsString::from);
 
     for (label, prefix) in prefixed_groups {
@@ -93722,6 +98178,7 @@ fn attempt_best_doctor_salvage_artifact_from_candidates(
             DoctorSalvageAttempt::Failed(detail) => {
                 failures.push(detail);
             }
+            refusal @ DoctorSalvageAttempt::Refused { .. } => return refusal,
         }
     }
 
@@ -93781,8 +98238,8 @@ enum DoctorReconstructSalvagePreview {
     NotMaterializable(String),
     /// The candidate validates and its DB-only rows would be merged.
     WouldMerge(PathBuf),
-    /// The candidate is corrupt/unreadable; the rebuild degrades to
-    /// archive-only and still promotes.
+    /// The candidate is corrupt/unreadable; archive-only promotion needs
+    /// validated checkpoint authority or explicit acceptance of unprotected state.
     WouldDegradeToArchiveOnly { source: PathBuf, detail: String },
     /// The real command would refuse on this candidate.
     WouldRefuse { source: PathBuf, detail: String },
@@ -93856,6 +98313,12 @@ fn doctor_reconstruct_salvage_preview(
         Some(DoctorSalvageAttempt::Failed(detail)) => {
             DoctorReconstructSalvagePreview::NotMaterializable(detail.clone())
         }
+        Some(DoctorSalvageAttempt::Refused { source, detail }) => {
+            DoctorReconstructSalvagePreview::WouldRefuse {
+                source: source.clone(),
+                detail: detail.clone(),
+            }
+        }
         Some(DoctorSalvageAttempt::Succeeded(artifact)) => {
             let source = artifact.reported_path.clone();
             match mcp_agent_mail_db::classify_salvage_source(&artifact.db_path) {
@@ -93873,6 +98336,29 @@ fn doctor_reconstruct_salvage_preview(
     }
 }
 
+/// Keep the legacy source description separate from the completed merge outcome.
+fn doctor_reconstruct_salvage_result_json(
+    attempt: Option<&DoctorSalvageAttempt>,
+) -> serde_json::Value {
+    match attempt {
+        Some(DoctorSalvageAttempt::Succeeded(artifact)) => serde_json::json!({
+            "status": "ok",
+            "detail": artifact.detail,
+            "db_path": artifact.reported_path.display().to_string(),
+        }),
+        Some(DoctorSalvageAttempt::Failed(detail)) => serde_json::json!({
+            "status": "warn",
+            "detail": detail,
+        }),
+        Some(DoctorSalvageAttempt::Refused { source, detail }) => serde_json::json!({
+            "status": "refused",
+            "detail": detail,
+            "db_path": source.display().to_string(),
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// Build the actual archive/salvage candidate in both preview and repair modes.
 /// The caller chooses a fresh scratch path; this never promotes a generation.
 fn build_doctor_reconstruct_candidate(
@@ -93880,10 +98366,16 @@ fn build_doctor_reconstruct_candidate(
     storage_root: &Path,
     salvage_attempt: Option<&DoctorSalvageAttempt>,
 ) -> CliResult<mcp_agent_mail_db::ReconstructStats> {
-    let salvage_db_path = salvage_attempt.and_then(|attempt| match attempt {
-        DoctorSalvageAttempt::Succeeded(artifact) => Some(artifact.db_path.as_path()),
-        DoctorSalvageAttempt::Failed(_) => None,
-    });
+    let salvage_db_path = match salvage_attempt {
+        Some(DoctorSalvageAttempt::Succeeded(artifact)) => Some(artifact.db_path.as_path()),
+        Some(DoctorSalvageAttempt::Refused { source, detail }) => {
+            return Err(CliError::Other(format!(
+                "salvage source {} failed admission; --allow-state-loss cannot override source safety: {detail}",
+                source.display()
+            )));
+        }
+        Some(DoctorSalvageAttempt::Failed(_)) | None => None,
+    };
     let reconstruct = salvage_db_path.map_or_else(
         || mcp_agent_mail_db::reconstruct_from_archive(candidate_path, storage_root),
         |private_salvage_db_path| {
@@ -93920,6 +98412,53 @@ fn build_doctor_reconstruct_candidate(
     Ok(stats)
 }
 
+fn doctor_reconstruct_state_policy(
+    stats: &mcp_agent_mail_db::ReconstructStats,
+    allow_state_loss: bool,
+) -> CliResult<()> {
+    if !allow_state_loss {
+        stats
+            .require_recovery_state()
+            .map_err(|error| CliError::Other(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn warn_doctor_reconstruct_state_loss(stats: &mcp_agent_mail_db::ReconstructStats) {
+    ftui_runtime::ftui_eprintln!(
+        "WARNING: --allow-state-loss accepts unavailable or incomplete recovery state."
+    );
+    for risk in stats.recovery_state_loss_risks() {
+        ftui_runtime::ftui_eprintln!("  State loss risk: {risk}");
+    }
+}
+
+fn print_doctor_reconstruct_recovery_state(stats: &mcp_agent_mail_db::ReconstructStats) {
+    ftui_runtime::ftui_println!(
+        "  Recovery checkpoint: {}",
+        if stats.recovery_checkpoint_complete {
+            "validated and complete"
+        } else if stats.recovery_checkpoint_present {
+            "baseline validated; publication incomplete"
+        } else {
+            "absent"
+        }
+    );
+    ftui_runtime::ftui_println!(
+        "  Archived state restored: {} receipt record(s), {} contact record(s)",
+        stats.archived_receipts,
+        stats.archived_contacts
+    );
+    if let Some(floor) = stats.delivery_cursor_reset_floor {
+        ftui_runtime::ftui_println!(
+            "  Delivery cursor reset floor: {floor}; older cursors expire and require resynchronization"
+        );
+    }
+    for limitation in stats.recovery_state_limitations() {
+        ftui_runtime::ftui_println!("  Recovery limitation: {limitation}");
+    }
+}
+
 fn handle_doctor_reconstruct_with(
     db_path_override: Option<&Path>,
     storage_root_override: Option<&Path>,
@@ -93927,6 +98466,7 @@ fn handle_doctor_reconstruct_with(
     yes: bool,
     json: bool,
     preview_reseed_broken_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     // Caller must acquire mailbox activity locks before invoking this helper
     // because it can replace the live SQLite file and reconcile archive state.
@@ -94049,28 +98589,31 @@ fn handle_doctor_reconstruct_with(
         let candidate_path = scratch.path().join("candidate.sqlite3");
         let salvage_attempt = doctor_reconstruct_salvage_attempt(&db_path);
         let salvage_preview = doctor_reconstruct_salvage_preview(salvage_attempt.as_ref());
-        let candidate = build_doctor_reconstruct_candidate(
+        let recovered = build_doctor_reconstruct_candidate(
             &candidate_path,
             &storage_root,
             salvage_attempt.as_ref(),
-        )
-        .and_then(|recovered| {
-            let continuity = mcp_agent_mail_db::forensics::validate_recovery_candidate_continuity(
-                &storage_root,
-                &db_path,
-                path_is_real_file(&db_path).then_some(db_path.as_path()),
-                &candidate_path,
-                preview_reseed_broken_chain,
-            )
-            .map_err(|error| CliError::Other(error.to_string()))?;
-            Ok((recovered, continuity))
-        });
+        );
+        let candidate = recovered
+            .as_ref()
+            .map_err(|error| CliError::Other(error.to_string()))
+            .and_then(|stats| {
+                doctor_reconstruct_state_policy(stats, allow_state_loss)?;
+                mcp_agent_mail_db::forensics::validate_recovery_candidate_continuity(
+                    &storage_root,
+                    &db_path,
+                    path_is_real_file(&db_path).then_some(db_path.as_path()),
+                    &candidate_path,
+                    preview_reseed_broken_chain,
+                )
+                .map_err(|error| CliError::Other(error.to_string()))
+            });
         let validation = match &candidate {
-            Ok((recovered, continuity)) => serde_json::json!({
+            Ok(continuity) => serde_json::json!({
                 "status": "valid", "would_refuse": false,
                 "recovered": continuity,
-                "parse_errors": recovered.parse_errors,
-                "warnings": recovered.warnings,
+                "parse_errors": recovered.as_ref().ok().map(|stats| stats.parse_errors),
+                "warnings": recovered.as_ref().ok().map(|stats| &stats.warnings),
             }),
             Err(error) => serde_json::json!({
                 "status": "would_refuse", "would_refuse": true, "detail": error.to_string(),
@@ -94094,6 +98637,16 @@ fn handle_doctor_reconstruct_with(
                         "unparseable_canonical_message_files": stats.unparseable_canonical_message_files,
                     },
                     "salvage": salvage_preview.to_json(),
+                    "salvage_outcome": recovered.as_ref().ok().map(|stats| &stats.salvage),
+                    "recovery_checkpoint_present": recovered.as_ref().ok().map(|stats| stats.recovery_checkpoint_present),
+                    "recovery_checkpoint_complete": recovered.as_ref().ok().map(|stats| stats.recovery_checkpoint_complete),
+                    "archived_receipts": recovered.as_ref().ok().map(|stats| stats.archived_receipts),
+                    "archived_contacts": recovered.as_ref().ok().map(|stats| stats.archived_contacts),
+                    "delivery_cursor_reset_floor": recovered.as_ref().ok().and_then(|stats| stats.delivery_cursor_reset_floor),
+                    "recovery_state_limitations": recovered.as_ref().ok().map(|stats| stats.recovery_state_limitations()),
+                    "requires_lossy_recovery": recovered.as_ref().ok().map(|stats| stats.requires_lossy_recovery()),
+                    "state_loss_risks": recovered.as_ref().ok().map(|stats| stats.recovery_state_loss_risks()),
+                    "allow_state_loss": allow_state_loss,
                     "candidate_validation": validation,
                     "would_reseed_receipt_chain": preview_reseed_broken_chain,
                     "actions_taken": 0,
@@ -94123,6 +98676,9 @@ fn handle_doctor_reconstruct_with(
             }
             ftui_runtime::ftui_println!("  Database path: {}", db_path.display());
             ftui_runtime::ftui_println!("  Salvage:       {}", salvage_preview.summary());
+            if let Ok(recovered) = &recovered {
+                print_doctor_reconstruct_recovery_state(recovered);
+            }
             match &candidate {
                 Ok(_) => ftui_runtime::ftui_println!(
                     "  Candidate:     passed full integrity and promotion continuity checks"
@@ -94130,6 +98686,12 @@ fn handle_doctor_reconstruct_with(
                 Err(error) => ftui_runtime::ftui_println!("  Candidate:     WOULD REFUSE: {error}"),
             }
             ftui_runtime::ftui_println!("No mailbox changes made; no candidate promoted.");
+        }
+        if allow_state_loss
+            && let Ok(stats) = &recovered
+            && stats.requires_lossy_recovery()
+        {
+            warn_doctor_reconstruct_state_loss(stats);
         }
         return candidate.map(|_| ());
     }
@@ -94139,20 +98701,39 @@ fn handle_doctor_reconstruct_with(
         dry_run,
         yes,
     )? {
-        ftui_runtime::ftui_println!("Reconstruction cancelled.");
+        if json {
+            ftui_runtime::ftui_println!(
+                "{}",
+                serde_json::json!({
+                    "status": "cancelled",
+                    "db_path": db_path.display().to_string(),
+                    "storage_root": storage_root.display().to_string(),
+                    "actions_taken": 0,
+                })
+            );
+        } else {
+            ftui_runtime::ftui_println!("Reconstruction cancelled.");
+        }
         return Ok(());
     }
 
-    if !dry_run
-        && let Some(bundle_dir) = capture_doctor_forensic_bundle(
+    let forensics_dir = if !dry_run {
+        capture_doctor_forensic_bundle(
             "reconstruct",
             &forensic_database_url,
             &db_path,
             &storage_root,
             None,
         )?
-    {
-        ftui_runtime::ftui_println!("Forensics: {}", bundle_dir.display());
+    } else {
+        None
+    };
+    if let Some(bundle_dir) = &forensics_dir {
+        if json {
+            ftui_runtime::ftui_eprintln!("Forensics: {}", bundle_dir.display());
+        } else {
+            ftui_runtime::ftui_println!("Forensics: {}", bundle_dir.display());
+        }
     }
 
     // Build a temp path for reconstruction. The original DB is NOT touched
@@ -94160,11 +98741,19 @@ fn handle_doctor_reconstruct_with(
     // invariant (see issue #59).
     let temp_db_path = next_doctor_artifact_path(&db_path, "reconstruct", "sqlite3");
 
-    ftui_runtime::ftui_println!(
-        "Reconstructing database from archive at {} into temporary file {}",
-        storage_root.display(),
-        temp_db_path.display()
-    );
+    if json {
+        ftui_runtime::ftui_eprintln!(
+            "Reconstructing database from archive at {} into temporary file {}",
+            storage_root.display(),
+            temp_db_path.display()
+        );
+    } else {
+        ftui_runtime::ftui_println!(
+            "Reconstructing database from archive at {} into temporary file {}",
+            storage_root.display(),
+            temp_db_path.display()
+        );
+    }
 
     // Attempt salvage through a guarded private snapshot of the original DB
     // (no rename yet), or from nearby offline doctor artifacts when an
@@ -94172,6 +98761,53 @@ fn handle_doctor_reconstruct_with(
     let salvage_attempt = doctor_reconstruct_salvage_attempt(&db_path);
     let stats =
         build_doctor_reconstruct_candidate(&temp_db_path, &storage_root, salvage_attempt.as_ref())?;
+
+    // Judge the completed candidate, not the source preview: a source can
+    // become unreadable or its merge can roll back after initial admission.
+    if let Err(error) = doctor_reconstruct_state_policy(&stats, allow_state_loss) {
+        let quarantine = quarantine_refused_reconstruct_candidate(&db_path, &temp_db_path);
+        let candidate_path = match &quarantine {
+            Ok(Some(path)) => path.as_path(),
+            _ => temp_db_path.as_path(),
+        };
+        let quarantine_error = quarantine.as_ref().err();
+        if json {
+            ftui_runtime::ftui_println!(
+                "{}",
+                serde_json::json!({
+                    "status": "refused",
+                    "detail": error.to_string(),
+                    "db_path": db_path.display().to_string(),
+                    "candidate_path": candidate_path.display().to_string(),
+                    "quarantine_error": quarantine_error,
+                    "salvage": doctor_reconstruct_salvage_result_json(salvage_attempt.as_ref()),
+                    "salvage_outcome": stats.salvage,
+                    "recovery_checkpoint_present": stats.recovery_checkpoint_present,
+                    "recovery_checkpoint_complete": stats.recovery_checkpoint_complete,
+                    "archived_receipts": stats.archived_receipts,
+                    "archived_contacts": stats.archived_contacts,
+                    "delivery_cursor_reset_floor": stats.delivery_cursor_reset_floor,
+                    "recovery_state_limitations": stats.recovery_state_limitations(),
+                    "requires_lossy_recovery": stats.requires_lossy_recovery(),
+                    "state_loss_risks": stats.recovery_state_loss_risks(),
+                    "allow_state_loss": allow_state_loss,
+                    "actions_taken": 0,
+                })
+            );
+        } else {
+            print_doctor_reconstruct_recovery_state(&stats);
+        }
+        return Err(CliError::Other(format!(
+            "reconstruction refused; original database is untouched; candidate preserved at {}{}: {error}",
+            candidate_path.display(),
+            quarantine_error.map_or_else(String::new, |detail| format!(
+                " (quarantine failed: {detail})"
+            ))
+        )));
+    }
+    if stats.requires_lossy_recovery() {
+        warn_doctor_reconstruct_state_loss(&stats);
+    }
 
     mcp_agent_mail_db::promote_recovery_candidate(&db_path, &temp_db_path, &storage_root).map_err(
         |err| {
@@ -94241,23 +98877,12 @@ fn handle_doctor_reconstruct_with(
     };
 
     if json {
-        let salvage_json = match &salvage_attempt {
-            Some(DoctorSalvageAttempt::Succeeded(artifact)) => serde_json::json!({
-                "status": "ok",
-                "detail": artifact.detail,
-                "db_path": artifact.reported_path.display().to_string(),
-            }),
-            Some(DoctorSalvageAttempt::Failed(detail)) => serde_json::json!({
-                "status": "warn",
-                "detail": detail,
-            }),
-            None => serde_json::Value::Null,
-        };
         ftui_runtime::ftui_println!(
             "{}",
             serde_json::json!({
                 "status": "ok",
                 "db_path": db_path.display().to_string(),
+                "forensics_dir": forensics_dir.as_ref().map(|p| p.display().to_string()),
                 "recovered": {
                     "projects": stats.projects,
                     "agents": stats.agents,
@@ -94271,7 +98896,17 @@ fn handle_doctor_reconstruct_with(
                     "salvaged_messages": stats.salvaged_messages,
                     "salvaged_recipients": stats.salvaged_recipients,
                 },
-                "salvage": salvage_json,
+                "salvage": doctor_reconstruct_salvage_result_json(salvage_attempt.as_ref()),
+                "salvage_outcome": stats.salvage,
+                "recovery_checkpoint_present": stats.recovery_checkpoint_present,
+                "recovery_checkpoint_complete": stats.recovery_checkpoint_complete,
+                "archived_receipts": stats.archived_receipts,
+                "archived_contacts": stats.archived_contacts,
+                "delivery_cursor_reset_floor": stats.delivery_cursor_reset_floor,
+                "recovery_state_limitations": stats.recovery_state_limitations(),
+                "requires_lossy_recovery": stats.requires_lossy_recovery(),
+                "state_loss_risks": stats.recovery_state_loss_risks(),
+                "allow_state_loss": allow_state_loss,
                 "warning_count": stats.warnings.len(),
                 "warning_report_path": warning_report_path,
                 "warnings": stats.warnings,
@@ -94279,6 +98914,7 @@ fn handle_doctor_reconstruct_with(
         );
     } else {
         ftui_runtime::ftui_println!("Reconstruction complete: {stats}");
+        print_doctor_reconstruct_recovery_state(&stats);
         if let Some(DoctorSalvageAttempt::Succeeded(artifact)) = &salvage_attempt {
             ftui_runtime::ftui_println!("Salvage: {}", artifact.detail);
         }
@@ -94846,6 +99482,60 @@ fn collect_prunable_reservation_archives(storage_root: &Path, retention_days: u6
     out
 }
 
+/// GH#362: the reservation archive reconciler republishes the release
+/// artifact of every released row that is still in the database. A prune
+/// therefore lasts only when the server's own retention deletes those rows at
+/// the same horizon or sooner. Returns an operator warning unless this
+/// process's configuration shows that.
+fn reservation_prune_republish_warning(config: &Config, retention_days: u64) -> Option<String> {
+    let db_prunes_rows = config.file_reservations_cleanup_enabled
+        && config.file_reservations_retention_days > 0
+        && config.file_reservations_retention_days <= retention_days;
+    (!db_prunes_rows).then(|| {
+        format!(
+            "released reservation rows stay in the database unless the server runs with \
+             FILE_RESERVATIONS_CLEANUP_ENABLED=true and FILE_RESERVATIONS_RETENTION_DAYS of \
+             {retention_days} or less; while a pruned artifact's row remains, the reservation \
+             archive reconciler republishes that artifact"
+        )
+    })
+}
+
+#[cfg(test)]
+mod reservation_prune_republish_warning_tests {
+    use super::{Config, reservation_prune_republish_warning};
+
+    fn config(cleanup_enabled: bool, db_retention_days: u64) -> Config {
+        Config {
+            file_reservations_cleanup_enabled: cleanup_enabled,
+            file_reservations_retention_days: db_retention_days,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn warns_whenever_the_database_keeps_pruned_rows() {
+        // Default configuration: database retention never runs.
+        let warning = reservation_prune_republish_warning(&config(false, 30), 30)
+            .expect("cleanup disabled keeps every released row");
+        assert!(
+            warning.contains("FILE_RESERVATIONS_CLEANUP_ENABLED=true"),
+            "{warning}"
+        );
+        assert!(warning.contains("of 30 or less"), "{warning}");
+        // Database retention longer than the prune horizon.
+        assert!(reservation_prune_republish_warning(&config(true, 30), 3).is_some());
+        // Database retention disabled by a zero horizon.
+        assert!(reservation_prune_republish_warning(&config(true, 0), 3).is_some());
+    }
+
+    #[test]
+    fn stays_quiet_when_database_retention_removes_the_rows_first() {
+        assert!(reservation_prune_republish_warning(&config(true, 30), 30).is_none());
+        assert!(reservation_prune_republish_warning(&config(true, 3), 30).is_none());
+    }
+}
+
 #[cfg(test)]
 mod reservation_archive_prune_tests {
     use super::reservation_archive_json_is_prunable;
@@ -94936,6 +99626,9 @@ fn handle_doctor_archive_normalize(
                  the retention horizon defaults to FILE_RESERVATIONS_RETENTION_DAYS"
                     .to_string(),
             ));
+        }
+        if let Some(warning) = reservation_prune_republish_warning(&config, retention_days) {
+            output::warn(&warning);
         }
         let candidates = collect_prunable_reservation_archives(&storage_root, retention_days);
         if !candidates.is_empty() {
@@ -96405,12 +101098,20 @@ mod blocking_http_chunk_tests {
     }
 }
 
+#[derive(Clone, Copy)]
+enum JsonRpcHttpResponsePolicy {
+    PreserveRpcErrors,
+    RequireHttpSuccess,
+}
+
 fn decode_jsonrpc_http_response(
     server_url: &str,
     status: u16,
     body: &[u8],
+    policy: JsonRpcHttpResponsePolicy,
 ) -> CliResult<serde_json::Value> {
-    if matches!(status, 401 | 403 | 429)
+    if matches!(policy, JsonRpcHttpResponsePolicy::PreserveRpcErrors)
+        && matches!(status, 401 | 403 | 429)
         && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body)
         && payload.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
         && payload.get("error").is_some()
@@ -96436,6 +101137,60 @@ fn decode_jsonrpc_http_response(
     })
 }
 
+#[cfg(test)]
+#[test]
+fn jsonrpc_http_resource_status_and_tool_error_contracts_remain_distinct() {
+    let endpoint = "http://127.0.0.1:1/mcp/";
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0", "id": "status-contract",
+        "error": {"code": -32000, "message": "private-peer-body"}
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    for policy in [
+        JsonRpcHttpResponsePolicy::PreserveRpcErrors,
+        JsonRpcHttpResponsePolicy::RequireHttpSuccess,
+    ] {
+        assert_eq!(
+            decode_jsonrpc_http_response(endpoint, 200, &body, policy).unwrap(),
+            payload
+        );
+    }
+    for status in [401, 403, 429] {
+        assert_eq!(
+            decode_jsonrpc_http_response(
+                endpoint,
+                status,
+                &body,
+                JsonRpcHttpResponsePolicy::PreserveRpcErrors,
+            )
+            .unwrap(),
+            payload,
+            "ordinary tool errors retain their structured diagnosis on HTTP {status}"
+        );
+        let error = decode_jsonrpc_http_response(
+            endpoint,
+            status,
+            &body,
+            JsonRpcHttpResponsePolicy::RequireHttpSuccess,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&status.to_string()), "{error}");
+        assert!(!error.contains("private-peer-body"), "{error}");
+        if status != 429 {
+            assert!(error.starts_with("authentication failed"), "{error}");
+        }
+    }
+    for status in [307, 500] {
+        for policy in [
+            JsonRpcHttpResponsePolicy::PreserveRpcErrors,
+            JsonRpcHttpResponsePolicy::RequireHttpSuccess,
+        ] {
+            assert!(decode_jsonrpc_http_response(endpoint, status, &body, policy).is_err());
+        }
+    }
+}
+
 async fn post_jsonrpc_request(
     server_url: &str,
     bearer: Option<&str>,
@@ -96448,6 +101203,7 @@ async fn post_jsonrpc_request(
         payload,
         timeout_seconds,
         products_http_client(),
+        JsonRpcHttpResponsePolicy::PreserveRpcErrors,
     )
     .await
 }
@@ -96460,6 +101216,7 @@ async fn post_jsonrpc_request_with_client(
     payload: &serde_json::Value,
     timeout_seconds: u64,
     client: &asupersync::http::h1::HttpClient,
+    response_policy: JsonRpcHttpResponsePolicy,
 ) -> CliResult<serde_json::Value> {
     use asupersync::http::h1::Method;
     use asupersync::time::{timeout, wall_now};
@@ -96468,7 +101225,12 @@ async fn post_jsonrpc_request_with_client(
     if let Some(response) =
         post_jsonrpc_request_blocking_http(server_url, bearer, payload, timeout_seconds)?
     {
-        return decode_jsonrpc_http_response(server_url, response.status, &response.body);
+        return decode_jsonrpc_http_response(
+            server_url,
+            response.status,
+            &response.body,
+            response_policy,
+        );
     }
 
     let body = serde_json::to_vec(payload)
@@ -96503,7 +101265,7 @@ async fn post_jsonrpc_request_with_client(
         }
     };
 
-    decode_jsonrpc_http_response(server_url, response.status, &response.body)
+    decode_jsonrpc_http_response(server_url, response.status, &response.body, response_policy)
 }
 
 fn normalize_fetch_inbox_rows(result_payload: serde_json::Value) -> Option<Vec<serde_json::Value>> {
@@ -96883,8 +101645,14 @@ fn inbox_events_page_from_direct(
 fn inbox_events_direct(
     config: &InboxEventsDirectConfig,
 ) -> Result<InboxEventsPage, InboxEventsReadError> {
-    let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
-    let read_db = open_db_sync_mail_inbox_with_database_url_and_path(&database_url)
+    let pool_config = mcp_agent_mail_db::DbPoolConfig::from_env();
+    let read_db = open_db_sync_mail_inbox_with_database_url_and_path(&pool_config.database_url)
+        .map_err(InboxEventsReadError::Other)?;
+    // Validate the ledger before exposing either events or cursor-error
+    // restart coordinates. Keep the read handle and its existing mailbox
+    // activity lock alive through cursor publication.
+    read_db
+        .require_delivery_cursor_state()
         .map_err(InboxEventsReadError::Other)?;
     let project = crate::context::resolve_project(read_db.conn(), &config.project_key)
         .map_err(InboxEventsReadError::Other)?;
@@ -96902,15 +101670,43 @@ fn inbox_events_direct(
         config.limit,
     );
     match page {
-        Ok(page) => Ok(inbox_events_page_from_direct(page, config.position_now)),
+        Ok(page) => {
+            let storage_root = pool_config.storage_root.as_deref().ok_or_else(|| {
+                InboxEventsReadError::Other(CliError::Other(
+                    "inbox-events requires the configured archive root to protect its cursor"
+                        .to_string(),
+                ))
+            })?;
+            mcp_agent_mail_db::reconstruct_state::record_issued_cursor(
+                storage_root,
+                page.tail_cursor,
+            )
+            .map_err(|error| InboxEventsReadError::Other(CliError::Other(error.to_string())))?;
+            Ok(inbox_events_page_from_direct(page, config.position_now))
+        }
         Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorExpired {
             after,
             oldest_available,
-        }) => Err(InboxEventsReadError::CursorExpired {
-            after,
-            oldest_available_cursor: oldest_available,
-        }),
+        }) => {
+            if let Some(storage_root) = pool_config.storage_root.as_deref() {
+                mcp_agent_mail_db::reconstruct_state::record_issued_cursor(
+                    storage_root,
+                    oldest_available.saturating_sub(1),
+                )
+                .map_err(|error| InboxEventsReadError::Other(CliError::Other(error.to_string())))?;
+            }
+            Err(InboxEventsReadError::CursorExpired {
+                after,
+                oldest_available_cursor: oldest_available,
+            })
+        }
         Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorAhead { after, tail }) => {
+            if let Some(storage_root) = pool_config.storage_root.as_deref() {
+                mcp_agent_mail_db::reconstruct_state::record_issued_cursor(storage_root, tail)
+                    .map_err(|error| {
+                        InboxEventsReadError::Other(CliError::Other(error.to_string()))
+                    })?;
+            }
             Err(InboxEventsReadError::CursorAhead {
                 after,
                 tail_cursor: tail,
@@ -97023,6 +101819,7 @@ pub fn check_inbox_direct(config: &CheckInboxDirectConfig) -> CliResult<CheckInb
 
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
     let read_db = open_db_sync_mail_inbox_with_database_url_and_path(&database_url)?;
+    read_db.require_receipt_state()?;
     let project_id = crate::context::resolve_project(read_db.conn(), &config.project_key)?.id;
     let agent_id =
         resolve_agent_id_for_inbox_check(read_db.conn(), project_id, &config.agent_name)?;
@@ -97684,6 +102481,17 @@ pub(crate) async fn try_call_server_tool(
     )
 }
 
+/// Keep resource correlation IDs bounded even when project paths or thread
+/// identifiers make the URI longer than the protocol's string-ID limit.
+pub(crate) fn resource_read_request_id(uri: &str) -> String {
+    use sha2::Digest as _;
+
+    format!(
+        "cli-resource-read-{}",
+        hex::encode(sha2::Sha256::digest(uri.as_bytes()))
+    )
+}
+
 /// Read an MCP resource over the daemon's JSON-RPC lane (`resources/read`).
 ///
 /// Shares the request deadline and the Success / Rejected / Unavailable
@@ -97697,7 +102505,7 @@ pub(crate) async fn try_read_server_resource(
 ) -> ServerToolCall {
     let req = serde_json::json!({
         "jsonrpc": "2.0",
-        "id": format!("cli-resources-read-{uri}"),
+        "id": resource_read_request_id(uri),
         "method": "resources/read",
         "params": {
             "uri": uri,
@@ -97966,7 +102774,7 @@ fn handle_products(action: ProductsCommand) -> CliResult<()> {
 
 async fn handle_products_async(action: ProductsCommand) -> CliResult<()> {
     let config = Config::from_env();
-    let server_url = local_server_url(&config);
+    let server_url = local_server_url(&config)?;
     let bearer_token = local_server_bearer_token(&config);
     let bearer = bearer_token.as_deref();
 
@@ -103430,26 +108238,36 @@ fn sqlite_message_stats(path: &Path) -> (i64, i64) {
 }
 
 #[cfg(test)]
-fn try_generate_age_recipient(dir: &Path) -> Option<String> {
+fn generate_age_recipient(dir: &Path) -> String {
     let identity_path = dir.join("age_identity.txt");
     let output = std::process::Command::new("age-keygen")
         .arg("-o")
         .arg(&identity_path)
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        .expect("encrypted-export test requires real age-keygen in PATH");
+    assert!(
+        output.status.success(),
+        "age-keygen fixture creation failed: {}",
+        output.status
     );
-    combined
-        .lines()
-        .find(|line| line.contains("public key:"))
-        .and_then(|line| line.split_whitespace().last())
-        .map(str::to_string)
+    let output = std::process::Command::new("age-keygen")
+        .arg("-y")
+        .arg(&identity_path)
+        .output()
+        .expect("run age-keygen to derive the fixture's public recipient");
+    assert!(
+        output.status.success(),
+        "age-keygen public recipient derivation failed: {}",
+        output.status
+    );
+    let recipient = String::from_utf8(output.stdout).expect("age-keygen recipient must be UTF-8");
+    let recipient = recipient.trim();
+    assert!(
+        recipient.starts_with("age1"),
+        "age-keygen did not produce an age recipient"
+    );
+    eprintln!("encrypted-export prerequisites: real age-keygen fixture and recipient created");
+    recipient.to_owned()
 }
 
 #[test]
@@ -103589,20 +108407,27 @@ fn run_share_export_reports_encrypted_archive_as_final_output() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
 
-    if std::process::Command::new("age")
+    let age_version = std::process::Command::new("age")
         .arg("--version")
         .output()
-        .is_err()
-    {
-        eprintln!("Skipping: age CLI not available");
-        return;
-    }
+        .expect("encrypted-export test requires real age in PATH");
+    assert!(
+        age_version.status.success(),
+        "age --version failed: {}",
+        age_version.status
+    );
+    let version = if age_version.stdout.is_empty() {
+        &age_version.stderr
+    } else {
+        &age_version.stdout
+    };
+    eprintln!(
+        "encrypted-export prerequisites: age {}",
+        String::from_utf8_lossy(version).trim()
+    );
 
     let temp = tempfile::tempdir().expect("tempdir");
-    let Some(recipient) = try_generate_age_recipient(temp.path()) else {
-        eprintln!("Skipping: age-keygen not available");
-        return;
-    };
+    let recipient = generate_age_recipient(temp.path());
 
     let source_db = temp.path().join("share-export-source.sqlite3");
     let storage_root = temp.path().join("storage");
@@ -104230,6 +109055,121 @@ fn atomic_replace_binary_creates_new_file() {
 
     let content = std::fs::read(&target).unwrap();
     assert_eq!(content, b"fresh-binary");
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_binaries_in_writes_through_symlinked_installs() {
+    use std::os::unix::fs::symlink;
+
+    // GH#402: `am` and `mcp-agent-mail` are stable links in a PATH directory
+    // pointing at real binaries elsewhere. The update must replace the real
+    // binaries and leave both links in place.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real_dir = tmp.path().join("real");
+    let link_dir = tmp.path().join("link");
+    let staging = tmp.path().join("staging");
+    for dir in [&real_dir, &link_dir, &staging] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    std::fs::write(real_dir.join("am"), b"old-am").expect("write old am");
+    std::fs::write(real_dir.join("mcp-agent-mail"), b"old-server").expect("write old server");
+    symlink(real_dir.join("am"), link_dir.join("am")).expect("link am");
+    symlink(
+        real_dir.join("mcp-agent-mail"),
+        link_dir.join("mcp-agent-mail"),
+    )
+    .expect("link server");
+    std::fs::write(staging.join("am"), b"new-am").expect("stage am");
+    std::fs::write(staging.join("mcp-agent-mail"), b"new-server").expect("stage server");
+
+    replace_binaries_in(
+        &link_dir,
+        &staging.join("am"),
+        &staging.join("mcp-agent-mail"),
+    )
+    .expect("replace through links");
+
+    for (name, expected) in [
+        ("am", b"new-am".as_slice()),
+        ("mcp-agent-mail", b"new-server"),
+    ] {
+        let link = link_dir.join(name);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("stat link")
+                .file_type()
+                .is_symlink(),
+            "{name} must stay a symlink"
+        );
+        assert_eq!(
+            std::fs::read(real_dir.join(name)).expect("read target"),
+            expected
+        );
+        assert_eq!(std::fs::read(&link).expect("read through link"), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_binaries_in_refuses_dangling_symlink_before_replacing_anything() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("bin");
+    let staging = tmp.path().join("staging");
+    std::fs::create_dir_all(&install_dir).expect("create install dir");
+    std::fs::create_dir_all(&staging).expect("create staging");
+    std::fs::write(install_dir.join("am"), b"old-am").expect("write old am");
+    symlink(
+        tmp.path().join("missing-server"),
+        install_dir.join("mcp-agent-mail"),
+    )
+    .expect("dangling server link");
+    std::fs::write(staging.join("am"), b"new-am").expect("stage am");
+    std::fs::write(staging.join("mcp-agent-mail"), b"new-server").expect("stage server");
+
+    let error = replace_binaries_in(
+        &install_dir,
+        &staging.join("am"),
+        &staging.join("mcp-agent-mail"),
+    )
+    .expect_err("a dangling install link must refuse the update");
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("am")).expect("read am"),
+        b"old-am",
+        "nothing may be replaced when one install path cannot be resolved"
+    );
+    assert!(
+        std::fs::symlink_metadata(install_dir.join("mcp-agent-mail"))
+            .expect("stat link")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_replace_binary_refuses_symlink_target() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real = tmp.path().join("real-am");
+    std::fs::write(&real, b"old").expect("write real");
+    let link = tmp.path().join("am");
+    symlink(&real, &link).expect("link");
+    let new_binary = tmp.path().join("new-am");
+    std::fs::write(&new_binary, b"new").expect("write new");
+
+    assert!(atomic_replace_binary(&new_binary, &link).is_err());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("stat link")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&real).expect("read real"), b"old");
 }
 
 #[test]

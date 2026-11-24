@@ -304,21 +304,54 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
                     )
                 }
             }
-            Err(error) => (
-                serde_json::json!({
-                    "status": "error",
-                    "detail": error.to_string(),
-                    "probe_target": probe_source,
-                }),
-                Some(serde_json::json!({
-                    "id": "live-mailbox-probe-failed",
-                    "severity": "P0",
-                    "source": "live_probe",
-                    "summary": format!("live mailbox health probe failed: {error}"),
-                    "remediation": "am doctor health",
-                })),
-                Some("am doctor health".to_string()),
-            ),
+            Err(error) => {
+                let detail = error.to_string();
+                let classification = mcp_agent_mail_db::classify_db_error_message(&detail);
+                if classification.class == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption
+                {
+                    let guidance = mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE;
+                    let policy = mcp_agent_mail_db::error::DbFailurePolicy::from(classification);
+                    (
+                        serde_json::json!({
+                            "status": "error",
+                            "detail": detail,
+                            "probe_target": probe_source,
+                            "class": classification.class.as_str(),
+                            "policy": policy,
+                            "recovery_guidance": guidance,
+                        }),
+                        Some(serde_json::json!({
+                            "id": "live-mailbox-wal-certificate-invalid",
+                            "severity": classification.severity.as_str(),
+                            "source": "live_probe",
+                            "class": classification.class.as_str(),
+                            "summary": format!("WAL commit certificate validation failed: {error}"),
+                            "remediation": classification.recommended_command,
+                            "recovery_guidance": guidance,
+                            "policy": policy,
+                            "blocked": true,
+                            "blocked_reason": "Automatic repair is not authorized by a WAL commit certificate failure; preserve the complete SQLite family.",
+                        })),
+                        Some(classification.recommended_command.to_string()),
+                    )
+                } else {
+                    (
+                        serde_json::json!({
+                            "status": "error",
+                            "detail": detail,
+                            "probe_target": probe_source,
+                        }),
+                        Some(serde_json::json!({
+                            "id": "live-mailbox-probe-failed",
+                            "severity": "P0",
+                            "source": "live_probe",
+                            "summary": format!("live mailbox health probe failed: {error}"),
+                            "remediation": "am doctor health",
+                        })),
+                        Some("am doctor health".to_string()),
+                    )
+                }
+            }
         };
     if let Some(finding) = live_finding {
         if let Some(arr) = findings.as_array_mut() {
@@ -364,6 +397,17 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
                             "fix_command": remediation,
                             "explain_command": "am doctor health",
                         });
+                        if f.get("class").and_then(|class| class.as_str())
+                            == Some(
+                                mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption.as_str(),
+                            )
+                        {
+                            // Backup inventory is a safe diagnostic, not a
+                            // repair or permission to replace newer commits.
+                            action["fix_command"] = serde_json::Value::Null;
+                            action["diagnostic_command"] = serde_json::json!(remediation);
+                            action["explain_command"] = serde_json::json!(remediation);
+                        }
                         // GH#287: carry the breaker-blocked annotation onto the
                         // planned action, so an agent branching on
                         // `actions_planned` sees the block without re-joining
@@ -641,14 +685,14 @@ struct DoctorLiveProbeTarget {
     database_url: String,
     storage_root: PathBuf,
     source: &'static str,
+    server_uptime_secs: Option<u64>,
     /// The live server's integrity-guard state, when it advertises one.
     integrity_guard_enabled: Option<bool>,
 }
 
 /// A proactive backup older than this, while the live owner has run past
-/// [`PROACTIVE_BACKUP_GRACE_SECS`], means its refreshes are failing: a running
-/// integrity guard refreshes the backup once it is an hour old, retrying at
-/// most six hours apart after failures.
+/// [`PROACTIVE_BACKUP_GRACE_SECS`], requires attention. Failed verification
+/// or backup admission can prevent the guard from publishing a fresh backup.
 const STALE_PROACTIVE_BACKUP_SECS: u64 = 24 * 60 * 60;
 /// Owner uptime after which the integrity guard has had cycles to refresh.
 const PROACTIVE_BACKUP_GRACE_SECS: u64 = 2 * 60 * 60;
@@ -659,7 +703,8 @@ const PROACTIVE_BACKUP_GRACE_SECS: u64 = 2 * 60 * 60;
 /// integrity guard runs and `guard_enabled` is the CLI's own setting; a stale
 /// backup is then only a warning. `backup_age_secs` is `None` when no backup
 /// exists; `standalone` is false when the backup carries `-wal`/`-shm`/sidecar
-/// companions, which block every refresh.
+/// companions. The guard diagnostics determine whether those companions
+/// prevent a refresh or can be quarantined automatically.
 fn proactive_backup_health(
     guard_enabled: bool,
     guard_attested: bool,
@@ -679,34 +724,123 @@ fn proactive_backup_health(
             format!("the integrity guard is off, so no proactive backup is expected{unattested}"),
         );
     }
+    let problem_status = if guard_attested { "fail" } else { "warn" };
+    if !standalone {
+        let main = backup_age_secs.map_or_else(
+            || "there is no main backup file".to_string(),
+            |age| format!("backup is {} old", hours(age)),
+        );
+        return (
+            problem_status,
+            format!(
+                "{main} and backup companion files are present. The backup is unavailable for standalone recovery{unattested}. Check the server's integrity guard diagnostics"
+            ),
+        );
+    }
     let settled = owner_age_secs.is_some_and(|age| age >= PROACTIVE_BACKUP_GRACE_SECS);
-    let companions = if standalone {
-        ""
-    } else {
-        "; the backup has -wal/-shm or other companion files, which block every refresh"
-    };
     match backup_age_secs {
         None if settled => (
             "warn",
             format!(
-                "no proactive backup after {} of server uptime; check the server log for 'proactive backup refresh failed'",
+                "no proactive backup after {} of server uptime; check the server's integrity guard diagnostics and 'automatic backup failed' warnings",
                 hours(owner_age_secs.unwrap_or_default())
             ),
         ),
         None => ("ok", "no proactive backup yet".to_string()),
-        Some(age) if age > STALE_PROACTIVE_BACKUP_SECS && settled => {
-            let detail = format!(
-                "proactive backup is {} old although the server has run {}: refreshes are failing{companions}; check the server log for 'proactive backup refresh failed'",
+        Some(age) if age > STALE_PROACTIVE_BACKUP_SECS && settled => (
+            problem_status,
+            format!(
+                "proactive backup is {} old although the server has run {}: automatic backups are blocked or failing. Check the server's integrity guard diagnostics and 'automatic backup failed' warnings{unattested}",
                 hours(age),
                 hours(owner_age_secs.unwrap_or_default())
-            );
-            if guard_attested {
-                ("fail", detail)
-            } else {
-                ("warn", format!("{detail}{unattested}"))
-            }
+            ),
+        ),
+        Some(age) => ("ok", format!("age {}", hours(age))),
+    }
+}
+
+fn proactive_backup_age_secs(path: &Path) -> std::io::Result<Option<u64>> {
+    use fixers::empty_or_truncated_db::{SQLITE_HEADER_BYTES, SQLITE_MAGIC};
+
+    let mut file = match mcp_agent_mail_core::disk::open_regular_file_no_follow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if metadata.len() == 0 {
+        return Err(std::io::Error::other("backup file is empty"));
+    }
+    if metadata.len() < SQLITE_HEADER_BYTES {
+        return Err(std::io::Error::other(
+            "backup is shorter than a SQLite header",
+        ));
+    }
+    let mut header = [0; SQLITE_HEADER_BYTES as usize];
+    file.read_exact(&mut header)?;
+    if &header[..SQLITE_MAGIC.len()] != SQLITE_MAGIC {
+        return Err(std::io::Error::other(
+            "backup is missing the SQLite file signature",
+        ));
+    }
+    let encoded_page_size = u16::from_be_bytes([header[16], header[17]]);
+    let page_size = match encoded_page_size {
+        1 => 65_536,
+        size if size >= 512 && size.is_power_of_two() => u64::from(size),
+        _ => {
+            return Err(std::io::Error::other(
+                "backup has an invalid SQLite page size",
+            ));
         }
-        Some(age) => ("ok", format!("age {}{companions}", hours(age))),
+    };
+    let len = metadata.len();
+    if !len.is_multiple_of(page_size) {
+        return Err(std::io::Error::other(format!(
+            "backup ends within a SQLite page ({len} bytes with {page_size}-byte pages)"
+        )));
+    }
+    let physical_pages = len / page_size;
+    // Older SQLite writers may leave a stale page count. It is authoritative
+    // only when it is nonzero and the change counter matches version-valid-for.
+    let declared_pages = u64::from(u32::from_be_bytes([
+        header[28], header[29], header[30], header[31],
+    ]));
+    if header[24..28] == header[92..96] && declared_pages > physical_pages {
+        return Err(std::io::Error::other(format!(
+            "backup contains {physical_pages} SQLite pages of the declared {declared_pages}"
+        )));
+    }
+    metadata
+        .modified()?
+        .elapsed()
+        .map(|age| Some(age.as_secs()))
+        .map_err(|_| std::io::Error::other("backup modification time is in the future"))
+}
+
+fn inspect_proactive_backup_health(
+    path: &Path,
+    guard_enabled: bool,
+    guard_attested: bool,
+    owner_age_secs: Option<u64>,
+) -> (&'static str, String) {
+    if !guard_enabled {
+        return proactive_backup_health(false, guard_attested, None, owner_age_secs, true);
+    }
+    match proactive_backup_age_secs(path) {
+        Ok(age) => proactive_backup_health(
+            true,
+            guard_attested,
+            age,
+            owner_age_secs,
+            mcp_agent_mail_db::pool::sqlite_recovery_candidate_is_standalone(path),
+        ),
+        Err(error) => (
+            if guard_attested { "fail" } else { "warn" },
+            format!(
+                "cannot establish proactive backup freshness at {}: {error}",
+                path.display()
+            ),
+        ),
     }
 }
 
@@ -857,6 +991,7 @@ fn doctor_live_probe_target_from_server_config(
             database_url: server_config.database_url,
             storage_root: server_config.storage_root,
             source: "live_server",
+            server_uptime_secs: server_config.server_uptime_secs,
             integrity_guard_enabled: server_config.integrity_guard_enabled,
         };
     }
@@ -864,6 +999,7 @@ fn doctor_live_probe_target_from_server_config(
         database_url: config.database_url.clone(),
         storage_root: config.storage_root.clone(),
         source: "local_config_unattested",
+        server_uptime_secs: None,
         integrity_guard_enabled: None,
     }
 }
@@ -1167,7 +1303,6 @@ pub fn handle_fix_only(fm_id: &str, dry_run: bool, yes: bool, _json: bool) -> Cl
         // I4 (br-bvq1x.9.4): the unified process-owner snapshot drives the
         // supervisor-respawn-loop and service-manager-divergence FMs.
         process_owner: Some(crate::gather_process_owner_model(&config)),
-        // SEARCH_V3_INDEX_DIR (unset/empty → None → corrupt_search_index FM skipped).
         search_index_root: fixers::corrupt_search_index::index_root_from_env(),
     };
 
@@ -1611,7 +1746,6 @@ pub fn handle_fix_only_list(fm_id: &str, _json: bool) -> CliResult<()> {
         // I4 (br-bvq1x.9.4): the unified process-owner snapshot drives the
         // supervisor-respawn-loop and service-manager-divergence FMs.
         process_owner: Some(crate::gather_process_owner_model(&config)),
-        // SEARCH_V3_INDEX_DIR (unset/empty → None → corrupt_search_index FM skipped).
         search_index_root: fixers::corrupt_search_index::index_root_from_env(),
     };
 
@@ -1709,7 +1843,6 @@ pub fn handle_fix_list_all(_json: bool) -> CliResult<()> {
         // I4 (br-bvq1x.9.4): the unified process-owner snapshot drives the
         // supervisor-respawn-loop and service-manager-divergence FMs.
         process_owner: Some(crate::gather_process_owner_model(&config)),
-        // SEARCH_V3_INDEX_DIR (unset/empty → None → corrupt_search_index FM skipped).
         search_index_root: fixers::corrupt_search_index::index_root_from_env(),
     };
 
@@ -1918,7 +2051,6 @@ fn default_mcp_config_candidates() -> Vec<PathBuf> {
     v.extend(
         mcp_agent_mail_core::mcp_config::detect_mcp_config_mutation_locations_default()
             .into_iter()
-            .filter(|location| location.tool == mcp_agent_mail_core::mcp_config::McpConfigTool::Omp)
             .map(|location| location.config_path),
     );
     let mut seen = std::collections::HashSet::new();
@@ -3483,12 +3615,27 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
             "database_target: local_config_unattested (live server config unavailable)"
         );
     }
-    let mut live_mailbox_degraded = false;
-    let fix_strategy = if crate::robot::live_server_proves_mailbox_healthy(
+    let live_health = crate::robot::probe_live_server_mailbox_health(
         &config,
         &probe_target.database_url,
         &probe_target.storage_root,
-    ) {
+    )?;
+    if let Some(health) = &live_health {
+        match health.server_level {
+            mcp_agent_mail_core::HealthLevel::Red => {
+                ftui_runtime::ftui_println!("fail: {}", health.server_detail);
+                return Err(CliError::ExitCode(1));
+            }
+            mcp_agent_mail_core::HealthLevel::Yellow => {
+                // Temporary archive reconciliation remains advisory here;
+                // the mailbox checks below still decide whether it is safe.
+                ftui_runtime::ftui_println!("warn: {}", health.server_detail);
+            }
+            mcp_agent_mail_core::HealthLevel::Green => {}
+        }
+    }
+    let mut live_mailbox_degraded = false;
+    let fix_strategy = if live_health.is_some_and(|health| health.mailbox_healthy) {
         Ok(crate::DoctorDatabaseFixStrategy::None(
             "Database passed live server health_check probes".to_string(),
         ))
@@ -3612,7 +3759,14 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
     // the server can no longer answer. Quiet when no owner runs; imminent
     // exhaustion is a finding.
     let self_pid = std::process::id();
-    let owner_pids: Vec<u32> = crate::gather_process_owner_model(&config)
+    let mut owner_config = config.clone();
+    owner_config
+        .database_url
+        .clone_from(&probe_target.database_url);
+    owner_config
+        .storage_root
+        .clone_from(&probe_target.storage_root);
+    let owner_pids: Vec<u32> = crate::gather_process_owner_model(&owner_config)
         .actual_owner_pids()
         .into_iter()
         .filter(|pid| *pid != self_pid)
@@ -3627,37 +3781,9 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
         if descriptors.status == "fail" {
             return Err(CliError::ExitCode(1));
         }
-        // br-31eew (GH#337): a proactive backup that silently stopped
-        // refreshing left one mailbox with a 3.5-week-old backup and only a
-        // repeated log warning. With a live owner, say so here.
-        if let Ok(resolved) =
-            mcp_agent_mail_db::pool::resolve_mailbox_sqlite_path(&probe_target.database_url)
-        {
-            let backup = PathBuf::from(format!("{}.bak", resolved.canonical_path));
-            let backup_age_secs = std::fs::symlink_metadata(&backup)
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .map(|modified| modified.elapsed().map_or(0, |age| age.as_secs()));
-            let owner_age_secs = owner_pids
-                .iter()
-                .filter_map(|pid| crate::process_age_seconds(*pid))
-                .max();
-            let (status, detail) = proactive_backup_health(
-                probe_target
-                    .integrity_guard_enabled
-                    .unwrap_or(config.integrity_guard_enabled),
-                probe_target.integrity_guard_enabled.is_some(),
-                backup_age_secs,
-                owner_age_secs,
-                mcp_agent_mail_db::pool::sqlite_recovery_candidate_is_standalone(&backup),
-            );
-            ftui_runtime::ftui_println!("proactive_backup: {status} ({detail})");
-            if status == "fail" {
-                return Err(CliError::ExitCode(1));
-            }
-        }
     }
 
+    let mut reservation_health_failed = false;
     let reservation_parity =
         match crate::open_db_sync_read_only_with_database_url(&probe_target.database_url) {
             Ok(conn) => check_reservation_parity_with_sync_query(&conn, &probe_target.storage_root)
@@ -3701,9 +3827,9 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
                         Ok(note) => ftui_runtime::ftui_println!("{note}"),
                         Err(Some(stalled)) => {
                             ftui_runtime::ftui_println!("{stalled}");
-                            return Err(CliError::ExitCode(1));
+                            reservation_health_failed = true;
                         }
-                        Err(None) => return Err(CliError::ExitCode(1)),
+                        Err(None) => reservation_health_failed = true,
                     }
                 }
             }
@@ -3763,6 +3889,31 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
     // Use the exact live mailbox target selected above and the producer's
     // shared count/projected-byte assessment; byte alarms cannot mask refusal.
     let mut backup_health_unavailable_or_blocked = false;
+    // Use the serving mailbox's clock even on systems without /proc. Older
+    // servers can still use the age of a locally observed mailbox owner.
+    if (probe_target.source == "live_server" || !owner_pids.is_empty())
+        && !mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&probe_target.database_url)
+        && let Ok(resolved) =
+            mcp_agent_mail_db::pool::resolve_mailbox_sqlite_path(&probe_target.database_url)
+    {
+        let backup = PathBuf::from(format!("{}.bak", resolved.canonical_path));
+        let owner_age_secs = probe_target.server_uptime_secs.or_else(|| {
+            owner_pids
+                .iter()
+                .filter_map(|pid| crate::process_age_seconds(*pid))
+                .max()
+        });
+        let (status, detail) = inspect_proactive_backup_health(
+            &backup,
+            probe_target
+                .integrity_guard_enabled
+                .unwrap_or(config.integrity_guard_enabled),
+            probe_target.integrity_guard_enabled.is_some(),
+            owner_age_secs,
+        );
+        ftui_runtime::ftui_println!("proactive_backup: {status} ({detail})");
+        backup_health_unavailable_or_blocked = status == "fail";
+    }
     match doctor_retention_health(&probe_target) {
         Ok(Some(DoctorRetentionHealth { stats, staging })) => {
             let live_database = stats
@@ -3840,7 +3991,7 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
             }
         }
     }
-    if backup_health_unavailable_or_blocked {
+    if backup_health_unavailable_or_blocked || reservation_health_failed {
         return Err(CliError::ExitCode(1));
     }
 
@@ -4066,7 +4217,7 @@ pub fn handle_undo(
     Ok(())
 }
 
-/// Compute the canonical write_scopes for `am doctor fix`.
+/// Compute the canonical write_scopes for `am doctor fix` and `undo`.
 ///
 /// These match `analysis/safety_envelope.md` (Phase 3 synthesis).
 pub(crate) fn default_write_scopes() -> Vec<PathBuf> {
@@ -4075,6 +4226,10 @@ pub(crate) fn default_write_scopes() -> Vec<PathBuf> {
         v.push(home.join(".config").join("mcp-agent-mail"));
         v.push(home.join(".codex"));
         v.push(home.join(".claude"));
+        // Claude Code's primary config is a file beside `.claude`, not
+        // inside it. Match the detector's explicit input without granting
+        // write authority over the rest of HOME.
+        v.push(home.join(".claude.json"));
         v.push(home.join(".gemini"));
         v.push(home.join(".cursor"));
         v.push(home.join(".windsurf"));
@@ -4102,7 +4257,31 @@ pub(crate) fn default_write_scopes() -> Vec<PathBuf> {
     v.push(PathBuf::from(".doctor"));
     v.push(PathBuf::from(".git/hooks"));
     v.push(PathBuf::from(".gitignore"));
+    if let Ok(project) = std::env::current_dir() {
+        // Per-FM fix already authorizes its project root, but undo uses
+        // these defaults. Admit the same supported project config files
+        // without granting undo authority over arbitrary project contents.
+        v.extend(project_config_write_scopes(
+            &project,
+            default_mcp_config_candidates(),
+        ));
+    }
     v
+}
+
+fn project_config_write_scopes(
+    project: &Path,
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    let Ok(canonical_project) = project.canonicalize() else {
+        return Vec::new();
+    };
+    candidates
+        .into_iter()
+        .filter(|path| path.starts_with(project))
+        .filter_map(|path| mutate::canonicalize_existing_or_parent(&path).ok())
+        .filter(|path| path.starts_with(&canonical_project))
+        .collect()
 }
 
 #[cfg(test)]
@@ -4161,14 +4340,25 @@ mod tests {
 
     #[test]
     fn proactive_backup_health_fails_on_a_backup_that_stopped_refreshing() {
-        // br-31eew (GH#337): a 3.5-week-old backup under a long-running
-        // server with blocking companions is a failure, not a quiet warning.
+        // br-31eew (GH#337): blocked refresh and non-standalone backups
+        // are actionable even when the main backup is a valid SQLite file.
         let day = 24 * 60 * 60;
         let (status, detail) =
             proactive_backup_health(true, true, Some(25 * day), Some(30 * day), false);
         assert_eq!(status, "fail", "{detail}");
         assert!(detail.contains("600h00m old"), "{detail}");
         assert!(detail.contains("companion files"), "{detail}");
+        for age in [Some(0), None] {
+            let (status, detail) = proactive_backup_health(true, true, age, Some(0), false);
+            assert_eq!(status, "fail", "{detail}");
+            assert!(
+                detail.contains("unavailable for standalone recovery"),
+                "{detail}"
+            );
+        }
+        let (status, detail) = proactive_backup_health(true, false, Some(0), Some(0), false);
+        assert_eq!(status, "warn", "{detail}");
+        assert!(detail.contains("did not report"), "{detail}");
         let (status, detail) =
             proactive_backup_health(true, true, Some(2 * day), Some(3 * day), true);
         assert_eq!(status, "fail", "{detail}");
@@ -4204,6 +4394,116 @@ mod tests {
         ] {
             let (status, detail) = proactive_backup_health(guard, true, age, owner, true);
             assert_eq!(status, "ok", "{age:?} {owner:?} {guard}: {detail}");
+        }
+        assert_eq!(
+            proactive_backup_health(false, true, Some(0), Some(0), false).0,
+            "ok"
+        );
+    }
+
+    #[test]
+    fn proactive_backup_inspection_distinguishes_an_image_from_an_unusable_entry() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("storage.sqlite3.bak");
+        let settled = Some(PROACTIVE_BACKUP_GRACE_SECS);
+        let inspect = || inspect_proactive_backup_health(&backup, true, true, settled);
+        assert_eq!(
+            inspect().0,
+            "warn",
+            "a missing backup retains the startup policy"
+        );
+        fs::File::create_new(&backup).unwrap();
+        let (status, detail) = inspect();
+        assert_eq!(status, "fail", "{detail}");
+        assert!(detail.contains("empty"), "{detail}");
+        assert_eq!(
+            inspect_proactive_backup_health(&backup, false, true, settled).0,
+            "ok"
+        );
+        assert_eq!(
+            inspect_proactive_backup_health(&backup, true, false, settled).0,
+            "warn"
+        );
+
+        fs::write(&backup, b"cut short").unwrap();
+        assert!(inspect().1.contains("shorter than a SQLite header"));
+        fs::write(&backup, [0; 512]).unwrap();
+        assert!(inspect().1.contains("SQLite file signature"));
+        fs::rename(&backup, dir.path().join("invalid-image")).unwrap();
+        seed_healthy_live_mailbox(&backup);
+        assert_eq!(inspect().0, "ok");
+        let image = fs::read(&backup).unwrap();
+        let page_size = match u16::from_be_bytes([image[16], image[17]]) {
+            1 => 65_536,
+            size => usize::from(size),
+        };
+        assert!(image.len() > page_size);
+        for (name, len, diagnostic) in [
+            ("header-only", 100, "ends within a SQLite page"),
+            ("partial-page", image.len() - 1, "ends within a SQLite page"),
+            ("missing-page", image.len() - page_size, "of the declared"),
+        ] {
+            let truncated = dir.path().join(name);
+            fs::write(&truncated, &image[..len]).unwrap();
+            let (status, detail) = inspect_proactive_backup_health(&truncated, true, true, settled);
+            assert_eq!(status, "fail", "{name}: {detail}");
+            assert!(detail.contains(diagnostic), "{name}: {detail}");
+            assert_eq!(fs::read(truncated).unwrap(), &image[..len]);
+        }
+
+        let old_header = dir.path().join("stale-header-count");
+        let mut image = image;
+        let counter_byte = image[92];
+        image[24] = counter_byte.wrapping_add(1);
+        image[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+        fs::write(&old_header, &image).unwrap();
+        assert_eq!(
+            inspect_proactive_backup_health(&old_header, true, true, settled).0,
+            "ok",
+            "SQLite uses physical size when the change counters disagree"
+        );
+        let invalid_page_size = dir.path().join("invalid-page-size");
+        image[16..18].copy_from_slice(&0u16.to_be_bytes());
+        fs::write(&invalid_page_size, &image).unwrap();
+        let (status, detail) =
+            inspect_proactive_backup_health(&invalid_page_size, true, true, settled);
+        assert_eq!(status, "fail", "{detail}");
+        assert!(detail.contains("invalid SQLite page size"), "{detail}");
+
+        let file = fs::OpenOptions::new().write(true).open(&backup).unwrap();
+        let now = SystemTime::now();
+        let stale_age = Duration::from_secs(STALE_PROACTIVE_BACKUP_SECS + 60);
+        file.set_modified(now - stale_age).unwrap();
+        assert_eq!(inspect().0, "fail");
+        assert_eq!(
+            inspect_proactive_backup_health(&backup, true, true, Some(0)).0,
+            "ok"
+        );
+        file.set_modified(now + stale_age).unwrap();
+        let (status, detail) = inspect();
+        assert_eq!(status, "fail", "{detail}");
+        assert!(detail.contains("future"), "{detail}");
+        let (status, detail) = inspect_proactive_backup_health(dir.path(), true, true, settled);
+        assert_eq!(status, "fail", "{detail}");
+        assert!(
+            detail.contains(&dir.path().display().to_string()),
+            "{detail}"
+        );
+        // Windows may reject the directory open before its type can be read.
+        #[cfg(unix)]
+        assert!(detail.contains("regular"), "{detail}");
+
+        #[cfg(unix)]
+        {
+            file.set_modified(now).unwrap();
+            assert_eq!(inspect().0, "ok", "the symlink target must be usable");
+            let link = dir.path().join("linked.bak");
+            std::os::unix::fs::symlink(&backup, &link).unwrap();
+            let (status, detail) = inspect_proactive_backup_health(&link, true, true, settled);
+            assert_eq!(status, "fail", "{detail}");
+            assert!(detail.contains("linked.bak"), "{detail}");
         }
     }
 
@@ -4903,6 +5203,143 @@ mod tests {
     }
 
     #[test]
+    fn default_mcp_config_candidates_include_non_omp_project_paths() {
+        let project = std::env::current_dir().expect("current project directory");
+        let candidates = default_mcp_config_candidates();
+        for relative in [
+            ".claude/settings.local.json",
+            ".codex/config.toml",
+            "codex.mcp.json",
+            "cursor.mcp.json",
+            "gemini.mcp.json",
+            ".vscode/mcp.json",
+            "windsurf.mcp.json",
+            "cline.mcp.json",
+            "opencode.json",
+            "factory.mcp.json",
+        ] {
+            assert!(
+                candidates.contains(&project.join(relative)),
+                "per-FM fixers must inspect the shared mutable project config {relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_mcp_config_candidates_exclude_read_only_omp_fallbacks() {
+        let project = std::env::current_dir().expect("current project directory");
+        let candidates = default_mcp_config_candidates();
+        for relative in [".mcp.json", "mcp.json", ".omp/.mcp.json"] {
+            assert!(
+                !candidates.contains(&project.join(relative)),
+                "read-only OMP compatibility source must stay outside mutation authority: {relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_mcp_config_candidates_home_config_scope_is_file_bounded() {
+        let home = dirs::home_dir().expect("private test home directory");
+        let config = home.join(".claude.json");
+        assert!(default_mcp_config_candidates().contains(&config));
+        let caps = mutate::Capabilities {
+            write_scopes: default_write_scopes(),
+        };
+        assert!(mutate::ensure_in_scope(&caps, &config).is_ok());
+        for outside in [
+            home.clone(),
+            home.join(".claude.json.bak"),
+            home.join("other.json"),
+        ] {
+            assert!(
+                matches!(
+                    mutate::ensure_in_scope(&caps, &outside),
+                    Err(mutate::MutateError::OutOfScope(_))
+                ),
+                "adding the supported Claude config must not authorize {}",
+                outside.display()
+            );
+        }
+    }
+
+    #[test]
+    fn default_mcp_config_candidates_project_scopes_are_file_bounded() {
+        let project = std::env::current_dir().expect("current project directory");
+        let caps = mutate::Capabilities {
+            write_scopes: default_write_scopes(),
+        };
+        for relative in [
+            "cline.mcp.json",
+            "cursor.mcp.json",
+            ".claude/settings.local.json",
+            ".codex/config.toml",
+            ".vscode/mcp.json",
+        ] {
+            assert!(
+                mutate::ensure_in_scope(&caps, &project.join(relative)).is_ok(),
+                "undo must admit the supported project config {relative}"
+            );
+        }
+        for outside in [
+            project.clone(),
+            project.join("operator-note.json"),
+            project.join("cursor.mcp.json.bak"),
+            project.join(".vscode/other.json"),
+            project.join(".mcp.json"),
+            project.join("mcp.json"),
+            project.join(".omp/.mcp.json"),
+            project
+                .parent()
+                .expect("project parent")
+                .join("unrelated-project/cursor.mcp.json"),
+        ] {
+            assert!(
+                matches!(
+                    mutate::ensure_in_scope(&caps, &outside),
+                    Err(mutate::MutateError::OutOfScope(_))
+                ),
+                "project config scopes must not authorize {}",
+                outside.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_mcp_config_candidates_project_scopes_reject_parent_symlink_escape() {
+        let root = tempfile::tempdir().expect("private project scope fixture");
+        let project = root.path().join("project");
+        let outside = root.path().join("outside");
+        fs::create_dir(&project).expect("project directory");
+        fs::create_dir(&outside).expect("outside directory");
+        fs::write(outside.join("mcp.json"), b"outside bytes").expect("outside config");
+        std::os::unix::fs::symlink(&outside, project.join(".vscode"))
+            .expect("escaped config parent");
+        let supported = project.join("cursor.mcp.json");
+        let caps = mutate::Capabilities {
+            write_scopes: project_config_write_scopes(
+                &project,
+                [supported.clone(), project.join(".vscode/mcp.json")],
+            ),
+        };
+        assert!(mutate::ensure_in_scope(&caps, &supported).is_ok());
+        for path in [outside.join("mcp.json"), project.join(".vscode/mcp.json")] {
+            assert!(
+                matches!(
+                    mutate::ensure_in_scope(&caps, &path),
+                    Err(mutate::MutateError::OutOfScope(_))
+                ),
+                "an escaped config parent must not authorize {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::read(outside.join("mcp.json")).unwrap(),
+            b"outside bytes"
+        );
+    }
+
+    #[test]
     fn fix_only_shared_sqlite_lock_holder_child() {
         let Ok(db_path) = std::env::var(FIX_ONLY_LOCK_DB_ENV) else {
             return;
@@ -5566,11 +6003,13 @@ mod tests {
                 database_url: "sqlite:////srv/agent-mail/server.sqlite3".to_string(),
                 storage_root: PathBuf::from("/srv/agent-mail/archive"),
                 integrity_guard_enabled: Some(false),
+                server_uptime_secs: Some(10_800),
             }),
         );
 
         assert_eq!(target.source, "live_server");
         assert_eq!(target.integrity_guard_enabled, Some(false));
+        assert_eq!(target.server_uptime_secs, Some(10_800));
         assert_eq!(
             target.database_url,
             "sqlite:////srv/agent-mail/server.sqlite3"
@@ -5690,6 +6129,320 @@ mod tests {
         if let Err(err) = crate::Cli::try_parse_from(&argv) {
             panic!("`{command}` does not parse: {err}");
         }
+    }
+
+    #[cfg(unix)]
+    fn seed_native_wal_certificate_mailbox(source: &Path) -> mcp_agent_mail_db::DbConn {
+        seed_healthy_live_mailbox(source);
+        {
+            let settle =
+                mcp_agent_mail_db::CanonicalDbConn::open_file(source.display().to_string())
+                    .expect("settle source journal mode");
+            settle.execute_raw("PRAGMA journal_mode = DELETE").unwrap();
+        }
+        let writer = mcp_agent_mail_db::DbConn::open_file(source.display().to_string())
+            .expect("open native mailbox writer");
+        writer.execute_raw("PRAGMA journal_mode = WAL").unwrap();
+        writer.execute_raw("PRAGMA wal_autocheckpoint = 0").unwrap();
+        writer
+            .execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at) \
+                 VALUES (1, 'certificate-commit', '/certificate-commit', 0)",
+            )
+            .expect("commit data that must stay in the WAL");
+
+        // Keep the writer open so every staged family has an uncheckpointed
+        // committed row, as it would after the process crashes (GH#387).
+        let control = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(source)
+            .unwrap()
+            .expect("stage healthy control");
+        let control_reader =
+            mcp_agent_mail_db::DbConn::open_file(control.path().display().to_string())
+                .expect("open complete certificate family");
+        let rows = control_reader
+            .query_sync("SELECT slug FROM projects WHERE id = 1", &[])
+            .unwrap();
+        assert_eq!(
+            rows[0].get_named::<String>("slug").unwrap(),
+            "certificate-commit"
+        );
+        mcp_agent_mail_db::close_db_conn(control_reader, "close certificate test control");
+        writer
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_filled_wal_certificate_suffix_allows_startup_and_later_commits() {
+        use std::io::Write as _;
+
+        let _guard = DOCTOR_HEALTH_STDIO_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let source_root = tempfile::tempdir().expect("source mailbox");
+        let source = source_root.path().join("storage.sqlite3");
+        let writer = seed_native_wal_certificate_mailbox(&source);
+        let source_certificate = fs::read(crate::sqlite_sidecar_path(&source, "-wal-cert"))
+            .expect("native commit certificate");
+        let record_len = u32::from_le_bytes(
+            source_certificate[source_certificate.len() - 4..]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert!(record_len >= 8 && record_len <= source_certificate.len());
+
+        for (zero_bytes, replace_certificate) in [
+            (7, false),
+            (8, false),
+            (record_len, false),
+            (record_len, true),
+        ] {
+            let family = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(&source)
+                .unwrap()
+                .expect("stage crash image");
+            let db_path = family.path();
+            let storage_root = db_path.parent().unwrap();
+            let cert_path = crate::sqlite_sidecar_path(db_path, "-wal-cert");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .append(!replace_certificate)
+                .truncate(replace_certificate)
+                .open(&cert_path)
+                .unwrap()
+                .write_all(&vec![0; zero_bytes])
+                .expect("inject unwritten certificate tail");
+
+            let snapshot = || {
+                [
+                    "",
+                    "-journal",
+                    "-wal",
+                    "-shm",
+                    "-wal-cert",
+                    "-wal-cert-head",
+                    "-fsqlite-ns-gate",
+                    "-fsqlite-ns-use",
+                ]
+                .into_iter()
+                .map(|suffix| fs::read(crate::sqlite_sidecar_path(db_path, suffix)).ok())
+                .collect::<Vec<_>>()
+            };
+            let before = snapshot();
+            let database_url = format!("sqlite:///{}", db_path.display());
+            let storage_root_s = storage_root.display().to_string();
+            let target = tempfile::tempdir().unwrap();
+            let report = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+                &[
+                    ("DATABASE_URL", &database_url),
+                    ("STORAGE_ROOT", &storage_root_s),
+                    ("HTTP_PORT", "47351"),
+                ],
+                || {
+                    for _ in 0..2 {
+                        crate::run_startup_database_self_heal_with(
+                            &database_url,
+                            storage_root,
+                            || panic!("an unwritten certificate tail does not need repair"),
+                            |_| panic!("an unwritten certificate tail must not reconstruct"),
+                        )
+                        .expect("zero-filled suffix must pass the server's startup gate");
+                    }
+                    triage_envelope(target.path(), false).expect("triage with unwritten suffix")
+                },
+            );
+            assert_eq!(report["live_health"]["status"], "ok", "{report}");
+            assert_eq!(
+                snapshot(),
+                before,
+                "health probes must preserve source bytes"
+            );
+            assert!(
+                !mcp_agent_mail_db::recovery_breaker::breaker_sidecar_path(db_path).exists(),
+                "a healthy startup must not enter recovery admission"
+            );
+
+            let reopened = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
+                .expect("runtime mailbox opens after successful preflight");
+            let rows = reopened
+                .query_sync("SELECT slug FROM projects ORDER BY id", &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get_named::<String>("slug").unwrap(),
+                "certificate-commit"
+            );
+            reopened
+                .execute_raw(
+                    "INSERT INTO projects (id, slug, human_key, created_at) \
+                     VALUES (2, 'after-zero-tail', '/after-zero-tail', 1)",
+                )
+                .expect("append a commit after the engine repairs only unwritten space");
+            mcp_agent_mail_db::close_db_conn(reopened, "close recovered certificate mailbox");
+
+            let reader = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
+                .expect("reopen after recovered append");
+            let rows = reader
+                .query_sync("SELECT slug FROM projects ORDER BY id", &[])
+                .unwrap();
+            let slugs = rows
+                .iter()
+                .map(|row| row.get_named::<String>("slug").unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(slugs, ["certificate-commit", "after-zero-tail"]);
+            mcp_agent_mail_db::close_db_conn(reader, "close recovered certificate reader");
+        }
+        mcp_agent_mail_db::close_db_conn(writer, "close source certificate fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_certificate_failure_preserves_family_and_gives_actionable_triage() {
+        use std::io::Write as _;
+
+        let _guard = DOCTOR_HEALTH_STDIO_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let source_root = tempfile::tempdir().expect("source mailbox");
+        let source = source_root.path().join("storage.sqlite3");
+        let writer = seed_native_wal_certificate_mailbox(&source);
+
+        for mixed_with_zeros in [false, true] {
+            let family = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(&source)
+                .unwrap()
+                .expect("stage crash image");
+            let db_path = family.path();
+            let storage_root = db_path.parent().unwrap();
+            let cert_path = crate::sqlite_sidecar_path(db_path, "-wal-cert");
+            let certificate = fs::read(&cert_path).expect("native commit certificate");
+            let record_len =
+                u32::from_le_bytes(certificate[certificate.len() - 4..].try_into().unwrap())
+                    as usize;
+            assert!(record_len >= 8 && record_len <= certificate.len());
+            let wal_path = crate::sqlite_sidecar_path(db_path, "-wal");
+            assert!(
+                fs::metadata(wal_path).unwrap().len()
+                    > mcp_agent_mail_db::pool::SQLITE_WAL_HEADER_BYTES
+            );
+            // Unlike unwritten all-zero space, arbitrary nonzero bytes must
+            // still fail closed, including a single nonzero byte amid zeros.
+            let mut suffix = vec![0xa5; record_len];
+            if mixed_with_zeros {
+                suffix.fill(0);
+                suffix[record_len / 2] = 0xa5;
+            }
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&cert_path)
+                .unwrap()
+                .write_all(&suffix)
+                .expect("append unrecognized certificate suffix");
+
+            let snapshot = || {
+                [
+                    "",
+                    "-journal",
+                    "-wal",
+                    "-shm",
+                    "-wal-cert",
+                    "-wal-cert-head",
+                    "-fsqlite-ns-gate",
+                    "-fsqlite-ns-use",
+                ]
+                .into_iter()
+                .map(|suffix| fs::read(crate::sqlite_sidecar_path(db_path, suffix)).ok())
+                .collect::<Vec<_>>()
+            };
+            let entries = || {
+                let mut names = fs::read_dir(storage_root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<Vec<_>>();
+                names.sort();
+                names
+            };
+            let before = snapshot();
+            let entries_before = entries();
+            let breaker = mcp_agent_mail_db::recovery_breaker::breaker_sidecar_path(db_path);
+            assert!(!breaker.exists());
+            let repairs = std::cell::Cell::new(0);
+            let reconstructs = std::cell::Cell::new(0);
+            let database_url = format!("sqlite:///{}", db_path.display());
+            let storage_root_s = storage_root.display().to_string();
+            let target = tempfile::tempdir().unwrap();
+            let report = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+                &[
+                    ("DATABASE_URL", &database_url),
+                    ("STORAGE_ROOT", &storage_root_s),
+                    ("HTTP_PORT", "47351"),
+                ],
+                || {
+                    for _ in 0..2 {
+                        let error = crate::run_startup_database_self_heal_with(
+                            &database_url,
+                            storage_root,
+                            || {
+                                repairs.set(repairs.get() + 1);
+                                Ok(())
+                            },
+                            |_| {
+                                reconstructs.set(reconstructs.get() + 1);
+                                Ok(())
+                            },
+                        )
+                        .expect_err("certificate failure must refuse automatic startup recovery");
+                        let detail = error.to_string();
+                        assert!(
+                            detail
+                                .contains("certificate suffix does not start at a record boundary"),
+                            "{detail}"
+                        );
+                        assert!(
+                            detail.contains(
+                                mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE
+                            ),
+                            "{detail}"
+                        );
+                        assert!(!crate::is_sqlite_recovery_error_message(&detail));
+                        let refusal = crate::doctor_require_recoverable_probe_error(&error)
+                            .expect_err("a certificate refusal does not authorize reconstruction");
+                        assert!(refusal.to_string().contains("not authorized"));
+                    }
+                    triage_envelope(target.path(), false).expect("triage still produces a report")
+                },
+            );
+            assert_eq!(repairs.get(), 0);
+            assert_eq!(reconstructs.get(), 0);
+            assert_eq!(report["live_health"]["class"], "wal_certificate_corruption");
+            assert_eq!(report["live_health"]["policy"]["repairable"], false);
+            assert_eq!(report["live_health"]["policy"]["safe_to_retry"], false);
+            assert_eq!(
+                report["live_health"]["policy"]["safe_to_continue_read_only"],
+                false
+            );
+            assert_eq!(report["live_health"]["policy"]["blocks_edits"], true);
+            assert_eq!(report["recommended_command"], "am doctor backups --json");
+            assert_doctor_command_parses(report["recommended_command"].as_str().unwrap());
+            assert!(report["actions_planned"][0]["fix_command"].is_null());
+            assert_eq!(
+                report["actions_planned"][0]["diagnostic_command"],
+                "am doctor backups --json"
+            );
+            assert_eq!(report["actions_planned"][0]["blocked"], true);
+            assert_eq!(
+                snapshot(),
+                before,
+                "all source family bytes must be preserved"
+            );
+            assert_eq!(
+                entries(),
+                entries_before,
+                "no live recovery artifacts may be published"
+            );
+            assert!(
+                !breaker.exists(),
+                "read-only refusal must not enter recovery admission"
+            );
+        }
+        mcp_agent_mail_db::close_db_conn(writer, "close source certificate fixture");
     }
 
     #[test]

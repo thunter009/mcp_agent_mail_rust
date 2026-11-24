@@ -142,6 +142,7 @@ async fn register_explicit(
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("explicit register_agent should succeed");
@@ -355,6 +356,7 @@ fn register_agent_without_name_never_reuses_existing_row() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("no-name register_agent should succeed"),
@@ -467,6 +469,7 @@ fn crowded_namespace_registers_its_last_free_names() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("no-name register_agent must find a free name"),
@@ -502,6 +505,7 @@ fn crowded_namespace_registers_its_last_free_names() {
             project_key.clone(),
             "crowded-fleet".to_string(),
             "opus-4.5".to_string(),
+            None,
             None,
             None,
             None,

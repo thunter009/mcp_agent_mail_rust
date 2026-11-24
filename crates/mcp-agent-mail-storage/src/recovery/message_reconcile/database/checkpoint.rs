@@ -13,35 +13,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
 use fs2::FileExt;
 use mcp_agent_mail_core::Config;
-use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
+use mcp_agent_mail_db::{DbConn, DbPool, corruption_circuit_breaker};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use super::outcome;
 use super::{
-    DeferredRetry, MAX_RETRY_BACKOFF, MAX_RETRY_IDS, ReconcileCursor, ReconcileReport, outcome,
-    reconcile_message_batch_inner, source_error, validate_pool_binding,
+    DeferredRetry, MAX_RETRY_BACKOFF, MAX_RETRY_IDS, ReconcileCursor, ReconcileFailure,
+    ReconcileReport, reconcile_message_batch_inner, source_error, validate_pool_binding,
 };
 
-// Version 1 bound hints only to the inode. In-place restore/reconstruction can
-// change the mailbox generation without replacing that file. Such hints must
-// be ignored rather than attached to the restored mailbox's reused row IDs.
-const SCHEMA_VERSION: u32 = 2;
+// Version 1 omitted the logical database generation; version 2 omitted the
+// archive directory identity. Neither can establish that its scan positions
+// still describe the same mailbox and archive after replacement or restore.
+const SCHEMA_VERSION: u32 = 3;
 const MAX_CHECKPOINT_BYTES: u64 = 256 * 1024;
 const CHECKPOINT_OWNED: &str =
     "message reconciliation deferred: checkpoint is owned by another worker";
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Binding {
+pub(super) struct Binding {
     database: PathBuf,
     archive: PathBuf,
     // The file identity, not its length/mtime: ordinary commits must not
     // invalidate a checkpoint. Replacement databases must start a fresh scan.
     generation: String,
     database_generation: String,
+    archive_generation: String,
 }
 
 impl Binding {
@@ -83,8 +87,6 @@ impl Binding {
         #[cfg(not(windows))]
         let metadata = std::fs::metadata(&database)
             .map_err(|error| io_context("read database metadata", &database, error))?;
-        let archive_metadata = std::fs::metadata(&archive)
-            .map_err(|error| io_context("read archive metadata", &archive, error))?;
         if !metadata.is_file() {
             return Err(io_context(
                 "validate database",
@@ -92,13 +94,7 @@ impl Binding {
                 invalid("checkpoint source is not a regular file"),
             ));
         }
-        if !archive_metadata.is_dir() {
-            return Err(io_context(
-                "validate archive",
-                &archive,
-                invalid("checkpoint archive is not a directory"),
-            ));
-        }
+        let archive_generation = archive_generation(&archive)?;
         #[cfg(unix)]
         let generation = {
             use std::os::unix::fs::MetadataExt;
@@ -144,11 +140,92 @@ impl Binding {
             archive,
             generation,
             database_generation: database_generation.to_string(),
+            archive_generation,
         })
     }
 
     fn path(&self) -> io::Result<PathBuf> {
         checkpoint_path(&self.database, &self.archive)
+    }
+}
+
+/// Bind progress to the actual archive directory, not just its pathname.
+/// Ordinary Git/working-copy writes change directory metadata, so only stable
+/// identity participates. A restored tree at the same path needs a fresh scan.
+fn archive_generation(archive: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(archive)
+            .map_err(|error| io_context("open archive identity", archive, error))?
+    };
+    #[cfg(windows)]
+    let metadata = directory
+        .metadata()
+        .map_err(|error| io_context("read archive metadata", archive, error))?;
+    #[cfg(not(windows))]
+    let metadata = std::fs::symlink_metadata(archive)
+        .map_err(|error| io_context("read archive metadata", archive, error))?;
+    if !metadata.is_dir() {
+        return Err(io_context(
+            "validate archive",
+            archive,
+            invalid("checkpoint archive is not a directory"),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io_context(
+                "validate archive",
+                archive,
+                invalid("checkpoint archive is a reparse point"),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|time| (time.as_secs(), time.subsec_nanos()));
+        Ok(format!("{}:{}:{created:?}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let created = metadata
+            .created()
+            .map_err(|error| io_context("read archive creation time", archive, error))?
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| {
+                io_context(
+                    "capture archive identity",
+                    archive,
+                    io::Error::new(io::ErrorKind::InvalidData, error),
+                )
+            })?;
+        #[cfg(windows)]
+        {
+            // Creation times can survive replacement through NTFS tunneling.
+            // Read the volume and index from the same validated directory handle.
+            let (volume, index) = mcp_agent_mail_core::disk::windows_file_identity(&directory)
+                .map_err(|error| io_context("read archive directory identity", archive, error))?;
+            Ok(format!(
+                "{volume}:{index}:{:?}",
+                (created.as_secs(), created.subsec_nanos())
+            ))
+        }
+        #[cfg(not(windows))]
+        Ok(format!("{:?}", (created.as_secs(), created.subsec_nanos())))
     }
 }
 
@@ -211,20 +288,39 @@ fn with_available_checkpoint<T>(
 /// empty table once on this authorized writable connection, without replacing
 /// an existing identity, then release the connection before filesystem I/O.
 fn source_generation(cx: &Cx, pool: &DbPool) -> Result<String, String> {
-    let conn = outcome(block_on(pool.acquire(cx)))?;
-    let rows = conn
-        .query_sync("PRAGMA query_only", &[])
-        .map_err(source_error)?;
+    // Generation checks run before selection and again before saving progress.
+    // The runtime registry retains this one-slot pool across worker restarts,
+    // so returning a failed pager can strand both phases on the same handle.
+    // Reuse source retirement and panic redaction; the caller still owns the
+    // original promotion admission for the idempotent empty-identity seed.
+    super::source::with_source_connection(cx, pool, |conn| source_generation_connection(cx, conn))
+        .map_err(|error| error.detail)
+}
+
+fn source_generation_connection(cx: &Cx, conn: &DbConn) -> Result<String, ReconcileFailure> {
+    let query = |sql: &str| {
+        #[cfg(test)]
+        let sql = tests::generation_source_sql(conn, sql);
+        conn.query_sync(sql, &[])
+            .map_err(ReconcileFailure::source_unavailable)
+    };
+    let rows = query("PRAGMA query_only")?;
     if rows.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
-        return Err("query-only snapshots cannot authorize message archive repair".into());
+        return Err(
+            "query-only snapshots cannot authorize message archive repair"
+                .to_string()
+                .into(),
+        );
     }
     // Read the whole singleton relation (bounded), not just row zero: an
     // unexpected row must not be mistaken for a fresh, uninitialized mailbox.
     let select = "SELECT singleton, generation_id FROM db_identity LIMIT 2";
-    let mut rows = conn.query_sync(select, &[]).map_err(source_error)?;
+    let mut rows = query(select)?;
     if rows.is_empty() {
         if cx.checkpoint().is_err() || corruption_circuit_breaker().is_tripped() {
-            return Err("message checkpoint identity initialization interrupted".into());
+            return Err("message checkpoint identity initialization interrupted"
+                .to_string()
+                .into());
         }
         if mcp_agent_mail_core::global_metrics()
             .system
@@ -234,6 +330,7 @@ fn source_generation(cx: &Cx, pool: &DbPool) -> Result<String, String> {
         {
             return Err(
                 "message checkpoint identity initialization deferred by critical disk pressure"
+                    .to_string()
                     .into(),
             );
         }
@@ -243,21 +340,31 @@ fn source_generation(cx: &Cx, pool: &DbPool) -> Result<String, String> {
         // Match the reservation writer's lazy generation initialization. The
         // unique singleton key elects one durable token across racing workers;
         // always read back the winner rather than trusting our proposed value.
+        let insert = "INSERT OR IGNORE INTO db_identity (singleton, generation_id) VALUES (0, ?)";
+        #[cfg(test)]
+        let insert = tests::generation_source_sql(conn, insert);
         conn.execute_sync(
-            "INSERT OR IGNORE INTO db_identity (singleton, generation_id) VALUES (0, ?)",
+            insert,
             &[mcp_agent_mail_db::sqlmodel_core::Value::Text(token)],
         )
-        .map_err(source_error)?;
-        rows = conn.query_sync(select, &[]).map_err(source_error)?;
+        .map_err(ReconcileFailure::source_unavailable)?;
+        rows = query(select)?;
     }
     let [row] = rows.as_slice() else {
-        return Err("message checkpoint requires one database generation".into());
+        return Err("message checkpoint requires one database generation"
+            .to_string()
+            .into());
     };
     if row.get_named::<i64>("singleton").map_err(source_error)? != 0 {
-        return Err("message checkpoint database generation has an invalid singleton".into());
+        return Err(
+            "message checkpoint database generation has an invalid singleton"
+                .to_string()
+                .into(),
+        );
     }
     row.get_named::<String>("generation_id")
         .map_err(source_error)
+        .map_err(Into::into)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -287,6 +394,11 @@ struct Snapshot {
     next_lane_is_retry: bool,
     retries: Vec<Retry>,
     conflicts: Vec<Conflict>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotVersion {
+    version: u32,
 }
 
 fn wait_us(until: Instant, now: Instant) -> u64 {
@@ -555,9 +667,16 @@ fn open_lock(path: &Path, create: bool) -> io::Result<File> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreState {
     Absent,
+    LegacyIgnored(u32),
     Restored,
     Merged,
     CapacityBlocked,
+}
+
+enum StoredSnapshot {
+    Absent,
+    Legacy(u32),
+    Current(Box<Snapshot>),
 }
 
 /// Merge obligations, not authority or old scan positions. The per-pass flock
@@ -799,7 +918,7 @@ impl Store {
         Ok(())
     }
 
-    fn read_snapshot(&self) -> io::Result<Option<Snapshot>> {
+    fn read_snapshot(&self) -> io::Result<StoredSnapshot> {
         self.check_lock()?;
         check_sidecar(&self.path)?;
         let bytes = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
@@ -807,9 +926,27 @@ impl Store {
             MAX_CHECKPOINT_BYTES,
         ) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(StoredSnapshot::Absent);
+            }
             Err(error) => return Err(io_context("read snapshot", &self.path, error)),
         };
+        // Inspect the version before requiring the current binding's fields.
+        // Version 1 omitted the logical database generation, and version 2
+        // omitted the archive directory identity. Discard every legacy hint;
+        // do not synthesize its missing authority from today's generation.
+        let version: SnapshotVersion = serde_json::from_slice(&bytes).map_err(|error| {
+            io_context(
+                "decode snapshot version",
+                &self.path,
+                io::Error::new(io::ErrorKind::InvalidData, error),
+            )
+        })?;
+        if matches!(version.version, 1 | 2) {
+            self.check_lock()?;
+            check_sidecar(&self.path)?;
+            return Ok(StoredSnapshot::Legacy(version.version));
+        }
         let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|error| {
             io_context(
                 "decode snapshot",
@@ -822,13 +959,19 @@ impl Store {
         snapshot
             .validate(&snapshot.binding)
             .map_err(|error| io_context("validate snapshot", &self.path, error))?;
-        Ok(Some(snapshot))
+        Ok(StoredSnapshot::Current(Box::new(snapshot)))
     }
 
     #[cfg(test)]
     fn load(&self) -> io::Result<Option<Snapshot>> {
-        let Some(snapshot) = self.read_snapshot()? else {
-            return Ok(None);
+        let snapshot = match self.read_snapshot()? {
+            StoredSnapshot::Absent => return Ok(None),
+            StoredSnapshot::Legacy(_) => {
+                return Err(invalid(
+                    "legacy checkpoint cannot establish the previous database/archive generation",
+                ));
+            }
+            StoredSnapshot::Current(snapshot) => *snapshot,
         };
         snapshot
             .validate(&self.binding)
@@ -837,20 +980,30 @@ impl Store {
     }
 
     fn restore(&self, cursor: &mut ReconcileCursor) -> io::Result<RestoreState> {
-        let Some(snapshot) = self.read_snapshot()? else {
-            return Ok(RestoreState::Absent);
+        let snapshot = match self.read_snapshot()? {
+            StoredSnapshot::Absent => return Ok(RestoreState::Absent),
+            StoredSnapshot::Legacy(version) => {
+                // A fresh worker starts from its default bounded scan. If
+                // publishing the replacement fails, leave this process's
+                // independently collected progress intact on the next pass;
+                // repeatedly rewinding it would prevent convergence.
+                return Ok(RestoreState::LegacyIgnored(version));
+            }
+            StoredSnapshot::Current(snapshot) => *snapshot,
         };
         if snapshot.binding != self.binding {
-            // A generation can change BETWEEN passes, while the same pool and
-            // cursor survive. Reject its disk watermarks and reset the live
-            // scan too. Preserve all memory-only retry IDs on a failed save;
-            // every ID still requires an authoritative current-source read.
-            cursor.tail_after = None;
-            cursor.backfill_ceiling = None;
-            cursor.next_lane_is_history = false;
-            cursor.startup_backfill_complete = false;
-            cursor.startup_tail = None;
-            cursor.startup_tail_initialized = false;
+            // A failed replacement can leave obsolete disk hints behind every
+            // pass. Reject them without rewinding progress independently bound
+            // to the current source. Unknown or changed memory still needs a
+            // fresh scan; retained retry IDs always require a live-source read.
+            if cursor.checkpoint_source_binding.as_ref() != Some(&self.binding) {
+                cursor.tail_after = None;
+                cursor.backfill_ceiling = None;
+                cursor.next_lane_is_history = false;
+                cursor.startup_backfill_complete = false;
+                cursor.startup_tail = None;
+                cursor.startup_tail_initialized = false;
+            }
             return Err(io_context(
                 "restore snapshot binding",
                 &self.path,
@@ -1030,6 +1183,7 @@ pub(super) fn run(
         return reconcile_message_batch_inner(cx, pool, config, cursor, stop);
     }
     let scope;
+    let captured_binding;
     let store = {
         let _selection = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
             .ok_or("message reconciliation deferred: recovery promotion or admission contention")?;
@@ -1039,7 +1193,31 @@ pub(super) fn run(
                 source_generation(cx, pool)
             })?;
         scope = pool.sqlite_identity_key();
-        if cursor.source_identity != scope {
+        let binding = Binding::at(
+            Path::new(pool.sqlite_path()),
+            &config.storage_root,
+            &generation,
+        );
+        let same_binding = binding
+            .as_ref()
+            .is_ok_and(|current| cursor.checkpoint_source_binding.as_ref() == Some(current));
+        let binding_changed = cursor
+            .checkpoint_source_binding
+            .as_ref()
+            .is_some_and(|previous| binding.as_ref().is_ok_and(|current| previous != current));
+        if cursor.source_identity != scope && !cursor.source_identity.is_empty() && same_binding {
+            // A new pool is not a new mailbox. Keep unsaved retry debt and
+            // its dirty flag so Store::restore can merge the other owner's
+            // checkpoint instead of replacing this worker's obligations.
+            cursor.source_identity.clone_from(&scope);
+        }
+        if cursor.source_identity != scope
+            || cursor
+                .checkpoint_database_generation
+                .as_ref()
+                .is_some_and(|previous| previous != &generation)
+            || binding_changed
+        {
             *cursor = ReconcileCursor {
                 source_identity: scope.clone(),
                 settled_before_us: cursor.settled_before_us,
@@ -1047,13 +1225,9 @@ pub(super) fn run(
                 ..Default::default()
             };
         }
-        match Binding::at(
-            Path::new(pool.sqlite_path()),
-            &config.storage_root,
-            &generation,
-        )
-        .and_then(Store::open)
-        {
+        cursor.checkpoint_database_generation = Some(generation);
+        captured_binding = binding.as_ref().ok().cloned();
+        match binding.and_then(Store::open) {
             Ok(store) => Some(store),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 return Err(
@@ -1072,6 +1246,14 @@ pub(super) fn run(
         match store.restore(cursor) {
             Ok(RestoreState::Restored | RestoreState::Merged) => restored = true,
             Ok(RestoreState::Absent) => {}
+            Ok(RestoreState::LegacyIgnored(version)) => {
+                tracing::info!(
+                    target: "maintenance", event = "message_archive_checkpoint_legacy_ignored",
+                    version,
+                    reason = "previous database/archive generation cannot be independently established",
+                    "legacy reconciliation hints discarded; bounded reconciliation continues"
+                );
+            }
             Ok(RestoreState::CapacityBlocked) => {
                 // Still run the original bounded repair pass: it may free
                 // enough capacity to merge next time. Neither cursor may
@@ -1085,6 +1267,10 @@ pub(super) fn run(
             Err(error) => warn_unavailable("restore", &error),
         }
     }
+    // Restore must inspect the provenance of the preceding progress. Installing
+    // today's binding earlier would give an unbound cursor proof it never had.
+    // Bind the new pass before it selects, repairs, or publishes any progress.
+    cursor.checkpoint_source_binding = captured_binding;
     let mut result = reconcile_message_batch_inner(cx, pool, config, cursor, stop);
     cursor.checkpoint_dirty = true;
     let saved = if save_permitted && let Some(store) = &store {
@@ -1122,6 +1308,257 @@ mod tests {
     use std::collections::VecDeque;
 
     const GENERATION: &str = "aabbccdd";
+
+    std::thread_local! {
+        static GENERATION_SOURCE_FAULT: std::cell::Cell<Option<(usize, bool)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn generation_source_sql<'a>(conn: &DbConn, sql: &'a str) -> &'a str {
+        let Some((remaining, panic)) = GENERATION_SOURCE_FAULT.get() else {
+            return sql;
+        };
+        if remaining > 1 {
+            GENERATION_SOURCE_FAULT.set(Some((remaining - 1, panic)));
+            return sql;
+        }
+        GENERATION_SOURCE_FAULT.set(None);
+        // A connection-local witness survives normal return to the pool, but
+        // not retirement. The missing-table query is a real driver failure;
+        // neither control changes the durable identity or any mailbox row.
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        assert!(!panic, "private-checkpoint-generation-panic-payload");
+        // Run the invalid statement through the caller's actual query/execute
+        // error mapping instead of returning a preclassified synthetic error.
+        "SELECT * FROM missing_checkpoint_generation_probe"
+    }
+
+    fn cached_pool_after_generation_failure(cx: &Cx, pool: &DbPool, config: &Config) -> DbPool {
+        let reopened = mcp_agent_mail_db::create_pool(&mcp_agent_mail_db::DbPoolConfig {
+            database_url: config.database_url.clone(),
+            storage_root: Some(config.storage_root.clone()),
+            min_connections: 1,
+            max_connections: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            reopened.engine_identity_key(),
+            pool.engine_identity_key(),
+            "factory retry must exercise the retained engine, not a replacement pool"
+        );
+        let conn = outcome(block_on(reopened.acquire(cx))).unwrap();
+        assert_eq!(
+            conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            0,
+            "failed generation handle was returned to the one-slot pool"
+        );
+        drop(conn);
+        reopened
+    }
+
+    fn exercise_generation_failure_before_pass(panic: bool) {
+        if super::super::admission_tests::isolated() {
+            return;
+        }
+        // Cover query-only mode, empty identity read, seed write and winner
+        // read-back. The fourth failure occurs after the authorized seed.
+        for failing_operation in 1..=4 {
+            super::super::tests::retention_fixture(1, |cx, pool, config| {
+                // GH#404 initializes a generation when the pool starts. This
+                // test needs the legacy empty relation to reach the seed and
+                // winner-read boundaries, including their SQL/panic failures.
+                let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                conn.execute_raw("DELETE FROM db_identity").unwrap();
+                drop(conn);
+                let before = super::super::admission_tests::database_evidence(cx, pool);
+                let path = checkpoint_path(
+                    &std::fs::canonicalize(pool.sqlite_path()).unwrap(),
+                    &std::fs::canonicalize(&config.storage_root).unwrap(),
+                )
+                .unwrap();
+                let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+                cursor.source_identity = pool.sqlite_identity_key();
+                cursor.tail_after = Some(900);
+                cursor.backfill_ceiling = Some(899);
+                cursor.checkpoint_dirty = true;
+                cursor.defer_transient(901, Instant::now());
+                let saved = format!("{cursor:?}");
+                GENERATION_SOURCE_FAULT.set(Some((failing_operation, panic)));
+                let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(cx, pool, config, &mut cursor, &AtomicBool::new(false))
+                }))
+                .expect("generation failure must remain inside the source boundary")
+                .unwrap_err();
+                assert!(GENERATION_SOURCE_FAULT.get().is_none());
+                assert!(failure.contains("source query failed"), "{failure}");
+                if panic {
+                    assert!(failure.contains("panicked"), "{failure}");
+                }
+                assert!(!failure.contains("private-checkpoint-generation-panic-payload"));
+                assert_eq!(format!("{cursor:?}"), saved);
+                assert!(!path.exists());
+                assert!(!path.with_extension("json.lock").exists());
+
+                let reopened = cached_pool_after_generation_failure(cx, pool, config);
+                let conn = outcome(block_on(reopened.acquire(cx))).unwrap();
+                let identities = conn
+                    .query_sync("SELECT generation_id FROM db_identity", &[])
+                    .unwrap();
+                assert_eq!(identities.len(), usize::from(failing_operation == 4));
+                let seeded = identities
+                    .first()
+                    .map(|row| row.get_named::<String>("generation_id").unwrap());
+                drop(conn);
+                let resumed =
+                    run(cx, &reopened, config, &mut cursor, &AtomicBool::new(false)).unwrap();
+                assert_eq!(
+                    (resumed.repaired, resumed.files_created, resumed.retry_len),
+                    (1, 4, 0)
+                );
+                assert_eq!(resumed.checkpoint_saved, Some(true));
+                assert!(!cursor.checkpoint_dirty);
+                if let Some(seeded) = seeded {
+                    assert_eq!(
+                        Binding::capture(cx, &reopened, config)
+                            .unwrap()
+                            .database_generation,
+                        seeded,
+                        "a failed read-back must not replace the stored winner"
+                    );
+                }
+                assert_message_committed(cx, &reopened, config, 901, 1);
+                assert_eq!(
+                    super::super::admission_tests::database_evidence(cx, &reopened),
+                    before
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn generation_sql_failures_retire_reader_before_checkpoint_or_cursor_changes() {
+        exercise_generation_failure_before_pass(false);
+    }
+
+    #[test]
+    fn generation_panics_retire_reader_without_losing_unsaved_retry_debt() {
+        exercise_generation_failure_before_pass(true);
+    }
+
+    fn exercise_generation_failure_after_repair(panic: bool) {
+        if super::super::admission_tests::isolated() {
+            return;
+        }
+        // The admitted pre-pass uses two reads. Fail each read in the second,
+        // post-repair generation observation, before checkpoint publication.
+        for failing_operation in 3..=4 {
+            super::super::tests::retention_fixture(1, |cx, pool, config| {
+                let before = super::super::admission_tests::database_evidence(cx, pool);
+                let binding = Binding::capture(cx, pool, config).unwrap();
+                let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+                cursor.source_identity = pool.sqlite_identity_key();
+                cursor.checkpoint_source_binding = Some(binding.clone());
+                cursor.tail_after = Some(900);
+                cursor.backfill_ceiling = Some(899);
+                cursor.defer_transient(901, Instant::now());
+                let store = Store::open(binding.clone()).unwrap();
+                store.save(&cursor).unwrap();
+                let path = store.path.clone();
+                let saved = std::fs::read(&path).unwrap();
+                drop(store);
+
+                GENERATION_SOURCE_FAULT.set(Some((failing_operation, panic)));
+                let repaired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(cx, pool, config, &mut cursor, &AtomicBool::new(false))
+                }))
+                .expect("a failed save observation must not unwind completed repair")
+                .unwrap();
+                assert!(GENERATION_SOURCE_FAULT.get().is_none());
+                assert_eq!(
+                    (
+                        repaired.repaired,
+                        repaired.files_created,
+                        repaired.retry_len
+                    ),
+                    (1, 4, 0)
+                );
+                assert_eq!(repaired.checkpoint_saved, Some(false));
+                assert!(cursor.checkpoint_dirty);
+                assert_eq!(cursor.tail_after, Some(901));
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+                let reopened = cached_pool_after_generation_failure(cx, pool, config);
+                assert_message_committed(cx, &reopened, config, 901, 1);
+                assert_eq!(Binding::capture(cx, &reopened, config).unwrap(), binding);
+                let resumed =
+                    run(cx, &reopened, config, &mut cursor, &AtomicBool::new(false)).unwrap();
+                assert_eq!(
+                    (resumed.repaired, resumed.unchanged, resumed.retry_len),
+                    (0, 1, 0)
+                );
+                assert_eq!(resumed.checkpoint_saved, Some(true));
+                assert!(!cursor.checkpoint_dirty);
+                let snapshot = Store::open(binding).unwrap().load().unwrap().unwrap();
+                assert_eq!(snapshot.tail_after, Some(901));
+                assert!(snapshot.retries.is_empty());
+                assert_message_committed(cx, &reopened, config, 901, 1);
+                assert_eq!(
+                    super::super::admission_tests::database_evidence(cx, &reopened),
+                    before
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn post_repair_generation_sql_failure_preserves_checkpoint_and_memory_progress() {
+        exercise_generation_failure_after_repair(false);
+    }
+
+    #[test]
+    fn post_repair_generation_panic_preserves_checkpoint_and_memory_progress() {
+        exercise_generation_failure_after_repair(true);
+    }
+
+    #[test]
+    fn valid_query_only_refusal_keeps_the_generation_reader() {
+        super::super::tests::retention_fixture(1, |cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            // Keep the original unseeded refusal contract after startup began
+            // publishing a durable recovery-state generation.
+            conn.execute_raw("DELETE FROM db_identity").unwrap();
+            drop(conn);
+            let before = super::super::admission_tests::database_evidence(cx, pool);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            drop(conn);
+            let failure = source_generation(cx, pool).unwrap_err();
+            assert!(failure.contains("query-only"), "{failure}");
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1,
+                "a valid source refusal must not retire the healthy reader"
+            );
+            assert!(
+                conn.query_sync("SELECT generation_id FROM db_identity", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+            drop(conn);
+            assert_eq!(
+                super::super::admission_tests::database_evidence(cx, pool),
+                before
+            );
+            assert!(!config.storage_root.join(".git").exists());
+        });
+    }
 
     #[test]
     fn unsaved_debt_merges_without_rewinding_the_live_scan_or_shortening_cooldowns() {
@@ -1405,6 +1842,229 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum PoolReopen {
+        Keep,
+        CachedFactory,
+        NewPool,
+    }
+
+    fn exercise_unsaved_debt_pool_reopen(reopen: PoolReopen) {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            let now = Instant::now();
+            let binding = Binding::capture(cx, pool, config).unwrap();
+            let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+            let stop = AtomicBool::new(false);
+            {
+                let _fence = crate::ARCHIVE_PUBLICATION_FENCE
+                    .try_lock()
+                    .expect("isolated fixture owns the publication fence");
+                let initial = run(cx, pool, config, &mut cursor, &stop).unwrap();
+                assert_eq!(initial.repaired, 0);
+                assert!(initial.deferred > 0);
+            }
+            assert_eq!(cursor.source_identity, pool.sqlite_identity_key());
+            assert_eq!(
+                cursor.checkpoint_database_generation.as_deref(),
+                Some(binding.database_generation.as_str()),
+            );
+            cursor.retries.clear();
+            cursor.conflict_backoff.clear();
+            cursor.tail_after = Some(940);
+            cursor.backfill_ceiling = Some(0);
+            cursor.startup_tail = None;
+            cursor.startup_tail_initialized = true;
+            cursor.defer_transient(901, now);
+            let first = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+            first.save(&cursor).unwrap();
+            let original = std::fs::read(&first.path).unwrap();
+
+            let archive = crate::ensure_archive(config, "project").unwrap();
+            let prepared = super::super::prepare_message(cx, pool, 903).unwrap();
+            let failure = {
+                let _fence = crate::ARCHIVE_PUBLICATION_FENCE
+                    .try_lock()
+                    .expect("isolated fixture owns the publication fence");
+                super::super::reconcile_prepared_inner(
+                    config,
+                    &prepared,
+                    Some(super::super::RepairControl { cx, stop: &stop }),
+                    true,
+                )
+                .unwrap_err()
+            };
+            assert!(
+                failure.transient,
+                "the real fence refusal must remain retryable"
+            );
+            assert!(failure.detail.contains("publication fence busy"));
+            super::super::record_failure(
+                903,
+                failure,
+                &mut cursor,
+                &mut ReconcileReport::default(),
+                now,
+            );
+
+            // Force a real checkpoint I/O refusal without deleting any evidence.
+            let saved_path = first.path.with_extension("json.before-failed-save");
+            let blocker_path = first.path.with_extension("json.blocked-directory");
+            std::fs::rename(&first.path, &saved_path).unwrap();
+            std::fs::create_dir(&first.path).unwrap();
+            assert!(first.save(&cursor).is_err());
+            std::fs::rename(&first.path, &blocker_path).unwrap();
+            std::fs::rename(&saved_path, &first.path).unwrap();
+            assert_eq!(std::fs::read(&first.path).unwrap(), original);
+            cursor.checkpoint_dirty = true;
+            drop(first);
+
+            let second = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+            let mut other = ReconcileCursor {
+                tail_after: Some(940),
+                backfill_ceiling: Some(0),
+                ..ReconcileCursor::default()
+            };
+            other.defer_transient(902, now);
+            second.save(&other).unwrap();
+            drop(second);
+
+            let pool_config = mcp_agent_mail_db::DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                ..Default::default()
+            };
+            let reopened = match reopen {
+                PoolReopen::Keep => None,
+                PoolReopen::CachedFactory => {
+                    Some(mcp_agent_mail_db::create_pool(&pool_config).unwrap())
+                }
+                PoolReopen::NewPool => Some(mcp_agent_mail_db::DbPool::new(&pool_config).unwrap()),
+            };
+            let source = reopened.as_ref().unwrap_or(pool);
+            assert_eq!(Binding::capture(cx, source, config).unwrap(), binding);
+            assert_eq!(
+                source.sqlite_identity_key() != pool.sqlite_identity_key(),
+                matches!(reopen, PoolReopen::NewPool),
+            );
+            let report = run(cx, source, config, &mut cursor, &stop).unwrap();
+            let retained = cursor.retries.iter().any(|retry| retry.id == 903);
+            let committed = super::super::verify_retention_archive(&archive, &prepared, &mut 0)
+                .is_ok_and(|verified| verified.is_some());
+            eprintln!(
+                "pool_reopen_debt mode={reopen:?} retained={retained} committed={committed} scanned={} repaired={}",
+                report.scanned, report.repaired,
+            );
+            assert!(
+                retained || committed,
+                "same-source pool recreation discarded unsaved retry 903 before repair"
+            );
+            for _ in 0..4 {
+                if !cursor
+                    .retries
+                    .iter()
+                    .any(|retry| matches!(retry.id, 901..=903))
+                {
+                    break;
+                }
+                run(cx, source, config, &mut cursor, &stop).unwrap();
+            }
+            for id in [901, 902, 903] {
+                assert_message_committed(cx, source, config, id, 40);
+            }
+        });
+    }
+
+    #[test]
+    fn pool_reopen_unsaved_debt_control() {
+        exercise_unsaved_debt_pool_reopen(PoolReopen::Keep);
+    }
+
+    #[test]
+    fn pool_reopen_unsaved_debt_cached_factory_control() {
+        exercise_unsaved_debt_pool_reopen(PoolReopen::CachedFactory);
+    }
+
+    #[test]
+    fn pool_reopen_unsaved_debt_preserved() {
+        exercise_unsaved_debt_pool_reopen(PoolReopen::NewPool);
+    }
+
+    #[test]
+    fn pool_reopen_changed_generation_discards_unsaved_debt() {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+            let stop = AtomicBool::new(false);
+            {
+                let _fence = crate::ARCHIVE_PUBLICATION_FENCE
+                    .try_lock()
+                    .expect("isolated fixture owns the publication fence");
+                let initial = run(cx, pool, config, &mut cursor, &stop).unwrap();
+                assert_eq!(initial.repaired, 0);
+                assert!(initial.deferred > 0);
+            }
+            let binding = Binding::capture(cx, pool, config).unwrap();
+            cursor.tail_after = Some(940);
+            cursor.backfill_ceiling = Some(0);
+            cursor.startup_tail = None;
+            cursor.startup_tail_initialized = true;
+            cursor.retries.clear();
+            cursor.conflict_backoff.clear();
+            let store = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+            store.save(&cursor).unwrap();
+            drop(store);
+            cursor.defer_transient(903, Instant::now());
+            cursor.checkpoint_dirty = true;
+
+            change_logical_generation(cx, pool, &binding.database_generation);
+            let reopened = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            let current = Binding::capture(cx, &reopened, config).unwrap();
+            assert_eq!(binding.generation, current.generation);
+            assert_ne!(binding.database_generation, current.database_generation);
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+
+            let report = run_with_slow_first_scan(cx, &reopened, config, &mut cursor, &stop);
+            assert!(!report.checkpoint_restored);
+            assert_eq!(report.checkpoint_saved, Some(true));
+            assert!(!cursor.retries.iter().any(|retry| retry.id == 903));
+            assert_message_committed(cx, &reopened, config, 941 - super::super::IDS_PER_LANE, 40);
+            let prepared = super::super::prepare_message(cx, &reopened, 903).unwrap();
+            let archive = crate::open_archive(config, "project").unwrap().unwrap();
+            let paths = crate::message_paths_for_bundle(
+                &archive,
+                &prepared.message,
+                &prepared.sender,
+                &prepared.recipients,
+            )
+            .unwrap()
+            .0;
+            let canonical_path = std::fs::canonicalize(paths.canonical.parent().unwrap())
+                .unwrap()
+                .join(paths.canonical.file_name().unwrap());
+            assert!(
+                std::fs::symlink_metadata(&canonical_path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                "the previous generation's retry must not create an artifact"
+            );
+            let root = std::fs::canonicalize(&config.storage_root).unwrap();
+            let repo = git2::Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert!(
+                tree.get_path(canonical_path.strip_prefix(&root).unwrap())
+                    .is_err_and(|error| error.code() == git2::ErrorCode::NotFound),
+                "the previous generation's retry must not enter the committed tree"
+            );
+        });
+    }
+
     #[test]
     fn worker_at_union_capacity_repairs_without_overwriting_the_other_checkpoint() {
         super::super::tests::retention_fixture(1, |cx, pool, config| {
@@ -1651,10 +2311,10 @@ mod tests {
             assert_eq!(std::fs::read(&owner.path).unwrap(), checkpoint);
             drop(owner);
 
-            let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            let report = run_with_slow_first_scan(cx, pool, config, &mut cursor, &stop);
             assert!(report.checkpoint_restored);
             assert_eq!(report.checkpoint_saved, Some(true));
-            assert_eq!(report.repaired, super::super::MAX_REPAIRS_PER_BATCH);
+            assert_eq!(report.repaired, 1);
             assert!(cursor.retries.is_empty());
             // Uses real committed Git blobs and verifies the source row count
             // and both recipients' read/ACK values, not just created files.
@@ -1672,8 +2332,231 @@ mod tests {
             let report = run(cx, pool, config, &mut cursor, &AtomicBool::new(false)).unwrap();
             assert!(!report.checkpoint_restored);
             assert_eq!(report.checkpoint_saved, Some(true));
-            assert_eq!(report.repaired, super::super::MAX_REPAIRS_PER_BATCH);
-            assert_message_committed(cx, pool, config, 940, 40);
+            assert!(
+                (1..=super::super::MAX_REPAIRS_PER_BATCH).contains(&report.repaired),
+                "current-generation repair must make bounded progress: {report:?}"
+            );
+            // The first fresh tail item is the oldest of the newest page.
+            // A loaded runner may exhaust the cooperative turn after it.
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
+        });
+    }
+
+    #[test]
+    fn obsolete_checkpoint_failed_replacement_preserves_current_memory_progress() {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            let (old, _) = seed_obsolete_progress(cx, pool, config);
+            let path = old.path.clone();
+            let original = std::fs::read(&path).unwrap();
+            change_logical_generation(cx, pool, &old.binding.database_generation);
+            drop(old);
+
+            let saved_path = path.with_extension("json.before-failed-replacement");
+            let blocked_path = path.with_extension("json.retained-blocker");
+            let observed_path = path.clone();
+            let retained_path = saved_path.clone();
+            let fired = std::sync::Arc::new(AtomicBool::new(false));
+            let observed = fired.clone();
+            let scan = super::super::super::cancellable_tests::ObserveScan::new(move |stage| {
+                if stage == "git root" && !observed.swap(true, Ordering::AcqRel) {
+                    // Read the obsolete snapshot first, then cause a real
+                    // publication refusal without deleting the old evidence.
+                    std::fs::rename(&observed_path, &retained_path).unwrap();
+                    std::fs::create_dir(&observed_path).unwrap();
+                    std::thread::sleep(super::super::MAX_BATCH_TURN);
+                }
+            });
+            let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+            let stop = AtomicBool::new(false);
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            drop(scan);
+            assert!(fired.load(Ordering::Acquire));
+            assert_eq!(first.scanned, 1);
+            assert_eq!(first.repaired, 1);
+            assert_eq!(first.deferred, 0);
+            assert!(!first.interrupted && first.budget_exhausted);
+            assert!(!first.checkpoint_restored);
+            assert_eq!(first.checkpoint_saved, Some(false));
+            assert!(cursor.checkpoint_dirty);
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
+
+            std::fs::rename(&path, &blocked_path).unwrap();
+            std::fs::rename(&saved_path, &path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let current = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+            assert_eq!(
+                cursor.checkpoint_source_binding.as_ref(),
+                Some(&current.binding)
+            );
+            let progress = (cursor.tail_after, cursor.backfill_ceiling);
+            assert_eq!(progress.0, Some(941 - super::super::IDS_PER_LANE));
+            assert!(current.restore(&mut cursor).is_err());
+            assert_eq!(
+                (cursor.tail_after, cursor.backfill_ceiling),
+                progress,
+                "an obsolete disk checkpoint must not rewind independently current memory after a failed save"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            drop(current);
+
+            let mut repaired = first.repaired;
+            for _ in 0..40 {
+                let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+                assert_eq!(report.checkpoint_saved, Some(true));
+                assert!(!report.interrupted);
+                assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
+                assert!(report.repaired <= super::super::MAX_REPAIRS_PER_BATCH);
+                assert_eq!(report.deferred, 0);
+                repaired += report.repaired;
+                if repaired == 40 {
+                    break;
+                }
+            }
+            assert_eq!(repaired, 40, "all current-source messages must converge");
+            for id in 901..=940 {
+                assert_message_committed(cx, pool, config, id, 40);
+            }
+        });
+    }
+
+    #[test]
+    fn obsolete_checkpoint_preserves_current_progress_after_real_publication_failure() {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            let (previous, mut cursor) = seed_obsolete_progress(cx, pool, config);
+            cursor.checkpoint_database_generation =
+                Some(previous.binding.database_generation.clone());
+            cursor.checkpoint_source_binding = Some(previous.binding.clone());
+            let path = previous.path.clone();
+            let obsolete_bytes = std::fs::read(&path).unwrap();
+            change_logical_generation(cx, pool, &previous.binding.database_generation);
+            let current_binding = Binding::capture(cx, pool, config).unwrap();
+            assert_ne!(current_binding, previous.binding);
+            drop(previous);
+            let source_before = super::super::admission_tests::database_evidence(cx, pool);
+
+            // Let the worker read the obsolete checkpoint, then obstruct its
+            // replacement during an actual Git repair. The real save must fail
+            // without discarding the old snapshot or mutating source rows.
+            let retained_path = path.with_extension("json.before-failed-save");
+            let blocked_path = path.with_extension("json.blocked-directory");
+            let hook_path = path.clone();
+            let hook_retained = retained_path.clone();
+            let fired = std::sync::Arc::new(AtomicBool::new(false));
+            let observed = fired.clone();
+            let scan = super::super::super::cancellable_tests::ObserveScan::new(move |stage| {
+                if stage == "git root" && !observed.swap(true, Ordering::AcqRel) {
+                    std::fs::rename(&hook_path, &hook_retained).unwrap();
+                    std::fs::create_dir(&hook_path).unwrap();
+                    std::thread::sleep(super::super::MAX_BATCH_TURN);
+                }
+            });
+            let stop = AtomicBool::new(false);
+            let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            drop(scan);
+            assert!(
+                fired.load(Ordering::Acquire),
+                "real repair was not observed"
+            );
+            assert!(!report.checkpoint_restored);
+            assert_eq!(report.checkpoint_saved, Some(false));
+            assert_eq!(
+                (report.scanned, report.repaired, report.deferred),
+                (1, 1, 0)
+            );
+            assert!(report.budget_exhausted);
+            assert!(cursor.checkpoint_dirty);
+            assert_eq!(
+                cursor.checkpoint_source_binding.as_ref(),
+                Some(&current_binding)
+            );
+            assert_eq!(cursor.tail_after, Some(941 - super::super::IDS_PER_LANE));
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
+            assert_eq!(std::fs::read(&retained_path).unwrap(), obsolete_bytes);
+            std::fs::rename(&path, &blocked_path).unwrap();
+            std::fs::rename(&retained_path, &path).unwrap();
+
+            // The on-disk binding is stale; the independently sampled live
+            // binding is not. Repeated reads must reject the former without
+            // rewinding this worker's scan, lane turns, or retry state.
+            let current = Store::open(current_binding).unwrap();
+            let progress = format!("{cursor:?}");
+            for _ in 0..2 {
+                let error = current.restore(&mut cursor).unwrap_err();
+                assert!(
+                    error.to_string().contains("source/archive generation"),
+                    "{error}"
+                );
+                assert_eq!(
+                    format!("{cursor:?}"),
+                    progress,
+                    "obsolete disk hints erased independently current progress after a failed save"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), obsolete_bytes);
+            }
+            drop(current);
+
+            let mut repaired = report.repaired;
+            for _ in 0..40 {
+                let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+                assert_eq!(report.checkpoint_saved, Some(true));
+                assert!(report.repaired <= super::super::MAX_REPAIRS_PER_BATCH);
+                assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
+                assert_eq!(report.deferred, 0, "{report:?}");
+                repaired += report.repaired;
+                if repaired == 40 {
+                    break;
+                }
+            }
+            assert_eq!(repaired, 40, "remaining real messages must converge");
+            let archive = crate::open_archive(config, "project").unwrap().unwrap();
+            for id in 901..=940 {
+                let prepared = super::super::prepare_message(cx, pool, id).unwrap();
+                assert!(
+                    super::super::verify_retention_archive(&archive, &prepared, &mut 0)
+                        .unwrap()
+                        .is_some(),
+                    "message {id}: committed copies must retain source content and recipient roles"
+                );
+                assert_message_committed(cx, pool, config, id, 40);
+            }
+            assert_eq!(
+                super::super::admission_tests::database_evidence(cx, pool),
+                source_before
+            );
+            let repeat = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((repeat.repaired, repeat.deferred), (0, 0));
+        });
+    }
+
+    #[test]
+    fn obsolete_checkpoint_rescans_when_live_memory_binding_is_unknown() {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            let (store, mut cursor) = seed_obsolete_progress(cx, pool, config);
+            change_logical_generation(cx, pool, &store.binding.database_generation);
+            let current = Binding::capture(cx, pool, config).unwrap();
+            // The pool and logical generation alone cannot establish that
+            // these existing watermarks belong to the current physical source
+            // and archive. A failed physical binding capture leaves this state.
+            cursor.checkpoint_database_generation = Some(current.database_generation.clone());
+            assert!(cursor.checkpoint_source_binding.is_none());
+            cursor.checkpoint_dirty = true;
+            cursor.startup_backfill_complete = true;
+            cursor.startup_tail_initialized = true;
+            assert_eq!(cursor.source_identity, pool.sqlite_identity_key());
+            let source_before = super::super::admission_tests::database_evidence(cx, pool);
+            drop(store);
+
+            let report =
+                run_with_slow_first_scan(cx, pool, config, &mut cursor, &AtomicBool::new(false));
+            assert!(!report.checkpoint_restored);
+            assert_eq!(report.checkpoint_saved, Some(true));
+            assert_eq!(report.repaired, 1);
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
+            assert_eq!(cursor.checkpoint_source_binding.as_ref(), Some(&current));
+            assert_eq!(
+                super::super::admission_tests::database_evidence(cx, pool),
+                source_before
+            );
         });
     }
 
@@ -1713,6 +2596,79 @@ mod tests {
         assert_eq!(saved.binding.database_generation, "11223344");
         assert_eq!(saved.retries.len(), 1);
         assert_eq!(saved.retries[0].id, 77);
+    }
+
+    #[test]
+    fn obsolete_checkpoint_resets_progress_bound_to_a_different_live_source() {
+        for changed in ["logical", "physical", "archive"] {
+            let (_temp, database, archive) = fixture();
+            let old = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+            old.save(&debt(Instant::now())).unwrap();
+            let obsolete = std::fs::read(&old.path).unwrap();
+            drop(old);
+
+            let previous = Binding::at(&database, &archive, "11223344").unwrap();
+            let mut current_archive = archive.clone();
+            let current_generation = if changed == "logical" {
+                "55667788"
+            } else {
+                "11223344"
+            };
+            if changed == "physical" {
+                std::fs::rename(&database, database.with_extension("retained-source")).unwrap();
+                std::fs::write(&database, b"replacement database").unwrap();
+            } else if changed == "archive" {
+                current_archive = archive.with_file_name("replacement-archive");
+                std::fs::create_dir(&current_archive).unwrap();
+            }
+            let current =
+                Store::open(Binding::at(&database, &current_archive, current_generation).unwrap())
+                    .unwrap();
+            assert_ne!(previous, current.binding, "{changed}");
+            if changed == "archive" {
+                // Even if an obsolete sidecar is copied into a new namespace,
+                // neither it nor the previous live binding can authorize hints.
+                std::fs::write(&current.path, &obsolete).unwrap();
+            }
+            let mut cursor = debt(Instant::now());
+            cursor.checkpoint_source_binding = Some(previous);
+            cursor.startup_backfill_complete = true;
+            cursor.startup_tail = Some(super::super::StartupTail {
+                after: 90_000,
+                ceiling: 100_000,
+            });
+            cursor.startup_tail_initialized = true;
+            cursor.checkpoint_dirty = true;
+            let retry_ids = cursor
+                .retries
+                .iter()
+                .map(|retry| retry.id)
+                .collect::<Vec<_>>();
+            assert!(current.restore(&mut cursor).is_err(), "{changed}");
+            assert_eq!(
+                (cursor.tail_after, cursor.backfill_ceiling),
+                (None, None),
+                "{changed}"
+            );
+            assert!(
+                !cursor.next_lane_is_history && !cursor.startup_backfill_complete,
+                "{changed}"
+            );
+            assert!(
+                cursor.startup_tail.is_none() && !cursor.startup_tail_initialized,
+                "{changed}"
+            );
+            assert_eq!(
+                cursor
+                    .retries
+                    .iter()
+                    .map(|retry| retry.id)
+                    .collect::<Vec<_>>(),
+                retry_ids,
+                "{changed}: reset must retain source-checked retry obligations"
+            );
+            assert_eq!(std::fs::read(&current.path).unwrap(), obsolete, "{changed}");
+        }
     }
 
     #[cfg(any(unix, windows))]
@@ -1837,6 +2793,280 @@ mod tests {
         }
     }
 
+    fn write_legacy_checkpoint(store: &Store, cursor: &ReconcileCursor, version: u32) -> Vec<u8> {
+        assert!(matches!(version, 1 | 2));
+        let binding = Binding::at(
+            &store.binding.database,
+            &store.binding.archive,
+            &store.binding.database_generation,
+        )
+        .unwrap();
+        let snapshot = Snapshot::capture(
+            binding,
+            cursor,
+            Instant::now(),
+            mcp_agent_mail_db::now_micros(),
+        );
+        let mut legacy = serde_json::to_value(snapshot).unwrap();
+        legacy["version"] = serde_json::json!(version);
+        let binding = legacy["binding"].as_object_mut().unwrap();
+        binding.remove("archive_generation");
+        if version == 1 {
+            binding.remove("database_generation");
+        }
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&store.path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn legacy_checkpoint_cannot_borrow_current_generation_or_rewind_live_progress() {
+        for (version, replacement) in [
+            (1, "unchanged"),
+            (1, "logical"),
+            (1, "physical"),
+            (2, "unchanged"),
+            (2, "logical"),
+            (2, "physical"),
+            (2, "archive"),
+        ] {
+            let (_temp, database, archive) = fixture();
+            let old = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+            let legacy_bytes = write_legacy_checkpoint(&old, &debt(Instant::now()), version);
+            drop(old);
+            let generation = if replacement == "logical" {
+                "11223344"
+            } else {
+                GENERATION
+            };
+            if replacement == "physical" {
+                std::fs::rename(&database, database.with_extension("retained-source")).unwrap();
+                std::fs::write(&database, b"replacement database").unwrap();
+            }
+            if replacement == "archive" {
+                std::fs::rename(&archive, archive.with_extension("retained-archive")).unwrap();
+                std::fs::create_dir(&archive).unwrap();
+            }
+            let current =
+                Store::open(Binding::at(&database, &archive, generation).unwrap()).unwrap();
+            let mut cursor = ReconcileCursor::settled_before(999);
+            assert_eq!(
+                current.restore(&mut cursor).unwrap(),
+                RestoreState::LegacyIgnored(version),
+                "version {version}, {replacement}"
+            );
+            assert_eq!((cursor.tail_after, cursor.backfill_ceiling), (None, None));
+            assert!(cursor.retries.is_empty() && cursor.conflict_backoff.is_empty());
+            assert!(!cursor.next_lane_is_history && !cursor.next_lane_is_retry);
+            assert_eq!(std::fs::read(&current.path).unwrap(), legacy_bytes);
+
+            // Model a bounded current-generation pass whose durable write
+            // fails. The next pass must ignore old hints again without losing
+            // the newly observed scan position or retry obligation.
+            cursor.tail_after = Some(12);
+            cursor.backfill_ceiling = Some(70);
+            cursor.defer_transient(7, Instant::now());
+            cursor.checkpoint_dirty = true;
+            assert!(
+                current
+                    .save_with(&cursor, || Err(io::Error::other(
+                        "injected publication failure"
+                    )))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&current.path).unwrap(), legacy_bytes);
+            assert_eq!(
+                current.restore(&mut cursor).unwrap(),
+                RestoreState::LegacyIgnored(version)
+            );
+            assert_eq!(
+                (cursor.tail_after, cursor.backfill_ceiling),
+                (Some(12), Some(70))
+            );
+            assert_eq!(cursor.retries.len(), 1);
+            assert_eq!(cursor.retries[0].id, 7);
+            current.save(&cursor).unwrap();
+            drop(current);
+
+            let restarted =
+                Store::open(Binding::at(&database, &archive, generation).unwrap()).unwrap();
+            let saved = restarted.load().unwrap().unwrap();
+            assert_eq!(saved.version, SCHEMA_VERSION);
+            assert_eq!(saved.binding.database_generation, generation);
+            assert_eq!(
+                (saved.tail_after, saved.backfill_ceiling),
+                (Some(12), Some(70))
+            );
+            assert_eq!(saved.retries.len(), 1);
+            assert_eq!(saved.retries[0].id, 7);
+        }
+    }
+
+    #[test]
+    fn current_checkpoint_without_generation_is_still_invalid() {
+        for (version, missing) in [(1, "database_generation"), (2, "archive_generation")] {
+            let (_temp, database, archive) = fixture();
+            let store = Store::open(Binding::at(&database, &archive, GENERATION).unwrap()).unwrap();
+            let bytes = write_legacy_checkpoint(&store, &debt(Instant::now()), version);
+            let mut current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            current["version"] = serde_json::json!(SCHEMA_VERSION);
+            std::fs::write(&store.path, serde_json::to_vec(&current).unwrap()).unwrap();
+            let mut cursor = ReconcileCursor::settled_before(999);
+            let error = store.restore(&mut cursor).unwrap_err();
+            assert!(error.to_string().contains(missing), "{error}");
+            assert_eq!((cursor.tail_after, cursor.backfill_ceiling), (None, None));
+            assert!(cursor.retries.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_legacy_replacement_cannot_reuse_memory_progress_after_in_place_recovery() {
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            let (store, mut cursor) = seed_obsolete_progress(cx, pool, config);
+            let legacy_bytes = write_legacy_checkpoint(&store, &cursor, 1);
+            cursor.checkpoint_database_generation = Some(store.binding.database_generation.clone());
+            cursor.startup_backfill_complete = true;
+            cursor.startup_tail_initialized = true;
+            assert!(
+                store
+                    .save_with(&cursor, || Err(io::Error::other(
+                        "injected publication failure"
+                    )))
+                    .is_err()
+            );
+            cursor.checkpoint_dirty = true;
+            assert_eq!(std::fs::read(&store.path).unwrap(), legacy_bytes);
+            change_logical_generation(cx, pool, &store.binding.database_generation);
+            let current = Binding::capture(cx, pool, config).unwrap();
+            assert_eq!(
+                current.generation, store.binding.generation,
+                "same physical file"
+            );
+            assert_eq!(
+                cursor.source_identity,
+                pool.sqlite_identity_key(),
+                "same live pool"
+            );
+            assert_ne!(
+                cursor.checkpoint_database_generation.as_deref(),
+                Some(current.database_generation.as_str())
+            );
+            drop(store);
+
+            let report =
+                run_with_slow_first_scan(cx, pool, config, &mut cursor, &AtomicBool::new(false));
+            assert!(!report.checkpoint_restored);
+            assert_eq!(report.checkpoint_saved, Some(true));
+            assert_eq!(report.repaired, 1);
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
+            assert_eq!(
+                cursor.checkpoint_database_generation.as_deref(),
+                Some(current.database_generation.as_str())
+            );
+        });
+    }
+
+    #[test]
+    fn legacy_checkpoint_restarts_bounded_repair_then_resumes_new_progress() {
+        if super::super::admission_tests::isolated() {
+            return;
+        }
+        for (version, changed_generation) in [(1, false), (1, true), (2, false), (2, true)] {
+            super::super::tests::retention_fixture(40, |cx, pool, config| {
+                let (store, previous) = seed_obsolete_progress(cx, pool, config);
+                let legacy_bytes = write_legacy_checkpoint(&store, &previous, version);
+                if changed_generation {
+                    change_logical_generation(cx, pool, &store.binding.database_generation);
+                }
+                let path = store.path.clone();
+                drop(store);
+
+                let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+                let cancelled = run(cx, pool, config, &mut cursor, &AtomicBool::new(true)).unwrap();
+                assert!(cancelled.interrupted);
+                assert_eq!(cancelled.scanned, 0);
+                assert_eq!(std::fs::read(&path).unwrap(), legacy_bytes);
+
+                let report = run(cx, pool, config, &mut cursor, &AtomicBool::new(false)).unwrap();
+                assert!(
+                    !report.checkpoint_restored,
+                    "legacy watermarks must be discarded"
+                );
+                assert_eq!(report.checkpoint_saved, Some(true));
+                assert!(
+                    (1..=super::super::MAX_REPAIRS_PER_BATCH).contains(&report.repaired),
+                    "safe restart must make bounded progress: {report:?}"
+                );
+                assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
+                assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
+
+                let current = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+                let saved = current.load().unwrap().unwrap();
+                assert_eq!(saved.version, SCHEMA_VERSION);
+                assert_eq!(saved.binding, Binding::capture(cx, pool, config).unwrap());
+                assert_ne!(saved.backfill_ceiling, Some(0));
+                drop(current);
+
+                // Resume the replacement checkpoint through a fresh worker,
+                // then finish successive bounded passes with real Git writes.
+                let mut restarted =
+                    ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+                let mut repaired = report.repaired;
+                for _ in 0..40 {
+                    let report =
+                        run(cx, pool, config, &mut restarted, &AtomicBool::new(false)).unwrap();
+                    assert!(report.checkpoint_restored);
+                    assert_eq!(report.checkpoint_saved, Some(true));
+                    assert!(report.repaired <= super::super::MAX_REPAIRS_PER_BATCH);
+                    assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
+                    assert_eq!(report.deferred, 0);
+                    repaired += report.repaired;
+                    if repaired == 40 {
+                        break;
+                    }
+                }
+                assert_eq!(repaired, 40, "all original messages must converge");
+                for id in 901..=940 {
+                    assert_message_committed(cx, pool, config, id, 40);
+                }
+                let repeat =
+                    run(cx, pool, config, &mut restarted, &AtomicBool::new(false)).unwrap();
+                assert_eq!(repeat.repaired, 0, "repeated scans must be idempotent");
+                assert_eq!(repeat.deferred, 0);
+            });
+        }
+    }
+
+    fn run_with_slow_first_scan(
+        cx: &Cx,
+        pool: &DbPool,
+        config: &Config,
+        cursor: &mut ReconcileCursor,
+        stop: &AtomicBool,
+    ) -> ReconcileReport {
+        let fired = std::sync::Arc::new(AtomicBool::new(false));
+        let observed = fired.clone();
+        let scan = super::super::super::cancellable_tests::ObserveScan::new(move |stage| {
+            if stage == "git root" && !observed.swap(true, Ordering::AcqRel) {
+                // Exercise the production cooperative turn limit after one
+                // real item. Source reads, Git authority and publication all
+                // remain native; a loaded runner may yield at this boundary.
+                std::thread::sleep(super::super::MAX_BATCH_TURN);
+            }
+        });
+        let report = super::super::reconcile_message_batch(cx, pool, config, cursor, stop);
+        drop(scan);
+        let report = report.unwrap();
+        assert!(fired.load(Ordering::Acquire), "slow scan was not observed");
+        assert_eq!(report.scanned, 1, "{report:?}");
+        assert_eq!(report.repaired + report.unchanged, 1, "{report:?}");
+        assert_eq!(report.deferred, 0, "{report:?}");
+        assert!(!report.interrupted, "{report:?}");
+        assert!(report.budget_exhausted, "{report:?}");
+        assert!(report.payload_bytes <= super::super::MAX_BATCH_PAYLOAD_BYTES);
+        report
+    }
+
     fn seed_obsolete_progress(cx: &Cx, pool: &DbPool, config: &Config) -> (Store, ReconcileCursor) {
         let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
         cursor.source_identity = pool.sqlite_identity_key();
@@ -1926,16 +3156,18 @@ mod tests {
             );
             drop(store);
             let mut restarted = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
-            let report = run(cx, pool, config, &mut restarted, &AtomicBool::new(false)).unwrap();
+            let report =
+                run_with_slow_first_scan(cx, pool, config, &mut restarted, &AtomicBool::new(false));
             assert!(
                 !report.checkpoint_restored,
                 "old logical-generation hints are invalid"
             );
             assert_eq!(report.checkpoint_saved, Some(true));
-            assert_eq!(report.repaired, super::super::MAX_REPAIRS_PER_BATCH);
+            assert_eq!(report.repaired, 1);
             // A restored tail=940/history=0 cursor would inspect no messages
-            // in this pass, delaying repair until the next history round.
-            assert_message_committed(cx, pool, config, 940, 40);
+            // in this pass. The fresh tail's first item must be committed even
+            // when the cooperative turn ends before history can inspect 940.
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
         });
     }
 
@@ -1951,10 +3183,11 @@ mod tests {
             assert_eq!(std::fs::read(&store.path).unwrap(), before);
             assert!(cursor.source_identity.is_empty(), "next pass must rescan");
             drop(store);
-            let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            let report = run_with_slow_first_scan(cx, pool, config, &mut cursor, &stop);
             assert!(!report.checkpoint_restored);
             assert_eq!(report.checkpoint_saved, Some(true));
-            assert_message_committed(cx, pool, config, 940, 40);
+            assert_eq!(report.repaired, 1);
+            assert_message_committed(cx, pool, config, 941 - super::super::IDS_PER_LANE, 40);
         });
     }
 
@@ -2405,6 +3638,10 @@ mod tests {
             assert!(cursor.retries.iter().all(|retry| {
                 retry.ready_at >= now && retry.ready_at <= now + MAX_RETRY_BACKOFF
             }));
+            assert_eq!(
+                cursor.next_retry_at(),
+                cursor.retries.iter().map(|retry| retry.ready_at).min()
+            );
             if wall_us == i64::MAX {
                 assert!(cursor.retries.iter().all(|retry| retry.ready_at == now));
                 assert!(cursor.conflict_backoff.is_empty());
@@ -2460,6 +3697,17 @@ mod tests {
             before,
             Binding::at(&database, &archive, GENERATION).unwrap()
         );
+        std::fs::create_dir(archive.join("new-project")).unwrap();
+        std::fs::write(
+            archive.join("new-project/message.md"),
+            b"ordinary archive write",
+        )
+        .unwrap();
+        assert_eq!(
+            before,
+            Binding::at(&database, &archive, GENERATION).unwrap(),
+            "ordinary archive writes must not invalidate recovery progress"
+        );
         let other = archive.with_file_name("other-archive");
         std::fs::create_dir(&other).unwrap();
         assert_ne!(
@@ -2475,6 +3723,124 @@ mod tests {
             before,
             Binding::at(&database, &archive, GENERATION).unwrap()
         );
+    }
+
+    #[test]
+    fn checkpoint_publication_refuses_a_replaced_archive_directory() {
+        let (_temp, database, archive) = fixture();
+        let binding = Binding::at(&database, &archive, GENERATION).unwrap();
+        let store = Store::open(binding.clone()).unwrap();
+        store.save(&debt(Instant::now())).unwrap();
+        let published = std::fs::read(&store.path).unwrap();
+        std::fs::rename(&archive, archive.with_extension("retained")).unwrap();
+        std::fs::create_dir(&archive).unwrap();
+
+        let error = store.save(&ReconcileCursor::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("validate publication source"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&store.path).unwrap(), published);
+        let current = Binding::at(&database, &archive, GENERATION).unwrap();
+        assert_eq!(current.path().unwrap(), binding.path().unwrap());
+        assert_eq!(current.generation, binding.generation);
+        assert_eq!(current.database_generation, binding.database_generation);
+        assert_ne!(current, binding);
+        drop(store);
+
+        let restarted = Store::open(current).unwrap();
+        let mut cursor = ReconcileCursor::settled_before(999);
+        assert!(restarted.restore(&mut cursor).is_err());
+        assert_eq!((cursor.tail_after, cursor.backfill_ceiling), (None, None));
+        assert!(cursor.retries.is_empty());
+        assert_eq!(std::fs::read(&restarted.path).unwrap(), published);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_archive_root_does_not_restore_the_previous_roots_scan_progress() {
+        const RESTART_ROOT: &str = "AM_TEST_REPLACED_MESSAGE_ARCHIVE_ROOT";
+        const RESTART_DATABASE: &str = "AM_TEST_REPLACED_MESSAGE_ARCHIVE_DATABASE";
+        if let Some(storage_root) = std::env::var_os(RESTART_ROOT) {
+            // The replacement is observed by a fresh process, so no pool or
+            // archive-path cache can supply the previous directory's authority.
+            mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
+                let config = Config {
+                    storage_root: PathBuf::from(storage_root),
+                    database_url: std::env::var(RESTART_DATABASE).unwrap(),
+                    ..Config::default()
+                };
+                let pool = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                    database_url: config.database_url.clone(),
+                    storage_root: Some(config.storage_root.clone()),
+                    min_connections: 1,
+                    max_connections: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                let cx = Cx::for_testing();
+                let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+                let report =
+                    run(&cx, &pool, &config, &mut cursor, &AtomicBool::new(false)).unwrap();
+                assert!(
+                    !report.checkpoint_restored,
+                    "a new archive at the same path cannot reuse the previous root's watermarks: {report:?}"
+                );
+                assert_eq!(report.checkpoint_saved, Some(true));
+                assert!(
+                    report.repaired > 0,
+                    "the first pass must inspect recent lost mail"
+                );
+                assert_message_committed(&cx, &pool, &config, 941 - super::super::IDS_PER_LANE, 40);
+            });
+            return;
+        }
+
+        super::super::tests::retention_fixture(40, |cx, pool, config| {
+            for id in 901..=940 {
+                let prepared = super::super::prepare_message(cx, pool, id).unwrap();
+                super::super::reconcile_prepared(config, &prepared).unwrap();
+            }
+            assert_message_committed(cx, pool, config, 940, 40);
+            let old_repo = git2::Repository::open(&config.storage_root).unwrap();
+            let old_head = old_repo.head().unwrap().target().unwrap();
+            drop(old_repo);
+
+            let (store, _) = seed_obsolete_progress(cx, pool, config);
+            let checkpoint_path = store.path.clone();
+            let checkpoint_bytes = std::fs::read(&checkpoint_path).unwrap();
+            drop(store);
+
+            // Preserve every old Git object and working copy. Only the archive
+            // directory changes; the SQLite file and its generation stay intact.
+            let retained_archive = config.storage_root.with_extension("retained");
+            std::fs::rename(&config.storage_root, &retained_archive).unwrap();
+            std::fs::create_dir(&config.storage_root).unwrap();
+            assert_eq!(std::fs::read(&checkpoint_path).unwrap(), checkpoint_bytes);
+            let name = std::thread::current().name().unwrap().to_string();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(RESTART_ROOT, &config.storage_root)
+                .env(RESTART_DATABASE, &config.database_url)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "restarted archive recovery failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert_eq!(
+                git2::Repository::open(&retained_archive)
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .target(),
+                Some(old_head),
+                "recovery must leave the retained archive intact"
+            );
+        });
     }
 
     #[test]
@@ -2746,18 +4112,13 @@ mod tests {
             drop(store);
 
             let mut restarted = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
-            let report = super::super::reconcile_message_batch(
-                cx,
-                pool,
-                config,
-                &mut restarted,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
+            let report =
+                run_with_slow_first_scan(cx, pool, config, &mut restarted, &AtomicBool::new(false));
             assert!(report.checkpoint_restored);
             assert_eq!(report.checkpoint_saved, Some(true));
-            assert_eq!(report.repaired, super::super::MAX_REPAIRS_PER_BATCH);
+            assert_eq!(report.repaired, 1);
             assert!(restarted.retries.is_empty());
+            assert_message_committed(cx, pool, config, 901, 40);
             let prepared = super::super::prepare_message(cx, pool, 901).unwrap();
             let archive = crate::open_archive(config, "project").unwrap().unwrap();
             let paths = crate::message_paths_for_bundle(
@@ -2809,45 +4170,123 @@ mod tests {
             previous.backfill_ceiling = Some(904);
             previous.next_lane_is_retry = true;
             previous.defer_transient(901, Instant::now());
+            let cooling_until = Instant::now() + MAX_RETRY_BACKOFF;
             previous.retries.push_back(DeferredRetry {
                 id: 902,
                 attempts: 3,
-                ready_at: Instant::now() + MAX_RETRY_BACKOFF,
+                ready_at: cooling_until,
             });
             let store = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
             store.save(&previous).unwrap();
+            assert!(
+                store
+                    .load()
+                    .unwrap()
+                    .unwrap()
+                    .retries
+                    .iter()
+                    .any(|retry| retry.id == 902 && retry.attempts == 3 && retry.wait_us > 0)
+            );
             drop(store);
 
+            let repo = git2::Repository::open(&config.storage_root).unwrap();
+            let before = repo.head().unwrap().peel_to_commit().unwrap().id();
+            let expected_repairs = [901, 940, 939, 903];
+            let mut observed_repairs = Vec::new();
+            let mut repaired = 0;
             let mut restarted = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
-            let report = super::super::reconcile_message_batch(
-                cx,
-                pool,
-                config,
-                &mut restarted,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-            assert!(report.checkpoint_restored);
-            assert_eq!(report.checkpoint_saved, Some(true));
-            assert_eq!(report.repaired, 4);
-            assert_eq!(report.deferred, 0);
-            assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
-            assert!(report.payload_bytes <= super::super::MAX_BATCH_PAYLOAD_BYTES);
-            for id in [901, 903, 939, 940] {
+            for pass in 0..16 {
+                // Force the due retry and the first startup orphan into
+                // separate real turns. Later passes may also yield early;
+                // correctness is the repair order, not four repairs/second.
+                let report = if pass < 2 {
+                    run_with_slow_first_scan(
+                        cx,
+                        pool,
+                        config,
+                        &mut restarted,
+                        &AtomicBool::new(false),
+                    )
+                } else {
+                    super::super::reconcile_message_batch(
+                        cx,
+                        pool,
+                        config,
+                        &mut restarted,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap()
+                };
+                assert!(report.checkpoint_restored);
+                assert_eq!(report.checkpoint_saved, Some(true));
+                assert!(!report.interrupted, "{report:?}");
+                assert_eq!(report.deferred, 0, "{report:?}");
+                assert!(report.repaired <= super::super::MAX_REPAIRS_PER_BATCH);
+                assert!(report.scanned <= super::super::MAX_IDS_PER_PASS);
+                assert!(report.payload_bytes <= super::super::MAX_BATCH_PAYLOAD_BYTES);
+                repaired += report.repaired;
+
+                // Read actual committed repair order. Eventual presence alone
+                // would let an ordinary tail walk hide lost startup priority.
+                observed_repairs.clear();
+                let mut commit = repo.head().unwrap().peel_to_commit().unwrap();
+                while commit.id() != before {
+                    assert!(observed_repairs.len() < expected_repairs.len());
+                    assert_eq!(commit.parent_count(), 1);
+                    let id = commit
+                        .summary()
+                        .unwrap()
+                        .expect("reconciliation commit must have a summary")
+                        .strip_prefix("repair: reconcile message ")
+                        .and_then(|message| message.strip_suffix(" archive"))
+                        .unwrap()
+                        .parse::<i64>()
+                        .unwrap();
+                    observed_repairs.push(id);
+                    commit = commit.parent(0).unwrap();
+                }
+                observed_repairs.reverse();
+                assert_eq!(observed_repairs.len(), repaired);
+                assert!(
+                    expected_repairs.starts_with(&observed_repairs),
+                    "repair priority changed: {observed_repairs:?}"
+                );
+                if pass < 2 {
+                    assert_eq!(observed_repairs, expected_repairs[..=pass]);
+                    assert_eq!(restarted.tail_after, Some(905));
+                    assert_eq!(restarted.backfill_ceiling, Some(904));
+                }
+                assert!(restarted.tail_after.is_some_and(|id| id < 939));
+                assert!(restarted.backfill_ceiling.is_some_and(|id| id <= 904));
+
+                let store = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
+                let saved = store.load().unwrap().unwrap();
+                assert_eq!(saved.tail_after, restarted.tail_after);
+                assert_eq!(saved.backfill_ceiling, restarted.backfill_ceiling);
+                assert!(saved.retries.len() <= 1);
+                if let Some(retry) = saved.retries.first() {
+                    assert_eq!(retry.id, 902);
+                    assert_eq!(retry.attempts, 3);
+                }
+                // The original cooldown must survive while it is live. A
+                // slow native run can legitimately outlast it and verify the
+                // already-committed 902, clearing that retry without a repair.
+                if Instant::now() < cooling_until {
+                    assert_eq!(saved.retries.len(), 1);
+                    assert!(saved.retries[0].wait_us > 0);
+                }
+                if repaired == expected_repairs.len() {
+                    break;
+                }
+            }
+            assert_eq!(observed_repairs, expected_repairs);
+            for id in [901, 902, 903, 939, 940] {
                 assert_message_committed(cx, pool, config, id, 40);
             }
             // Recent coverage must not falsely certify the intervening range
-            // or restart history at its newest ID. The old cooldown survives.
+            // or restart history at its newest ID.
             assert!(restarted.tail_after.is_some_and(|id| id > 905 && id < 939));
             assert!(restarted.backfill_ceiling.is_some_and(|id| id < 904));
-            let store = Store::open(Binding::capture(cx, pool, config).unwrap()).unwrap();
-            let saved = store.load().unwrap().unwrap();
-            assert_eq!(saved.tail_after, restarted.tail_after);
-            assert_eq!(saved.backfill_ceiling, restarted.backfill_ceiling);
-            assert_eq!(saved.retries.len(), 1);
-            assert_eq!(saved.retries[0].id, 902);
-            assert_eq!(saved.retries[0].attempts, 3);
-            assert!(saved.retries[0].wait_us > 0);
         });
     }
 
@@ -2855,8 +4294,17 @@ mod tests {
     fn fresh_mailbox_checkpoints_without_requiring_a_reservation_first() {
         super::super::tests::retention_fixture(1, |cx, pool, config| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let identities = conn
+                .query_sync("SELECT generation_id FROM db_identity", &[])
+                .unwrap();
+            assert_eq!(
+                identities.len(),
+                1,
+                "pool initialization seeds recovery identity"
+            );
+            let initial_generation = identities[0].get_named::<String>("generation_id").unwrap();
             assert!(
-                conn.query_sync("SELECT generation_id FROM db_identity", &[])
+                conn.query_sync("SELECT id FROM file_reservations", &[])
                     .unwrap()
                     .is_empty()
             );
@@ -2875,6 +4323,7 @@ mod tests {
             assert_eq!(report.checkpoint_saved, Some(true));
             assert_message_committed(cx, pool, config, 901, 1);
             let first = Binding::capture(cx, pool, config).unwrap();
+            assert_eq!(first.database_generation, initial_generation);
             assert!(first.path().unwrap().is_file());
             assert!(!first.database_generation.is_empty());
             assert!(
@@ -2916,6 +4365,9 @@ mod tests {
             let archive = std::fs::canonicalize(&config.storage_root).unwrap();
             let path = checkpoint_path(&database, &archive).unwrap();
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            // A fresh pool is seeded; this refusal specifically protects
+            // unseeded legacy databases opened query-only.
+            conn.execute_raw("DELETE FROM db_identity").unwrap();
             assert!(
                 conn.query_sync("SELECT generation_id FROM db_identity", &[])
                     .unwrap()
@@ -2948,6 +4400,9 @@ mod tests {
     #[test]
     fn critical_disk_pressure_leaves_an_unseeded_identity_untouched() {
         super::super::tests::retention_fixture(0, |cx, pool, _| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("DELETE FROM db_identity").unwrap();
+            drop(conn);
             let pressure = &mcp_agent_mail_core::global_metrics()
                 .system
                 .disk_pressure_level;

@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use asupersync::{Cx, Outcome};
 use fastmcp_core::block_on;
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 
 use super::agent_reconcile::{Artifact, committed_artifact, head_tree, read_artifact};
+use super::{ReservationArchiveState, reservation_artifact_state};
 use crate::{ProjectArchive, StorageError};
 
 mod repair_lock;
@@ -57,6 +59,19 @@ pub struct ReservationReconcileCursor {
     retries: retry::RetryQueue,
 }
 
+impl ReservationReconcileCursor {
+    /// Earliest retained retry, not permission to reuse an earlier source read.
+    #[must_use]
+    pub fn next_retry_at(&self) -> Option<Instant> {
+        self.retries.next_ready_at()
+    }
+
+    #[must_use]
+    pub fn has_retry_capacity(&self) -> bool {
+        !self.retries.is_full()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ScanPosition {
     after: i64,
@@ -76,6 +91,7 @@ pub struct ReservationReconcileReport {
     pub deferred_transient: usize,
     /// Pending IDs, including those whose per-ID cooldown has not elapsed.
     pub retry_len: usize,
+    pub scan_advanced: bool,
     pub interrupted: bool,
     pub budget_exhausted: bool,
 }
@@ -113,40 +129,27 @@ pub fn record_progress(
     storage_root: &Path,
     progress: &ReservationReconcileProgress,
 ) -> std::io::Result<()> {
-    let dir = storage_root.join("doctor");
-    match fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "{} is not a plain directory",
-                dir.display()
-            )));
+    super::record_reconcile_progress(storage_root, PROGRESS_FILE, || {
+        let mut merged = progress.clone();
+        if let Some(previous) = read_progress(storage_root) {
+            let previous_repair = previous
+                .last_repair_us
+                .filter(|ts_us| *ts_us <= progress.pass_us.saturating_add(PROGRESS_CLOCK_SKEW_US));
+            merged.last_repair_us = merged.last_repair_us.max(previous_repair);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
-        Err(error) => return Err(error),
-    }
-    let mut merged = progress.clone();
-    if let Some(previous) = read_progress(storage_root) {
-        let previous_repair = previous
-            .last_repair_us
-            .filter(|ts_us| *ts_us <= progress.pass_us.saturating_add(PROGRESS_CLOCK_SKEW_US));
-        merged.last_repair_us = merged.last_repair_us.max(previous_repair);
-    }
-    let body = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
-    let tmp = dir.join(format!(".{PROGRESS_FILE}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, progress_path(storage_root))
+        serde_json::to_vec(&merged).map_err(std::io::Error::other)
+    })
 }
 
 /// The last recorded progress; `None` when absent, oversized, or unreadable.
 #[must_use]
 pub fn read_progress(storage_root: &Path) -> Option<ReservationReconcileProgress> {
-    let path = progress_path(storage_root);
-    let metadata = fs::symlink_metadata(&path).ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_PROGRESS_BYTES {
-        return None;
-    }
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        &progress_path(storage_root),
+        MAX_PROGRESS_BYTES,
+    )
+    .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[derive(Debug, PartialEq)]
@@ -257,6 +260,47 @@ fn validate_source(pool: &DbPool, config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// Admission, checkpoint binding and discovery all gate release retries. A
+/// failed reader at any of those gates must leave the pool before the next
+/// pass; successful reads of conflicting metadata remain ordinary refusals.
+/// Keep this boundary around source reads only, never checkpoint or archive I/O.
+fn read_discovery<T>(
+    cx: &Cx,
+    pool: &DbPool,
+    read: impl FnOnce(&DbConn) -> Result<T, ReleaseFailure>,
+) -> Result<T, String> {
+    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&conn)))
+        .unwrap_or_else(|_| {
+            Err(ReleaseFailure::source_unavailable(
+                "reservation archive discovery read panicked",
+            ))
+        });
+    if result.as_ref().is_err_and(|error| error.transient) {
+        mcp_agent_mail_db::close_db_conn(conn.detach(), "failed reservation discovery read");
+    }
+    result.map_err(|error| error.detail)
+}
+
+fn discovery_query(
+    conn: &DbConn,
+    sql: &str,
+    params: &[mcp_agent_mail_db::sqlmodel_core::Value],
+) -> Result<Vec<mcp_agent_mail_db::sqlmodel_core::Row>, ReleaseFailure> {
+    #[cfg(test)]
+    tests::discovery_read_fault(conn)?;
+    conn.query_sync(sql, params)
+        .map_err(ReleaseFailure::source_unavailable)
+}
+
+fn require_writable(conn: &DbConn) -> Result<(), ReleaseFailure> {
+    let mode = discovery_query(conn, "PRAGMA query_only", &[])?;
+    if mode.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
+        return Err("query-only snapshots cannot authorize reservation archive repair".into());
+    }
+    Ok(())
+}
+
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
@@ -264,50 +308,54 @@ fn select_ids(
     limit: i64,
     unexpired_only: bool,
 ) -> Result<Vec<i64>, String> {
-    let conn = outcome(block_on(pool.acquire(cx)))?;
-    let mode = conn
-        .query_sync("PRAGMA query_only", &[])
-        .map_err(source_error)?;
-    if mode.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
-        return Err("query-only snapshots cannot authorize reservation archive repair".into());
-    }
-    if cursor.ceiling.is_none() {
-        let rows = conn
-            .query_sync("SELECT COALESCE(MAX(id), 0) FROM file_reservations", &[])
-            .map_err(source_error)?;
-        cursor.ceiling = Some(
-            rows.first()
-                .ok_or("reservation ID aggregate is missing")?
-                .get_as::<i64>(0)
-                .map_err(source_error)?,
-        );
-        cursor.after = 0;
-    }
-    // History walks a bounded primary-key window, including active rows as
-    // unchanged, so a sparse release history cannot force a full table scan.
-    // Priority filters for still-unexpired terminal rows to reach guard-blocking
-    // releases promptly; its LIMIT bounds selected IDs, not SQL rows examined.
-    let rows = conn
-        .query_sync(
+    // Do not consume a new round until every query and ID decode succeeds.
+    // The retry queue and its independent checkpoint owner are never copied.
+    let mut selected = ScanPosition {
+        after: cursor.after,
+        ceiling: cursor.ceiling,
+    };
+    let ids = read_discovery(cx, pool, |conn| {
+        require_writable(conn)?;
+        if selected.ceiling.is_none() {
+            let rows = discovery_query(
+                conn,
+                "SELECT COALESCE(MAX(id), 0) FROM file_reservations",
+                &[],
+            )?;
+            selected.ceiling = Some(
+                rows.first()
+                    .ok_or("reservation ID aggregate is missing")?
+                    .get_as::<i64>(0)
+                    .map_err(source_error)?,
+            );
+            selected.after = 0;
+        }
+        // History walks a bounded primary-key window, including active rows as
+        // unchanged, so a sparse release history cannot force a full table scan.
+        let rows = discovery_query(
+            conn,
             "SELECT fr.id FROM file_reservations fr WHERE fr.id > ? AND fr.id <= ? \
          AND (? = 0 OR (fr.expires_ts > ? AND (fr.released_ts IS NOT NULL OR EXISTS \
              (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)))) \
          ORDER BY fr.id LIMIT ?",
             &[
-                cursor.after.into(),
-                cursor.ceiling.unwrap_or(0).into(),
+                selected.after.into(),
+                selected.ceiling.unwrap_or(0).into(),
                 i64::from(unexpired_only).into(),
                 mcp_agent_mail_db::now_micros().into(),
                 limit.into(),
             ],
-        )
-        .map_err(source_error)?;
-    if rows.is_empty() {
-        cursor.ceiling = None;
-    }
-    rows.iter()
-        .map(|row| row.get_named("id").map_err(source_error))
-        .collect()
+        )?;
+        if rows.is_empty() {
+            selected.ceiling = None;
+        }
+        Ok(rows
+            .iter()
+            .map(|row| row.get_named("id").map_err(source_error))
+            .collect::<Result<Vec<_>, _>>()?)
+    })?;
+    *cursor = selected;
+    Ok(ids)
 }
 
 fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<Option<ReleaseSource>, ReleaseFailure> {
@@ -349,23 +397,8 @@ fn read_source_connection_inner(
 ) -> Result<Option<ReleaseSource>, ReleaseFailure> {
     // Identity, effective release and generation belong to one SQL snapshot.
     // Bound raw strings before materializing them; never seed a generation.
-    let rows = conn.query_sync(
-        "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
-                fr.created_ts, fr.expires_ts, CAST(fr.released_ts AS TEXT) AS hot_release, \
-                rr.released_ts AS ledger_release, p.slug, p.human_key, a.name, d.generation_id \
-         FROM file_reservations fr JOIN projects p ON p.id = fr.project_id \
-         JOIN agents a ON a.id = fr.agent_id AND a.project_id = fr.project_id \
-         LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
-         LEFT JOIN db_identity d ON d.singleton = 0 \
-         WHERE fr.id = ? AND length(CAST(fr.path_pattern AS BLOB)) + length(CAST(fr.reason AS BLOB)) + \
-               length(CAST(p.slug AS BLOB)) + length(CAST(p.human_key AS BLOB)) + length(CAST(a.name AS BLOB)) + \
-               length(CAST(fr.created_ts AS BLOB)) + length(CAST(fr.expires_ts AS BLOB)) + \
-               length(CAST(fr.\"exclusive\" AS BLOB)) + \
-               COALESCE(length(CAST(fr.released_ts AS BLOB)), 0) + \
-               COALESCE(length(CAST(rr.released_ts AS BLOB)), 0) + \
-               COALESCE(length(CAST(d.generation_id AS BLOB)), 0) <= ?",
-        &[id.into(), MAX_SOURCE_BYTES.into()],
-    ).map_err(ReleaseFailure::source_unavailable)?;
+    let rows = super::query_reservation_source(conn, id, MAX_SOURCE_BYTES)
+        .map_err(ReleaseFailure::source_unavailable)?;
     let [row] = rows.as_slice() else {
         return Err(
             "reservation source missing, oversized, or lacking project/holder authority".into(),
@@ -400,11 +433,13 @@ fn read_source_connection_inner(
     let created = integer("created_ts")?;
     let expires = integer("expires_ts")?;
     let exclusive = integer("exclusive")?;
+    let revision = integer("revision")?;
     if id <= 0
         || integer("id")? != id
         || !Path::new(&key).is_absolute()
         || pattern.trim().is_empty()
         || !matches!(exclusive, 0 | 1)
+        || revision < 0
         || [created, expires, release]
             .into_iter()
             .any(|value| chrono::DateTime::from_timestamp_micros(value).is_none())
@@ -413,7 +448,7 @@ fn read_source_connection_inner(
     }
     let mut artifact = json!({
         "id": id, "project": key, "agent": name, "path_pattern": pattern.trim(),
-        "exclusive": exclusive != 0, "reason": text("reason")?,
+        "exclusive": exclusive != 0, "reason": text("reason")?, "revision": revision,
         "created_ts": mcp_agent_mail_db::micros_to_iso(created),
         "expires_ts": mcp_agent_mail_db::micros_to_iso(expires),
         "released_ts": mcp_agent_mail_db::micros_to_iso(release),
@@ -432,6 +467,8 @@ fn read_source_connection_inner(
 }
 
 fn validate_artifact(source: &ReleaseSource, value: &Value) -> crate::Result<()> {
+    let source_revision = crate::reservation_publication_revision(source.id, &source.artifact)?;
+    let artifact_revision = crate::reservation_publication_revision(source.id, value)?;
     let generation = match value.get("db_generation") {
         None => None,
         Some(Value::String(generation))
@@ -452,12 +489,29 @@ fn validate_artifact(source: &ReleaseSource, value: &Value) -> crate::Result<()>
             "reservation artifact belongs to a foreign generation; preserved",
         ));
     }
-    for field in ["id", "project", "agent", "path_pattern", "exclusive"] {
+    for field in ["id", "project", "agent", "path_pattern"] {
         if value.get(field) != source.artifact.get(field) {
             return Err(invalid(format!(
                 "reservation {field} conflicts with live identity; preserved"
             )));
         }
+    }
+    if value["exclusive"].as_bool().is_none()
+        || (source_revision == artifact_revision
+            && value["exclusive"] != source.artifact["exclusive"])
+    {
+        return Err(invalid(
+            "reservation exclusive intent conflicts without a newer revision; preserved",
+        ));
+    }
+    if source_revision > 0
+        && source_revision == artifact_revision
+        && (value["reason"] != source.artifact["reason"]
+            || timestamp(&value["expires_ts"]) != timestamp(&source.artifact["expires_ts"]))
+    {
+        return Err(invalid(
+            "equal reservation revision has conflicting intent or expiry; preserved",
+        ));
     }
     if timestamp(&value["created_ts"]) != timestamp(&source.artifact["created_ts"]) {
         return Err(invalid(
@@ -501,10 +555,17 @@ fn prepare_target(
     source: &ReleaseSource,
     path: PathBuf,
     optional: bool,
+    archive_state: &mut ReservationArchiveState,
 ) -> crate::Result<Option<Target>> {
     let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
     let working = read_artifact(&path)?;
+    if !optional {
+        archive_state.working = reservation_artifact_state(working.as_ref().map(|a| &a.value));
+    }
     let committed = committed_artifact(repo, tree, &relative)?;
+    if !optional {
+        archive_state.committed = reservation_artifact_state(committed.as_ref().map(|a| &a.value));
+    }
     if optional && working.is_none() && committed.is_none() {
         return Ok(None);
     }
@@ -544,8 +605,41 @@ fn prepare_target(
                 .clone(),
         );
     }
-    // Preserve unknown fields while restoring the complete DB-authored record.
+    // A release is terminal even if a surviving artifact contains a newer
+    // intent revision. Retain that revision's complete mutable snapshot while
+    // taking the terminal marker and immutable identity from the live source.
+    let mut latest = &source.artifact;
+    let mut latest_revision = crate::reservation_publication_revision(source.id, latest)?;
+    for artifact in [committed.as_ref(), working.as_ref()].into_iter().flatten() {
+        let revision = crate::reservation_publication_revision(source.id, &artifact.value)?;
+        if revision == latest_revision && revision > 0 {
+            if artifact.value["exclusive"] != latest["exclusive"]
+                || artifact.value["reason"] != latest["reason"]
+                || timestamp(&artifact.value["expires_ts"]) != timestamp(&latest["expires_ts"])
+            {
+                return Err(invalid(
+                    "equal reservation revision has conflicting intent or expiry; preserved",
+                ));
+            }
+        } else if revision > latest_revision {
+            if artifact.value["reason"].as_str().is_none()
+                || timestamp(&artifact.value["expires_ts"]).is_none()
+            {
+                return Err(invalid(
+                    "newer reservation revision has malformed intent or expiry; preserved",
+                ));
+            }
+            latest = &artifact.value;
+            latest_revision = revision;
+        }
+    }
+    // Preserve unknown fields while restoring the DB-authored release record.
     object.extend(source.artifact.as_object().expect("source object").clone());
+    if latest_revision > crate::reservation_publication_revision(source.id, &source.artifact)? {
+        for field in ["revision", "exclusive", "reason", "expires_ts"] {
+            object.insert(field.to_owned(), latest[field].clone());
+        }
+    }
     let bytes = serde_json::to_vec_pretty(&value)?;
     if bytes.len() > MAX_ARTIFACT_BYTES {
         return Err(invalid("reservation artifact exceeds byte bound"));
@@ -575,6 +669,7 @@ fn publish_release(
     original: &ReleaseSource,
     targets: ReleaseTargets,
     attempted: &mut bool,
+    archive_state: &mut ReservationArchiveState,
 ) -> Result<bool, ReleaseFailure> {
     // Pool checkout may wait for capacity or connection validation. Never
     // retain the global archive fence while waiting: a current borrower may
@@ -648,9 +743,15 @@ fn publish_release(
         }
         let mut targets = Vec::new();
         for (path, optional) in paths {
-            if let Some(target) =
-                prepare_target(&archive, &repo, tree.as_ref(), original, path, optional)?
-            {
+            if let Some(target) = prepare_target(
+                &archive,
+                &repo,
+                tree.as_ref(),
+                original,
+                path,
+                optional,
+                archive_state,
+            )? {
                 targets.push(target);
             }
         }
@@ -798,7 +899,7 @@ pub fn reconcile_released_reservation(
     {
         return Err("disk pressure defers targeted reservation archive repair".into());
     }
-    let _write_activity =
+    let write_activity =
         mcp_agent_mail_db::write_barrier::try_begin_write_activity().ok_or_else(|| {
             "reservation reconciliation deferred: recovery promotion or admission contention"
                 .to_string()
@@ -819,24 +920,51 @@ pub fn reconcile_released_reservation(
     let source = read_source(cx, pool, id)
         .map_err(|error| error.to_string())?
         .ok_or("captured reservation has no live terminal release authority")?;
+    let source_revision = crate::reservation_publication_revision(id, &source.artifact)
+        .map_err(|error| error.to_string())?;
     if source.generation.as_deref() != Some(expected_generation)
         || source.project_id != reservation.project_id
         || source.agent_id != reservation.agent_id
         || timestamp(&source.artifact["created_ts"]) != Some(reservation.created_ts)
         || source.artifact["path_pattern"].as_str() != Some(reservation.path_pattern.trim())
-        || source.artifact["exclusive"].as_bool().map(i64::from) != Some(reservation.exclusive)
+        || reservation.revision < 0
+        || source_revision < reservation.revision
+        || (source.artifact["exclusive"].as_bool().map(i64::from) != Some(reservation.exclusive)
+            && source_revision <= reservation.revision)
     {
-        return Err("captured release identity or generation changed; archive preserved".into());
+        let result = Err(ReleaseFailure::from(
+            "captured release identity or generation changed; archive preserved",
+        ));
+        drop(write_activity);
+        log_release_decision(&source, &ReservationArchiveState::default(), &result);
+        return result.map_err(|error| error.to_string());
     }
-    publish_release(
+    let mut archive_state = ReservationArchiveState::default();
+    let result = publish_release(
         cx,
         pool,
         config,
         &source,
         ReleaseTargets::StableOnly,
         &mut false,
-    )
-    .map_err(|error| error.to_string())
+        &mut archive_state,
+    );
+    drop(write_activity);
+    log_release_decision(&source, &archive_state, &result);
+    result.map_err(|error| error.to_string())
+}
+
+fn log_release_decision(
+    source: &ReleaseSource,
+    archive_state: &ReservationArchiveState,
+    result: &Result<bool, ReleaseFailure>,
+) {
+    tracing::info!(target: "maintenance", event = "reservation_release_reconcile",
+        reservation_id = source.id, project = %source.project_slug,
+        generation = ?source.generation, db_state = "released",
+        archive_state = ?archive_state,
+        action = "verify_terminal_release", outcome = ?result,
+        "reservation archive release reconciliation decision");
 }
 
 /// Repair terminal releases without client reads or reservation mutations.
@@ -870,13 +998,93 @@ pub fn reconcile_reservation_releases(
 
 #[cfg(test)]
 mod tests {
+    use super::super::RESERVATION_SOURCE_SQL as SOURCE_SQL;
     use super::*;
+    use mcp_agent_mail_db::sqlmodel_core::Value as SqlValue;
+
+    // Execute the previous statement beside the new production query against
+    // the same runtime DB; preserve all projected values and refusals without
+    // making machine-dependent timing a unit-test gate.
+    const PREVIOUS_SOURCE_SQL: &str = "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
+                fr.created_ts, fr.expires_ts, CAST(fr.released_ts AS TEXT) AS hot_release, \
+                rr.released_ts AS ledger_release, p.slug, p.human_key, a.name, d.generation_id, fr.revision \
+         FROM file_reservations fr JOIN projects p ON p.id = fr.project_id \
+         JOIN agents a ON a.id = fr.agent_id AND a.project_id = fr.project_id \
+         LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
+         LEFT JOIN db_identity d ON d.singleton = 0 \
+         WHERE fr.id = ? AND length(CAST(fr.path_pattern AS BLOB)) + length(CAST(fr.reason AS BLOB)) + \
+               length(CAST(p.slug AS BLOB)) + length(CAST(p.human_key AS BLOB)) + length(CAST(a.name AS BLOB)) + \
+               length(CAST(fr.created_ts AS BLOB)) + length(CAST(fr.expires_ts AS BLOB)) + \
+               length(CAST(fr.\"exclusive\" AS BLOB)) + length(CAST(fr.revision AS BLOB)) + \
+               COALESCE(length(CAST(fr.released_ts AS BLOB)), 0) + \
+               COALESCE(length(CAST(rr.released_ts AS BLOB)), 0) + \
+               COALESCE(length(CAST(d.generation_id AS BLOB)), 0) <= ?";
+
+    fn assert_source_projection_unchanged(conn: &DbConn, id: i64) {
+        let project = |sql| -> Vec<Vec<SqlValue>> {
+            conn.query_sync(sql, &[id.into(), MAX_SOURCE_BYTES.into()])
+                .unwrap()
+                .iter()
+                .map(|row| row.values().cloned().collect())
+                .collect()
+        };
+        assert_eq!(project(SOURCE_SQL), project(PREVIOUS_SOURCE_SQL), "id={id}");
+    }
 
     std::thread_local! {
         static CHECKOUT_PENDING: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
             const { std::cell::RefCell::new(None) };
         static SOURCE_READ_PANIC: std::cell::Cell<Option<(i64, bool, usize)>> =
             const { std::cell::Cell::new(None) };
+        static DISCOVERY_READ_FAULT: std::cell::Cell<Option<(usize, bool)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) struct DiscoveryReadFault;
+
+    impl DiscoveryReadFault {
+        pub(super) fn new(query: usize, panic: bool) -> Self {
+            assert!(query > 0);
+            DISCOVERY_READ_FAULT.with(|slot| {
+                assert!(slot.get().is_none());
+                slot.set(Some((query, panic)));
+            });
+            Self
+        }
+
+        pub(super) fn assert_triggered(&self) {
+            assert!(DISCOVERY_READ_FAULT.with(|slot| slot.get().is_none()));
+        }
+    }
+
+    impl Drop for DiscoveryReadFault {
+        fn drop(&mut self) {
+            DISCOVERY_READ_FAULT.with(|slot| slot.set(None));
+        }
+    }
+
+    pub(super) fn discovery_read_fault(conn: &DbConn) -> Result<(), ReleaseFailure> {
+        let fault = DISCOVERY_READ_FAULT.with(|slot| {
+            let (remaining, panic) = slot.get()?;
+            slot.set((remaining > 1).then_some((remaining.saturating_sub(1), panic)));
+            (remaining == 1).then_some(panic)
+        });
+        let Some(panic) = fault else {
+            return Ok(());
+        };
+        // Connection-local state proves the one-slot pool discards this reader;
+        // no DB row, source result, archive operation or Git result is mocked.
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        assert_eq!(
+            conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            1
+        );
+        assert!(!panic, "private-reservation-discovery-panic-payload");
+        conn.query_sync("SELECT * FROM missing_reservation_discovery_probe", &[])
+            .map(|_| ())
+            .map_err(ReleaseFailure::source_unavailable)
     }
 
     // An owned, one-shot unwind at a real read boundary; no source result or
@@ -936,6 +1144,7 @@ mod tests {
                     &source,
                     ReleaseTargets::WithOwnedAliases,
                     &mut false,
+                    &mut ReservationArchiveState::default(),
                 )
             });
             let pending = pending_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -1044,6 +1253,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn progress_preserves_legacy_staging_symlink_and_foreign_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let sentinel = elsewhere.path().join("operator-data");
+        fs::write(&sentinel, b"keep operator data intact").unwrap();
+        let doctor = root.path().join("doctor");
+        fs::create_dir(&doctor).unwrap();
+        let legacy_stage = doctor.join(format!(".{PROGRESS_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &legacy_stage).unwrap();
+        let progress = ReservationReconcileProgress {
+            pid: 1,
+            pass_us: 100,
+            last_repair_us: Some(90),
+        };
+
+        record_progress(root.path(), &progress).unwrap();
+
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep operator data intact");
+        assert_eq!(fs::read_link(&legacy_stage).unwrap(), sentinel);
+        assert!(
+            fs::symlink_metadata(progress_path(root.path()))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(read_progress(root.path()), Some(progress));
+    }
+
+    #[test]
+    fn progress_defers_locked_merge_and_preserves_other_owner_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let repaired = ReservationReconcileProgress {
+            pid: 1,
+            pass_us: 100,
+            last_repair_us: Some(90),
+        };
+        record_progress(root.path(), &repaired).unwrap();
+        let before = fs::read(progress_path(root.path())).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(progress_path(root.path()).with_extension("json.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let idle = ReservationReconcileProgress {
+            pid: 2,
+            pass_us: 200,
+            last_repair_us: None,
+        };
+
+        let error = record_progress(root.path(), &idle).expect_err("another owner holds the merge");
+        assert_eq!(
+            error.raw_os_error(),
+            fs2::lock_contended_error().raw_os_error()
+        );
+        assert_eq!(fs::read(progress_path(root.path())).unwrap(), before);
+        assert_eq!(read_progress(root.path()), Some(repaired));
+        drop(lock);
+
+        record_progress(root.path(), &idle).unwrap();
+        assert_eq!(
+            read_progress(root.path()),
+            Some(ReservationReconcileProgress {
+                last_repair_us: Some(90),
+                ..idle
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn progress_refuses_a_symlinked_doctor_directory() {
         let root = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
@@ -1121,6 +1402,157 @@ mod tests {
         let bytes = serde_json::to_vec_pretty(&value).unwrap();
         fs::write(&path, &bytes).unwrap();
         (path, bytes)
+    }
+
+    #[test]
+    fn release_source_point_lookup_preserves_projection_with_unrelated_history() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', '/other-project', 1)").unwrap();
+            conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'RedFox', 'test', 'test', 1, 1)").unwrap();
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            for start in (1_000..3_048).step_by(128) {
+                let reservations = (start..start + 128)
+                    .map(|id| {
+                        format!(
+                            "({id},72,82,'other/*.rs',1,'unrelated history',1000000,9000000,NULL)"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,\"exclusive\",reason,created_ts,expires_ts,released_ts) VALUES {reservations}"
+                )).unwrap();
+                let releases = (start..start + 128)
+                    .step_by(2)
+                    .map(|id| format!("({id},5000000)"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES {releases}"
+                )).unwrap();
+            }
+            conn.execute_raw("COMMIT").unwrap();
+            conn.execute_raw("INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,\"exclusive\",reason,created_ts,expires_ts,released_ts) VALUES(402,71,81,'docs/*.md',0,'legacy-hot',2000000,10000000,6000000)").unwrap();
+
+            for id in [401, 402, 1_000, 1_001, 3_047, 9_999] {
+                assert_source_projection_unchanged(&conn, id);
+            }
+            let source = read_source_connection(&conn, 401).unwrap().unwrap();
+            assert_eq!(
+                (source.id, source.project_id, source.agent_id),
+                (401, 71, 81)
+            );
+            assert_eq!(source.project_slug, "project");
+            assert_eq!(source.generation.as_deref(), Some("aabb"));
+            assert_eq!(
+                source.artifact,
+                json!({
+                    "id": 401, "project": "/project", "agent": "BlueLake",
+                    "path_pattern": "src/*.rs", "exclusive": true, "reason": "release-test", "revision": 0,
+                    "created_ts": mcp_agent_mail_db::micros_to_iso(1_000_000),
+                    "expires_ts": mcp_agent_mail_db::micros_to_iso(9_000_000),
+                    "released_ts": mcp_agent_mail_db::micros_to_iso(5_000_000),
+                    "db_generation": "aabb",
+                })
+            );
+            let legacy = read_source_connection(&conn, 402).unwrap().unwrap();
+            assert_eq!(
+                legacy.artifact,
+                json!({
+                    "id": 402, "project": "/project", "agent": "BlueLake",
+                    "path_pattern": "docs/*.md", "exclusive": false, "reason": "legacy-hot", "revision": 0,
+                    "created_ts": mcp_agent_mail_db::micros_to_iso(2_000_000),
+                    "expires_ts": mcp_agent_mail_db::micros_to_iso(10_000_000),
+                    "released_ts": mcp_agent_mail_db::micros_to_iso(6_000_000),
+                    "db_generation": "aabb",
+                })
+            );
+            let other = read_source_connection(&conn, 1_000).unwrap().unwrap();
+            assert_eq!((other.project_id, other.agent_id), (72, 82));
+            assert_eq!(other.artifact["agent"], "RedFox");
+            assert_eq!(other.artifact["project"], "/other-project");
+            assert!(read_source_connection(&conn, 1_001).unwrap().is_none());
+            assert!(!read_source_connection(&conn, 9_999).unwrap_err().transient);
+
+            // A hot timestamp must not replace the release ledger's authority.
+            conn.execute_raw("UPDATE file_reservations SET released_ts = 4000000 WHERE id = 401")
+                .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert_eq!(read_source_connection(&conn, 401).unwrap().unwrap(), source);
+            conn.execute_raw(
+                "UPDATE file_reservation_releases SET released_ts = 0 WHERE reservation_id = 401",
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert!(read_source_connection(&conn, 401).unwrap().is_none());
+            conn.execute_raw("UPDATE file_reservations SET released_ts = 'invalid' WHERE id = 402")
+                .unwrap();
+            assert_source_projection_unchanged(&conn, 402);
+            assert!(read_source_connection(&conn, 402).unwrap().is_none());
+            assert!(!config.storage_root.join(".git").exists());
+        });
+    }
+
+    #[test]
+    fn release_source_point_lookup_preserves_byte_bound_and_holder_authority() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            // Includes the ledger timestamp even though the hot column is NULL.
+            // UTF-8 must be limited by bytes before Rust materializes the row.
+            let fixed_bytes = [
+                "src/*.rs", "project", "/project", "BlueLake", "1000000", "9000000", "1",
+                "5000000", "aabb", "0",
+            ]
+            .into_iter()
+            .map(str::len)
+            .sum::<usize>();
+            let reason_bytes = usize::try_from(MAX_SOURCE_BYTES).unwrap() - fixed_bytes;
+            let mut reason = format!("é{}", "x".repeat(reason_bytes - "é".len()));
+            conn.execute_sync(
+                "UPDATE file_reservations SET reason = ? WHERE id = 401",
+                &[reason.clone().into()],
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            assert_eq!(
+                read_source_connection(&conn, 401)
+                    .unwrap()
+                    .unwrap()
+                    .artifact["reason"],
+                reason
+            );
+            reason.push('x');
+            conn.execute_sync(
+                "UPDATE file_reservations SET reason = ? WHERE id = 401",
+                &[reason.into()],
+            )
+            .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            let oversized = read_source_connection(&conn, 401).unwrap_err();
+            assert!(!oversized.transient);
+            assert!(oversized.detail.contains("oversized"));
+            conn.execute_raw("UPDATE file_reservations SET reason = 'release-test' WHERE id = 401")
+                .unwrap();
+
+            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', '/other-project', 1)").unwrap();
+            conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'RedFox', 'test', 'test', 1, 1)").unwrap();
+            conn.execute_raw("UPDATE file_reservations SET agent_id = 82 WHERE id = 401")
+                .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            let foreign_holder = read_source_connection(&conn, 401).unwrap_err();
+            assert!(!foreign_holder.transient);
+            assert!(foreign_holder.detail.contains("holder authority"));
+            conn.execute_raw("UPDATE file_reservations SET agent_id = 81 WHERE id = 401")
+                .unwrap();
+            conn.execute_raw("UPDATE db_identity SET generation_id = '' WHERE singleton = 0")
+                .unwrap();
+            assert_source_projection_unchanged(&conn, 401);
+            let invalid_generation = read_source_connection(&conn, 401).unwrap_err();
+            assert!(!invalid_generation.transient);
+            assert!(invalid_generation.detail.contains("generation is invalid"));
+            assert!(!config.storage_root.join(".git").exists());
+        });
     }
 
     #[test]
@@ -1362,6 +1794,7 @@ mod tests {
                     &source,
                     ReleaseTargets::WithOwnedAliases,
                     &mut false,
+                    &mut ReservationArchiveState::default(),
                 )
                 .unwrap_err()
                 .to_string()
@@ -1648,6 +2081,203 @@ mod tests {
     }
 
     #[test]
+    fn terminal_repair_uses_a_newer_revision_after_an_unpublished_intent_change() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET \"exclusive\"=0, reason='observing', revision=1 WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            let original = read_source(cx, pool, 401).unwrap().unwrap();
+            let captured = captured_row(cx, pool, 401);
+            let (path, before) = seed_artifact(config, &original, "aabb", false);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET \"exclusive\"=1, reason='editing', revision=2 WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            assert_eq!(
+                source.artifact["expires_ts"],
+                original.artifact["expires_ts"]
+            );
+            assert!(reconcile_released_reservation(cx, pool, config, &captured, "aabb").unwrap());
+            let repaired = read_artifact(&path).unwrap().unwrap();
+            assert_ne!(repaired.bytes, before);
+            assert_eq!(repaired.value["revision"], 2);
+            assert_eq!(repaired.value["exclusive"], true);
+            assert_eq!(repaired.value["reason"], "editing");
+            assert_eq!(
+                repaired.value["released_ts"],
+                source.artifact["released_ts"]
+            );
+            assert_eq!(repaired.value["operator_note"], "preserve this note");
+            let archive = crate::ensure_archive(config, &source.project_slug).unwrap();
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let tree = head_tree(&repo).unwrap().unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            assert_eq!(
+                committed_artifact(&repo, Some(&tree), &relative)
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                repaired.bytes,
+            );
+            let head = repo.head().unwrap().target();
+            assert!(!reconcile_released_reservation(cx, pool, config, &captured, "aabb").unwrap());
+            assert_eq!(repo.head().unwrap().target(), head);
+            let mut delayed = original.artifact;
+            delayed.as_object_mut().unwrap().remove("released_ts");
+            assert!(crate::write_file_reservation_record(&archive, config, &delayed).is_err());
+            assert_eq!(fs::read(path).unwrap(), repaired.bytes);
+            assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), source);
+        });
+    }
+
+    #[test]
+    fn terminal_repair_preserves_the_highest_surviving_mutable_revision() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE file_reservations SET revision=1 WHERE id=401")
+                .unwrap();
+            drop(conn);
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let captured = captured_row(cx, pool, 401);
+            let (path, _) = seed_artifact(config, &source, "aabb", false);
+            let archive = crate::ensure_archive(config, &source.project_slug).unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            let mut newest = read_artifact(&path).unwrap().unwrap().value;
+            newest["revision"] = json!(3);
+            newest["exclusive"] = json!(false);
+            newest["reason"] = json!("newest shared intent");
+            newest["expires_ts"] = json!(mcp_agent_mail_db::micros_to_iso(10_000_000));
+            fs::write(&path, serde_json::to_vec_pretty(&newest).unwrap()).unwrap();
+            crate::commit_paths_with_retry(
+                &archive.repo_root,
+                config,
+                "fixture: latest reservation revision",
+                &[&relative],
+            )
+            .unwrap();
+            // The working copy is older than HEAD. Terminal authority must
+            // not destroy the newer intent that survives only in Git.
+            let mut intermediate = newest.clone();
+            intermediate["revision"] = json!(2);
+            intermediate["exclusive"] = json!(true);
+            intermediate["reason"] = json!("intermediate exclusive intent");
+            intermediate["expires_ts"] = source.artifact["expires_ts"].clone();
+            fs::write(&path, serde_json::to_vec_pretty(&intermediate).unwrap()).unwrap();
+            assert!(reconcile_released_reservation(cx, pool, config, &captured, "aabb").unwrap());
+            let repaired = read_artifact(&path).unwrap().unwrap();
+            let mut expected = newest;
+            expected["released_ts"] = source.artifact["released_ts"].clone();
+            assert_eq!(repaired.value, expected);
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let tree = head_tree(&repo).unwrap().unwrap();
+            assert_eq!(
+                committed_artifact(&repo, Some(&tree), &relative)
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                repaired.bytes,
+            );
+            assert!(!reconcile_released_reservation(cx, pool, config, &captured, "aabb").unwrap());
+            let mut active = expected;
+            active.as_object_mut().unwrap().remove("released_ts");
+            active["revision"] = json!(4);
+            assert!(crate::write_file_reservation_record(&archive, config, &active).is_err());
+            assert_eq!(fs::read(path).unwrap(), repaired.bytes);
+            assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), source);
+        });
+    }
+
+    #[test]
+    fn terminal_repair_preserves_conflicting_or_malformed_revision_evidence() {
+        if isolated_admission_test() {
+            return;
+        }
+        for (field, replacement) in [
+            ("exclusive", json!(false)),
+            ("reason", json!("unproven intent")),
+            (
+                "expires_ts",
+                json!(mcp_agent_mail_db::micros_to_iso(10_000_000)),
+            ),
+            ("revision", json!(-1)),
+            ("revision", json!("2")),
+            ("revision", Value::Null),
+        ] {
+            fixture(|cx, pool, config| {
+                let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                conn.execute_raw("UPDATE file_reservations SET revision=2 WHERE id=401")
+                    .unwrap();
+                drop(conn);
+                let source = read_source(cx, pool, 401).unwrap().unwrap();
+                let captured = captured_row(cx, pool, 401);
+                let (path, _) = seed_artifact(config, &source, "aabb", false);
+                let mut conflicting = read_artifact(&path).unwrap().unwrap().value;
+                conflicting[field] = replacement.clone();
+                let bytes = serde_json::to_vec_pretty(&conflicting).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let repo = Repository::open(&config.storage_root).unwrap();
+                let head = repo.head().ok().and_then(|head| head.target());
+                assert!(
+                    reconcile_released_reservation(cx, pool, config, &captured, "aabb").is_err()
+                );
+                assert_eq!(fs::read(path).unwrap(), bytes, "{field}={replacement}");
+                assert_eq!(repo.head().ok().and_then(|head| head.target()), head);
+                assert_eq!(read_source(cx, pool, 401).unwrap().unwrap(), source);
+            });
+        }
+    }
+
+    #[test]
+    fn mailbox_scale_targeted_release_queries_remain_bounded_and_idempotent() {
+        fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            super::super::tests::seed_reservation_history(&conn, 71, 81, 401);
+            conn.execute_raw(
+                "INSERT INTO file_reservation_releases(reservation_id, released_ts) \
+                 VALUES(9482, 6000000)",
+            )
+            .unwrap();
+            drop(conn);
+            let captured = captured_row(cx, pool, 9482);
+            let path = config
+                .storage_root
+                .join("projects/project/file_reservations/id-9482-gaabb.json");
+            for round in 0..2 {
+                super::super::tests::reset_reservation_source_queries();
+                let started = std::time::Instant::now();
+                let repaired =
+                    reconcile_released_reservation(cx, pool, config, &captured, "aabb").unwrap();
+                let queries = super::super::tests::reservation_source_queries();
+                assert_eq!(repaired, round == 0);
+                assert_eq!(queries, if round == 0 { 3 } else { 2 });
+                let artifact = read_artifact(&path).unwrap().unwrap();
+                assert_eq!(timestamp(&artifact.value["released_ts"]), Some(6_000_000));
+                let repo = Repository::open(&config.storage_root).unwrap();
+                let tree = head_tree(&repo).unwrap().unwrap();
+                let committed = committed_artifact(
+                    &repo,
+                    Some(&tree),
+                    "projects/project/file_reservations/id-9482-gaabb.json",
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(committed.bytes, artifact.bytes);
+                eprintln!(
+                    "GH354 release round={round} reservations=9482 source_queries={queries} \
+                     repaired={repaired} wall_us={}",
+                    started.elapsed().as_micros()
+                );
+            }
+        });
+    }
+
+    #[test]
     fn targeted_release_preserves_reused_aliases_and_commits_only_stable_identity() {
         fixture(|cx, pool, config| {
             let source = read_source(cx, pool, 401).unwrap().unwrap();
@@ -1845,7 +2475,7 @@ mod tests {
         });
     }
 
-    fn isolated_admission_test() -> bool {
+    pub(super) fn isolated_admission_test() -> bool {
         const CHILD: &str = "AM_TEST_RESERVATION_ADMISSION_CHILD";
         let thread = std::thread::current();
         let name = thread.name().expect("named libtest thread");

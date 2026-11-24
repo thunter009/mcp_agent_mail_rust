@@ -881,6 +881,48 @@ pub mod tool_util {
                     }),
                 ),
             ),
+            DbError::InvalidArgument {
+                field: field @ ("agent_credential_mismatch" | "agent_credential_unavailable"),
+                message,
+            } => legacy_tool_error(
+                if field == "agent_credential_mismatch" {
+                    "SENDER_TOKEN_MISMATCH"
+                } else {
+                    "SENDER_TOKEN_UNAVAILABLE"
+                },
+                message.clone(),
+                false,
+                db_error_data(
+                    classification,
+                    &failure_envelope,
+                    json!({
+                        "field": "sender_token",
+                        "error_detail": message,
+                        "phase": "credential_authorization",
+                    }),
+                ),
+            ),
+            DbError::InvalidArgument {
+                field: field @ ("cross_project_contact_blocked" | "cross_project_contact_required"),
+                message,
+            } => legacy_tool_error(
+                if field == "cross_project_contact_blocked" {
+                    "CONTACT_BLOCKED"
+                } else {
+                    "CONTACT_REQUIRED"
+                },
+                message.clone(),
+                true,
+                db_error_data(
+                    classification,
+                    &failure_envelope,
+                    json!({
+                        "field": "to|cc|bcc",
+                        "error_detail": message,
+                        "phase": "message_admission",
+                    }),
+                ),
+            ),
             DbError::InvalidArgument { field, message } => legacy_tool_error(
                 "INVALID_ARGUMENT",
                 format!(
@@ -922,6 +964,27 @@ pub mod tool_util {
                     }),
                 ),
             ),
+            DbError::Sqlite(ref message)
+            | DbError::Schema(ref message)
+            | DbError::Pool(ref message)
+            | DbError::Internal(ref message)
+                if classification.class
+                    == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption =>
+            {
+                legacy_tool_error(
+                    "DATABASE_ERROR",
+                    format!(
+                        "WAL certificate validation failed: {message}. {}",
+                        mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE
+                    ),
+                    false,
+                    db_error_data(
+                        classification,
+                        &failure_envelope,
+                        json!({ "error_detail": message }),
+                    ),
+                )
+            }
             DbError::Sqlite(ref message)
             | DbError::Schema(ref message)
             | DbError::Pool(ref message)
@@ -1158,6 +1221,27 @@ pub mod tool_util {
                     }),
                 ),
             ),
+            DbError::IntegrityCorruption { message, details }
+                if classification.class
+                    == mcp_agent_mail_db::DbErrorClass::WalCertificateCorruption =>
+            {
+                legacy_tool_error(
+                    "DATABASE_ERROR",
+                    format!(
+                        "WAL certificate validation failed: {message}. {}",
+                        mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE
+                    ),
+                    false,
+                    db_error_data(
+                        classification,
+                        &failure_envelope,
+                        json!({
+                            "error_detail": message,
+                            "corruption_details": details,
+                        }),
+                    ),
+                )
+            }
             DbError::IntegrityCorruption { message, details }
                 if classification.class == mcp_agent_mail_db::DbErrorClass::FtsIndexCorruption =>
             {
@@ -1484,9 +1568,11 @@ pub mod tool_util {
         let _current = Cx::set_current(Some(cx.clone()));
         let outcome = poll_bootstrap_checkout(
             std::time::Duration::from_millis(cfg.acquire_timeout_ms),
-            || match ctx {
-                Some(ctx) => ensure_request_live(ctx),
-                None => cx.checkpoint().map_err(|_| McpError::request_cancelled()),
+            || {
+                ctx.map_or_else(
+                    || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
+                    ensure_request_live,
+                )
             },
             || {
                 db_error_to_mcp_error(DbError::ResourceBusy(
@@ -2013,7 +2099,9 @@ pub mod tool_util {
         // uncached behavior on this and subsequent reads.
         let inventory = scan_read_archive_inventory(storage_root);
         // ubs:ignore — archive generation metadata detects concurrent changes; it is not a cryptographic signature.
-        if clean_read_archive_signature(storage_root).as_ref() == Some(&signature_before) {
+        if inventory.parse_errors == 0
+            && clean_read_archive_signature(storage_root).as_ref() == Some(&signature_before)
+        {
             cache_read_archive_inventory(signature_before, &inventory);
         }
         inventory
@@ -2141,6 +2229,12 @@ pub mod tool_util {
             return Ok(false);
         }
 
+        if archive.parse_errors != 0 {
+            return Err(format!(
+                "archive inventory is incomplete: {} unreadable or malformed artifacts or directory entries",
+                archive.parse_errors
+            ));
+        }
         if archive.projects == 0 && archive.agents == 0 && archive.unique_message_ids == 0 {
             return Ok(false);
         }
@@ -2194,6 +2288,25 @@ pub mod tool_util {
         /// Snapshot-local IDs cannot authorize writes to either database.
         pub(crate) fn live_sqlite_path(&self) -> Option<&str> {
             self.snapshot.is_none().then(|| self.pool.sqlite_path())
+        }
+
+        /// Missing archive receipts mean unknown state, not unread/unacknowledged.
+        /// Historical content remains readable, but receipt-filtered consumers
+        /// must not replay old notifications from a lossy reconstructed view.
+        pub(crate) fn require_receipt_state(&self) -> McpResult<()> {
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.has_preserved_receipt_state())
+            {
+                return Err(legacy_tool_error(
+                    "RECOVERY_STATE_UNAVAILABLE",
+                    "Archive fallback cannot establish read/ack state; unread-only and overdue-ack inbox reads are unavailable until the mailbox is recovered. Unfiltered message history remains readable.",
+                    true,
+                    json!({"source": "archive_snapshot", "unavailable_state": ["read_ts", "ack_ts"]}),
+                ));
+            }
+            Ok(())
         }
     }
 
@@ -2997,6 +3110,34 @@ body
             reset_read_archive_inventory_cache();
         }
 
+        #[test]
+        fn read_archive_inventory_does_not_cache_incomplete_scans() {
+            let _guard = READ_POOL_TEST_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reset_read_archive_inventory_cache();
+
+            let temp = tempfile::tempdir().expect("tempdir");
+            let storage_root = temp.path().join("archive");
+            let repo = git2::Repository::init(&storage_root).expect("init archive repo");
+            write_inventory_message(&storage_root, 1, 1);
+            let malformed = storage_root.join("projects/demo/messages/2026/02/bad.md");
+            std::fs::create_dir_all(malformed.parent().unwrap()).unwrap();
+            std::fs::write(&malformed, "---json\n{broken\n---\n").unwrap();
+            commit_archive_tree(&repo, "retain malformed archive evidence");
+
+            assert_eq!(read_archive_inventory(&storage_root).parse_errors, 1);
+            assert_eq!(read_archive_inventory(&storage_root).parse_errors, 1);
+            assert_eq!(
+                read_archive_inventory_scan_count(),
+                2,
+                "an unchanged archive token does not prove a failed scan is complete"
+            );
+            assert_eq!(read_archive_inventory_cache_len(), 0);
+            reset_read_archive_inventory_cache();
+        }
+
         /// Seed the persisted per-repo mutation epoch token (GH#235) exactly
         /// as a storage-crate mutation window would leave it on disk.
         fn seed_epoch_token(storage_root: &Path, token_hex: &str) {
@@ -3254,6 +3395,39 @@ body
             let data = err.data.expect("expected data payload");
             assert_eq!(data["error"]["type"], "INVALID_ARGUMENT");
             assert_eq!(data["error"]["recoverable"], true);
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_preserves_bearer_admission_errors() {
+            for (field, code) in [
+                ("agent_credential_mismatch", "SENDER_TOKEN_MISMATCH"),
+                ("agent_credential_unavailable", "SENDER_TOKEN_UNAVAILABLE"),
+            ] {
+                let err = db_error_to_mcp_error(DbError::invalid(field, "Credential refused."));
+                assert_eq!(err.code, McpErrorCode::ToolExecutionError);
+                assert_eq!(err.message, "Credential refused.");
+                let data = err.data.expect("credential refusal envelope");
+                assert_eq!(data["error"]["type"], code);
+                assert_eq!(data["error"]["recoverable"], false);
+                assert_eq!(data["error"]["data"]["field"], "sender_token");
+                assert_eq!(data["error"]["data"]["phase"], "credential_authorization");
+            }
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_preserves_contact_admission_errors() {
+            for (field, code) in [
+                ("cross_project_contact_blocked", "CONTACT_BLOCKED"),
+                ("cross_project_contact_required", "CONTACT_REQUIRED"),
+            ] {
+                let err = db_error_to_mcp_error(DbError::invalid(field, "No message was sent."));
+                assert_eq!(err.code, McpErrorCode::ToolExecutionError);
+                assert_eq!(err.message, "No message was sent.");
+                let data = err.data.expect("contact refusal envelope");
+                assert_eq!(data["error"]["type"], code);
+                assert_eq!(data["error"]["recoverable"], true);
+                assert_eq!(data["error"]["data"]["phase"], "message_admission");
+            }
         }
 
         #[test]
@@ -3519,6 +3693,39 @@ body
                 counter.load() > before,
                 "main_db_btree_corruption counter should increment on a classified corruption error"
             );
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_preserves_wal_certificate_authority() {
+            let diagnostic = "WAL file is corrupt: parallel WAL certificate suffix does not start at a record boundary";
+            for error in [
+                DbError::Sqlite(diagnostic.into()),
+                DbError::Schema(diagnostic.into()),
+                DbError::Pool(diagnostic.into()),
+                DbError::Internal(format!("internal error: {diagnostic}")),
+                DbError::IntegrityCorruption {
+                    message: "integrity probe failed".into(),
+                    details: vec![diagnostic.into()],
+                },
+            ] {
+                let err = db_error_to_mcp_error(error);
+                let data = err.data.expect("expected data payload");
+                assert_eq!(data["error"]["type"], "DATABASE_ERROR");
+                assert_eq!(data["error"]["recoverable"], false);
+                let classification = &data["error"]["data"]["db_error_classification"];
+                assert_eq!(classification["class"], "wal_certificate_corruption");
+                assert_eq!(classification["repairable"], false);
+                assert_eq!(classification["safe_to_retry"], false);
+                assert_eq!(classification["safe_to_continue_read_only"], false);
+                assert_eq!(classification["blocks_edits"], true);
+                let message = data["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains(mcp_agent_mail_db::error::WAL_CERTIFICATE_RECOVERY_GUIDANCE)
+                );
+                assert!(!message.contains("consider restoring from backup"));
+                assert!(!message.contains("Run 'am doctor repair'"));
+                assert!(data["error"]["data"]["failure_envelope"].is_object());
+            }
         }
 
         #[test]
@@ -3912,6 +4119,8 @@ pub const TOOL_CLUSTER_MAP: &[(&str, &str)] = &[
     ("create_agent_identity", clusters::IDENTITY),
     ("sweep_stale_agents", clusters::IDENTITY),
     ("list_window_identities", clusters::IDENTITY),
+    ("rotate_agent_token", clusters::IDENTITY),
+    ("revoke_agent_token", clusters::IDENTITY),
     ("retire_agent", clusters::IDENTITY),
     ("unretire_agent", clusters::IDENTITY),
     ("deregister_agent", clusters::IDENTITY),
@@ -3995,6 +4204,24 @@ pub(crate) mod test_support {
     fn drain_archive_writes() {
         mcp_agent_mail_storage::wbq_flush();
         mcp_agent_mail_storage::flush_async_commits();
+    }
+
+    /// Initialize the real private mailbox before a tight checkout-outage probe.
+    /// Cold migrations use the normal startup budget; the caller's separately
+    /// keyed one-slot pool retains its configured timeout. No setup connection
+    /// or alternate setup pool remains available to service the faulted call.
+    pub async fn prepare_mailbox_before_outage(cx: &asupersync::Cx) {
+        let mut config = mcp_agent_mail_db::DbPoolConfig::from_env();
+        config.acquire_timeout_ms = mcp_agent_mail_db::DbPoolConfig::default().acquire_timeout_ms;
+        let pool =
+            mcp_agent_mail_db::get_or_create_pool(&config).expect("private mailbox setup pool");
+        let connection = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("initialize private mailbox before checkout outage");
+        drop(connection);
+        drop(pool);
     }
 
     /// Run `f` with `DATABASE_URL` and `STORAGE_ROOT` pointed at a fresh

@@ -30,15 +30,16 @@ use crate::messaging::{
 };
 use crate::reservation_index::{ReservationIndex, ReservationRef};
 use crate::resources::{
-    reservation_compute_pattern_activity, reservation_open_repo_root,
-    reservation_project_workspace_path,
+    RESERVATION_ACTIVITY_TIME_BUDGET, reservation_activity_blocking,
+    reservation_compute_patterns_activity, reservation_normalize_pattern,
+    reservation_open_repo_root,
 };
 #[cfg(test)]
 use crate::tool_util::get_db_pool;
 use crate::tool_util::{
     db_error_to_mcp_error, db_outcome_to_mcp_result, ensure_request_live,
     get_authoritative_live_db_pool, get_db_pool_for_request, legacy_tool_error, resolve_agent,
-    resolve_project,
+    resolve_existing_project, resolve_project, tool_error_code,
 };
 
 const RELEASE_INTENT_SCHEMA_VERSION: u32 = 1;
@@ -98,6 +99,17 @@ pub struct ReservationResponse {
     pub conflicts: Vec<ReservationConflict>,
 }
 
+#[derive(Clone)]
+struct ReservationAcquireRequest {
+    project_key: String,
+    agent_name: String,
+    paths: Vec<String>,
+    ttl: i64,
+    is_exclusive: bool,
+    reason_str: String,
+    idempotency_key: Option<String>,
+}
+
 /// Result of an authoritative, side-effect-free reservation conflict check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReservationConflictCheckResponse {
@@ -135,6 +147,14 @@ pub struct ReleaseResult {
     /// so a caller can tell which of its requested holds are gone. Additive to
     /// the legacy `{released, released_at}` shape.
     pub released_ids: Vec<i64>,
+}
+
+/// Result of an automatic liveness intervention, separate from a holder's
+/// voluntary release request. Suppression never queues a deferred release.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutomaticReservationRelease {
+    Released(usize),
+    Suppressed(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +453,7 @@ fn active_reservation_artifact_json(
         "reason": &row.reason,
         "created_ts": micros_to_iso(row.created_ts),
         "expires_ts": micros_to_iso(row.expires_ts),
+        "revision": row.revision,
     });
     stamp_db_generation(&mut value, db_generation);
     value
@@ -458,6 +479,7 @@ fn released_reservation_artifact_json(
         "created_ts": micros_to_iso(row.created_ts),
         "expires_ts": micros_to_iso(row.expires_ts),
         "released_ts": released_ts_json_value(row.released_ts),
+        "revision": row.revision,
     });
     stamp_db_generation(&mut value, db_generation);
     value
@@ -513,6 +535,7 @@ fn active_artifact_confirms_guard_coverage(
         && record.get("exclusive").and_then(Value::as_bool) == Some(row.exclusive != 0)
         && record.get("expires_ts").and_then(Value::as_str)
             == Some(micros_to_iso(row.expires_ts).as_str())
+        && record.get("revision").map_or(Some(0), Value::as_i64) == Some(row.revision)
         && record.get("db_generation").and_then(Value::as_str) == Some(generation)
         && record.get("released_ts").is_none_or(Value::is_null)
 }
@@ -671,6 +694,9 @@ fn active_archive_artifact_diverges(
         return true;
     }
     if view.agent_name.trim() != agent_name.trim() {
+        return true;
+    }
+    if view.revision != Some(row.revision) {
         return true;
     }
     if let Some(archive_path) = view.path_pattern.as_deref()
@@ -1041,20 +1067,75 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-fn reservation_pattern_activity_for_project(
+async fn reservation_pattern_activity_for_project(
+    ctx: &McpContext,
     project_human_key: &str,
     path_pattern: &str,
-) -> crate::resources::ReservationPatternActivity {
-    let workspace = reservation_project_workspace_path(project_human_key);
-    let repo_info = workspace.as_deref().and_then(reservation_open_repo_root);
-    let repo_root = repo_info.as_ref().map(|(root, _)| root.as_path());
-    let workspace_rel = repo_info.as_ref().map(|(_, rel)| rel.as_path());
-    reservation_compute_pattern_activity(
-        workspace.as_deref(),
-        repo_root,
-        workspace_rel,
-        path_pattern,
-    )
+    recent_since_micros: i64,
+) -> McpResult<(bool, crate::resources::ReservationPatternActivity)> {
+    let project_human_key = project_human_key.to_string();
+    let path_pattern = path_pattern.to_string();
+    reservation_activity_blocking(ctx, RESERVATION_ACTIVITY_TIME_BUDGET, move |keep_going| {
+        let unknown = || crate::resources::ReservationPatternActivity {
+            fs_activity_incomplete: true,
+            git_activity_incomplete: true,
+            ..crate::resources::ReservationPatternActivity::default()
+        };
+        if !keep_going() {
+            return (false, unknown());
+        }
+        let workspace = PathBuf::from(&project_human_key);
+        if !std::fs::symlink_metadata(&workspace).is_ok_and(|meta| meta.is_dir()) {
+            return (false, unknown());
+        }
+        // Use exactly the probe's normalization. Legacy paths such as "./ "
+        // and "./ ." otherwise become an empty probe or a directory glob that
+        // cannot match root-relative descendants.
+        let normalized = reservation_normalize_pattern(&path_pattern);
+        if normalized.is_empty()
+            || normalized.split('/').any(|component| component == ".")
+            || normalized.contains("//")
+            || path_pattern.contains('\0')
+            || path_pattern.contains('\\')
+            || Path::new(path_pattern.trim()).is_absolute()
+            || path_looks_absolute(path_pattern.trim())
+            || invalid_file_reservation_pattern(&path_pattern).is_some()
+        {
+            return (true, unknown());
+        }
+        let repo_info = reservation_open_repo_root(&workspace);
+        // NotFound alone also covers broken .git indirection. Only the
+        // absence of every ancestor marker establishes a non-Git workspace.
+        let repo_unknown = repo_info.is_none()
+            && (!matches!(
+                git2::Repository::discover(&workspace),
+                Err(error) if error.code() == git2::ErrorCode::NotFound
+            ) || workspace.ancestors().any(|ancestor| {
+                !keep_going()
+                    || !matches!(
+                        std::fs::symlink_metadata(ancestor.join(".git")),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    )
+            }));
+        let repo_root = repo_info.as_ref().map(|(root, _)| root.as_path());
+        let workspace_rel = repo_info.as_ref().map(|(_, rel)| rel.as_path());
+        if workspace_rel.is_some_and(|relative| relative.to_str().is_none()) {
+            return (true, unknown());
+        }
+        let mut activity = reservation_compute_patterns_activity(
+            Some(&workspace),
+            repo_root,
+            workspace_rel,
+            std::slice::from_ref(&path_pattern),
+            recent_since_micros,
+            keep_going,
+        )
+        .remove(&path_pattern)
+        .unwrap_or_else(unknown);
+        activity.git_activity_incomplete |= repo_unknown;
+        (true, activity)
+    })
+    .await
 }
 
 fn released_ts_json_value(released_ts: Option<i64>) -> serde_json::Value {
@@ -1218,7 +1299,10 @@ fn queued_release_intent_response(
     .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
 }
 
-const fn db_error_supports_release_intent(error: &DbError) -> bool {
+fn db_error_supports_release_intent(error: &DbError) -> bool {
+    if let DbError::RetryBudgetExhausted { inner, .. } = error {
+        return db_error_supports_release_intent(inner);
+    }
     matches!(
         error,
         DbError::Pool(_)
@@ -1245,6 +1329,134 @@ fn mcp_error_supports_release_intent(error: &McpError) -> bool {
                     | "RESOURCE_BUSY"
             )
         })
+}
+
+/// Execute an admitted liveness proposal against current durable evidence.
+///
+/// This Rust-only entry point does not impersonate or touch the holder, create
+/// identities, or persist a voluntary-release intent on failure. The caller
+/// supplies the last activity actually seen by its liveness decision. Newer
+/// durable activity invalidates that decision even when it predates dispatch.
+/// Exact observed leases, heartbeat, mail activity and reaper exemption are
+/// checked again inside the authoritative writer transaction.
+#[allow(clippy::too_many_lines)]
+pub async fn release_reservations_for_inactive_agent(
+    ctx: &McpContext,
+    project_key: &str,
+    agent_name: &str,
+    decision_timestamp_micros: i64,
+    last_observed_activity_micros: i64,
+) -> McpResult<AutomaticReservationRelease> {
+    use AutomaticReservationRelease::{Released, Suppressed};
+    use mcp_agent_mail_db::queries;
+
+    ensure_request_live(ctx)?;
+    if last_observed_activity_micros <= 0
+        || last_observed_activity_micros >= decision_timestamp_micros
+    {
+        return Ok(Suppressed("release_invalid_activity_evidence"));
+    }
+    let pool = get_db_pool_for_request(ctx)?;
+    let resolved_project = resolve_existing_project(ctx, &pool, project_key).await?;
+    let Some(project_id) = resolved_project.id.filter(|id| *id > 0) else {
+        return Ok(Suppressed("release_project_changed"));
+    };
+    // Cached name lookup may locate an ID, but never supplies release authority.
+    let project =
+        db_outcome_to_mcp_result(queries::get_project_by_id(ctx.cx(), &pool, project_id).await)?;
+    if project.human_key != project_key || project.created_at > decision_timestamp_micros {
+        return Ok(Suppressed("release_project_changed"));
+    }
+    let resolved_agent = db_outcome_to_mcp_result(
+        queries::get_agent(ctx.cx(), &pool, project_id, agent_name).await,
+    )?;
+    let Some(agent_id) = resolved_agent.id.filter(|id| *id > 0) else {
+        return Ok(Suppressed("release_liveness_changed"));
+    };
+    let holder =
+        db_outcome_to_mcp_result(queries::get_agent_by_id_fresh(ctx.cx(), &pool, agent_id).await)?;
+    if holder.project_id != project_id
+        || !holder.name.eq_ignore_ascii_case(agent_name)
+        || holder.inception_ts > decision_timestamp_micros
+        || holder.last_active_ts <= 0
+        || holder.last_active_ts > last_observed_activity_micros
+        || holder.reaper_exempt != 0
+    {
+        return Ok(Suppressed("release_liveness_changed"));
+    }
+    let last_mail_activity_ts = db_outcome_to_mcp_result(
+        queries::get_agent_last_mail_activity(ctx.cx(), &pool, agent_id, project_id).await,
+    )?;
+    if last_mail_activity_ts.is_some_and(|ts| ts > last_observed_activity_micros) {
+        return Ok(Suppressed("release_liveness_changed"));
+    }
+    let reservations = db_outcome_to_mcp_result(
+        queries::get_active_reservations_for_agent(ctx.cx(), &pool, project_id, agent_id).await,
+    )?;
+    if reservations
+        .iter()
+        .any(|row| row.created_ts > last_observed_activity_micros)
+    {
+        // A legacy/imported grant can outlive a failed holder touch. Its own
+        // creation time contradicts the inactivity evidence for the entire
+        // target; omitting just that row would still revoke the holder's work.
+        return Ok(Suppressed("release_liveness_changed"));
+    }
+    let candidates: Vec<_> = reservations
+        .into_iter()
+        .filter(|row| {
+            row.id.is_some_and(|id| id > 0)
+                && row.project_id == project_id
+                && row.agent_id == agent_id
+                && row.created_ts > 0
+                && row.created_ts <= decision_timestamp_micros
+                && row.expires_ts > decision_timestamp_micros
+        })
+        .map(|reservation| queries::StaleReservationCandidate {
+            reservation,
+            agent_last_active_ts: holder.last_active_ts,
+            last_mail_activity_ts,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Suppressed("release_no_current_candidates"));
+    }
+
+    #[cfg(test)]
+    tests::after_automatic_release_snapshot().await;
+    ensure_request_live(ctx)?;
+    // ATC has already evaluated inactivity using its current calibrated policy.
+    // Zero thresholds preserve that policy's timing while the original proposal
+    // timestamp and exact observations prohibit newer database activity.
+    let released_ids = db_outcome_to_mcp_result(
+        queries::release_stale_reservations_if_live(
+            ctx.cx(),
+            &pool,
+            project_id,
+            &candidates,
+            decision_timestamp_micros,
+            0,
+            0,
+            &|| ctx.ensure_live().is_ok(),
+        )
+        .await,
+    )?;
+    if released_ids.is_empty() {
+        return Ok(Suppressed("release_evidence_changed"));
+    }
+    let released_rows = db_outcome_to_mcp_result(
+        queries::get_reservations_by_ids(ctx.cx(), &pool, &released_ids).await,
+    )?;
+    let db_generation = fetch_db_generation(ctx, &pool).await;
+    dispatch_release_archive_write(
+        ctx,
+        &project,
+        &holder,
+        &released_rows,
+        &Config::get(),
+        db_generation.as_deref(),
+    );
+    Ok(Released(released_ids.len()))
 }
 
 fn dispatch_release_archive_write(
@@ -1277,6 +1489,15 @@ fn dispatch_release_archive_write(
     );
 }
 
+// Cancelling an optional replay does not invalidate already accepted work.
+// Keep this separate from foreground admission: cancellation must never be a
+// reason to enqueue a new release intent.
+fn release_intent_replay_error(error: McpError) -> (String, bool) {
+    let retryable =
+        error.code == McpErrorCode::RequestCancelled || mcp_error_supports_release_intent(&error);
+    (error.to_string(), retryable)
+}
+
 async fn replay_single_release_intent(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
@@ -1285,12 +1506,14 @@ async fn replay_single_release_intent(
 ) -> Result<usize, (String, bool)> {
     // Shared recovery admits only full-hash-verified release records and
     // validates the bounded journal snapshot before replay mutates the database.
+    ensure_request_live(ctx).map_err(release_intent_replay_error)?;
     let project = resolve_project(ctx, pool, &intent.project_key)
         .await
-        .map_err(|error| (error.to_string(), mcp_error_supports_release_intent(&error)))?;
+        .map_err(release_intent_replay_error)?;
+    ensure_request_live(ctx).map_err(release_intent_replay_error)?;
     let project_id = project.id.unwrap_or(0);
     let normalized_paths = normalize_filter_paths(&project.human_key, intent.paths.clone())
-        .map_err(|error| (error.to_string(), mcp_error_supports_release_intent(&error)))?;
+        .map_err(release_intent_replay_error)?;
     let agent = resolve_agent(
         ctx,
         pool,
@@ -1300,7 +1523,8 @@ async fn replay_single_release_intent(
         &project.human_key,
     )
     .await
-    .map_err(|error| (error.to_string(), mcp_error_supports_release_intent(&error)))?;
+    .map_err(release_intent_replay_error)?;
+    ensure_request_live(ctx).map_err(release_intent_replay_error)?;
     let agent_id = agent.id.unwrap_or(0);
     let ids_to_release = if normalized_paths.is_some() || intent.file_reservation_ids.is_some() {
         let existing_rows = match mcp_agent_mail_db::queries::list_unreleased_file_reservations(
@@ -1337,11 +1561,12 @@ async fn replay_single_release_intent(
     } else {
         None
     };
+    ensure_request_live(ctx).map_err(release_intent_replay_error)?;
 
     // A durable release expresses the leases held when it was queued, not a
     // standing instruction to release this agent's future work. Enforce its
     // timestamp in the DB write transaction as well as the current filters.
-    let released_rows = match mcp_agent_mail_db::queries::release_reservations_with_created_cutoff(
+    let released_rows = match mcp_agent_mail_db::queries::release_reservations_with_replay_cutoffs(
         ctx.cx(),
         pool,
         project_id,
@@ -1349,6 +1574,8 @@ async fn replay_single_release_intent(
         None,
         ids_to_release.as_deref(),
         Some(intent.created_ts),
+        (intent.paths.is_none() && intent.file_reservation_ids.is_none())
+            .then_some(intent.created_ts),
     )
     .await
     {
@@ -1363,6 +1590,7 @@ async fn replay_single_release_intent(
             return Err((format!("panicked: {}", panic.message()), true));
         }
     };
+    ensure_request_live(ctx).map_err(release_intent_replay_error)?;
     let db_generation = fetch_db_generation(ctx, pool).await;
     dispatch_release_archive_write(
         ctx,
@@ -1380,6 +1608,9 @@ async fn replay_queued_release_intents(
     pool: &mcp_agent_mail_db::DbPool,
     config: &Config,
 ) {
+    if ensure_request_live(ctx).is_err() {
+        return;
+    }
     let intents = match read_queued_release_intents(config) {
         Ok(intents) => intents,
         Err(error) => {
@@ -1388,7 +1619,19 @@ async fn replay_queued_release_intents(
         }
     };
     for intent in intents {
-        match replay_single_release_intent(ctx, pool, config, &intent).await {
+        if ensure_request_live(ctx).is_err() {
+            break;
+        }
+        let outcome = replay_single_release_intent(ctx, pool, config, &intent).await;
+        // The foreground release may already have committed before this
+        // optional drain is cancelled. Leave accepted work pending instead of
+        // publishing terminal receipts from a cancelled request. If a replay
+        // write raced cancellation, the release ledger remains authoritative
+        // and the normal archive recovery path still completes publication.
+        if ensure_request_live(ctx).is_err() {
+            break;
+        }
+        match outcome {
             Ok(released) => {
                 append_release_replay_record(
                     config,
@@ -1980,8 +2223,84 @@ pub async fn file_reservation_paths(
     let is_exclusive = exclusive.unwrap_or(true);
     let reason_str = reason.unwrap_or_default();
 
-    let pool = get_db_pool_for_request(ctx)?;
-    let project = resolve_project(ctx, &pool, &project_key).await?;
+    // Bound the request before retaining a copy for the read-only replay probe.
+    const MAX_PATHS_PER_CALL: usize = 200;
+    if paths.len() > MAX_PATHS_PER_CALL {
+        return Err(legacy_tool_error(
+            "TOO_MANY_PATHS",
+            &format!(
+                "Maximum {MAX_PATHS_PER_CALL} paths per reservation call, got {}",
+                paths.len()
+            ),
+            true,
+            json!({ "count": paths.len(), "max": MAX_PATHS_PER_CALL }),
+        ));
+    }
+    // A lease must be representable in its Git archive. Reject the entire
+    // batch before normalization, replay lookup, or any mailbox write.
+    if paths.iter().any(|path| path.contains('\0')) {
+        return Err(legacy_tool_error(
+            "INVALID_PATH",
+            "Path contains a NUL byte",
+            true,
+            json!({ "reason": "nul_in_path" }),
+        ));
+    }
+
+    let request = ReservationAcquireRequest {
+        project_key,
+        agent_name,
+        paths,
+        ttl,
+        is_exclusive,
+        reason_str,
+        idempotency_key,
+    };
+    if request.idempotency_key.is_some()
+        && let Some(pool) = crate::idempotency::replay_read_pool(ctx).await?
+        && let Some(response) =
+            file_reservation_paths_with_pool(ctx, pool, request.clone(), true).await?
+    {
+        return Ok(response);
+    }
+
+    // A miss is only an observation. Acquire normal write authority and resolve
+    // the project, actor and claim again: recovery may have replaced the source
+    // while this request waited for admission.
+    let write_pool = get_db_pool_for_request(ctx)?;
+    file_reservation_paths_with_pool(ctx, (*write_pool).clone(), request, false)
+        .await?
+        .ok_or_else(|| McpError::internal_error("reservation write attempt returned no result"))
+}
+
+/// A replay probe exits on a missing claim before any touch, archive healing or
+/// grant. A committed replay keeps the ordinary current-conflict and guard
+/// coverage checks; reading an old receipt must never certify an unsafe lease.
+#[allow(clippy::too_many_lines)]
+async fn file_reservation_paths_with_pool(
+    ctx: &McpContext,
+    pool: mcp_agent_mail_db::DbPool,
+    request: ReservationAcquireRequest,
+    replay_only: bool,
+) -> McpResult<Option<String>> {
+    let ReservationAcquireRequest {
+        project_key,
+        agent_name,
+        paths,
+        ttl,
+        is_exclusive,
+        reason_str,
+        idempotency_key,
+    } = request;
+    let project = if replay_only {
+        match resolve_existing_project(ctx, &pool, &project_key).await {
+            Ok(project) => project,
+            Err(error) if tool_error_code(&error) == Some("NOT_FOUND") => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    } else {
+        resolve_project(ctx, &pool, &project_key).await?
+    };
     // An orphaned-project placeholder names data whose project row is gone;
     // it is readable but cannot authorize a new reservation.
     if mcp_agent_mail_db::queries::is_orphan_project_placeholder(&project) {
@@ -1997,20 +2316,6 @@ pub async fn file_reservation_paths(
         ));
     }
     let project_id = project.id.unwrap_or(0);
-
-    // Limit: max 200 patterns per call, preventing resource exhaustion.
-    const MAX_PATHS_PER_CALL: usize = 200;
-    if paths.len() > MAX_PATHS_PER_CALL {
-        return Err(legacy_tool_error(
-            "TOO_MANY_PATHS",
-            &format!(
-                "Maximum {MAX_PATHS_PER_CALL} paths per reservation call, got {}",
-                paths.len()
-            ),
-            true,
-            json!({ "count": paths.len(), "max": MAX_PATHS_PER_CALL }),
-        ));
-    }
 
     // Reject suspicious patterns that are too broad or malformed.
     // Previously these were warn-only, but overly-broad patterns like
@@ -2073,7 +2378,6 @@ pub async fn file_reservation_paths(
     .await?;
     crate::session_identity::authorize_actor(ctx, &agent, false, "reserve files")?;
     let agent_id = agent.id.unwrap_or(0);
-    crate::tool_util::touch_acting_agent(ctx, &pool, agent.id).await;
 
     // Fingerprint the actual normalized path set, not its input spelling or
     // duplicate/order artifacts. JSON preserves list boundaries even when a
@@ -2122,6 +2426,13 @@ pub async fn file_reservation_paths(
     } else {
         None
     };
+
+    if replay_only && replayed_rows.is_none() {
+        return Ok(None);
+    }
+    if replayed_rows.is_none() {
+        crate::tool_util::touch_acting_agent(ctx, &pool, agent.id).await;
+    }
 
     // Check for conflicts with existing active reservations. F5: if this read
     // fails (DB/index corrupt, busy/unavailable), surface a fail-closed
@@ -2659,7 +2970,12 @@ pub async fn file_reservation_paths(
     );
 
     serde_json::to_string(&response)
-        .map(|json| crate::idempotency::with_replay_marker(json, idempotent_replay))
+        .map(|json| {
+            Some(crate::idempotency::with_replay_marker(
+                json,
+                idempotent_replay,
+            ))
+        })
         .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
 }
 
@@ -3107,8 +3423,9 @@ pub async fn renew_file_reservations(
 
 /// Force-release a stale file reservation held by another agent.
 ///
-/// Validates that the reservation appears abandoned (agent inactive beyond threshold
-/// and no recent mail/filesystem/git activity).
+/// Unexpired leases require a known holder and complete, bounded evidence of
+/// agent, mail, filesystem and Git inactivity. The writer transaction rechecks
+/// the observed lease and holder activity. Expired leases need only unchanged expiry.
 ///
 /// # Parameters
 /// - `project_key`: Project identifier
@@ -3120,7 +3437,7 @@ pub async fn renew_file_reservations(
 /// # Conformance
 /// Python-parity.
 #[tool(
-    description = "Force-release a stale file reservation held by another agent after inactivity heuristics.\n\nThe tool validates that the reservation appears abandoned (agent inactive beyond threshold and\nno recent mail/filesystem/git activity). When released, an optional notification is sent to the\nprevious holder summarizing the heuristics."
+    description = "Force-release a stale file reservation held by another agent after inactivity heuristics.\n\nUnexpired leases require a known holder, a readable workspace, and complete evidence of agent and mail inactivity with no recent filesystem or Git activity. Activity probing runs on a blocking worker with a 100 ms cooperative budget and at most 1000 Git commits; unavailable, cancelled, or incomplete evidence never authorizes release. The writer transaction rechecks the observed lease and holder heartbeat, sends, reads, and acknowledgements. Renewal or new activity returns CONFLICT. Expired leases skip optional activity probing but still require unchanged expiry. The automatic reaper exemption does not prevent an explicit force release. When released, an optional notification is sent to the previous holder summarizing the evidence."
 )]
 #[allow(clippy::too_many_lines)]
 pub async fn force_release_file_reservation(
@@ -3233,6 +3550,7 @@ pub async fn force_release_file_reservation(
     );
 
     let now_micros = mcp_agent_mail_db::now_micros();
+    let is_expired = reservation.expires_ts <= now_micros;
     let mut stale_reasons = Vec::new();
 
     // Signal 1: Agent inactivity
@@ -3266,8 +3584,22 @@ pub async fn force_release_file_reservation(
         stale_reasons.push("mail_activity_recent".to_string());
     }
 
-    let pattern_activity =
-        reservation_pattern_activity_for_project(&project.human_key, &reservation.path_pattern);
+    // Expiry already authorizes release; it must not wait on optional history
+    // enrichment. An unexpired lease requires complete activity evidence.
+    let (workspace_available, pattern_activity) = if is_expired {
+        (
+            false,
+            crate::resources::ReservationPatternActivity::default(),
+        )
+    } else {
+        reservation_pattern_activity_for_project(
+            ctx,
+            &project.human_key,
+            &reservation.path_pattern,
+            now_micros.saturating_sub(grace_micros),
+        )
+        .await?
+    };
     let recent_fs = pattern_activity
         .fs_activity_micros
         .is_some_and(|ts| now_micros.saturating_sub(ts) <= grace_micros);
@@ -3275,30 +3607,44 @@ pub async fn force_release_file_reservation(
         .git_activity_micros
         .is_some_and(|ts| now_micros.saturating_sub(ts) <= grace_micros);
 
-    if pattern_activity.matches {
-        if recent_fs {
+    if is_expired {
+        stale_reasons.push("lease_expired".to_string());
+    } else if !workspace_available {
+        stale_reasons.push("workspace_unavailable".to_string());
+    } else {
+        if pattern_activity.fs_activity_incomplete {
+            stale_reasons.push("filesystem_activity_unknown".to_string());
+        } else if recent_fs {
             stale_reasons.push("filesystem_activity_recent".to_string());
-        } else {
+        } else if pattern_activity.matches {
             stale_reasons.push(format!("no_recent_filesystem_activity>{grace_seconds}s"));
+        } else {
+            stale_reasons.push("path_pattern_unmatched".to_string());
         }
-        if recent_git {
+        if pattern_activity.git_activity_incomplete {
+            stale_reasons.push("git_activity_unknown".to_string());
+        } else if recent_git {
             stale_reasons.push("git_activity_recent".to_string());
         } else {
             stale_reasons.push(format!("no_recent_git_activity>{grace_seconds}s"));
         }
-    } else {
-        stale_reasons.push("path_pattern_unmatched".to_string());
     }
 
-    // Check if reservation has expired
-    let is_expired = reservation.expires_ts <= now_micros;
-
-    // Must be inactive (agent + all signals stale) OR expired to force-release
-    let all_signals_stale = agent_inactive && mail_stale && !recent_fs && !recent_git;
+    // Unknown evidence cannot authorize revoking another agent's live lease.
+    let activity_unknown = !workspace_available
+        || holder_last_active_ts.is_none()
+        || pattern_activity.fs_activity_incomplete
+        || pattern_activity.git_activity_incomplete;
+    let all_signals_stale =
+        agent_inactive && mail_stale && !activity_unknown && !recent_fs && !recent_git;
     if !all_signals_stale && !is_expired {
         return Err(legacy_tool_error(
             "RESERVATION_ACTIVE",
-            "Reservation still shows recent activity; refusing forced release.",
+            if activity_unknown {
+                "Reservation activity could not be fully checked; refusing forced release. The holder can release it, or wait for the lease to expire."
+            } else {
+                "Reservation still shows recent activity; refusing forced release."
+            },
             true,
             json!({
                 "file_reservation_id": file_reservation_id,
@@ -3307,24 +3653,53 @@ pub async fn force_release_file_reservation(
         ));
     }
 
-    // Actually release the reservation in DB.
-    // We pass the expires_ts we used for heuristics to perform an ATOMIC release.
-    // If another agent renewed the reservation while we were calculating
-    // inactivity, this call will return 0 released rows (MATCH failure).
-    let released_count = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::force_release_reservation(
-            ctx.cx(),
-            &pool,
-            file_reservation_id,
-            Some(reservation.expires_ts),
-        )
-        .await,
-    )?;
+    // Carry the observed lease and activity into the writer transaction.
+    // A renewal, heartbeat or mail receipt committed during the filesystem/Git
+    // scan invalidates the original inactivity evidence.
+    #[cfg(test)]
+    tests::after_force_release_activity().await;
+    ensure_request_live(ctx)?;
+    let released_count = if is_expired {
+        db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::force_release_reservation(
+                ctx.cx(),
+                &pool,
+                file_reservation_id,
+                Some(reservation.expires_ts),
+            )
+            .await,
+        )?
+    } else {
+        let agent_last_active_ts = holder_last_active_ts.ok_or_else(|| {
+            legacy_tool_error(
+                "RESERVATION_ACTIVE",
+                "Reservation holder activity is unavailable; refusing forced release.",
+                true,
+                json!({ "file_reservation_id": file_reservation_id }),
+            )
+        })?;
+        let candidate = mcp_agent_mail_db::queries::StaleReservationCandidate {
+            reservation: reservation.clone(),
+            agent_last_active_ts,
+            last_mail_activity_ts: mail_activity,
+        };
+        db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::force_release_stale_reservation(
+                ctx.cx(),
+                &pool,
+                &candidate,
+                now_micros,
+                inactivity_micros,
+                grace_micros,
+            )
+            .await,
+        )?
+    };
 
     if released_count == 0 {
         return Err(legacy_tool_error(
             "CONFLICT",
-            "Reservation was renewed, released, or expired by another agent while heuristics were being calculated.",
+            "Reservation or holder activity changed while inactivity was being checked; refusing forced release.",
             true,
             json!({ "file_reservation_id": file_reservation_id }),
         ));
@@ -3338,10 +3713,10 @@ pub async fn force_release_file_reservation(
         )
         .await,
     )?;
-    let released_ts = released_rows
-        .iter()
+    let (reservation, released_ts) = released_rows
+        .into_iter()
         .find(|row| row.id == Some(file_reservation_id))
-        .and_then(|row| row.released_ts)
+        .and_then(|row| row.released_ts.map(|timestamp| (row, timestamp)))
         .ok_or_else(|| {
             legacy_tool_error(
                 "INCONSISTENT_STATE",
@@ -3354,18 +3729,12 @@ pub async fn force_release_file_reservation(
 
     if released_count > 0 {
         let db_generation = fetch_db_generation(ctx, &pool).await;
-        let mut res_json = serde_json::json!({
-            "id": reservation.id.unwrap_or(0),
-            "project": &project.human_key,
-            "agent": &holder_agent_name,
-            "path_pattern": &reservation.path_pattern,
-            "exclusive": reservation.exclusive != 0,
-            "reason": &reservation.reason,
-            "created_ts": micros_to_iso(reservation.created_ts),
-            "expires_ts": micros_to_iso(reservation.expires_ts),
-            "released_ts": released_iso.clone(),
-        });
-        stamp_db_generation(&mut res_json, db_generation.as_deref());
+        let res_json = released_reservation_artifact_json(
+            &project.human_key,
+            &holder_agent_name,
+            &reservation,
+            db_generation.as_deref(),
+        );
 
         let op = mcp_agent_mail_storage::WriteOp::FileReservation {
             project_slug: project.slug.clone(),
@@ -3498,6 +3867,8 @@ pub async fn force_release_file_reservation(
                     &message,
                     &agent_name,
                     &all_recipient_names,
+                    &project.human_key,
+                    &project.slug,
                     &project.human_key,
                     &project.slug,
                 );
@@ -3705,7 +4076,8 @@ mod tests {
     use asupersync::runtime::RuntimeBuilder;
     use asupersync::{Cx, Outcome};
     use fastmcp::McpContext;
-    use mcp_agent_mail_db::{DbPool, ProjectRow, queries};
+    use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+    use mcp_agent_mail_db::{AgentRow, DbPool, FileReservationRow, ProjectRow, queries};
     use serde_json::Value;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -3724,10 +4096,28 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static AFTER_RESERVATION_CONFLICT: std::cell::RefCell<Option<ReservationInterleaving>> =
             const { std::cell::RefCell::new(None) };
+        static AFTER_FORCE_RELEASE_ACTIVITY: std::cell::RefCell<Option<ReservationInterleaving>> =
+            const { std::cell::RefCell::new(None) };
+        static AFTER_AUTOMATIC_RELEASE_SNAPSHOT: std::cell::RefCell<Option<ReservationInterleaving>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) async fn after_reservation_precheck() {
         let action = AFTER_RESERVATION_PRECHECK.with_borrow_mut(Option::take);
+        if let Some(action) = action {
+            action.await;
+        }
+    }
+
+    pub(super) async fn after_force_release_activity() {
+        let action = AFTER_FORCE_RELEASE_ACTIVITY.with_borrow_mut(Option::take);
+        if let Some(action) = action {
+            action.await;
+        }
+    }
+
+    pub(super) async fn after_automatic_release_snapshot() {
+        let action = AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(Option::take);
         if let Some(action) = action {
             action.await;
         }
@@ -3738,6 +4128,69 @@ mod tests {
         if let Some(action) = action {
             action.await;
         }
+    }
+
+    fn while_reservation_recovery_blocks_writers<F, Fut, T>(f: F) -> T
+    where
+        F: FnOnce(McpContext) -> Fut + Send,
+        Fut: std::future::Future<Output = T>,
+        T: Send,
+    {
+        use mcp_agent_mail_db::write_barrier::{
+            active_writer_count, current_thread_holds_promotion_barrier,
+            try_acquire_promotion_barrier_if_idle,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let owner = try_acquire_promotion_barrier_if_idle().expect("hold real recovery promotion");
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            // Promotion ownership is reentrant on its own thread. A separate
+            // runtime thread proves the tool does not borrow that authority.
+            let reader = scope.spawn(move || {
+                let result = run_async(|cx| async move { f(McpContext::new(cx, 2)).await });
+                assert!(
+                    done_tx.send(result).is_ok(),
+                    "return reservation retry result"
+                );
+            });
+            let result = done_rx.recv_timeout(Duration::from_secs(5));
+            let held = current_thread_holds_promotion_barrier();
+            let writers = active_writer_count();
+            // The old implementation parks behind recovery. Always release
+            // and join before asserting, including timeout and panic paths.
+            drop(owner);
+            reader.join().expect("reservation retry worker exits");
+            assert!(held, "replay must preserve recovery ownership");
+            assert_eq!(writers, 0, "replay must not acquire a writer lease");
+            result.expect("committed reservation retry must finish during recovery")
+        })
+    }
+
+    async fn reservation_replay_activity(
+        cx: &Cx,
+        pool: &DbPool,
+        project_id: i64,
+    ) -> Vec<(i64, i64)> {
+        let conn = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("activity reader");
+        conn.query_sync(
+            "SELECT id, last_active_ts FROM agents WHERE project_id = ? ORDER BY id",
+            &[project_id.into()],
+        )
+        .expect("fresh agent activity")
+        .iter()
+        .map(|row| {
+            (
+                row.get_as::<i64>(0).expect("agent ID"),
+                row.get_as::<i64>(1).expect("agent activity"),
+            )
+        })
+        .collect()
     }
 
     fn unique_suffix() -> u64 {
@@ -3828,7 +4281,9 @@ mod tests {
         crate::test_support::with_isolated_mailbox(
             &RESERVATION_TEST_LOCK,
             "reservation",
-            &[],
+            // Several activity probes intentionally register real tempdirs in
+            // this helper's private mailbox.
+            &[("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")],
             |_| {
                 // Clear the test hooks even when `f` unwinds.
                 struct ClearHooks;
@@ -3836,6 +4291,8 @@ mod tests {
                     fn drop(&mut self) {
                         AFTER_RESERVATION_PRECHECK.with_borrow_mut(|hook| *hook = None);
                         AFTER_RESERVATION_CONFLICT.with_borrow_mut(|hook| *hook = None);
+                        AFTER_FORCE_RELEASE_ACTIVITY.with_borrow_mut(|hook| *hook = None);
+                        AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| *hook = None);
                     }
                 }
                 let _clear_hooks = ClearHooks;
@@ -4620,7 +5077,11 @@ mod tests {
     fn reservation_key_replays_released_grants_without_touching_current_holder() {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
-                let pool = get_db_pool().expect("db pool");
+                let writer = get_db_pool().expect("db pool");
+                let pool = (*writer).clone();
+                // Keep the initialized mailbox alive without retaining write
+                // admission while the separate recovery owner closes it.
+                drop(writer);
                 let project_key = format!("/tmp/reservation-key-released-{}", unique_suffix());
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
@@ -4637,17 +5098,69 @@ mod tests {
                 )
                 .await;
                 assert_eq!(first["granted"].as_array().expect("grants").len(), 2);
+                mcp_agent_mail_storage::wbq_flush();
 
-                let normalized_retry = keyed_reservation_response(
-                    &ctx,
-                    &project_key,
-                    &original.name,
-                    &["src/main.rs", "./src/lib.rs", "src/lib.rs"],
-                    Some("lost-reply"),
-                )
-                .await;
+                let reservation_dir = Config::get()
+                    .storage_root
+                    .join("projects")
+                    .join(&project.slug)
+                    .join("file_reservations");
+                let snapshot_artifacts = || {
+                    std::fs::read_dir(&reservation_dir)
+                        .expect("reservation archive")
+                        .filter_map(|entry| {
+                            let entry = entry.expect("archive entry");
+                            if !entry.file_type().expect("archive entry type").is_file() {
+                                return None;
+                            }
+                            let path = entry.path();
+                            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                                return None;
+                            }
+                            let bytes = std::fs::read(&path).expect("artifact bytes");
+                            Some((path, bytes))
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                };
+                let active_artifacts = snapshot_artifacts();
+                let active_activity = reservation_replay_activity(&cx, &pool, project_id).await;
+                let retry_project = &project_key;
+                let retry_agent = &original.name;
+                let normalized_retry =
+                    while_reservation_recovery_blocks_writers(|retry_ctx| async move {
+                        keyed_reservation_response(
+                            &retry_ctx,
+                            retry_project,
+                            retry_agent,
+                            &["src/main.rs", "./src/lib.rs", "src/lib.rs"],
+                            Some("lost-reply"),
+                        )
+                        .await
+                    });
                 assert_eq!(normalized_retry["idempotent_replay"], true);
                 assert_eq!(normalized_retry["granted"], first["granted"]);
+                mcp_agent_mail_storage::wbq_flush();
+                assert_eq!(snapshot_artifacts(), active_artifacts);
+                assert_eq!(
+                    reservation_replay_activity(&cx, &pool, project_id).await,
+                    active_activity,
+                    "active replay must not touch either agent",
+                );
+                let active = queries::get_active_reservations(&cx, &pool, project_id)
+                    .await
+                    .into_result()
+                    .expect("active original rows");
+                assert_eq!(active.len(), 2);
+                assert!(
+                    active.iter().all(|row| {
+                        Some(row.agent_id) == original.id
+                            && first["granted"].as_array().unwrap().iter().any(|grant| {
+                                grant["id"].as_i64() == row.id
+                                    && grant["expires_ts"] == micros_to_iso(row.expires_ts)
+                            })
+                    }),
+                    "active replay must preserve the original IDs and expiry",
+                );
 
                 release_file_reservations(
                     &ctx,
@@ -4660,37 +5173,36 @@ mod tests {
                 .expect("release original grants");
                 let peer_response =
                     keyed_reservation_response(&ctx, &project_key, &peer.name, &paths, None).await;
+                mcp_agent_mail_storage::wbq_flush();
+                let artifacts_before = snapshot_artifacts();
+                let activity_before = reservation_replay_activity(&cx, &pool, project_id).await;
 
-                let reservation_dir = Config::get()
-                    .storage_root
-                    .join("projects")
-                    .join(&project.slug)
-                    .join("file_reservations");
-                let mut artifacts_before = Vec::new();
-                for grant in first["granted"]
-                    .as_array()
-                    .expect("original grants")
-                    .iter()
-                    .chain(peer_response["granted"].as_array().expect("peer grants"))
-                {
-                    let path =
-                        mcp_agent_mail_core::reservation_artifact::find_reservation_artifact(
-                            &reservation_dir,
-                            grant["id"].as_i64().expect("grant id"),
+                let retry_project = &project_key;
+                let retry_agent = &original.name;
+                let (replay, changed) =
+                    while_reservation_recovery_blocks_writers(|retry_ctx| async move {
+                        let replay = keyed_reservation_response(
+                            &retry_ctx,
+                            retry_project,
+                            retry_agent,
+                            &paths,
+                            Some("lost-reply"),
                         )
-                        .expect("reservation artifact");
-                    let bytes = std::fs::read(&path).expect("artifact bytes");
-                    artifacts_before.push((path, bytes));
-                }
-
-                let replay = keyed_reservation_response(
-                    &ctx,
-                    &project_key,
-                    &original.name,
-                    &paths,
-                    Some("lost-reply"),
-                )
-                .await;
+                        .await;
+                        let changed = file_reservation_paths(
+                            &retry_ctx,
+                            retry_project.clone(),
+                            retry_agent.clone(),
+                            paths.iter().map(|path| (*path).to_string()).collect(),
+                            Some(7200),
+                            None,
+                            None,
+                            Some("lost-reply".to_string()),
+                        )
+                        .await
+                        .expect_err("changed TTL must conflict even when every path is held");
+                        (replay, changed)
+                    });
                 assert_eq!(replay["idempotent_replay"], true);
                 assert_eq!(replay["granted"], first["granted"]);
                 let conflicts = replay["conflicts"].as_array().expect("current conflicts");
@@ -4702,19 +5214,6 @@ mod tests {
                         .iter()
                         .all(|holder| holder["agent"] == peer.name)
                 }));
-
-                let changed = file_reservation_paths(
-                    &ctx,
-                    project_key.clone(),
-                    original.name,
-                    paths.iter().map(|path| (*path).to_string()).collect(),
-                    Some(7200),
-                    None,
-                    None,
-                    Some("lost-reply".to_string()),
-                )
-                .await
-                .expect_err("changed TTL must conflict even when every path is held");
                 assert_eq!(
                     changed.data.expect("typed key conflict")["error"]["type"],
                     "IDEMPOTENCY_KEY_CONFLICT"
@@ -4724,10 +5223,145 @@ mod tests {
                     .into_result()
                     .expect("active rows");
                 assert_eq!(active.len(), 2);
-                assert!(active.iter().all(|row| Some(row.agent_id) == peer.id));
-                for (path, bytes) in artifacts_before {
-                    assert_eq!(std::fs::read(path).expect("artifact after retries"), bytes);
-                }
+                assert!(
+                    active.iter().all(|row| {
+                        Some(row.agent_id) == peer.id
+                            && peer_response["granted"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|grant| {
+                                    grant["id"].as_i64() == row.id
+                                        && grant["expires_ts"] == micros_to_iso(row.expires_ts)
+                                })
+                    }),
+                    "released replay must preserve the current holder's IDs and expiry",
+                );
+                mcp_agent_mail_storage::wbq_flush();
+                assert_eq!(snapshot_artifacts(), artifacts_before);
+                assert_eq!(
+                    reservation_replay_activity(&cx, &pool, project_id).await,
+                    activity_before,
+                    "released replay and key conflict must not touch either agent",
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn reservation_replay_during_recovery_refuses_missing_active_coverage_without_healing() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let writer = get_db_pool().expect("db pool");
+                let pool = (*writer).clone();
+                drop(writer);
+                let project_key = format!("/tmp/reservation-replay-coverage-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.expect("project id");
+                let agent = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::new(cx.clone(), 1);
+                let first = keyed_reservation_response(
+                    &ctx,
+                    &project_key,
+                    &agent.name,
+                    &["src/lib.rs"],
+                    Some("missing-coverage"),
+                )
+                .await;
+                let id = first["granted"][0]["id"].as_i64().expect("original ID");
+                mcp_agent_mail_storage::wbq_flush();
+                let reservation_dir = Config::get()
+                    .storage_root
+                    .join("projects")
+                    .join(&project.slug)
+                    .join("file_reservations");
+                let artifact_path =
+                    mcp_agent_mail_core::reservation_artifact::find_reservation_artifact(
+                        &reservation_dir,
+                        id,
+                    )
+                    .expect("published original grant");
+                let bytes = std::fs::read(&artifact_path).expect("original artifact");
+                let retained = Config::get().storage_root.join("retained-reservation.json");
+                std::fs::rename(&artifact_path, &retained).expect("preserve missing artifact");
+                let activity_before = reservation_replay_activity(&cx, &pool, project_id).await;
+
+                let retry_project = &project_key;
+                let retry_agent = &agent.name;
+                let error = while_reservation_recovery_blocks_writers(|retry_ctx| async move {
+                    let read_pool = crate::idempotency::replay_read_pool(&retry_ctx)
+                        .await
+                        .expect("read existing receipts")
+                        .expect("initialized mailbox");
+                    let missing = file_reservation_paths_with_pool(
+                        &retry_ctx,
+                        read_pool,
+                        ReservationAcquireRequest {
+                            project_key: retry_project.clone(),
+                            agent_name: retry_agent.clone(),
+                            paths: vec!["src/probe-miss.rs".to_string()],
+                            ttl: 3600,
+                            is_exclusive: true,
+                            reason_str: String::new(),
+                            idempotency_key: Some("unseen-read-probe".to_string()),
+                        },
+                        true,
+                    )
+                    .await
+                    .expect("a read-probe miss must not enter mutation or archive healing");
+                    assert!(
+                        missing.is_none(),
+                        "a missing key needs normal write admission"
+                    );
+
+                    file_reservation_paths(
+                        &retry_ctx,
+                        retry_project.clone(),
+                        retry_agent.clone(),
+                        vec!["src/lib.rs".to_string()],
+                        None,
+                        None,
+                        None,
+                        Some("missing-coverage".to_string()),
+                    )
+                    .await
+                    .expect_err("an old receipt cannot certify missing current coverage")
+                });
+                let failure = archive_failure_data(error);
+                assert_eq!(failure["cause"], "archive_coverage_unconfirmed");
+                assert_eq!(failure["idempotent_replay"], true);
+                assert_eq!(failure["committed_reservation_ids"], json!([id]));
+                assert_eq!(failure["current_reservation_ids"], json!([id]));
+                mcp_agent_mail_storage::wbq_flush();
+                assert!(
+                    !artifact_path.exists(),
+                    "replay must not heal an active artifact",
+                );
+                assert!(
+                    mcp_agent_mail_core::reservation_artifact::find_reservation_artifact(
+                        &reservation_dir,
+                        id,
+                    )
+                    .is_none(),
+                    "replay must not publish a replacement generation artifact",
+                );
+                assert_eq!(std::fs::read(retained).expect("preserved artifact"), bytes);
+                assert_eq!(
+                    reservation_replay_activity(&cx, &pool, project_id).await,
+                    activity_before,
+                    "coverage refusal must not touch the caller",
+                );
+                let active = queries::get_active_reservations(&cx, &pool, project_id)
+                    .await
+                    .into_result()
+                    .expect("original active row");
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].id, Some(id));
+                assert_eq!(Some(active[0].agent_id), agent.id);
+                assert_eq!(
+                    micros_to_iso(active[0].expires_ts),
+                    first["granted"][0]["expires_ts"].as_str().unwrap(),
+                );
             });
         });
     }
@@ -5416,6 +6050,7 @@ mod tests {
             created_ts: 1,
             expires_ts,
             released_ts,
+            revision: 0,
         }
     }
 
@@ -5465,6 +6100,7 @@ mod tests {
             exclusive,
             released_ts,
             expires_ts: None,
+            revision: Some(0),
             generation: None,
         }
     }
@@ -5694,6 +6330,63 @@ mod tests {
         let mut released = row;
         released.released_ts = Some(mcp_agent_mail_db::now_micros());
         assert!(!confirms(&canonical, &released));
+    }
+
+    #[test]
+    fn guard_coverage_requires_the_current_reservation_revision() {
+        let mut row = reservation_row(
+            1,
+            7,
+            "src/**",
+            mcp_agent_mail_db::now_micros() + 60_000_000,
+            None,
+        );
+        row.revision = 2;
+        let canonical =
+            active_reservation_artifact_json("/abs/proj", "GreenCastle", &row, Some("aabbccdd"));
+        let confirms = |record: &Value, row: &mcp_agent_mail_db::FileReservationRow| {
+            active_artifact_confirms_guard_coverage(
+                record,
+                "/abs/proj",
+                "GreenCastle",
+                row,
+                "aabbccdd",
+            )
+        };
+        assert!(confirms(&canonical, &row));
+        for revision in [
+            json!(0),
+            json!(1),
+            json!(3),
+            json!(-1),
+            json!("2"),
+            Value::Null,
+        ] {
+            let mut stale = canonical.clone();
+            stale["revision"] = revision;
+            assert!(!confirms(&stale, &row));
+        }
+        let mut legacy = canonical;
+        legacy.as_object_mut().unwrap().remove("revision");
+        assert!(!confirms(&legacy, &row));
+        row.revision = 0;
+        assert!(confirms(&legacy, &row), "legacy zero remains readable");
+        row.revision = 2;
+        let mut view = archive_view(1, "GreenCastle", Some("src/**"), Some(true), None);
+        view.expires_ts = Some(row.expires_ts);
+        assert!(active_archive_artifact_diverges(
+            &view,
+            &row,
+            "GreenCastle",
+            None
+        ));
+        view.revision = Some(2);
+        assert!(!active_archive_artifact_diverges(
+            &view,
+            &row,
+            "GreenCastle",
+            None
+        ));
     }
 
     #[test]
@@ -6947,6 +7640,20 @@ mod tests {
                         .all(|row| row.created_ts > intent.created_ts),
                     "new grants must follow the durable intent, without clock sleeps"
                 );
+                if filter == "all" {
+                    // Isolate the creation boundary from session revival. The
+                    // separate foreground regression below exercises a real
+                    // re-registration and renewal after a broad intent.
+                    let conn = pool.acquire(&cx).await.into_result().unwrap();
+                    conn.execute_sync(
+                        "UPDATE agents SET last_active_ts = ? WHERE id = ?",
+                        &[
+                            mcp_agent_mail_db::sqlmodel::Value::BigInt(intent.created_ts),
+                            mcp_agent_mail_db::sqlmodel::Value::BigInt(holder_id),
+                        ],
+                    )
+                    .expect("creation-cutoff fixture keeps its original session");
+                }
 
                 mcp_agent_mail_storage::wbq_flush();
                 mcp_agent_mail_storage::flush_async_commits();
@@ -7037,6 +7744,171 @@ mod tests {
     #[test]
     fn replay_release_intent_preserves_later_same_agent_leases_id_filtered() {
         assert_release_replay_preserves_later_same_agent_leases("ids");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn foreground_release_replay_preserves_a_revived_holders_renewed_lease() {
+        for revived in [false, true] {
+            with_serialized_reservations(|| {
+                run_async(|cx| async move {
+                    let config = Config::get();
+                    let pool = get_db_pool().expect("mailbox pool");
+                    let project_key = format!("/tmp/release-revival-{revived}-{}", unique_suffix());
+                    let project = ensure_project(&cx, &pool, &project_key).await;
+                    let project_id = project.id.unwrap();
+                    let holder = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                    let trigger = register_agent(&cx, &pool, project_id, "GreenStone").await;
+                    let ctx = McpContext::new(cx.clone(), 1);
+                    let granted = keyed_reservation_response(
+                        &ctx,
+                        &project_key,
+                        &holder.name,
+                        &["src/held.rs"],
+                        None,
+                    )
+                    .await;
+                    let id = granted["granted"][0]["id"].as_i64().unwrap();
+                    let original = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                        .await
+                        .into_result()
+                        .expect("original lease");
+                    append_release_intent(
+                        &config,
+                        &project_key,
+                        &holder.name,
+                        None,
+                        None,
+                        "release_reservations",
+                        "database is locked",
+                    )
+                    .expect("queue original session's broad closeout");
+                    let intent = read_queued_release_intents(&config).unwrap().remove(0);
+                    assert!(original[0].created_ts <= intent.created_ts);
+                    if revived {
+                        // Registration persists a new session heartbeat even
+                        // when the normal tool-touch throttle is still warm.
+                        let returning = register_agent(&cx, &pool, project_id, &holder.name).await;
+                        assert_eq!(returning.id, holder.id);
+                        assert!(returning.last_active_ts > intent.created_ts);
+                        let renewal = renew_file_reservations(
+                            &ctx,
+                            project_key.clone(),
+                            holder.name.clone(),
+                            Some(600),
+                            None,
+                            Some(vec![id]),
+                        )
+                        .await
+                        .expect("real tool renews older lease after revival");
+                        let renewal: Value = serde_json::from_str(&renewal).unwrap();
+                        assert_eq!(renewal["renewed"], 1);
+                    }
+                    let before = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                        .await
+                        .into_result()
+                        .expect("lease before foreground replay");
+                    assert_eq!(before[0].created_ts, original[0].created_ts);
+                    if revived {
+                        assert!(before[0].expires_ts > original[0].expires_ts);
+                    }
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let directory = config
+                        .storage_root
+                        .join("projects")
+                        .join(&project.slug)
+                        .join("file_reservations");
+                    let artifact =
+                        mcp_agent_mail_core::reservation_artifact::find_reservation_artifact(
+                            &directory, id,
+                        )
+                        .expect("live lease artifact");
+                    let active_bytes = std::fs::read(&artifact).unwrap();
+
+                    // Another actor's valid empty release triggers the actual
+                    // foreground replay path without touching this holder.
+                    let response = release_file_reservations(
+                        &ctx,
+                        project_key.clone(),
+                        trigger.name.clone(),
+                        None,
+                        Some(vec![]),
+                    )
+                    .await
+                    .expect("foreground replay trigger");
+                    let response: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(response["released"], 0);
+                    assert_eq!(
+                        read_queued_release_intents(&config).unwrap(),
+                        [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                    );
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let after = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                        .await
+                        .into_result()
+                        .expect("authoritative lease after replay");
+                    let conn = pool.acquire(&cx).await.into_result().unwrap();
+                    let ledger = conn
+                        .query_sync(
+                            "SELECT reservation_id FROM file_reservation_releases \
+                             WHERE reservation_id = ?",
+                            &[mcp_agent_mail_db::sqlmodel::Value::BigInt(id)],
+                        )
+                        .expect("release ledger");
+                    assert_eq!(ledger.len(), usize::from(!revived));
+                    drop(conn);
+                    if revived {
+                        assert_eq!(
+                            serde_json::to_value(after).unwrap(),
+                            serde_json::to_value(before).unwrap(),
+                            "an older broad closeout cannot revoke renewed work"
+                        );
+                        assert_eq!(std::fs::read(&artifact).unwrap(), active_bytes);
+                        // A later explicitly scoped durable release still has
+                        // authority over this exact older lease.
+                        append_release_intent(
+                            &config,
+                            &project_key,
+                            &holder.name,
+                            None,
+                            Some(vec![id]),
+                            "release_reservations",
+                            "database is locked",
+                        )
+                        .expect("queue narrow closeout after revival");
+                        release_file_reservations(
+                            &ctx,
+                            project_key.clone(),
+                            trigger.name.clone(),
+                            None,
+                            Some(vec![]),
+                        )
+                        .await
+                        .expect("narrow intent remains replayable");
+                        assert_eq!(
+                            read_queued_release_intents(&config).unwrap(),
+                            [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                        );
+                    } else {
+                        assert!(after[0].released_ts.is_some());
+                    }
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let released: Value =
+                        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+                    assert!(released["released_ts"].as_str().is_some());
+                    assert!(
+                        queries::get_active_reservations(&cx, &pool, project_id)
+                            .await
+                            .into_result()
+                            .unwrap()
+                            .is_empty()
+                    );
+                });
+            });
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -7518,6 +8390,553 @@ mod tests {
     }
 
     #[test]
+    fn release_replay_cancellation_does_not_change_foreground_queue_policy() {
+        let cancelled = McpError::request_cancelled();
+        assert!(!mcp_error_supports_release_intent(&cancelled));
+        assert!(release_intent_replay_error(cancelled).1);
+        let missing = db_error_to_mcp_error(DbError::not_found("Agent", "missing"));
+        assert!(!release_intent_replay_error(missing).1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_release_replay_preserves_intents_before_and_during_lookup() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        for stage in [
+            "before_replay",
+            "project_lookup",
+            "agent_lookup",
+            "reservation_lookup",
+        ] {
+            for request_token in [false, true] {
+                crate::test_support::with_isolated_mailbox(
+                    &RESERVATION_TEST_LOCK,
+                    "release-replay-cancellation",
+                    &[("DATABASE_POOL_SIZE", "1"), ("DATABASE_MAX_OVERFLOW", "0")],
+                    |_| {
+                        run_async(|cx| async move {
+                            let pool = get_db_pool().expect("real mailbox pool");
+                            let project =
+                                ensure_project(&cx, &pool, "/tmp/release-replay-cancellation")
+                                    .await;
+                            let project_id = project.id.unwrap();
+                            let holder = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                            let healthy = McpContext::new(cx.clone(), 1);
+                            let grants = keyed_reservation_response(
+                                &healthy,
+                                &project.human_key,
+                                &holder.name,
+                                &["src/path.rs", "src/id.rs"],
+                                None,
+                            )
+                            .await;
+                            let ids: Vec<i64> = grants["granted"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|grant| grant["id"].as_i64().unwrap())
+                                .collect();
+                            assert_eq!(ids.len(), 2);
+                            let before = queries::get_reservations_by_ids(&cx, &pool, &ids)
+                                .await
+                                .into_result()
+                                .expect("original leases");
+                            let selected_id = before
+                                .iter()
+                                .find(|row| row.path_pattern == "src/id.rs")
+                                .expect("explicit ID release target")
+                                .id
+                                .unwrap();
+                            let config = Config::get();
+                            for (paths, selected_ids) in [
+                                (Some(vec!["src/path.rs".to_string()]), None),
+                                (None, Some(vec![selected_id])),
+                            ] {
+                                append_release_intent(
+                                    &config,
+                                    &project.human_key,
+                                    &holder.name,
+                                    paths,
+                                    selected_ids,
+                                    "release_reservations",
+                                    "accepted before the replay request",
+                                )
+                                .expect("persist real durable release intent");
+                            }
+                            let pending = read_queued_release_intents(&config).unwrap();
+                            assert_eq!(pending.len(), 2);
+                            let log = release_intent_log_path(&config);
+                            let journal_before = std::fs::read(&log).unwrap();
+                            mcp_agent_mail_storage::wbq_flush();
+                            mcp_agent_mail_storage::flush_async_commits();
+                            let directory = config
+                                .storage_root
+                                .join("projects")
+                                .join(&project.slug)
+                                .join("file_reservations");
+                            let artifacts: Vec<_> = ids.iter().map(|id| {
+                                let path = mcp_agent_mail_core::reservation_artifact::find_reservation_artifact(
+                                    &directory, *id,
+                                ).expect("active lease artifact");
+                                let bytes = std::fs::read(&path).unwrap();
+                                (path, bytes)
+                            }).collect();
+
+                            // Force the selected real await by clearing only
+                            // this mailbox's cache and priming earlier lookups.
+                            let cache = mcp_agent_mail_db::cache::read_cache();
+                            let scope = pool.sqlite_identity_key();
+                            cache.invalidate_scope(&scope);
+                            let project_cached =
+                                matches!(stage, "agent_lookup" | "reservation_lookup");
+                            if project_cached {
+                                queries::get_project_by_slug(&cx, &pool, &project.slug)
+                                    .await
+                                    .into_result()
+                                    .expect("prime project lookup");
+                            }
+                            assert_eq!(
+                                cache.get_project_scoped(&scope, &project.slug).is_some(),
+                                project_cached,
+                            );
+                            if stage == "reservation_lookup" {
+                                queries::get_agent(&cx, &pool, project_id, &holder.name)
+                                    .await
+                                    .into_result()
+                                    .expect("prime agent lookup");
+                            }
+                            assert_eq!(
+                                cache
+                                    .get_agent_scoped(&scope, project_id, &holder.name)
+                                    .is_some(),
+                                stage == "reservation_lookup",
+                            );
+
+                            let request_cx = Cx::for_testing();
+                            let ctx = McpContext::new(request_cx.clone(), 2);
+                            let cancel = || {
+                                if request_token {
+                                    assert!(ctx.request_cancellation().cancel());
+                                } else {
+                                    request_cx.set_cancel_requested(true);
+                                }
+                            };
+                            if stage == "before_replay" {
+                                cancel();
+                                let error = release_file_reservations(
+                                    &ctx,
+                                    project.human_key.clone(),
+                                    holder.name.clone(),
+                                    None,
+                                    Some(vec![ids[0]]),
+                                )
+                                .await
+                                .expect_err("cancelled foreground release cannot enqueue");
+                                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                                replay_queued_release_intents(&ctx, &pool, &config).await;
+                            } else {
+                                let held = pool
+                                    .acquire(&cx)
+                                    .await
+                                    .into_result()
+                                    .expect("hold sole checkout before selected lookup");
+                                let mut waiting = std::pin::pin!(replay_queued_release_intents(
+                                    &ctx, &pool, &config,
+                                ));
+                                {
+                                    let mut context = Context::from_waker(Waker::noop());
+                                    assert!(
+                                        matches!(
+                                            waiting.as_mut().poll(&mut context),
+                                            Poll::Pending
+                                        ),
+                                        "actual {stage} must wait for the occupied checkout"
+                                    );
+                                }
+                                cancel();
+                                drop(held);
+                                asupersync::time::timeout(
+                                    cx.now(),
+                                    Duration::from_secs(5),
+                                    waiting,
+                                )
+                                .await
+                                .expect("cancelled replay leaves the wait promptly");
+                            }
+
+                            assert_eq!(
+                                std::fs::read(&log).unwrap(),
+                                journal_before,
+                                "{stage}, request_token={request_token}: cancellation publishes no replay marker"
+                            );
+                            assert_eq!(read_queued_release_intents(&config).unwrap(), pending);
+                            assert!(
+                                !cx.is_cancel_requested(),
+                                "cancellation stays request-scoped"
+                            );
+                            let unchanged = queries::get_reservations_by_ids(&cx, &pool, &ids)
+                                .await
+                                .into_result()
+                                .expect("authoritative leases after cancellation");
+                            assert_eq!(
+                                serde_json::to_value(unchanged).unwrap(),
+                                serde_json::to_value(&before).unwrap()
+                            );
+                            let conn = pool
+                                .acquire(&cx)
+                                .await
+                                .into_result()
+                                .expect("inspect ledger");
+                            let ledger = conn
+                                .query_sync(
+                                    "SELECT reservation_id FROM file_reservation_releases",
+                                    &[],
+                                )
+                                .expect("no cancelled release commits");
+                            assert!(ledger.is_empty());
+                            drop(conn);
+                            for (path, bytes) in &artifacts {
+                                assert_eq!(&std::fs::read(path).unwrap(), bytes);
+                            }
+
+                            replay_queued_release_intents(&healthy, &pool, &config).await;
+                            assert_eq!(
+                                read_queued_release_intents(&config).unwrap(),
+                                [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                            );
+                            let released = queries::get_reservations_by_ids(&cx, &pool, &ids)
+                                .await
+                                .into_result()
+                                .expect("healthy replay releases accepted work");
+                            assert_eq!(released.len(), 2);
+                            assert!(released.iter().all(|row| row.released_ts.is_some()));
+                            let conn = pool.acquire(&cx).await.into_result().unwrap();
+                            let ledger = conn.query_sync(
+                                "SELECT reservation_id FROM file_reservation_releases ORDER BY reservation_id", &[],
+                            ).expect("durable release ledger");
+                            let mut expected_ids = ids.clone();
+                            expected_ids.sort_unstable();
+                            assert_eq!(
+                                ledger
+                                    .iter()
+                                    .map(|row| row.get_named::<i64>("reservation_id").unwrap())
+                                    .collect::<Vec<_>>(),
+                                expected_ids,
+                            );
+                            drop(conn);
+                            mcp_agent_mail_storage::wbq_flush();
+                            mcp_agent_mail_storage::flush_async_commits();
+                            for (path, _) in &artifacts {
+                                let terminal: Value =
+                                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                                assert!(terminal["released_ts"].as_str().is_some());
+                            }
+                            let completed = std::fs::read(&log).unwrap();
+                            replay_queued_release_intents(&healthy, &pool, &config).await;
+                            assert_eq!(std::fs::read(log).unwrap(), completed);
+                        });
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn release_retry_exhaustion_preserves_the_inner_error_policy() {
+        let wrap = |inner| DbError::RetryBudgetExhausted {
+            operation: "release_reservations_select",
+            attempts: 1,
+            budget: 1,
+            elapsed_ms: 0,
+            inner: Box::new(inner),
+        };
+        assert!(db_error_supports_release_intent(&wrap(wrap(
+            DbError::ResourceBusy("database is locked".to_string())
+        ))));
+        for error in [
+            DbError::not_found("Agent", "missing"),
+            DbError::invalid("paths", "invalid release scope"),
+            DbError::Internal("unclassified failure".to_string()),
+        ] {
+            assert!(!db_error_supports_release_intent(&wrap(wrap(error))));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn release_retry_exhaustion_keeps_intents_until_database_recovers() {
+        // Retry settings are process-wide LazyLocks. Use a private process to
+        // exercise actual native writer contention with a single attempt.
+        const CHILD: &str = "AM_TEST_RELEASE_RETRY_EXHAUSTION_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test");
+        if std::env::var(CHILD).as_deref() != Ok(name) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, name)
+                .env("FSQLITE_CONCURRENT_RETRIES", "0")
+                .env("FSQLITE_CONCURRENT_MODE", "false")
+                .output()
+                .expect("run isolated release contention test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "isolated release contention test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        crate::test_support::with_isolated_mailbox(
+            &RESERVATION_TEST_LOCK,
+            "release-retry-exhaustion",
+            &[
+                ("DATABASE_POOL_SIZE", "1"),
+                ("DATABASE_MAX_OVERFLOW", "0"),
+                ("FSQLITE_CONCURRENT_RETRIES", "0"),
+                ("FSQLITE_CONCURRENT_MODE", "false"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+            ],
+            |mailbox| {
+                run_async(|cx| async move {
+                    let config = Config::get();
+                    let pool = get_db_pool().expect("real mailbox pool");
+                    let project = ensure_project(&cx, &pool, "/tmp/release-retry-exhaustion").await;
+                    let project_id = project.id.unwrap();
+                    let holder = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                    let peer = register_agent(&cx, &pool, project_id, "GreenStone").await;
+                    let holder_ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let peer_ctx =
+                        McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
+                    crate::session_identity::bind(
+                        &holder_ctx,
+                        project_id,
+                        holder.id.unwrap(),
+                        &holder.name,
+                    );
+                    crate::session_identity::bind(
+                        &peer_ctx,
+                        project_id,
+                        peer.id.unwrap(),
+                        &peer.name,
+                    );
+                    let grant = keyed_reservation_response(
+                        &holder_ctx,
+                        &project.human_key,
+                        &holder.name,
+                        &["src/owned.rs"],
+                        None,
+                    )
+                    .await;
+                    let id = grant["granted"][0]["id"].as_i64().unwrap();
+                    let peer_grant = keyed_reservation_response(
+                        &peer_ctx,
+                        &project.human_key,
+                        &peer.name,
+                        &["src/peer.rs"],
+                        None,
+                    )
+                    .await;
+                    let peer_id = peer_grant["granted"][0]["id"].as_i64().unwrap();
+                    let before = queries::get_reservations_by_ids(&cx, &pool, &[id, peer_id])
+                        .await
+                        .into_result()
+                        .expect("original leases");
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let directory = config
+                        .storage_root
+                        .join("projects")
+                        .join(&project.slug)
+                        .join("file_reservations");
+                    let artifacts: Vec<_> = [id, peer_id].into_iter().map(|id| {
+                        let path = mcp_agent_mail_core::reservation_artifact::find_reservation_artifact(
+                            &directory, id,
+                        ).expect("active lease artifact");
+                        let bytes = std::fs::read(&path).unwrap();
+                        (path, bytes)
+                    }).collect();
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("warm sole checkout");
+                    conn.execute_sync("PRAGMA busy_timeout = 0", &[])
+                        .expect("bounded native lock failure");
+                    drop(conn);
+                    let blocker = mcp_agent_mail_db::DbConn::open_file(
+                        mailbox.database_path.to_str().unwrap(),
+                    )
+                    .expect("independent native writer");
+                    blocker
+                        .execute_raw("BEGIN IMMEDIATE")
+                        .expect("hold writer lock");
+
+                    let error = match queries::release_reservations(
+                        &cx,
+                        &pool,
+                        project_id,
+                        holder.id.unwrap(),
+                        None,
+                        Some(&[id]),
+                    )
+                    .await
+                    {
+                        Outcome::Err(error) => error,
+                        other => panic!("competing writer must exhaust the release: {other:?}"),
+                    };
+                    assert!(
+                        matches!(
+                            &error,
+                            DbError::RetryBudgetExhausted {
+                                operation: "release_reservations_select",
+                                attempts: 1,
+                                budget: 1,
+                                ..
+                            }
+                        ),
+                        "expected real native retry exhaustion, got {error:?}"
+                    );
+                    let unauthorized = release_file_reservations(
+                        &holder_ctx,
+                        project.human_key.clone(),
+                        peer.name.clone(),
+                        None,
+                        Some(vec![peer_id]),
+                    )
+                    .await
+                    .expect_err("contention cannot authorize another holder's release");
+                    assert_eq!(
+                        crate::tool_error_code(&unauthorized),
+                        Some("SESSION_IDENTITY_MISMATCH")
+                    );
+                    assert_eq!(
+                        read_queued_release_intents(&config).unwrap(),
+                        [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                    );
+                    let response = release_file_reservations(
+                        &holder_ctx,
+                        project.human_key.clone(),
+                        holder.name.clone(),
+                        None,
+                        Some(vec![id]),
+                    )
+                    .await
+                    .expect("actual exhausted release must queue durably");
+                    let response: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(response["queued"], true);
+                    assert_eq!(response["released"], 0);
+                    let pending = read_queued_release_intents(&config).unwrap();
+                    assert_eq!(pending.len(), 1);
+                    // The read-only view leaves `failure` out; the hashed record carries it.
+                    let queued = std::fs::read_to_string(release_intent_log_path(&config))
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                        .find(|record| record["intent_id"] == pending[0].intent_id)
+                        .expect("the queued intent is in the durable log");
+                    // The listing observes committed state while the writer is
+                    // held; only the actual release needs writer admission.
+                    assert_eq!(queued["failure"]["stage"], "release_reservations");
+                    assert!(
+                        queued["failure"]["error_detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("retry budget exhausted")
+                    );
+                    replay_queued_release_intents(&holder_ctx, &pool, &config).await;
+                    assert_eq!(read_queued_release_intents(&config).unwrap(), pending);
+                    let log = release_intent_log_path(&config);
+                    let read_markers = || {
+                        std::fs::read_to_string(&log)
+                            .unwrap()
+                            .lines()
+                            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                            .filter(|record| record["kind"] == RELEASE_INTENT_REPLAY_KIND)
+                            .collect::<Vec<_>>()
+                    };
+                    let failed = read_markers();
+                    assert_eq!(failed.len(), 1);
+                    assert_eq!(failed[0]["status"], "failed");
+                    assert!(
+                        failed[0]["error_detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("retry budget exhausted")
+                    );
+                    let unchanged = queries::get_reservations_by_ids(&cx, &pool, &[id, peer_id])
+                        .await
+                        .into_result()
+                        .expect("read while writer is held");
+                    assert_eq!(
+                        serde_json::to_value(&unchanged).unwrap(),
+                        serde_json::to_value(&before).unwrap()
+                    );
+                    for (path, bytes) in &artifacts {
+                        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+                    }
+
+                    blocker
+                        .execute_raw("ROLLBACK")
+                        .expect("release native writer lock");
+                    drop(blocker);
+                    release_file_reservations(
+                        &peer_ctx,
+                        project.human_key.clone(),
+                        peer.name.clone(),
+                        None,
+                        Some(vec![]),
+                    )
+                    .await
+                    .expect("successful tool call replays the accepted closeout");
+                    assert_eq!(
+                        read_queued_release_intents(&config).unwrap(),
+                        [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                    );
+                    let completed = read_markers();
+                    assert_eq!(completed.len(), 2);
+                    assert_eq!(completed[1]["status"], "replayed");
+                    assert_eq!(completed[1]["released"], 1);
+                    assert_eq!(completed[1]["intent_id"], pending[0].intent_id);
+                    assert_eq!(
+                        completed[1]["intent_content_sha256"],
+                        pending[0].content_sha256
+                    );
+                    let after = queries::get_reservations_by_ids(&cx, &pool, &[id, peer_id])
+                        .await
+                        .into_result()
+                        .expect("recovered authoritative leases");
+                    let released = after.iter().find(|row| row.id == Some(id)).unwrap();
+                    assert!(released.released_ts.is_some());
+                    let retained = after.iter().find(|row| row.id == Some(peer_id)).unwrap();
+                    let original_peer = before.iter().find(|row| row.id == Some(peer_id)).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(retained).unwrap(),
+                        serde_json::to_value(original_peer).unwrap()
+                    );
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let archived: Value =
+                        serde_json::from_slice(&std::fs::read(&artifacts[0].0).unwrap()).unwrap();
+                    assert!(archived["released_ts"].as_str().is_some());
+                    assert_eq!(std::fs::read(&artifacts[1].0).unwrap(), artifacts[1].1);
+                    replay_queued_release_intents(&holder_ctx, &pool, &config).await;
+                    assert_eq!(
+                        read_markers(),
+                        completed,
+                        "completed release is not retried"
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
     fn release_intent_reader_suppresses_replayed_intents() {
         with_serialized_reservations(|| {
             let config = Config::get();
@@ -7807,6 +9226,7 @@ mod tests {
                         assert_eq!(outage_config.min_connections, 1);
                         assert_eq!(outage_config.max_connections, 1);
                         assert_eq!(outage_config.acquire_timeout_ms, 1_000);
+                        crate::test_support::prepare_mailbox_before_outage(&cx).await;
                         let outage_pool = get_db_pool().expect("healthy configured mailbox");
                         assert_ne!(outage_pool.sqlite_path(), pool.sqlite_path());
                         let outage_engine = outage_pool.engine_identity_key();
@@ -8422,6 +9842,7 @@ mod tests {
             created_ts: 0,
             expires_ts: 1,
             released_ts: None,
+            revision: 0,
         };
         let empty_paths: Vec<String> = Vec::new();
         let empty_ids: Vec<i64> = Vec::new();
@@ -8524,6 +9945,1404 @@ mod tests {
                 assert_eq!(parsed["released"].as_i64(), Some(1));
             });
         });
+    }
+
+    struct ForceReleaseFixture {
+        project: ProjectRow,
+        holder: AgentRow,
+        actor: AgentRow,
+        reservation: FileReservationRow,
+    }
+
+    async fn inactive_force_release_fixture(
+        cx: &Cx,
+        pool: &DbPool,
+        project_key: &str,
+        path: &str,
+    ) -> ForceReleaseFixture {
+        let project = ensure_project(cx, pool, project_key).await;
+        let project_id = project.id.expect("project id");
+        let mut holder = register_agent(cx, pool, project_id, "AmberRiver").await;
+        let actor = register_agent(cx, pool, project_id, "BlueLake").await;
+        let reservation = create_test_reservation(
+            cx,
+            pool,
+            project_id,
+            holder.id.expect("holder id"),
+            path,
+            3600,
+            true,
+        )
+        .await;
+        let conn = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("fixture connection");
+        conn.execute_sync(
+            "UPDATE agents SET last_active_ts = 1 WHERE id = ?",
+            &[SqlValue::BigInt(holder.id.expect("holder id"))],
+        )
+        .expect("seed old holder heartbeat");
+        holder.last_active_ts = 1;
+        ForceReleaseFixture {
+            project,
+            holder,
+            actor,
+            reservation,
+        }
+    }
+
+    async fn inactive_automatic_release_fixture(
+        cx: &Cx,
+        pool: &DbPool,
+        project_key: &str,
+        path: &str,
+    ) -> ForceReleaseFixture {
+        let mut fixture = inactive_force_release_fixture(cx, pool, project_key, path).await;
+        // The decision observed this old lease before the holder went silent.
+        // Keep the manual force-release fixture's independent age heuristics
+        // unchanged: automatic release additionally binds inference chronology.
+        fixture.reservation.created_ts = fixture.holder.last_active_ts;
+        let conn = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("fixture writer");
+        conn.execute_sync(
+            "UPDATE file_reservations SET created_ts = ? WHERE id = ?",
+            &[
+                SqlValue::BigInt(fixture.reservation.created_ts),
+                SqlValue::BigInt(fixture.reservation.id.expect("reservation id")),
+            ],
+        )
+        .expect("age lease consistently with observed inactivity");
+        fixture
+    }
+
+    async fn assert_force_release_preserves_claim(cx: &Cx, pool: &DbPool, id: i64) {
+        let rows = queries::get_reservations_by_ids(cx, pool, &[id])
+            .await
+            .into_result()
+            .expect("read preserved lease");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].released_ts.is_none(),
+            "lease must remain unreleased"
+        );
+        let conn = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("ledger connection");
+        let markers = conn
+            .query_sync(
+                "SELECT reservation_id FROM file_reservation_releases WHERE reservation_id = ?",
+                &[SqlValue::BigInt(id)],
+            )
+            .expect("read release ledger");
+        assert!(
+            markers.is_empty(),
+            "refusal must not publish a release marker"
+        );
+    }
+
+    fn force_release_history_fixture(tail: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("workspace");
+        let target = dir.path().join("target.rs");
+        std::fs::write(&target, "fn target() {}\n").expect("write reserved file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .expect("open reserved file")
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .expect("set old filesystem activity");
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("main");
+        let repo = git2::Repository::init_opts(dir.path(), &options).expect("fixture repo");
+        let blob = repo.blob(b"fn target() {}\n").expect("fixture blob");
+        let mut builder = repo.treebuilder(None).expect("fixture tree builder");
+        builder
+            .insert("target.rs", blob, 0o100_644)
+            .expect("tree entry");
+        let tree_id = builder.write().expect("write fixture tree");
+        let tree = repo.find_tree(tree_id).expect("fixture tree");
+        let mut head = None;
+        for sequence in 0..=tail {
+            let seconds = 1_700_000_000 + i64::try_from(sequence).expect("fixture depth");
+            let signature = git2::Signature::new(
+                "Force Release Test",
+                "force-release@example.com",
+                &git2::Time::new(seconds, 0),
+            )
+            .expect("fixture signature");
+            let parent = head.map(|id| repo.find_commit(id).expect("fixture parent"));
+            let parents: Vec<_> = parent.iter().collect();
+            head = Some(
+                repo.commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    "unchanged reserved file",
+                    &tree,
+                    &parents,
+                )
+                .expect("fixture commit"),
+            );
+        }
+        dir
+    }
+
+    fn force_release_recent_deletion_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("workspace");
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("main");
+        let repo = git2::Repository::init_opts(dir.path(), &options).expect("fixture repo");
+        let blob = repo.blob(b"previous content\n").expect("fixture blob");
+        let mut builder = repo.treebuilder(None).expect("fixture tree builder");
+        builder
+            .insert("target.rs", blob, 0o100_644)
+            .expect("tree entry");
+        let first_tree_id = builder.write().expect("write initial tree");
+        let first_tree = repo.find_tree(first_tree_id).expect("initial tree");
+        let old_signature = git2::Signature::new(
+            "Force Release Test",
+            "force-release@example.com",
+            &git2::Time::new(1_700_000_000, 0),
+        )
+        .expect("old signature");
+        let first = repo
+            .commit(
+                Some("HEAD"),
+                &old_signature,
+                &old_signature,
+                "old reserved path",
+                &first_tree,
+                &[],
+            )
+            .expect("old commit");
+        let parent = repo.find_commit(first).expect("parent");
+        let empty_tree_id = repo
+            .treebuilder(None)
+            .expect("empty fixture tree")
+            .write()
+            .expect("write empty tree");
+        let empty_tree = repo.find_tree(empty_tree_id).expect("empty tree");
+        let recent_signature = git2::Signature::new(
+            "Force Release Test",
+            "force-release@example.com",
+            &git2::Time::new(mcp_agent_mail_db::now_micros() / 1_000_000, 0),
+        )
+        .expect("recent signature");
+        repo.commit(
+            Some("HEAD"),
+            &recent_signature,
+            &recent_signature,
+            "recent deletion",
+            &empty_tree,
+            &[&parent],
+        )
+        .expect("recent deletion commit");
+        dir
+    }
+
+    #[test]
+    fn force_release_refuses_recent_filesystem_or_deleted_path_git_activity() {
+        for recent_git in [false, true] {
+            with_serialized_reservations(|| {
+                let workspace = if recent_git {
+                    force_release_recent_deletion_fixture()
+                } else {
+                    let workspace = force_release_history_fixture(0);
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(workspace.path().join("target.rs"))
+                        .expect("reserved file")
+                        .set_modified(SystemTime::now())
+                        .expect("set recent filesystem activity");
+                    workspace
+                };
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let fixture = inactive_force_release_fixture(
+                        &cx,
+                        &pool,
+                        &workspace.path().to_string_lossy(),
+                        "target.rs",
+                    )
+                    .await;
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let error = force_release_file_reservation(
+                        &McpContext::new(cx.clone(), 1),
+                        fixture.project.human_key,
+                        fixture.actor.name,
+                        id,
+                        None,
+                        Some(false),
+                    )
+                    .await
+                    .expect_err("recent activity preserves the live lease");
+                    let data = error.data.expect("refusal data");
+                    assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
+                    let expected = if recent_git {
+                        "git_activity_recent"
+                    } else {
+                        "filesystem_activity_recent"
+                    };
+                    assert!(
+                        data["error"]["data"]["stale_reasons"]
+                            .as_array()
+                            .expect("reasons")
+                            .contains(&json!(expected)),
+                        "{data}"
+                    );
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn force_release_directory_lease_preserves_recent_nested_rename() {
+        for recent_rename in [true, false] {
+            with_serialized_reservations(|| {
+                let workspace = tempfile::tempdir().expect("directory workspace");
+                let root = workspace.path().join("src");
+                let nested = root.join("nested");
+                let original = nested.join("original.rs");
+                std::fs::create_dir_all(&nested).expect("nested directory");
+                std::fs::write(&original, "old file contents\n").expect("reserved descendant");
+                let old = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+                let mut timestamp_options = std::fs::OpenOptions::new();
+                timestamp_options.read(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt as _;
+                    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+                    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                    timestamp_options
+                        .access_mode(FILE_WRITE_ATTRIBUTES)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+                }
+                for path in [&original, &nested, &root] {
+                    timestamp_options
+                        .open(path)
+                        .expect("open fixture entry")
+                        .set_times(std::fs::FileTimes::new().set_modified(old))
+                        .expect("backdate fixture entry");
+                }
+                let current = if recent_rename {
+                    let renamed = nested.join("renamed.rs");
+                    std::fs::rename(&original, &renamed).expect("rename within reserved directory");
+                    assert!(
+                        std::fs::metadata(&nested).unwrap().modified().unwrap() > old,
+                        "the rename must change the nested directory timestamp"
+                    );
+                    renamed
+                } else {
+                    original
+                };
+                assert_eq!(
+                    std::fs::metadata(&current).unwrap().modified().unwrap(),
+                    old
+                );
+                assert_eq!(std::fs::metadata(&root).unwrap().modified().unwrap(), old);
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let fixture = inactive_force_release_fixture(
+                        &cx,
+                        &pool,
+                        &workspace.path().to_string_lossy(),
+                        "src",
+                    )
+                    .await;
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let result = force_release_file_reservation(
+                        &McpContext::new(cx.clone(), 1),
+                        fixture.project.human_key,
+                        fixture.actor.name,
+                        id,
+                        None,
+                        Some(false),
+                    )
+                    .await;
+                    if recent_rename {
+                        let data = result
+                            .expect_err("nested rename activity must preserve the live lease")
+                            .data
+                            .expect("refusal data");
+                        assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
+                        assert!(
+                            data["error"]["data"]["stale_reasons"]
+                                .as_array()
+                                .expect("reasons")
+                                .contains(&json!("filesystem_activity_recent")),
+                            "{data}"
+                        );
+                        assert_force_release_preserves_claim(&cx, &pool, id).await;
+                    } else {
+                        let response: Value = serde_json::from_str(
+                            &result.expect("a quiet directory remains releasable"),
+                        )
+                        .expect("release response");
+                        assert_eq!(response["released"], 1, "{response}");
+                        let released = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                            .await
+                            .into_result()
+                            .expect("read quiet directory release");
+                        assert_eq!(released.len(), 1);
+                        assert!(released[0].released_ts.is_some_and(|ts| ts > 0));
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn force_release_refuses_unavailable_workspace_but_releases_expired_lease() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let parent = tempfile::tempdir().expect("parent");
+                let missing = parent.path().join("unavailable");
+                let fixture = inactive_force_release_fixture(
+                    &cx,
+                    &pool,
+                    &missing.to_string_lossy(),
+                    "target.rs",
+                )
+                .await;
+                let id = fixture.reservation.id.expect("reservation id");
+                let ctx = McpContext::new(cx.clone(), 1);
+                let error = force_release_file_reservation(
+                    &ctx,
+                    fixture.project.human_key.clone(),
+                    fixture.actor.name.clone(),
+                    id,
+                    None,
+                    Some(false),
+                )
+                .await
+                .expect_err("missing workspace cannot prove inactivity");
+                let data = error.data.expect("refusal data");
+                assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
+                assert!(
+                    data["error"]["data"]["stale_reasons"]
+                        .as_array()
+                        .expect("reasons")
+                        .contains(&json!("workspace_unavailable"))
+                );
+                assert_force_release_preserves_claim(&cx, &pool, id).await;
+
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("expire connection");
+                conn.execute_sync(
+                    "UPDATE file_reservations SET expires_ts = 1 WHERE id = ?",
+                    &[SqlValue::BigInt(id)],
+                )
+                .expect("expire lease");
+                drop(conn);
+                let response = force_release_file_reservation(
+                    &ctx,
+                    fixture.project.human_key,
+                    fixture.actor.name,
+                    id,
+                    None,
+                    Some(false),
+                )
+                .await
+                .expect("expiry does not require workspace activity");
+                let response: Value = serde_json::from_str(&response).expect("response JSON");
+                assert_eq!(response["released"], 1);
+                assert!(
+                    response["reservation"]["stale_reasons"]
+                        .as_array()
+                        .expect("expiry reasons")
+                        .contains(&json!("lease_expired"))
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn force_release_refuses_incomplete_deep_history() {
+        with_serialized_reservations(|| {
+            let workspace = force_release_history_fixture(1_001);
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let fixture = inactive_force_release_fixture(
+                    &cx,
+                    &pool,
+                    &workspace.path().to_string_lossy(),
+                    "target.rs",
+                )
+                .await;
+                let id = fixture.reservation.id.expect("reservation id");
+                let error = force_release_file_reservation(
+                    &McpContext::new(cx.clone(), 1),
+                    fixture.project.human_key,
+                    fixture.actor.name,
+                    id,
+                    None,
+                    Some(false),
+                )
+                .await
+                .expect_err("bounded history cannot authorize forced release");
+                let data = error.data.expect("refusal data");
+                assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
+                assert!(
+                    data["error"]["data"]["stale_reasons"]
+                        .as_array()
+                        .expect("reasons")
+                        .contains(&json!("git_activity_unknown"))
+                );
+                assert_force_release_preserves_claim(&cx, &pool, id).await;
+            });
+        });
+    }
+
+    #[test]
+    fn force_release_refuses_legacy_patterns_without_unambiguous_activity_scope() {
+        for pattern in [
+            "./",
+            "././",
+            "./   ",
+            ".",
+            "./ .",
+            "src/./",
+            "src//",
+            "//outside/file",
+            " C:/outside/file",
+        ] {
+            with_serialized_reservations(|| {
+                let workspace = tempfile::tempdir().expect("workspace");
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let fixture = inactive_force_release_fixture(
+                        &cx,
+                        &pool,
+                        &workspace.path().to_string_lossy(),
+                        pattern,
+                    )
+                    .await;
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let error = force_release_file_reservation(
+                        &McpContext::new(cx.clone(), 1),
+                        fixture.project.human_key,
+                        fixture.actor.name,
+                        id,
+                        None,
+                        Some(false),
+                    )
+                    .await
+                    .expect_err("an ambiguous legacy path cannot prove inactivity");
+                    let data = error.data.expect("refusal data");
+                    assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE", "{pattern}");
+                    assert!(
+                        data["error"]["data"]["stale_reasons"]
+                            .as_array()
+                            .expect("reasons")
+                            .contains(&json!("filesystem_activity_unknown")),
+                        "{pattern}: {data}"
+                    );
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn force_release_refuses_unavailable_git_authority() {
+        for marker in ["gitdir: absent-git-directory\n", "malformed git marker\n"] {
+            with_serialized_reservations(|| {
+                let workspace = tempfile::tempdir().expect("workspace");
+                std::fs::write(workspace.path().join(".git"), marker).expect("broken Git fixture");
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let fixture = inactive_force_release_fixture(
+                        &cx,
+                        &pool,
+                        &workspace.path().to_string_lossy(),
+                        "missing.rs",
+                    )
+                    .await;
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let error = force_release_file_reservation(
+                        &McpContext::new(cx.clone(), 1),
+                        fixture.project.human_key,
+                        fixture.actor.name,
+                        id,
+                        None,
+                        Some(false),
+                    )
+                    .await
+                    .expect_err("an unreadable repository is not a non-Git workspace");
+                    let data = error.data.expect("refusal data");
+                    assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
+                    assert!(
+                        data["error"]["data"]["stale_reasons"]
+                            .as_array()
+                            .expect("reasons")
+                            .contains(&json!("git_activity_unknown"))
+                    );
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn force_release_refuses_unexpired_missing_holder() {
+        with_serialized_reservations(|| {
+            let workspace = tempfile::tempdir().expect("workspace");
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let fixture = inactive_force_release_fixture(
+                    &cx,
+                    &pool,
+                    &workspace.path().to_string_lossy(),
+                    "missing.rs",
+                )
+                .await;
+                let id = fixture.reservation.id.expect("reservation id");
+                let holder_id = fixture.holder.id.expect("holder id");
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("orphan connection");
+                conn.execute_sync(
+                    "DELETE FROM agents WHERE id = ?",
+                    &[SqlValue::BigInt(holder_id)],
+                )
+                .expect("remove holder identity");
+                // Mirror the legacy orphan fixture below without expiring it.
+                conn.execute_sync(
+                    "INSERT OR REPLACE INTO file_reservations \
+                     (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts) \
+                     VALUES (?, ?, ?, 'missing.rs', 1, 'orphan activity unknown', ?, ?, NULL)",
+                    &[
+                        SqlValue::BigInt(id),
+                        SqlValue::BigInt(fixture.project.id.expect("project id")),
+                        SqlValue::BigInt(holder_id),
+                        SqlValue::BigInt(fixture.reservation.created_ts),
+                        SqlValue::BigInt(fixture.reservation.expires_ts),
+                    ],
+                )
+                .expect("restore unexpired orphaned reservation");
+                drop(conn);
+                let error = force_release_file_reservation(
+                    &McpContext::new(cx.clone(), 1),
+                    fixture.project.human_key,
+                    fixture.actor.name,
+                    id,
+                    None,
+                    Some(false),
+                )
+                .await
+                .expect_err("unknown holder does not authorize stealing a live lease");
+                let data = error.data.expect("refusal data");
+                assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
+                assert!(
+                    data["error"]["data"]["stale_reasons"]
+                        .as_array()
+                        .expect("reasons")
+                        .contains(&json!("agent_missing"))
+                );
+                assert_force_release_preserves_claim(&cx, &pool, id).await;
+            });
+        });
+    }
+
+    #[test]
+    fn automatic_release_snapshot_bounds_active_target_bytes_without_loading_peers_or_history() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/automatic-bounds-{}", unique_suffix());
+                let fixture =
+                    inactive_automatic_release_fixture(&cx, &pool, &project_key, "held.rs").await;
+                let project_id = fixture.project.id.expect("project id");
+                let holder_id = fixture.holder.id.expect("holder id");
+                let actor_id = fixture.actor.id.expect("peer id");
+                let active_id = fixture.reservation.id.expect("active lease id");
+                let historical = create_test_reservation(
+                    &cx,
+                    &pool,
+                    project_id,
+                    holder_id,
+                    "historical.rs",
+                    3600,
+                    true,
+                )
+                .await;
+                let historical_id = historical.id.expect("historical id");
+                queries::release_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    holder_id,
+                    None,
+                    Some(&[historical_id]),
+                )
+                .await
+                .into_result()
+                .expect("release old history");
+                let peer = create_test_reservation(
+                    &cx, &pool, project_id, actor_id, "peer.rs", 3600, true,
+                )
+                .await;
+                let large_reason = "x".repeat(queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1);
+                {
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("fixture writer");
+                    conn.execute_sync(
+                        "UPDATE file_reservations SET reason = ? WHERE id = ?",
+                        &[
+                            SqlValue::Text(large_reason.clone()),
+                            SqlValue::BigInt(historical_id),
+                        ],
+                    )
+                    .expect("oversized released history");
+                }
+                let selected =
+                    queries::get_active_reservations_for_agent(&cx, &pool, project_id, holder_id)
+                        .await
+                        .into_result()
+                        .expect("released history is not an active snapshot cost");
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].id, Some(active_id));
+                {
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("fixture writer");
+                    conn.execute_sync(
+                        "UPDATE file_reservations SET reason = ? WHERE id = ?",
+                        &[SqlValue::Text(large_reason), SqlValue::BigInt(active_id)],
+                    )
+                    .expect("oversized active target metadata");
+                }
+                assert!(
+                    queries::get_active_reservations_for_agent(&cx, &pool, project_id, holder_id,)
+                        .await
+                        .into_result()
+                        .is_err(),
+                    "oversized target fails closed before materialization"
+                );
+                let unaffected =
+                    queries::get_active_reservations_for_agent(&cx, &pool, project_id, actor_id)
+                        .await
+                        .into_result()
+                        .expect("another holder stays available");
+                assert_eq!(unaffected.len(), 1);
+                assert_eq!(unaffected[0].id, peer.id);
+                assert_force_release_preserves_claim(&cx, &pool, active_id).await;
+            });
+        });
+    }
+
+    #[test]
+    fn automatic_release_commits_only_the_inactive_targets_observed_leases() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/automatic-release-{}", unique_suffix());
+                let fixture =
+                    inactive_automatic_release_fixture(&cx, &pool, &project_key, "inactive.rs")
+                        .await;
+                let project_id = fixture.project.id.expect("project id");
+                let holder_id = fixture.holder.id.expect("holder id");
+                let id = fixture.reservation.id.expect("reservation id");
+                let peer = create_test_reservation(
+                    &cx,
+                    &pool,
+                    project_id,
+                    fixture.actor.id.expect("peer id"),
+                    "peer.rs",
+                    3600,
+                    true,
+                )
+                .await;
+                let outcome = release_reservations_for_inactive_agent(
+                    &McpContext::new(cx.clone(), 1),
+                    &fixture.project.human_key,
+                    &fixture.holder.name,
+                    mcp_agent_mail_db::now_micros(),
+                    fixture.holder.last_active_ts,
+                )
+                .await
+                .expect("guarded automatic release");
+                assert_eq!(outcome, AutomaticReservationRelease::Released(1));
+                let released = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                    .await
+                    .into_result()
+                    .expect("released row");
+                assert!(released[0].released_ts.is_some_and(|ts| ts > 0));
+                assert_force_release_preserves_claim(&cx, &pool, peer.id.expect("peer lease"))
+                    .await;
+                let holder = queries::get_agent_by_id_fresh(&cx, &pool, holder_id)
+                    .await
+                    .into_result()
+                    .expect("holder activity");
+                assert_eq!(
+                    holder.last_active_ts, 1,
+                    "ATC must not touch or impersonate its target"
+                );
+                assert!(
+                    !Config::get()
+                        .storage_root
+                        .join(RELEASE_INTENT_DIR)
+                        .join(RELEASE_INTENT_LOG_FILE)
+                        .exists()
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn automatic_release_rechecks_request_liveness_after_waiting_for_writer_checkout() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::Poll;
+        use std::time::Duration;
+
+        for interruption in ["live", "request_token", "request_scope", "raw_cx"] {
+            crate::test_support::with_isolated_mailbox(
+                &RESERVATION_TEST_LOCK,
+                "automatic-release-cancellation",
+                &[("DATABASE_POOL_SIZE", "1"), ("DATABASE_MAX_OVERFLOW", "0")],
+                |_| {
+                    struct ClearHook;
+                    impl Drop for ClearHook {
+                        fn drop(&mut self) {
+                            AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| *hook = None);
+                        }
+                    }
+                    let _clear_hook = ClearHook;
+                    run_async(|cx| async move {
+                        let pool = get_db_pool().expect("real mailbox pool");
+                        let fixture = inactive_automatic_release_fixture(
+                            &cx,
+                            &pool,
+                            "/tmp/automatic-release-cancellation",
+                            "held.rs",
+                        )
+                        .await;
+                        let id = fixture.reservation.id.expect("lease id");
+                        let request_cx = Cx::for_testing();
+                        let (ctx, lease) = McpContext::new(request_cx.clone(), 1)
+                            .begin_request_scope()
+                            .expect("request scope");
+                        let mut lease = Some(lease);
+                        let held = Arc::new(Mutex::new(None));
+                        let held_by_hook = Arc::clone(&held);
+                        let hook_pool = get_db_pool().expect("same one-connection pool");
+                        let hook_cx = cx.clone();
+                        AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| {
+                            *hook = Some(Box::pin(async move {
+                                let checkout = hook_pool
+                                    .acquire(&hook_cx)
+                                    .await
+                                    .into_result()
+                                    .expect("occupy sole writer checkout");
+                                *held_by_hook.lock().unwrap() = Some(checkout);
+                            }));
+                        });
+                        let mut waiting = std::pin::pin!(release_reservations_for_inactive_agent(
+                            &ctx,
+                            &fixture.project.human_key,
+                            &fixture.holder.name,
+                            mcp_agent_mail_db::now_micros(),
+                            fixture.holder.last_active_ts,
+                        ));
+                        // The snapshot hook obtains the sole connection but
+                        // leaves the request live. Keep polling until the tool
+                        // has passed its final synchronous checkpoint and is
+                        // actually waiting inside the guarded DB writer path.
+                        asupersync::time::timeout(
+                            cx.now(),
+                            Duration::from_secs(5),
+                            std::future::poll_fn(|poll_context| {
+                                match waiting.as_mut().poll(poll_context) {
+                                    Poll::Ready(result) => panic!(
+                                        "release must wait for its writer checkout: {result:?}"
+                                    ),
+                                    Poll::Pending if held.lock().unwrap().is_some() => {
+                                        Poll::Ready(())
+                                    }
+                                    Poll::Pending => Poll::Pending,
+                                }
+                            }),
+                        )
+                        .await
+                        .expect("reach real writer wait");
+                        assert!(AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow(Option::is_none));
+                        ensure_request_live(&ctx).expect("request was live at the writer wait");
+                        match interruption {
+                            "request_token" => {
+                                assert!(ctx.request_cancellation().cancel());
+                            }
+                            "request_scope" => drop(lease.take()),
+                            "raw_cx" => request_cx.set_cancel_requested(true),
+                            "live" => {}
+                            _ => unreachable!("known interruption"),
+                        }
+                        if interruption != "raw_cx" {
+                            assert!(
+                                !request_cx.is_cancel_requested(),
+                                "request-local liveness must not cancel the raw context"
+                            );
+                        }
+                        let checkout = held.lock().unwrap().take();
+                        drop(checkout);
+                        let result =
+                            asupersync::time::timeout(cx.now(), Duration::from_secs(5), waiting)
+                                .await
+                                .expect("release leaves the writer wait");
+                        if interruption == "live" {
+                            assert_eq!(
+                                result.expect("live release succeeds"),
+                                AutomaticReservationRelease::Released(1)
+                            );
+                            let rows = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                                .await
+                                .into_result()
+                                .expect("committed release");
+                            assert!(rows[0].released_ts.is_some_and(|ts| ts > 0));
+                        } else {
+                            assert_eq!(
+                                result.expect_err("cancelled release fails").code,
+                                McpErrorCode::RequestCancelled,
+                                "{interruption}"
+                            );
+                            assert_force_release_preserves_claim(&cx, &pool, id).await;
+                        }
+                        assert!(
+                            !cx.is_cancel_requested(),
+                            "verification context remains live"
+                        );
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_release_revalidates_database_evidence_after_snapshot() {
+        for change in [
+            "heartbeat",
+            "mail",
+            "renewal",
+            "revision",
+            "new_lease",
+            "exemption",
+            "cancel",
+        ] {
+            with_serialized_reservations(|| {
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let project_key = format!("/tmp/automatic-race-{}", unique_suffix());
+                    let fixture =
+                        inactive_automatic_release_fixture(&cx, &pool, &project_key, "held.rs")
+                            .await;
+                    let project_id = fixture.project.id.expect("project id");
+                    let holder_id = fixture.holder.id.expect("holder id");
+                    let actor_id = fixture.actor.id.expect("actor id");
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let proposed_at = mcp_agent_mail_db::now_micros();
+                    let ctx = McpContext::new(cx.clone(), 1);
+                    let competing_cx = cx.clone();
+                    let competing_request = ctx.clone();
+                    let competing_pool = get_db_pool().expect("competing pool");
+                    AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| {
+                        *hook = Some(Box::pin(async move {
+                            match change {
+                                "renewal" => {
+                                    queries::renew_reservations(
+                                        &competing_cx, &competing_pool, project_id,
+                                        holder_id, 7200, None, Some(&[id]),
+                                    ).await.into_result().expect("competing renewal");
+                                }
+                                "new_lease" => {
+                                    queries::create_file_reservations(
+                                        &competing_cx, &competing_pool, project_id,
+                                        holder_id, &["new-work.rs"], 3600, true, "new work",
+                                    ).await.into_result().expect("competing grant");
+                                }
+                                "mail" => {
+                                    queries::create_message_with_recipients(
+                                        &competing_cx, &competing_pool, project_id, holder_id,
+                                        "Still working", "Activity after release admission",
+                                        None, "normal", false, "[]", &[(actor_id, "to")],
+                                    ).await.into_result().expect("competing send");
+                                }
+                                "cancel" => {
+                                    competing_request.request_cancellation().cancel();
+                                }
+                                _ => {
+                                    let conn = competing_pool.acquire(&competing_cx)
+                                        .await.into_result().expect("competing transaction");
+                                    match change {
+                                        "heartbeat" => conn.execute_sync(
+                                            "UPDATE agents SET last_active_ts = ? WHERE id = ?",
+                                            &[SqlValue::BigInt(proposed_at + 1), SqlValue::BigInt(holder_id)],
+                                        ),
+                                        "exemption" => conn.execute_sync(
+                                            "UPDATE agents SET reaper_exempt = 1 WHERE id = ?",
+                                            &[SqlValue::BigInt(holder_id)],
+                                        ),
+                                        "revision" => conn.execute_sync(
+                                            "UPDATE file_reservations SET revision = revision + 1 WHERE id = ?",
+                                            &[SqlValue::BigInt(id)],
+                                        ),
+                                        _ => unreachable!("known change"),
+                                    }.expect("commit new evidence");
+                                }
+                            }
+                        }));
+                    });
+                    let result = release_reservations_for_inactive_agent(
+                        &ctx,
+                        &fixture.project.human_key,
+                        &fixture.holder.name,
+                        proposed_at,
+                        fixture.holder.last_active_ts,
+                    )
+                    .await;
+                    assert!(AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow(Option::is_none));
+                    if change == "cancel" {
+                        assert_eq!(
+                            result.expect_err("cancelled").code,
+                            McpErrorCode::RequestCancelled
+                        );
+                    } else {
+                        assert_eq!(
+                            result.expect("safe suppression"),
+                            AutomaticReservationRelease::Suppressed("release_evidence_changed"),
+                            "{change}"
+                        );
+                    }
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                    let active = queries::get_active_reservations_for_agent(
+                        &cx, &pool, project_id, holder_id,
+                    )
+                    .await
+                    .into_result()
+                    .expect("preserved active leases");
+                    assert_eq!(
+                        active.len(),
+                        if change == "new_lease" { 2 } else { 1 },
+                        "{change}"
+                    );
+                    assert!(
+                        !Config::get()
+                            .storage_root
+                            .join(RELEASE_INTENT_DIR)
+                            .join(RELEASE_INTENT_LOG_FILE)
+                            .exists(),
+                        "automatic release never queues a voluntary intent"
+                    );
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn automatic_release_rejects_newer_legacy_lease_for_the_entire_target() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/automatic-legacy-grant-{}", unique_suffix());
+                let fixture =
+                    inactive_automatic_release_fixture(&cx, &pool, &project_key, "old-work.rs")
+                        .await;
+                let project_id = fixture.project.id.expect("project id");
+                let holder_id = fixture.holder.id.expect("holder id");
+                let old_id = fixture.reservation.id.expect("old lease id");
+                let newer = create_test_reservation(
+                    &cx,
+                    &pool,
+                    project_id,
+                    holder_id,
+                    "resumed-work.rs",
+                    3600,
+                    true,
+                )
+                .await;
+                // Model a pre-upgrade grant whose best-effort touch did not
+                // commit. The lease remains durable evidence of newer work.
+                {
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("legacy fixture writer");
+                    conn.execute_sync(
+                        "UPDATE agents SET last_active_ts = ? WHERE id = ?",
+                        &[
+                            SqlValue::BigInt(fixture.holder.last_active_ts),
+                            SqlValue::BigInt(holder_id),
+                        ],
+                    )
+                    .expect("legacy stale heartbeat");
+                }
+                let proposed_at = mcp_agent_mail_db::now_micros();
+                assert!(newer.created_ts > fixture.holder.last_active_ts);
+                assert!(newer.created_ts <= proposed_at);
+                let outcome = release_reservations_for_inactive_agent(
+                    &McpContext::new(cx.clone(), 1),
+                    &fixture.project.human_key,
+                    &fixture.holder.name,
+                    proposed_at,
+                    fixture.holder.last_active_ts,
+                )
+                .await
+                .expect("newer lease contradicts inference");
+                assert_eq!(
+                    outcome,
+                    AutomaticReservationRelease::Suppressed("release_liveness_changed")
+                );
+                assert_force_release_preserves_claim(&cx, &pool, old_id).await;
+                assert_force_release_preserves_claim(&cx, &pool, newer.id.expect("new lease id"))
+                    .await;
+            });
+        });
+    }
+
+    #[test]
+    fn automatic_release_rejects_renewal_or_reacquisition_before_candidate_snapshot() {
+        for reacquire in [false, true] {
+            with_serialized_reservations(|| {
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let project_key = format!("/tmp/automatic-pre-snapshot-{}", unique_suffix());
+                    let fixture =
+                        inactive_automatic_release_fixture(&cx, &pool, &project_key, "held.rs")
+                            .await;
+                    let project_id = fixture.project.id.expect("project id");
+                    let holder_id = fixture.holder.id.expect("holder id");
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let proposed_at = mcp_agent_mail_db::now_micros();
+                    // Warm the stale identity cache, then change the lease
+                    // directly through the writer API: no tool-level touch.
+                    let _ = queries::get_agent(&cx, &pool, project_id, &fixture.holder.name)
+                        .await
+                        .into_result()
+                        .expect("cached identity");
+                    if reacquire {
+                        queries::create_file_reservations(
+                            &cx,
+                            &pool,
+                            project_id,
+                            holder_id,
+                            &["held.rs"],
+                            7200,
+                            true,
+                            "resumed work",
+                        )
+                        .await
+                        .into_result()
+                        .expect("durable reacquisition");
+                    } else {
+                        queries::renew_reservations(
+                            &cx,
+                            &pool,
+                            project_id,
+                            holder_id,
+                            7200,
+                            None,
+                            Some(&[id]),
+                        )
+                        .await
+                        .into_result()
+                        .expect("durable renewal");
+                    }
+                    let holder = queries::get_agent_by_id_fresh(&cx, &pool, holder_id)
+                        .await
+                        .into_result()
+                        .expect("committed holder activity");
+                    assert!(
+                        holder.last_active_ts >= proposed_at,
+                        "lease mutation and activity commit together without a best-effort touch"
+                    );
+                    let outcome = release_reservations_for_inactive_agent(
+                        &McpContext::new(cx.clone(), 1),
+                        &fixture.project.human_key,
+                        &fixture.holder.name,
+                        proposed_at,
+                        fixture.holder.last_active_ts,
+                    )
+                    .await
+                    .expect("old inference is safely suppressed");
+                    assert_eq!(
+                        outcome,
+                        AutomaticReservationRelease::Suppressed("release_liveness_changed")
+                    );
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn force_release_allows_proven_inactivity_including_reaper_exempt_holder() {
+        for (has_git, reaper_exempt) in [(true, false), (true, true), (false, false)] {
+            with_serialized_reservations(|| {
+                let workspace = if has_git {
+                    force_release_history_fixture(0)
+                } else {
+                    tempfile::tempdir().expect("non-Git workspace")
+                };
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let fixture = inactive_force_release_fixture(
+                        &cx,
+                        &pool,
+                        &workspace.path().to_string_lossy(),
+                        "target.rs",
+                    )
+                    .await;
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("fixture connection");
+                    conn.execute_sync(
+                        "UPDATE agents SET reaper_exempt = ? WHERE id = ?",
+                        &[
+                            SqlValue::BigInt(i64::from(reaper_exempt)),
+                            SqlValue::BigInt(fixture.holder.id.expect("holder id")),
+                        ],
+                    )
+                    .expect("set reaper-only exemption");
+                    drop(conn);
+                    if reaper_exempt {
+                        let candidate = queries::StaleReservationCandidate {
+                            reservation: fixture.reservation.clone(),
+                            agent_last_active_ts: fixture.holder.last_active_ts,
+                            last_mail_activity_ts: None,
+                        };
+                        let automatic = queries::release_stale_reservations(
+                            &cx,
+                            &pool,
+                            fixture.project.id.expect("project id"),
+                            &[candidate],
+                            mcp_agent_mail_db::now_micros(),
+                            1_800_000_000,
+                            900_000_000,
+                        )
+                        .await
+                        .into_result()
+                        .expect("automatic reaper respects exemption");
+                        assert_eq!(automatic, [] as [i64; 0]);
+                        assert_force_release_preserves_claim(&cx, &pool, id).await;
+                    }
+                    let response = force_release_file_reservation(
+                        &McpContext::new(cx.clone(), 1),
+                        fixture.project.human_key,
+                        fixture.actor.name,
+                        id,
+                        None,
+                        Some(false),
+                    )
+                    .await
+                    .expect("complete old activity permits explicit release");
+                    let response: Value = serde_json::from_str(&response).expect("response JSON");
+                    assert_eq!(response["released"], 1, "{response}");
+                    let rows = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                        .await
+                        .into_result()
+                        .expect("released lease");
+                    assert!(rows[0].released_ts.is_some_and(|ts| ts > 0));
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn force_release_revalidates_activity_and_cancellation_after_probe() {
+        for change in [
+            "heartbeat",
+            "send",
+            "read",
+            "ack",
+            "renewal",
+            "reacquisition",
+            "cancel",
+        ] {
+            with_serialized_reservations(|| {
+                let workspace = tempfile::tempdir().expect("workspace");
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let fixture = inactive_force_release_fixture(
+                        &cx,
+                        &pool,
+                        &workspace.path().to_string_lossy(),
+                        "not-created-yet.rs",
+                    )
+                    .await;
+                    let project_id = fixture.project.id.expect("project id");
+                    let holder_id = fixture.holder.id.expect("holder id");
+                    let actor_id = fixture.actor.id.expect("actor id");
+                    let id = fixture.reservation.id.expect("reservation id");
+                    let message = queries::create_message_with_recipients(
+                        &cx,
+                        &pool,
+                        project_id,
+                        actor_id,
+                        "Pending work",
+                        "Read or acknowledge after the activity probe.",
+                        None,
+                        "normal",
+                        true,
+                        "[]",
+                        &[(holder_id, "to")],
+                    )
+                    .await
+                    .into_result()
+                    .expect("seed unread delivery");
+                    let message_id = message.id.expect("message id");
+                    assert_eq!(
+                        queries::get_agent_last_mail_activity(&cx, &pool, holder_id, project_id)
+                            .await
+                            .into_result()
+                            .expect("initial mail evidence"),
+                        None,
+                        "unread incoming mail is not holder activity"
+                    );
+                    let ctx = McpContext::new(cx.clone(), 1);
+                    let competing_cx = cx.clone();
+                    let competing_request = ctx.clone();
+                    let competing_pool = get_db_pool().expect("competing connection pool");
+                    AFTER_FORCE_RELEASE_ACTIVITY.with_borrow_mut(|hook| {
+                        *hook = Some(Box::pin(async move {
+                            match change {
+                                "heartbeat" => {
+                                    let conn = competing_pool
+                                        .acquire(&competing_cx)
+                                        .await
+                                        .into_result()
+                                        .expect("heartbeat connection");
+                                    conn.execute_sync(
+                                        "UPDATE agents SET last_active_ts = ? WHERE id = ?",
+                                        &[
+                                            SqlValue::BigInt(mcp_agent_mail_db::now_micros()),
+                                            SqlValue::BigInt(holder_id),
+                                        ],
+                                    )
+                                    .expect("commit competing heartbeat");
+                                }
+                                "send" => {
+                                    queries::create_message_with_recipients(
+                                        &competing_cx,
+                                        &competing_pool,
+                                        project_id,
+                                        holder_id,
+                                        "Still working",
+                                        "Committed after the probe.",
+                                        None,
+                                        "normal",
+                                        false,
+                                        "[]",
+                                        &[(actor_id, "to")],
+                                    )
+                                    .await
+                                    .into_result()
+                                    .expect("commit competing send");
+                                }
+                                "read" => {
+                                    queries::mark_message_read(
+                                        &competing_cx,
+                                        &competing_pool,
+                                        holder_id,
+                                        message_id,
+                                    )
+                                    .await
+                                    .into_result()
+                                    .expect("commit competing read");
+                                }
+                                "ack" => {
+                                    queries::acknowledge_message(
+                                        &competing_cx,
+                                        &competing_pool,
+                                        holder_id,
+                                        message_id,
+                                    )
+                                    .await
+                                    .into_result()
+                                    .expect("commit competing acknowledgement");
+                                }
+                                "renewal" => {
+                                    let renewed = queries::renew_reservations(
+                                        &competing_cx,
+                                        &competing_pool,
+                                        project_id,
+                                        holder_id,
+                                        7200,
+                                        None,
+                                        Some(&[id]),
+                                    )
+                                    .await
+                                    .into_result()
+                                    .expect("commit competing renewal");
+                                    assert_eq!(renewed.len(), 1);
+                                }
+                                "reacquisition" => {
+                                    let conn = competing_pool
+                                        .acquire(&competing_cx)
+                                        .await
+                                        .into_result()
+                                        .expect("replacement lease connection");
+                                    conn.execute_sync(
+                                        "UPDATE file_reservations SET created_ts = ?, reason = 'new work' WHERE id = ?",
+                                        &[
+                                            SqlValue::BigInt(mcp_agent_mail_db::now_micros()),
+                                            SqlValue::BigInt(id),
+                                        ],
+                                    )
+                                    .expect("replace observed lease identity without changing expiry");
+                                }
+                                "cancel" => {
+                                    competing_request.request_cancellation().cancel();
+                                }
+                                _ => unreachable!("known competing action"),
+                            }
+                        }));
+                    });
+                    let error = force_release_file_reservation(
+                        &ctx,
+                        fixture.project.human_key,
+                        fixture.actor.name,
+                        id,
+                        None,
+                        Some(false),
+                    )
+                    .await
+                    .expect_err("new evidence must prevent release");
+                    assert!(AFTER_FORCE_RELEASE_ACTIVITY.with_borrow(Option::is_none));
+                    if change == "cancel" {
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    } else {
+                        assert_eq!(
+                            error.data.expect("conflict data")["error"]["type"],
+                            "CONFLICT",
+                            "{change}"
+                        );
+                    }
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                });
+            });
+        }
     }
 
     #[test]
@@ -8679,6 +11498,114 @@ mod tests {
                 let parsed: Value = serde_json::from_str(&payload).expect("valid JSON");
                 assert_eq!(parsed["released"].as_i64(), Some(1), "{parsed}");
                 assert!(parsed.get("already_released").is_none(), "{parsed}");
+            });
+        });
+    }
+
+    #[test]
+    fn force_release_archives_committed_expired_intent_after_probe() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/force-release-intent-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.expect("project id");
+                let holder = register_agent(&cx, &pool, project_id, "AmberRiver").await;
+                let actor = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let created = queries::create_file_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    holder.id.expect("holder id"),
+                    &["src/committed-intent.rs"],
+                    3600,
+                    true,
+                    "original intent",
+                )
+                .await
+                .into_result()
+                .expect("create reservation");
+                let id = created[0].id.expect("reservation id");
+                let expires_ts = mcp_agent_mail_db::now_micros().saturating_sub(1);
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("expire connection");
+                conn.execute_sync(
+                    "UPDATE file_reservations SET expires_ts = ? WHERE id = ?",
+                    &[SqlValue::BigInt(expires_ts), SqlValue::BigInt(id)],
+                )
+                .expect("expire reservation");
+                drop(conn);
+
+                let competing_cx = cx.clone();
+                let competing_pool = get_db_pool().expect("competing connection pool");
+                AFTER_FORCE_RELEASE_ACTIVITY.with_borrow_mut(|hook| {
+                    *hook = Some(Box::pin(async move {
+                        let conn = competing_pool
+                            .acquire(&competing_cx)
+                            .await
+                            .into_result()
+                            .expect("intent connection");
+                        // A committed intent revision need not change the expired
+                        // expiry used by the force-release transaction's guard.
+                        conn.execute_sync(
+                            "UPDATE file_reservations SET exclusive = 0, reason = 'latest expired intent', revision = revision + 1 WHERE id = ?",
+                            &[SqlValue::BigInt(id)],
+                        )
+                        .expect("commit competing intent");
+                    }));
+                });
+
+                let ctx = McpContext::new(cx.clone(), 1);
+                let payload = force_release_file_reservation(
+                    &ctx,
+                    project.human_key.clone(),
+                    actor.name,
+                    id,
+                    None,
+                    Some(false),
+                )
+                .await
+                .expect("expired release succeeds");
+                assert!(AFTER_FORCE_RELEASE_ACTIVITY.with_borrow(Option::is_none));
+                let response: Value = serde_json::from_str(&payload).expect("response JSON");
+                assert_eq!(response["released"], 1);
+                let rows = queries::get_reservations_by_ids(&cx, &pool, &[id])
+                    .await
+                    .into_result()
+                    .expect("read committed reservation");
+                let committed = rows.first().expect("committed reservation");
+                assert_eq!(committed.revision, created[0].revision + 1);
+                assert_eq!(committed.exclusive, 0);
+                assert_eq!(committed.reason, "latest expired intent");
+                assert_eq!(committed.expires_ts, expires_ts);
+                let released_ts = committed.released_ts.expect("committed release timestamp");
+                assert!(released_ts > 0);
+                let generation = fetch_db_generation(&ctx, &pool).await;
+                assert!(generation.is_some(), "real database generation");
+                let archive =
+                    crate::reservation_parity::read_project_archive_reservation_for_generation(
+                        &Config::get().storage_root,
+                        &project.slug,
+                        id,
+                        generation.as_deref(),
+                    )
+                    .expect("released artifact on disk");
+                assert_eq!(archive.generation, generation);
+                assert_eq!(archive.revision, Some(created[0].revision + 1));
+                assert_eq!(archive.exclusive, Some(false));
+                assert_eq!(archive.reason, "latest expired intent");
+                assert_eq!(archive.expires_ts, Some(expires_ts));
+                assert_eq!(archive.released_ts, Some(released_ts));
+                assert_eq!(response["reservation"]["exclusive"], false);
+                assert_eq!(response["reservation"]["reason"], "latest expired intent");
+                assert_eq!(response["released_at"], micros_to_iso(released_ts));
+                assert_eq!(
+                    response["reservation"]["released_ts"],
+                    response["released_at"]
+                );
             });
         });
     }

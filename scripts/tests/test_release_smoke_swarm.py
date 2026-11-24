@@ -1,4 +1,4 @@
-"""Tests of the release smoke's swarm-phase judgement logic (br-kp1in.34).
+"""Tests of release-smoke startup and swarm-phase judgement logic.
 
 These exercise helper policy and independent SQLite/archive fixtures, NOT
 Agent Mail; the phase itself runs against real binaries through
@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 spec = importlib.util.spec_from_file_location(
     'release_smoke',
@@ -27,6 +29,87 @@ smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
 TIMEOUT_ERROR = {'code': -32603, 'message': 'Request timed out after 30s (method=tools/call:file_reservation_paths)'}
+
+
+class StartupTests(unittest.TestCase):
+    def test_unready_mailbox_cannot_start_initial_release_phases(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(smoke.subprocess, 'run') as version,
+            patch.object(smoke.subprocess, 'Popen') as spawn,
+            patch.object(smoke.Arm, 'initialize') as initialize,
+            patch.object(smoke.Arm, 'kill', return_value=True),
+            patch.object(smoke.time, 'monotonic', side_effect=[0, 0, 121]),
+            patch.object(smoke.time, 'sleep'),
+            patch.object(smoke.urllib.request, 'urlopen') as health,
+        ):
+            version.return_value.stdout = 'am test'
+            spawn.return_value.poll.return_value = None
+
+            def probe(url, timeout):
+                if url.endswith('/healthz'):
+                    self.fail('liveness cannot establish initial mailbox readiness')
+                self.assertTrue(url.endswith('/health/readiness'), url)
+                raise HTTPError(url, 503, 'Service Unavailable', {}, None)
+
+            health.side_effect = probe
+            result = smoke.run_arm('candidate', Path(sys.executable), Path(root))
+
+        health.assert_called_once()
+        initialize.assert_not_called()
+        self.assertEqual(result['verdict'], 'FAIL')
+        self.assertEqual(result['phases'], {})
+        self.assertIn('/health/readiness did not become healthy within 120 s (HTTP 503)',
+                      result['error'])
+
+    def test_deliberate_restart_still_connects_on_liveness(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(smoke.subprocess, 'Popen'),
+            patch.object(smoke.Arm, 'initialize') as initialize,
+            patch.object(smoke.urllib.request, 'urlopen') as health,
+        ):
+            arm = smoke.Arm('restart', Path(sys.executable), Path(root))
+            health.return_value.__enter__.return_value.status = 200
+
+            arm.start()
+
+        health.assert_called_once_with(f'http://127.0.0.1:{arm.port}/healthz', timeout=2)
+        initialize.assert_called_once()
+
+    def test_worker_session_does_not_dispatch_after_failed_initialize(self):
+        cases = (
+            ({'id': 1, 'error': {'code': -32602, 'message': 'invalid initialize params'}},
+             'MCP initialize failed'),
+            ({'id': 1, 'result': {}}, 'MCP initialize failed'),
+            ({'id': 2, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {},
+                                  'serverInfo': {'name': 'test-server'}}}, 'MCP response for initialize id 1'),
+        )
+        for response, message in cases:
+            with self.subTest(response=response), patch.object(smoke.urllib.request, 'urlopen') as request:
+                reply = request.return_value.__enter__.return_value
+                reply.headers = {'Mcp-Session-Id': 'unconfirmed-session'}
+                reply.read.return_value = json.dumps({'jsonrpc': '2.0', **response}).encode()
+                session = smoke.Session('http://127.0.0.1/mcp/')
+                with self.assertRaisesRegex(RuntimeError, message):
+                    session.call('health_check', {})
+                request.assert_called_once()
+                self.assertFalse(session.initialized)
+                self.assertIsNone(session.sid)
+
+    def test_initialize_selects_correlated_response_from_event_stream(self):
+        notice = {'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {'data': 'ready'}}
+        result = {'jsonrpc': '2.0', 'id': 1, 'result': {
+            'protocolVersion': '2025-06-18', 'capabilities': {}, 'serverInfo': {'name': 'test-server'},
+        }}
+        with patch.object(smoke.urllib.request, 'urlopen') as request:
+            reply = request.return_value.__enter__.return_value
+            reply.headers = {'Mcp-Session-Id': 'confirmed-session'}
+            reply.read.return_value = ''.join(f'data: {json.dumps(event)}\n\n' for event in (notice, result)).encode()
+            response, session = smoke.mcp_post('http://127.0.0.1/mcp/', None, 1, 'initialize', {}, 5)
+
+        self.assertEqual(response, result)
+        self.assertEqual(session, 'confirmed-session')
 
 
 class ClassifyCallTests(unittest.TestCase):
@@ -43,6 +126,25 @@ class ClassifyCallTests(unittest.TestCase):
 
 
 class KillWindowTests(unittest.TestCase):
+    def test_deliberate_sigkill_requires_a_running_server(self):
+        root = Path(tempfile.mkdtemp(prefix='am-release-crash-status-'))
+        arm = smoke.Arm('crash-status', Path(sys.executable), root)
+
+        with subprocess.Popen([sys.executable, '-c', 'pass']) as process:
+            self.assertEqual(process.wait(timeout=5), 0)
+            arm.proc = process
+            checks = []
+            self.assertFalse(arm.kill_for_recovery(checks))
+            self.assertEqual(smoke.verdict(checks), 'FAIL')
+            self.assertEqual(checks[0]['detail'], 'running_before=False exit_code=0')
+
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']) as process:
+            arm.proc = process
+            checks = []
+            self.assertTrue(arm.kill_for_recovery(checks))
+            self.assertEqual(smoke.verdict(checks), 'PASS')
+            self.assertEqual(checks[0]['detail'], f'running_before=True exit_code={-signal.SIGKILL}')
+
     def test_call_in_flight_at_the_kill_is_excused(self):
         self.assertTrue(smoke.in_kill_window(start=95.0, end=100.5, kill_t=100.0, restarted_t=102.0))
 
@@ -57,6 +159,36 @@ class KillWindowTests(unittest.TestCase):
 
     def test_no_kill_excuses_nothing(self):
         self.assertFalse(smoke.in_kill_window(start=1.0, end=2.0, kill_t=None, restarted_t=None))
+
+
+class SwarmLogTests(unittest.TestCase):
+    def test_silence_uses_phase_edges_and_pre_kill_window(self):
+        log = (
+            '1970-01-01T00:01:39Z  INFO before load\n'
+            '1970-01-01T00:01:45Z  WARN flush failed\n'
+            'untimestamped continuation\n'
+            '1970-01-01T00:05:10Z  INFO after restart\n'
+            '1970-01-01T00:05:16Z  INFO request\n'
+            '1970-01-01T00:05:31Z  INFO after load\n'
+        )
+
+        self.assertEqual(smoke.swarm_log_gaps(log, 100, 330, 300), {
+            'swarm_log_events': 3,
+            'longest_log_silence_s': 205,
+            'longest_pre_kill_log_silence_s': 195,
+        })
+        self.assertEqual(smoke.swarm_log_gaps('', 100, 330, None), {
+            'swarm_log_events': 0,
+            'longest_log_silence_s': 230,
+            'longest_pre_kill_log_silence_s': None,
+        })
+
+    def test_server_log_offset_counts_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'server.log'
+            prefix = 'INFO — before load\n'.encode()
+            path.write_bytes(prefix + b'WARN first line in load\n')
+            self.assertEqual(smoke.read_log_since(path, len(prefix)), 'WARN first line in load\n')
 
 
 class ToolStatsTests(unittest.TestCase):

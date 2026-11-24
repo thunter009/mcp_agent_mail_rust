@@ -15,13 +15,15 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
 #[path = "snapshot_authority.rs"]
 mod authority;
-#[cfg(unix)]
 use authority::SnapshotAuthority;
 #[cfg(unix)]
+pub use authority::SnapshotRetentionDeferred;
+#[cfg(any(unix, windows))]
 pub use authority::SnapshotRetentionGuard;
+#[cfg(windows)]
+pub(crate) use authority::pin_windows_parents;
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _};
@@ -41,21 +43,15 @@ const MAX_SNAPSHOT_METADATA_BYTES: u64 = 64 * 1024;
 /// exports, which do not pass through the automatic exporter's journal lease.
 pub(crate) struct SnapshotPublicationGuard {
     primary: PathBuf,
-    #[cfg(unix)]
     authority: SnapshotAuthority,
 }
 
 impl SnapshotPublicationGuard {
     pub(crate) fn acquire(primary: &Path) -> DbResult<Self> {
         let primary = normalized_snapshot_primary(primary)?;
-        #[cfg(unix)]
         let authority =
             SnapshotAuthority::acquire(&primary, true).map_err(snapshot_authority_error)?;
-        Ok(Self {
-            primary,
-            #[cfg(unix)]
-            authority,
-        })
+        Ok(Self { primary, authority })
     }
 
     pub(crate) fn revalidate(&self, primary: &Path) -> DbResult<()> {
@@ -64,7 +60,6 @@ impl SnapshotPublicationGuard {
                 "snapshot publication authority belongs to another database".to_string(),
             ));
         }
-        #[cfg(unix)]
         self.authority
             .revalidate()
             .map_err(snapshot_authority_error)?;
@@ -341,23 +336,120 @@ fn snapshot_file_identity_from_reader(
     file: &mut std::fs::File,
     path: &Path,
 ) -> DbResult<(u64, String)> {
+    transfer_stable_snapshot(file, path, None, &mut std::io::sink()).map_err(|error| {
+        DbError::Sqlite(format!(
+            "snapshot identity: cannot verify {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Hash and optionally copy one observed snapshot generation. Snapshot locks
+/// serialize cooperating publishers, but do not make an externally modified
+/// file immutable. Bound every read to its captured length and refuse changed
+/// bytes/identity witnesses instead of hashing a mixed generation or following
+/// an ever-growing file while holding publication admission.
+fn transfer_stable_snapshot(
+    file: &mut std::fs::File,
+    path: &Path,
+    expected_size: Option<u64>,
+    destination: &mut impl std::io::Write,
+) -> std::io::Result<(u64, String)> {
+    transfer_stable_snapshot_with(file, path, expected_size, destination, |_| {})
+}
+
+fn transfer_stable_snapshot_with(
+    file: &mut std::fs::File,
+    path: &Path,
+    expected_size: Option<u64>,
+    destination: &mut impl std::io::Write,
+    mut observed: impl FnMut(u64),
+) -> std::io::Result<(u64, String)> {
+    let before = file.metadata()?;
+    if !before.is_file() || expected_size.is_some_and(|expected| expected != before.len()) {
+        return Err(std::io::Error::other(
+            "snapshot source is not a regular file of the expected length",
+        ));
+    }
+    // Keep the inode alive across all lookups; a recycled pathname or matching
+    // creation timestamp is not a substitute for the opened file's identity.
+    let identity = same_file::Handle::from_file(file.try_clone()?)?;
+    verify_snapshot_read_source(file, path, &before, &identity)?;
+    file.rewind()?;
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            DbError::Sqlite(format!(
-                "snapshot identity: cannot read {}: {error}",
-                path.display()
-            ))
-        })?;
+    observed(0);
+    while size < before.len() {
+        let remaining = usize::try_from(before.len() - size).unwrap_or(usize::MAX);
+        let capacity = remaining.min(buffer.len());
+        let read = match file.read(&mut buffer[..capacity]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if read == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "snapshot source was truncated while streaming",
+            ));
         }
-        size = size.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        destination.write_all(&buffer[..read])?;
+        size += u64::try_from(read).map_err(std::io::Error::other)?;
         hasher.update(&buffer[..read]);
+        observed(size);
     }
+    verify_snapshot_read_source(file, path, &before, &identity)?;
     Ok((size, hex::encode(hasher.finalize())))
+}
+
+fn verify_snapshot_read_source(
+    file: &std::fs::File,
+    path: &Path,
+    before: &std::fs::Metadata,
+    identity: &same_file::Handle,
+) -> std::io::Result<()> {
+    let current = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
+    if !snapshot_read_metadata_matches(before, &file.metadata()?)?
+        || !snapshot_read_metadata_matches(before, &current.metadata()?)?
+        || same_file::Handle::from_file(current)? != *identity
+    {
+        return Err(std::io::Error::other(
+            "snapshot source changed while streaming; evidence was preserved",
+        ));
+    }
+    Ok(())
+}
+
+fn snapshot_read_metadata_matches(
+    before: &std::fs::Metadata,
+    after: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    if !after.is_file() || before.len() != after.len() || before.modified()? != after.modified()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // ctime catches in-place rewrites even when mtime is restored. Access
+        // time deliberately does not participate: reading can update it.
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Ok(false);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if before.file_attributes() != after.file_attributes()
+            || before.creation_time() != after.creation_time()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn existing_snapshot_metadata_authority(
@@ -674,8 +766,8 @@ pub fn read_snapshot_metadata(primary: &Path) -> Option<VerifiedSnapshotMetadata
 ///
 /// Opens the freshly-written `.bak` to capture row counts + schema version,
 /// then writes the JSON sidecar. Returns the recorded metadata.
-/// Unix publishers share one persistent per-primary authority with verified
-/// readers. Contention refuses before creating an inspection stage.
+/// Publishers on Unix and Windows share one persistent per-primary authority
+/// with verified readers. Contention refuses before creating an inspection stage.
 pub fn record_snapshot_metadata(
     primary: &Path,
     created_us: i64,
@@ -780,12 +872,13 @@ fn inspect_and_record_snapshot_metadata(
                 staged_path.display()
             ))
         })?;
-    std::io::copy(&mut source, &mut staged).map_err(|error| {
-        DbError::Sqlite(format!(
-            "snapshot metadata: cannot stage {} for immutable inspection: {error}",
-            bak.display()
-        ))
-    })?;
+    let identity_before =
+        transfer_stable_snapshot(&mut source, bak, None, &mut staged).map_err(|error| {
+            DbError::Sqlite(format!(
+                "snapshot metadata: cannot stage {} for immutable inspection: {error}",
+                bak.display()
+            ))
+        })?;
     staged.sync_all().map_err(|error| {
         DbError::Sqlite(format!(
             "snapshot metadata: cannot sync private inspection stage for {}: {error}",
@@ -795,7 +888,6 @@ fn inspect_and_record_snapshot_metadata(
     drop(source);
     drop(staged);
 
-    let identity_before = snapshot_file_identity(staged_path)?;
     if !crate::pool::sqlite_recovery_candidate_passes_full_integrity_check(staged_path).map_err(
         |error| {
             DbError::Sqlite(format!(
@@ -870,7 +962,6 @@ fn inspect_and_record_snapshot_metadata(
     Ok(meta)
 }
 
-#[cfg(unix)]
 fn snapshot_authority_error(error: std::io::Error) -> DbError {
     DbError::Sqlite(format!(
         "snapshot authority unavailable; retry without replacing evidence: {error}"
@@ -882,7 +973,6 @@ struct SelectedVerifiedSnapshot {
     actual_path: PathBuf,
     source: std::fs::File,
     // Retain publication admission through staging, never through promotion.
-    #[cfg(unix)]
     authority: Option<SnapshotAuthority>,
 }
 
@@ -902,30 +992,50 @@ fn select_verified_snapshot_checked(primary: &Path) -> DbResult<Option<SelectedV
     if read_snapshot_metadata(&primary).is_none() {
         return Ok(None);
     }
-    #[cfg(unix)]
     let authority =
         SnapshotAuthority::acquire(&primary, false).map_err(snapshot_authority_error)?;
-    let selected = select_verified_snapshot_inner(&primary);
-    #[cfg(unix)]
-    {
-        authority.revalidate().map_err(snapshot_authority_error)?;
-        Ok(selected.map(|mut selected| {
-            selected.authority = Some(authority);
-            selected
-        }))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(selected)
-    }
+    let selected = select_verified_snapshot_inner(&primary, |_, _| Ok(()));
+    authority.revalidate().map_err(snapshot_authority_error)?;
+    Ok(selected.map(|mut selected| {
+        selected.authority = Some(authority);
+        selected
+    }))
 }
 
-fn select_verified_snapshot_inner(primary: &Path) -> Option<SelectedVerifiedSnapshot> {
-    let primary = normalized_snapshot_primary(primary).ok()?;
-    let meta = read_snapshot_metadata(&primary)?;
+fn select_verified_snapshot_inner(
+    primary: &Path,
+    before_open: impl FnMut(&Path, &std::fs::Metadata) -> std::io::Result<()>,
+) -> Option<SelectedVerifiedSnapshot> {
+    select_verified_snapshot_with_work_admission(
+        primary,
+        |_| Ok(()),
+        before_open,
+        |_, _| Ok(()),
+        mcp_agent_mail_core::disk::open_regular_file_no_follow,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Work admission can stop a retention search without converting an unfinished
+/// search into evidence that no verified replacement exists. Ordering is only
+/// a hint: every selected source still passes all byte and integrity checks.
+fn select_verified_snapshot_with_work_admission(
+    primary: &Path,
+    order: impl FnOnce(&mut Vec<PathBuf>) -> std::io::Result<()>,
+    mut before_open: impl FnMut(&Path, &std::fs::Metadata) -> std::io::Result<()>,
+    mut admit: impl FnMut(&Path, &std::fs::Metadata) -> std::io::Result<()>,
+    open_source: impl Fn(&Path) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<Option<SelectedVerifiedSnapshot>> {
+    let Ok(primary) = normalized_snapshot_primary(primary) else {
+        return Ok(None);
+    };
+    let Some(meta) = read_snapshot_metadata(&primary) else {
+        return Ok(None);
+    };
     let canonical_bak = snapshot_bak_path(&primary);
     if !metadata_matches_snapshot_namespace(&meta, &primary, &canonical_bak) {
-        return None;
+        return Ok(None);
     }
 
     let mut candidates = crate::pool::sqlite_backup_candidates(&primary);
@@ -936,12 +1046,30 @@ fn select_verified_snapshot_inner(primary: &Path) -> Option<SelectedVerifiedSnap
         let bak = candidates.remove(pos);
         candidates.insert(0, bak);
     }
+    order(&mut candidates)?;
 
     for candidate in candidates {
         if !crate::pool::sqlite_recovery_candidate_is_standalone(&candidate) {
             continue;
         }
-        let mut source = match mcp_agent_mail_core::disk::open_regular_file_no_follow(&candidate) {
+        // Retention must protect an existing same-process reader before even
+        // a rejected candidate is opened and closed: closing any descriptor
+        // for that inode can release its POSIX locks. Shared restore readers
+        // keep their existing authority protocol and use a neutral callback.
+        let inventoried = match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        // A different length cannot match the recorded hash. Avoid opening
+        // unrelated generations (and disturbing their POSIX locks) at all.
+        if inventoried.len() != meta.snapshot_size_bytes {
+            continue;
+        }
+        admit(&candidate, &inventoried)?;
+        if before_open(&candidate, &inventoried).is_err() {
+            continue;
+        }
+        let mut source = match open_source(&candidate) {
             Ok(source) => source,
             Err(_) => continue,
         };
@@ -980,15 +1108,14 @@ fn select_verified_snapshot_inner(primary: &Path) -> Option<SelectedVerifiedSnap
         if retained_identity != current_identity || source.rewind().is_err() {
             continue;
         }
-        return Some(SelectedVerifiedSnapshot {
+        return Ok(Some(SelectedVerifiedSnapshot {
             metadata: meta,
             actual_path: candidate,
             source,
-            #[cfg(unix)]
             authority: None,
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 /// Return the latest verified snapshot's metadata for a primary path. The
@@ -1069,13 +1196,26 @@ pub fn restore_from_verified_snapshot(
             ))
         },
     )?;
-    std::io::copy(&mut selected.source, &mut destination).map_err(|e| {
+    let copied_identity = transfer_stable_snapshot(
+        &mut selected.source,
+        &actual_snapshot_path,
+        Some(meta.snapshot_size_bytes),
+        &mut destination,
+    )
+    .map_err(|e| {
         DbError::Sqlite(format!(
             "snapshot restore: copy {} -> {}: {e}",
             actual_snapshot_path.display(),
             staged.display()
         ))
     })?;
+    if copied_identity.0 != meta.snapshot_size_bytes || copied_identity.1 != meta.snapshot_sha256 {
+        return Err(DbError::Sqlite(format!(
+            "snapshot restore: source {} no longer matches recorded snapshot identity; stage {} was preserved for inspection",
+            actual_snapshot_path.display(),
+            staged.display()
+        )));
+    }
     destination.sync_all().map_err(|e| {
         DbError::Sqlite(format!(
             "snapshot restore: sync staged copy {}: {e}",
@@ -1109,7 +1249,6 @@ pub fn restore_from_verified_snapshot(
 
     // The staged bytes are independently hash-bound and fully verified. Never
     // retain snapshot admission while promotion drains database borrowers.
-    #[cfg(unix)]
     if let Some(authority) = selected.authority {
         authority.revalidate().map_err(snapshot_authority_error)?;
         drop(authority);
@@ -1139,6 +1278,18 @@ pub fn restore_from_verified_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn private_retention_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // With an unreadable process, retention requires a non-shared parent.
+        // The runner's creation mask can otherwise turn a TempDir into mode 0775.
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create private retention fixture")
+    }
 
     fn make_db(path: &Path) {
         let conn = crate::DbConn::open_file(path.display().to_string()).expect("open db");
@@ -1199,6 +1350,202 @@ mod tests {
             .collect();
         stages.sort();
         stages
+    }
+
+    #[test]
+    fn stable_snapshot_transfer_hashes_and_copies_exact_bytes_from_the_start() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        for bytes in [Vec::new(), b"abc".to_vec(), vec![b'x'; 131_073]] {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut source = std::fs::File::open(&path).unwrap();
+            source.seek(std::io::SeekFrom::End(0)).unwrap();
+            let mut destination = Vec::new();
+            let identity = transfer_stable_snapshot(
+                &mut source,
+                &path,
+                Some(u64::try_from(bytes.len()).unwrap()),
+                &mut destination,
+            )
+            .unwrap();
+            assert_eq!(destination, bytes);
+            assert_eq!(identity.0, u64::try_from(bytes.len()).unwrap());
+            assert_eq!(identity.1, hex::encode(Sha256::digest(&bytes)));
+            assert_eq!(snapshot_file_identity(&path).unwrap(), identity);
+        }
+
+        let mut source = std::fs::File::open(&path).unwrap();
+        let mut destination = Vec::new();
+        destination.write_all(b"prior evidence").unwrap();
+        assert!(transfer_stable_snapshot(&mut source, &path, Some(1), &mut destination).is_err());
+        assert_eq!(destination, b"prior evidence");
+    }
+
+    #[test]
+    fn stable_snapshot_transfer_bounds_a_continuously_growing_source() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        let stage = dir.path().join("restore.tmp");
+        let original = vec![b'a'; 2 * 64 * 1024];
+        std::fs::write(&path, &original).unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let mut destination = std::fs::File::create_new(&stage).unwrap();
+        let mut turns = 0;
+        let result =
+            transfer_stable_snapshot_with(&mut source, &path, None, &mut destination, |read| {
+                if read > 0 {
+                    turns += 1;
+                    let mut writer = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap();
+                    writer.write_all(&vec![b'b'; 64 * 1024]).unwrap();
+                }
+            });
+        assert!(result.is_err(), "growth cannot become verified authority");
+        assert_eq!(turns, 2, "the original length, not EOF, bounds the work");
+        assert_eq!(std::fs::read(&stage).unwrap(), original);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4 * 64 * 1024);
+    }
+
+    #[test]
+    fn stable_snapshot_transfer_refuses_truncation_and_preserves_partial_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        let stage = dir.path().join("restore.tmp");
+        std::fs::write(&path, vec![b'a'; 2 * 64 * 1024]).unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let mut destination = std::fs::File::create_new(&stage).unwrap();
+        let result =
+            transfer_stable_snapshot_with(&mut source, &path, None, &mut destination, |read| {
+                if read == 64 * 1024 {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(64 * 1024 + 7)
+                        .unwrap();
+                }
+            });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), vec![b'a'; 64 * 1024 + 7]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 * 1024 + 7);
+    }
+
+    #[test]
+    fn stable_snapshot_transfer_refuses_a_same_length_rewrite() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        std::fs::write(&path, vec![b'a'; 2 * 64 * 1024]).unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let mut destination = Vec::new();
+        let result =
+            transfer_stable_snapshot_with(&mut source, &path, None, &mut destination, |read| {
+                if read == 64 * 1024 {
+                    let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    writer.write_all(&vec![b'b'; 2 * 64 * 1024]).unwrap();
+                    writer
+                        .set_times(std::fs::FileTimes::new().set_modified(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
+                        ))
+                        .unwrap();
+                }
+            });
+        assert!(result.is_err(), "a mixed generation cannot acquire a hash");
+        assert_eq!(&destination[..64 * 1024], vec![b'a'; 64 * 1024]);
+        assert_eq!(&destination[64 * 1024..], vec![b'b'; 64 * 1024]);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![b'b'; 2 * 64 * 1024]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stable_snapshot_transfer_refuses_a_rewrite_with_restored_mtime() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        std::fs::write(&path, vec![b'a'; 2 * 64 * 1024]).unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let modified = source.metadata().unwrap().modified().unwrap();
+        let mut destination = Vec::new();
+        let result =
+            transfer_stable_snapshot_with(&mut source, &path, None, &mut destination, |read| {
+                if read == 64 * 1024 {
+                    let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    writer.write_all(&vec![b'b'; 2 * 64 * 1024]).unwrap();
+                    writer
+                        .set_times(std::fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                }
+            });
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(
+            result.is_err(),
+            "ctime must detect an mtime-preserving rewrite"
+        );
+    }
+
+    #[test]
+    fn stable_snapshot_transfer_refuses_path_replacement_without_touching_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        let retained = dir.path().join("snapshot.retained");
+        let original = vec![b'a'; 2 * 64 * 1024];
+        let replacement = vec![b'b'; 2 * 64 * 1024];
+        std::fs::write(&path, &original).unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let mut destination = Vec::new();
+        let result =
+            transfer_stable_snapshot_with(&mut source, &path, None, &mut destination, |read| {
+                if read == 64 * 1024 {
+                    std::fs::rename(&path, &retained).unwrap();
+                    std::fs::write(&path, &replacement).unwrap();
+                }
+            });
+        assert!(
+            result.is_err(),
+            "a reused path cannot inherit old authority"
+        );
+        assert_eq!(destination, original);
+        assert_eq!(std::fs::read(&retained).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stable_snapshot_transfer_refuses_symlink_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bak");
+        let retained = dir.path().join("snapshot.retained");
+        let foreign = dir.path().join("foreign.db");
+        let original = vec![b'a'; 2 * 64 * 1024];
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(&foreign, b"foreign evidence").unwrap();
+        let mut source = std::fs::File::open(&path).unwrap();
+        let mut destination = Vec::new();
+        let result =
+            transfer_stable_snapshot_with(&mut source, &path, None, &mut destination, |read| {
+                if read == 64 * 1024 {
+                    std::fs::rename(&path, &retained).unwrap();
+                    std::os::unix::fs::symlink(&foreign, &path).unwrap();
+                }
+            });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_link(&path).unwrap(), foreign);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign evidence");
+        assert_eq!(std::fs::read(&retained).unwrap(), original);
     }
 
     #[test]
@@ -1433,7 +1780,7 @@ mod tests {
         assert_eq!(read_snapshot_metadata(&primary), Some(second));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn snapshot_publication_respects_a_live_authority_owner_before_staging() {
         let dir = tempfile::tempdir().unwrap();
@@ -1467,7 +1814,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn snapshot_selection_holds_shared_authority_and_restore_refuses_busy_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -1513,7 +1860,7 @@ mod tests {
         assert!(latest_verified_snapshot(&primary).is_some());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn proactive_pool_publication_refuses_a_verified_snapshot_reader_before_staging() {
         let dir = tempfile::tempdir().unwrap();
@@ -1551,10 +1898,47 @@ mod tests {
         SnapshotPublicationGuard::acquire(&primary).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_retention_holds_the_election_and_verified_bytes_until_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().canonicalize().unwrap().join("storage.sqlite3");
+        make_restorable_mailbox_db(&primary);
+        let backup = snapshot_bak_path(&primary);
+        std::fs::copy(&primary, &backup).unwrap();
+        let metadata = record_snapshot_metadata(&primary, 41).unwrap();
+        let rotated = primary.with_file_name("storage.sqlite3.bak.20261001_000000");
+        std::fs::rename(&backup, &rotated).unwrap();
+        let bytes = std::fs::read(&rotated).unwrap();
+
+        let reader = select_verified_snapshot(&primary).unwrap();
+        assert!(SnapshotRetentionGuard::acquire(&primary).is_err());
+        drop(reader);
+        let guard = SnapshotRetentionGuard::acquire(&primary).unwrap();
+        assert_eq!(guard.verified_source_path(), Some(rotated.as_path()));
+        assert!(crate::recovery_breaker::try_acquire_file_lock(&primary).is_err());
+        assert!(SnapshotPublicationGuard::acquire(&primary).is_err());
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&rotated)
+                .is_err()
+        );
+        assert!(std::fs::rename(&rotated, &backup).is_err());
+        assert_eq!(std::fs::read(&rotated).unwrap(), bytes);
+        guard.revalidate().unwrap();
+        drop(guard);
+        std::fs::rename(&rotated, &backup).unwrap();
+        assert_eq!(latest_verified_snapshot(&primary), Some(metadata));
+        drop(crate::recovery_breaker::try_acquire_file_lock(&primary).unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn retention_preserves_failed_verification_and_the_last_valid_generation() {
-        let dir = tempfile::tempdir().unwrap();
+        use std::io::Write as _;
+
+        let dir = private_retention_dir();
         let primary = dir.path().canonicalize().unwrap().join("storage.sqlite3");
         make_restorable_mailbox_db(&primary);
         let backup = snapshot_bak_path(&primary);
@@ -1567,7 +1951,10 @@ mod tests {
         std::fs::rename(&backup, &last_valid).unwrap();
         std::fs::write(&backup, b"interrupted newer backup").unwrap();
         let invalid = primary.with_file_name("storage.sqlite3.bak.20260901_000000");
-        std::fs::write(&invalid, b"unresolved old forensic evidence").unwrap();
+        mcp_agent_mail_core::disk::create_new_private_file_no_follow(&invalid)
+            .unwrap()
+            .write_all(b"unresolved old forensic evidence")
+            .unwrap();
         assert!(record_snapshot_metadata(&primary, created_us + 1).is_err());
         assert_eq!(read_snapshot_metadata(&primary), Some(metadata));
 
@@ -1603,7 +1990,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn retention_reclaims_a_verified_superseded_generation_after_its_reader_closes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_retention_dir();
         let primary = dir.path().canonicalize().unwrap().join("storage.sqlite3");
         make_restorable_mailbox_db(&primary);
         {
@@ -1653,13 +2040,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reclamation_requires_matching_lineage_or_exact_duplicate_bytes() {
+        use std::os::unix::fs::DirBuilderExt as _;
+
         for scenario in [
             "matching_lineage",
             "foreign_lineage",
             "unseeded_duplicate",
             "unseeded_changed",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = private_retention_dir();
             let root = dir.path().canonicalize().unwrap();
             let primary = root.join("storage.sqlite3");
             make_restorable_mailbox_db(&primary);
@@ -1673,7 +2062,11 @@ mod tests {
                     .unwrap();
             }
             let history = root.join("doctor/reclaimable/rotation-20261001T000000Z");
-            std::fs::create_dir_all(&history).unwrap();
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&history)
+                .unwrap();
             let old = history.join("storage.sqlite3.bak.20261001_000000");
             std::fs::copy(&primary, &old).unwrap();
             if scenario == "foreign_lineage" {
@@ -1735,7 +2128,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn snapshot_admission_is_released_after_verification_error_and_empty_reads_are_neutral() {
         let dir = tempfile::tempdir().unwrap();
@@ -1770,7 +2163,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn snapshot_publication_excludes_another_process_and_recovers_after_owner_death() {
         use std::io::Read as _;
@@ -1789,8 +2182,7 @@ mod tests {
         std::fs::copy(&primary, snapshot_bak_path(&primary)).unwrap();
         let meta = record_snapshot_metadata(&primary, 41).unwrap();
         let lock_path = primary.with_file_name("storage.sqlite3.bak.authority.lock");
-        use std::os::unix::fs::MetadataExt as _;
-        let inode = std::fs::metadata(&lock_path).unwrap().ino();
+        let identity = same_file::Handle::from_path(&lock_path).unwrap();
         let name = std::thread::current().name().unwrap().to_string();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
@@ -1831,8 +2223,8 @@ mod tests {
             43
         );
         assert_eq!(
-            std::fs::metadata(&lock_path).unwrap().ino(),
-            inode,
+            same_file::Handle::from_path(&lock_path).unwrap(),
+            identity,
             "owner death releases admission without stale-lock deletion"
         );
     }
@@ -2171,9 +2563,13 @@ mod tests {
         // Keep the `.` inside the parent: `Path::parent` trims a trailing one,
         // so this spelling survives into the record's own `.bak` spelling.
         // `Path` equality ignores `.` components, so compare the strings.
+        // A Windows verbatim path does not interpret slash or dot components
+        // like an ordinary configured path.
+        let parent =
+            mcp_agent_mail_core::disk::simplify_verbatim_path(canonical_dir.parent().unwrap());
         let spelled = PathBuf::from(format!(
             "{}/./{}/storage.sqlite3",
-            canonical_dir.parent().unwrap().display(),
+            parent.display(),
             canonical_dir.file_name().unwrap().to_str().unwrap()
         ));
         assert_ne!(spelled.to_str(), primary.to_str());

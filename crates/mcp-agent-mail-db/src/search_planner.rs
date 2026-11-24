@@ -13,6 +13,8 @@
 use crate::queries::UNKNOWN_SENDER_DISPLAY;
 use crate::query_assistance::QueryAssistance;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
 
 // ────────────────────────────────────────────────────────────────────
 // Facets & Filters
@@ -456,6 +458,9 @@ impl SearchCursor {
     /// Decode from an opaque string token.
     #[must_use]
     pub fn decode(token: &str) -> Option<Self> {
+        if token.len() > 128 {
+            return None;
+        }
         let (score_part, id_part) = token.split_once(":i")?;
         let hex = score_part.strip_prefix('s')?;
         let bits = u64::from_str_radix(hex, 16).ok()?;
@@ -467,6 +472,81 @@ impl SearchCursor {
         }
         let id = id_part.parse::<i64>().ok()?;
         Some(Self { score, id })
+    }
+}
+
+/// Binds a public message-search cursor to a project and mailbox read route.
+///
+/// The tag prevents accidental replay in another scope. Result authorization
+/// still comes from the resolved project and the search query.
+pub struct MessageSearchCursorScope {
+    route: &'static str,
+    tag: String,
+}
+
+impl MessageSearchCursorScope {
+    /// Capability announced by servers that validate scoped continuations.
+    pub const CAPABILITY: &'static str = "scoped_v1";
+
+    const LIVE: &'static str = "ml1";
+    const SNAPSHOT: &'static str = "ms1";
+
+    #[must_use]
+    pub fn live(project_id: i64, database_path: &Path) -> Self {
+        Self::new(Self::LIVE, project_id, database_path)
+    }
+
+    #[must_use]
+    pub fn snapshot(project_id: i64, database_path: &Path) -> Self {
+        Self::new(Self::SNAPSHOT, project_id, database_path)
+    }
+
+    fn new(route: &'static str, project_id: i64, database_path: &Path) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(route.as_bytes());
+        hash.update(project_id.to_be_bytes());
+        hash.update(database_path.as_os_str().as_encoded_bytes());
+        Self {
+            route,
+            tag: hex::encode(hash.finalize()),
+        }
+    }
+
+    #[must_use]
+    pub fn bind(&self, position: &str) -> String {
+        format!("{}:{}:{position}", self.route, self.tag)
+    }
+
+    #[must_use]
+    pub fn accepts_syntax(token: &str) -> bool {
+        Self::parts(token).is_some()
+    }
+
+    #[must_use]
+    pub fn is_snapshot_token(token: &str) -> bool {
+        Self::parts(token).is_some_and(|(route, _, _)| route == Self::SNAPSHOT)
+    }
+
+    #[must_use]
+    pub fn position<'a>(&self, token: &'a str) -> Option<&'a str> {
+        let (route, tag, position) = Self::parts(token)?;
+        (route == self.route && tag == self.tag).then_some(position)
+    }
+
+    fn parts(token: &str) -> Option<(&str, &str, &str)> {
+        if token.len() > 128 {
+            return None;
+        }
+        let (route, rest) = token.split_once(':')?;
+        let (tag, position) = rest.split_once(':')?;
+        if matches!(route, Self::LIVE | Self::SNAPSHOT)
+            && tag.len() == 64
+            && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            SearchCursor::decode(position).map(|_| (route, tag, position))
+        } else {
+            None
+        }
     }
 }
 
@@ -564,6 +644,9 @@ pub struct ScoreFactorSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
+    /// Ranking actually used, including filter-only queries rewritten to recency.
+    #[serde(default)]
+    pub ranking: RankingMode,
     pub next_cursor: Option<String>,
     pub explain: Option<QueryExplain>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -711,6 +794,109 @@ struct LikeCondition {
     negated: bool,
 }
 
+impl LikeCondition {
+    fn sql(&self, mut bind: impl FnMut(String)) -> String {
+        // SQLite LIKE folds ASCII only. For non-ASCII text, use literal GLOB
+        // character classes for single-code-point case variants. Escape the
+        // query's glob metacharacters before adding the substring wildcards.
+        let (operator, pattern) = if self.needle.is_ascii() {
+            (
+                "LIKE ? ESCAPE '\\'",
+                format!("%{}%", crate::queries::like_escape(&self.needle)),
+            )
+        } else {
+            let mut pattern = String::from("*");
+            for ch in self.needle.chars() {
+                match ch {
+                    '*' => pattern.push_str("[*]"),
+                    '?' => pattern.push_str("[?]"),
+                    '[' => pattern.push_str("[[]"),
+                    c => {
+                        let (lo, hi, original) = crate::queries::like_case_variants(c);
+                        if lo == hi && original.is_none() {
+                            pattern.push(c);
+                        } else {
+                            pattern.push('[');
+                            pattern.extend([lo, hi]);
+                            pattern.extend(original);
+                            pattern.push(']');
+                        }
+                    }
+                }
+            }
+            pattern.push('*');
+            ("GLOB ?", pattern)
+        };
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| {
+                bind(pattern.clone());
+                format!("{column} {operator}")
+            })
+            .collect::<Vec<_>>();
+        format!("({})", columns.join(" OR "))
+    }
+}
+
+/// The legacy candidate scan matches any positive keyword, but an excluded
+/// term disqualifies a message even when it also matches a positive keyword.
+pub(crate) fn legacy_candidate_like_clause(
+    text: &str,
+    max_terms: usize,
+) -> crate::DbResult<Option<(String, Vec<String>)>> {
+    // Preserve the positive keyword cap, but keep scanning for an exclusion
+    // after it. Reject excess exclusions explicitly instead of broadening the
+    // query or constructing an unbounded SQL expression.
+    let mut positive = Vec::new();
+    let mut negative = Vec::new();
+    let within_budget = visit_like_conditions(text, SUBJECT_AND_BODY_COLUMNS, max_terms, |c| {
+        if c.negated {
+            push_distinct_condition(&mut negative, c);
+            return negative.len() <= max_terms;
+        }
+        // The legacy API has always admitted any positive keyword, including
+        // words inside quotes. A phrase split across lines must stay eligible.
+        for needle in extract_like_terms(&c.needle, max_terms) {
+            if positive.len() >= max_terms {
+                break;
+            }
+            push_distinct_condition(&mut positive, LikeCondition { needle, ..c });
+        }
+        true
+    });
+    if !within_budget {
+        return Err(crate::DbError::invalid(
+            "query",
+            format!("at most {max_terms} excluded terms are supported by SQL search"),
+        ));
+    }
+    if positive.is_empty() {
+        return Ok(None);
+    }
+    let mut patterns = Vec::new();
+    let mut bind = |value| patterns.push(value);
+    let positives = positive
+        .iter()
+        .map(|c| c.sql(&mut bind))
+        .collect::<Vec<_>>();
+    let mut clauses = vec![format!("({})", positives.join(" OR "))];
+    for excluded in negative {
+        clauses.push(format!("NOT {}", excluded.sql(&mut bind)));
+    }
+    Ok(Some((clauses.join(" AND "), patterns)))
+}
+
+fn push_distinct_condition(terms: &mut Vec<LikeCondition>, condition: LikeCondition) {
+    if !terms.iter().any(|seen| {
+        seen.columns == condition.columns
+            && seen.negated == condition.negated
+            && crate::queries::same_like_term(&seen.needle, &condition.needle)
+    }) {
+        terms.push(condition);
+    }
+}
+
 /// The Query Help syntax the index honours, for the LIKE plan: `subject:` and
 /// `body:` prefixes, `"quoted phrases"`, `NOT x` / `-x`, `AND` (implicit) and
 /// a trailing `*` (a substring match already covers a prefix). Other words
@@ -721,10 +907,25 @@ fn like_conditions(
     default_columns: &'static [&'static str],
     max_terms: usize,
 ) -> Vec<LikeCondition> {
-    let mut conditions: Vec<LikeCondition> = Vec::new();
+    let mut conditions = Vec::new();
+    if max_terms > 0 {
+        visit_like_conditions(text, default_columns, max_terms, |c| {
+            push_distinct_condition(&mut conditions, c);
+            conditions.len() < max_terms
+        });
+    }
+    conditions
+}
+
+fn visit_like_conditions(
+    text: &str,
+    default_columns: &'static [&'static str],
+    max_terms: usize,
+    mut visit: impl FnMut(LikeCondition) -> bool,
+) -> bool {
     let mut chars = text.chars().peekable();
     let mut negate_next = false;
-    while conditions.len() < max_terms {
+    while chars.peek().is_some() {
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
         }
@@ -776,27 +977,25 @@ fn like_conditions(
                 .join(" ");
             vec![phrase]
         } else {
-            extract_like_terms(value.trim_end_matches('*'), max_terms)
+            extract_like_terms(
+                value.trim_end_matches('*'),
+                max_terms.saturating_add(usize::from(negated)),
+            )
         };
         for needle in needles {
-            if needle.chars().count() < 2 || conditions.len() >= max_terms {
+            if needle.chars().count() < 2 {
                 continue;
             }
-            let condition = LikeCondition {
+            if !visit(LikeCondition {
                 needle,
                 columns,
                 negated,
-            };
-            if !conditions.iter().any(|seen| {
-                seen.needle.eq_ignore_ascii_case(&condition.needle)
-                    && seen.columns == condition.columns
-                    && seen.negated == condition.negated
             }) {
-                conditions.push(condition);
+                return false;
             }
         }
     }
-    conditions
+    true
 }
 
 /// Plan a search query into SQL + params.
@@ -816,7 +1015,7 @@ fn like_conditions(
 #[must_use]
 pub fn plan_search(query: &SearchQuery) -> SearchPlan {
     let mut plan = match query.doc_kind {
-        DocKind::Message | DocKind::Thread => plan_message_search(query),
+        DocKind::Message | DocKind::Thread => plan_message_search(query, None),
         DocKind::Agent => plan_agent_search(query),
         DocKind::Project => plan_project_search(query),
     };
@@ -870,10 +1069,21 @@ const fn empty_plan_sql(kind: DocKind) -> &'static str {
     }
 }
 
+pub(crate) fn plan_legacy_message_search(query: &SearchQuery) -> crate::DbResult<SearchPlan> {
+    match crate::queries::message_candidate_predicate(&query.text)? {
+        Some(predicate) => Ok(plan_message_search(query, Some(predicate))),
+        None => Ok(SearchPlan::empty(scope_policy_label(&query.scope))),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn plan_message_search(query: &SearchQuery) -> SearchPlan {
+fn plan_message_search(
+    query: &SearchQuery,
+    legacy_predicate: Option<(String, Vec<String>)>,
+) -> SearchPlan {
     let limit = query.effective_limit();
     let mut facets_applied = Vec::new();
+    let legacy_keywords = legacy_predicate.is_some();
 
     // Determine method — LIKE-based SQL only (Tantivy handles relevance search).
     let method = if !query.text.is_empty() {
@@ -897,9 +1107,12 @@ fn plan_message_search(query: &SearchQuery) -> SearchPlan {
 
     let mut params: Vec<PlanParam> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
+    // created_ts is NOT NULL in both the live and recovery schemas. Keep the
+    // indexed column bare so a chronological page can stop at its LIMIT;
+    // COALESCE forced a full project scan and sort even for a 20-row page.
     let message_order_clause = match query.ranking {
-        RankingMode::Recency => "ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC",
-        RankingMode::Oldest => "ORDER BY COALESCE(m.created_ts, 0) ASC, m.id ASC",
+        RankingMode::Recency => "ORDER BY m.created_ts DESC, m.id ASC",
+        RankingMode::Oldest => "ORDER BY m.created_ts ASC, m.id ASC",
         RankingMode::Relevance => "ORDER BY score ASC, m.id ASC",
     };
 
@@ -908,33 +1121,27 @@ fn plan_message_search(query: &SearchQuery) -> SearchPlan {
     // The planner now only generates LIKE-based SQL for fallback.
     let (select_cols, mut from_clause, order_clause) = match method {
         PlanMethod::Like => {
-            let default_columns = match query.text_fields {
-                TextFieldScope::SubjectAndBody => SUBJECT_AND_BODY_COLUMNS,
-                TextFieldScope::Subject => SUBJECT_COLUMN,
-                TextFieldScope::Body => BODY_COLUMN,
-            };
-            let mut like_parts = Vec::new();
-            for condition in like_conditions(&query.text, default_columns, 5) {
-                let escaped = condition
-                    .needle
-                    .replace('\\', "\\\\")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_");
-                let pattern = format!("%{escaped}%");
-                let mut alternatives = Vec::with_capacity(condition.columns.len());
-                for column in condition.columns {
-                    alternatives.push(format!("{column} LIKE ? ESCAPE '\\'"));
-                    params.push(PlanParam::Text(pattern.clone()));
+            if let Some((predicate, values)) = legacy_predicate {
+                where_clauses.push(predicate);
+                params.extend(values.into_iter().map(PlanParam::Text));
+            } else {
+                let default_columns = match query.text_fields {
+                    TextFieldScope::SubjectAndBody => SUBJECT_AND_BODY_COLUMNS,
+                    TextFieldScope::Subject => SUBJECT_COLUMN,
+                    TextFieldScope::Body => BODY_COLUMN,
+                };
+                let mut like_parts = Vec::new();
+                for condition in like_conditions(&query.text, default_columns, 5) {
+                    let any_column = condition.sql(|value| params.push(PlanParam::Text(value)));
+                    like_parts.push(if condition.negated {
+                        format!("NOT {any_column}")
+                    } else {
+                        any_column
+                    });
                 }
-                let any_column = format!("({})", alternatives.join(" OR "));
-                like_parts.push(if condition.negated {
-                    format!("NOT {any_column}")
-                } else {
-                    any_column
-                });
-            }
-            if !like_parts.is_empty() {
-                where_clauses.push(like_parts.join(" AND "));
+                if !like_parts.is_empty() {
+                    where_clauses.push(like_parts.join(" AND "));
+                }
             }
 
             (
@@ -990,7 +1197,14 @@ fn plan_message_search(query: &SearchQuery) -> SearchPlan {
     // ── Facet filters ──────────────────────────────────────────────
     if !query.importance.is_empty() {
         let placeholders: Vec<&str> = query.importance.iter().map(|_| "?").collect();
-        where_clauses.push(format!("m.importance IN ({})", placeholders.join(", ")));
+        // Legacy candidate hydration has always matched stored values
+        // case-insensitively. Keep that behavior when filtering before LIMIT.
+        let field = if legacy_keywords {
+            "m.importance COLLATE NOCASE"
+        } else {
+            "m.importance"
+        };
+        where_clauses.push(format!("{field} IN ({})", placeholders.join(", ")));
         for imp in &query.importance {
             params.push(PlanParam::Text(imp.as_str().to_string()));
         }
@@ -1072,9 +1286,25 @@ fn plan_message_search(query: &SearchQuery) -> SearchPlan {
         // mode, the SQL order is effectively id-only.
         // Time-ordered cursors carry created_ts, negated for Recency, so
         // ascending score order is the page order either way.
+        // Seek to the cursor's timestamp before evaluating its exact score/id
+        // predicate. Existing cursors encode a float, so adjacent large i64
+        // timestamps can share a score. One outward float step keeps that
+        // whole rounding interval eligible; the predicate below still decides
+        // membership. A raw bound at the score itself would drop valid ties.
+        let time_cursor_bound = match query.ranking {
+            RankingMode::Recency => Some(("m.created_ts <= ?", (-cursor.score).next_up())),
+            RankingMode::Oldest => Some(("m.created_ts >= ?", cursor.score.next_down())),
+            RankingMode::Relevance => None,
+        };
+        if let Some((predicate, bound)) = time_cursor_bound
+            && bound.is_finite()
+        {
+            where_clauses.push(predicate.to_string());
+            params.push(PlanParam::Float(bound));
+        }
         let time_cursor_expr = match query.ranking {
-            RankingMode::Recency => Some("-CAST(COALESCE(m.created_ts, 0) AS REAL)"),
-            RankingMode::Oldest => Some("CAST(COALESCE(m.created_ts, 0) AS REAL)"),
+            RankingMode::Recency => Some("-CAST(m.created_ts AS REAL)"),
+            RankingMode::Oldest => Some("CAST(m.created_ts AS REAL)"),
             RankingMode::Relevance => None,
         };
         if let Some(cursor_score_expr) = time_cursor_expr {
@@ -1480,6 +1710,48 @@ mod tests {
         assert!(SearchCursor::decode("s0000000000000000:inotanumber").is_none());
     }
 
+    #[test]
+    fn message_page_cursor_binds_project_mailbox_and_read_route() {
+        let db = Path::new("storage.sqlite3");
+        let scope = MessageSearchCursorScope::live(7, db);
+        let position = SearchCursor {
+            score: -2.5,
+            id: 42,
+        }
+        .encode();
+        let token = scope.bind(&position);
+        assert!(MessageSearchCursorScope::accepts_syntax(&token));
+        assert_eq!(scope.position(&token), Some(position.as_str()));
+        assert!(scope.position(&position).is_none());
+        assert!(
+            MessageSearchCursorScope::live(8, db)
+                .position(&token)
+                .is_none()
+        );
+        assert!(
+            MessageSearchCursorScope::live(7, Path::new("other.sqlite3"))
+                .position(&token)
+                .is_none()
+        );
+        let snapshot = MessageSearchCursorScope::snapshot(7, db);
+        assert!(snapshot.position(&token).is_none());
+        assert!(!MessageSearchCursorScope::is_snapshot_token(&token));
+        let snapshot_token = snapshot.bind(&position);
+        assert!(MessageSearchCursorScope::is_snapshot_token(&snapshot_token));
+        assert_eq!(snapshot.position(&snapshot_token), Some(position.as_str()));
+        assert!(scope.position(&snapshot_token).is_none());
+        assert!(
+            scope
+                .position(&scope.bind("s7ff0000000000000:i42"))
+                .is_none()
+        );
+        assert!(
+            scope
+                .position(&scope.bind(&format!("s0:i{}42", "0".repeat(60))))
+                .is_none()
+        );
+    }
+
     // ── DocKind ────────────────────────────────────────────────────
 
     #[test]
@@ -1795,13 +2067,10 @@ mod tests {
         q.ranking = RankingMode::Recency;
         q.cursor = Some(cursor.encode());
         let plan = plan_search(&q);
+        assert!(plan.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"));
         assert!(
             plan.sql
-                .contains("ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC")
-        );
-        assert!(
-            plan.sql
-                .contains("-CAST(COALESCE(m.created_ts, 0) AS REAL) > ?")
+                .contains("m.created_ts <= ? AND (-CAST(m.created_ts AS REAL) > ?")
         );
         assert!(plan.facets_applied.contains(&"cursor".to_string()));
     }
@@ -1817,18 +2086,82 @@ mod tests {
         q.cursor = Some(cursor.encode());
         let plan = plan_search(&q);
         assert!(
-            plan.sql
-                .contains("ORDER BY COALESCE(m.created_ts, 0) ASC, m.id ASC"),
+            plan.sql.contains("ORDER BY m.created_ts ASC, m.id ASC"),
             "{}",
             plan.sql
         );
         assert!(
             plan.sql
-                .contains("(CAST(COALESCE(m.created_ts, 0) AS REAL) > ?"),
+                .contains("m.created_ts >= ? AND (CAST(m.created_ts AS REAL) > ?"),
             "{}",
             plan.sql
         );
         assert!(!plan.sql.contains("-CAST"), "{}", plan.sql);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn chronological_cursor_range_preserves_rounded_timestamp_ties() {
+        // Values above 2^53 are not all representable in the cursor's f64.
+        // Test both sides of its rounding cells, signed limits, and epoch.
+        let anchors = [
+            i64::MIN + 4096,
+            -(1_i64 << 54),
+            -(1_i64 << 53),
+            -1,
+            0,
+            1,
+            1_i64 << 53,
+            1_i64 << 54,
+            i64::MAX - 4096,
+        ];
+        for ranking in [RankingMode::Recency, RankingMode::Oldest] {
+            for anchor in anchors {
+                let score = if ranking == RankingMode::Recency {
+                    -(anchor as f64)
+                } else {
+                    anchor as f64
+                };
+                let query = SearchQuery {
+                    ranking,
+                    cursor: Some(SearchCursor { score, id: 10 }.encode()),
+                    ..SearchQuery::messages("needle", 1)
+                };
+                let plan = plan_search(&query);
+                let floats: Vec<_> = plan
+                    .params
+                    .iter()
+                    .filter_map(|param| match param {
+                        PlanParam::Float(value) => Some(*value),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(floats.len(), 3, "{ranking:?}: {}", plan.sql);
+                assert_eq!(&floats[1..], &[score, score]);
+                let bound = floats[0];
+                for delta in -2048..=2048 {
+                    let timestamp = anchor.saturating_add(delta);
+                    let rounded = timestamp as f64;
+                    let candidate_score = if ranking == RankingMode::Recency {
+                        -rounded
+                    } else {
+                        rounded
+                    };
+                    // Include the equal-score case: a larger message ID may
+                    // legally continue within this timestamp rounding cell.
+                    if candidate_score >= score {
+                        assert!(
+                            if ranking == RankingMode::Recency {
+                                rounded < bound
+                            } else {
+                                rounded > bound
+                            },
+                            "{ranking:?}: {timestamp} at {score} excluded by {bound}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ── plan_search: filter-only (no text) ─────────────────────────
@@ -2305,6 +2638,7 @@ mod tests {
     fn search_response_audit_omitted_when_empty() {
         let resp = SearchResponse {
             results: vec![],
+            ranking: RankingMode::Relevance,
             next_cursor: None,
             explain: None,
             assistance: None,
@@ -2319,6 +2653,7 @@ mod tests {
     fn search_response_audit_included_when_present() {
         let resp = SearchResponse {
             results: vec![],
+            ranking: RankingMode::Relevance,
             next_cursor: None,
             explain: None,
             assistance: None,
@@ -2343,6 +2678,7 @@ mod tests {
     fn guidance_omitted_when_none() {
         let resp = SearchResponse {
             results: vec![],
+            ranking: RankingMode::Relevance,
             next_cursor: None,
             explain: None,
             assistance: None,
@@ -2357,6 +2693,7 @@ mod tests {
     fn guidance_included_when_present() {
         let resp = SearchResponse {
             results: vec![],
+            ranking: RankingMode::Relevance,
             next_cursor: None,
             explain: None,
             assistance: None,

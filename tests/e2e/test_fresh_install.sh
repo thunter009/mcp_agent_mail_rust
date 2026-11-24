@@ -183,78 +183,71 @@ e2e_save_artifact "case_07_doctor_exit.json" \
   "{\"actual_exit_code\":$DOCTOR_RC,\"expected_exit_codes\":[0,1],\"state\":\"$DOCTOR_STATE\"}"
 
 # ===========================================================================
-# Case 8: mcp-agent-mail serve-stdio responds to MCP initialize
+# Case 8: the installed launcher serves tools after MCP initialization
 # ===========================================================================
-e2e_case_banner "serve-stdio responds to MCP initialize handshake"
+e2e_case_banner "installed launcher serves tools after MCP initialization"
 
-# Create a minimal MCP initialize request (JSON-RPC 2.0)
 MCP_INIT_REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"e2e-test","version":"0.0.1"}}}'
+MCP_TOOLS_REQ='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 
-# Use FIFO pattern (like test_stdio.sh) for reliable server communication
-SRV_WORK="$(mktemp -d "${TMPDIR:-/tmp}/fresh_install_srv.XXXXXX")"
-STDIO_FIFO="${SRV_WORK}/stdin_fifo"
-STDIO_RESPONSE="${SRV_WORK}/stdout.txt"
-STDIO_STDERR="${SRV_WORK}/stderr.txt"
-mkfifo "$STDIO_FIFO"
-
-set +e
-# Start server in background, reading from FIFO
-DATABASE_URL="sqlite:////${FAKE_HOME}/fresh_test.sqlite3" RUST_LOG=error \
-  "$FAKE_DEST/mcp-agent-mail" serve-stdio < "$STDIO_FIFO" > "$STDIO_RESPONSE" 2>"$STDIO_STDERR" &
-SRV_PID=$!
-
-# Give server a moment to start
-sleep 0.3
-
-# Send the request and close the FIFO to signal EOF
-echo "$MCP_INIT_REQ" > "$STDIO_FIFO" &
-WRITE_PID=$!
-
-# Wait for response with timeout (up to 5 seconds)
-ELAPSED=0
-while [ "$ELAPSED" -lt 5 ]; do
-  if [ -s "$STDIO_RESPONSE" ]; then
-    sleep 0.3
-    break
+check_installed_stdio() {
+  local label="$1" interface_mode="$2" default_entrypoint="$3" artifact_prefix="$4"
+  local stdio_root="${FAKE_HOME}/stdio-${interface_mode}"
+  local output rc=0 validation
+  mkdir -p "$stdio_root"
+  # Preserve the 0.3-second startup allowance and five 0.3-second polling
+  # intervals as the reply budget. The shared client also verifies clean EOF.
+  output="$(
+    AM_INTERFACE_MODE="$interface_mode" STORAGE_ROOT="$stdio_root/archive" \
+      E2E_STDIO_BINARY="$FAKE_DEST/mcp-agent-mail" \
+      E2E_STDIO_DEFAULT_ENTRYPOINT="$default_entrypoint" E2E_STDIO_TIMEOUT_SECONDS=1.8 \
+      E2E_STDIO_STDERR_PATH="$stdio_root/stderr.txt" RUST_LOG=error \
+      e2e_stdio_session "$stdio_root/mail.sqlite3" "$MCP_INIT_REQ" "$MCP_TOOLS_REQ"
+  )" || rc=$?
+  e2e_save_artifact "${artifact_prefix}_response.txt" "$output"
+  if [ -f "$stdio_root/stderr.txt" ]; then
+    e2e_save_artifact "${artifact_prefix}_stderr.txt" "$(cat "$stdio_root/stderr.txt")"
   fi
-  sleep 0.3
-  ELAPSED=$((ELAPSED + 1))
-done
+  e2e_assert_exit_code "$label completes the session and exits" "0" "$rc"
+  if [ "$rc" -ne 0 ]; then
+    return
+  fi
+  if validation="$(printf '%s\n' "$output" | python3 -c '
+import json
+import sys
 
-wait "$WRITE_PID" 2>/dev/null || true
-kill "$SRV_PID" 2>/dev/null || true
-wait "$SRV_PID" 2>/dev/null || true
-set -e
+def require_result(replies, request_id):
+    matching = [
+        reply for reply in replies
+        if reply.get("id") == request_id and ("result" in reply or "error" in reply)
+    ]
+    if len(matching) != 1 or not isinstance(matching[0].get("result"), dict):
+        sys.exit(f"Request {request_id} did not receive one successful object result")
+    return matching[0]["result"]
 
-MCP_INIT_OUT=""
-if [ -f "$STDIO_RESPONSE" ]; then
-  MCP_INIT_OUT="$(cat "$STDIO_RESPONSE")"
-fi
-
-e2e_save_artifact "case_08_mcp_init_response.txt" "$MCP_INIT_OUT"
-e2e_save_artifact "case_08_mcp_init_stderr.txt" "$(cat "$STDIO_STDERR" 2>/dev/null || true)"
-
-# Response should contain "result" and protocol version
-if [ -n "$MCP_INIT_OUT" ]; then
-  e2e_assert_contains "MCP response has result" "$MCP_INIT_OUT" "result"
-  e2e_assert_contains "MCP response has protocolVersion" "$MCP_INIT_OUT" "protocolVersion"
-else
-  # If empty, server may not support bare stdio without initialization
-  # At minimum, verify it didn't crash (check stderr for panics)
-  STDERR_CONTENT="$(cat "$STDIO_STDERR" 2>/dev/null || true)"
-  if echo "$STDERR_CONTENT" | command grep -qi "panic" 2>/dev/null; then
-    e2e_assert_eq "serve-stdio did not panic" "no panic" "panicked"
+replies = list(map(json.loads, sys.stdin))
+if require_result(replies, 1).get("protocolVersion") != "2024-11-05":
+    sys.exit("Initialize did not negotiate 2024-11-05")
+tools = require_result(replies, 2).get("tools")
+if not isinstance(tools, list):
+    sys.exit("tools/list did not return a tool list")
+names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
+required = {"ensure_project", "register_agent", "send_message", "fetch_inbox", "health_check"}
+if missing := required - names:
+    sys.exit(f"tools/list is missing {sorted(missing)}")
+print("valid")
+' 2>&1)"; then
+    e2e_pass "$label negotiates MCP and lists core tools after readiness"
   else
-    # No output and no panic = acceptable (server may need different framing)
-    e2e_assert_eq "serve-stdio did not panic" "no panic" "no panic"
+    e2e_fail "$label failed MCP readiness validation ($validation)"
   fi
-fi
+  e2e_save_artifact "${artifact_prefix}_validation.txt" "$validation"
+}
 
-if [ "$AM_E2E_KEEP_TMP" = "1" ] || [ "$AM_E2E_KEEP_TMP" = "true" ]; then
-  printf 'Preserved stdio sandbox: %s\n' "$SRV_WORK" >&2
-else
-  rm -rf "$SRV_WORK" 2>/dev/null || true
-fi
+# Keep the explicit CLI case. Installed MCP configuration uses the same
+# launcher without arguments.
+check_installed_stdio "Explicit serve-stdio launcher" cli 0 case_08_mcp_init
+check_installed_stdio "Default MCP launcher" mcp 1 case_08_mcp_default
 
 # ===========================================================================
 # Case 9: install.sh detect_mcp_configs works in isolated env
@@ -1723,6 +1716,12 @@ if [ "${1:-}" = "setup" ] && [ "${2:-}" = "run" ]; then
     missing) exit 0 ;;
     wrong) durable_token='wrong-old-token' ;;
     exact) durable_token="${HTTP_BEARER_TOKEN:?}" ;;
+    explicit)
+      # Automatic detection has no installed agents in this control.
+      [ "${3:-}" = "--agent" ] || exit 0
+      [ "${4:-}" = "codex,omp" ] || exit 8
+      durable_token="${HTTP_BEARER_TOKEN:?}"
+      ;;
     *) exit 9 ;;
   esac
   mkdir -p "$(dirname "${OMP_DURABILITY_ENV:?}")"
@@ -1828,6 +1827,31 @@ EOF
     )"
     e2e_assert_eq "installer persists the exact mode-600 token before any fallback writer" \
       "valid" "${OMP_DURABILITY_ORDER_CONTRACT}"
+
+    OMP_EXPLICIT_TARGET_CONTRACT="$(
+      source "${OMP_UPDATE_LIBRARY}"
+      remote_http_client_target_tools() { printf '%s\n' codex omp; }
+      resolve_setup_http_bearer_token() { :; }
+      generate_bearer_token() { printf '%s' 'new-target-token'; }
+      rust_config_env_path() { printf '%s' "${OMP_DURABILITY_ENV}"; }
+      token_env_targets_outside_git_worktrees() { return 0; }
+      read_env_assignment_value() { sed -n "s/^${2}=//p" "$1"; }
+      setup_mcp_configs() { [ "${HTTP_BEARER_TOKEN:-}" = new-target-token ]; }
+      sync_codex_http_configs() { [ "${HTTP_BEARER_TOKEN:-}" = new-target-token ]; }
+      err() { printf '%s\n' "$*" >&2; }
+      warn() { printf '%s\n' "$*" >&2; }
+      verbose() { :; }
+      ok() { :; }
+      export OMP_DURABILITY_MODE=explicit
+      export OMP_DURABILITY_ENV="${OMP_INSTALLER_DIR}/explicit-xdg/mcp-agent-mail/config.env"
+      if configure_mcp_clients_for_install "/unused/mcp-agent-mail" "${OMP_DURABILITY_FAKE_CLI}"; then
+        printf '%s' valid
+      else
+        printf '%s' invalid
+      fi
+    )"
+    e2e_assert_eq "installer configures shell-detected targets missed by native auto-detection" \
+      "valid" "${OMP_EXPLICIT_TARGET_CONTRACT}"
 
     # The deferral asserts above run with native setup failing, which skips the
     # shell writers altogether, so they would pass with the containment check

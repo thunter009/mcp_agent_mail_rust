@@ -9,7 +9,8 @@
 //!
 //! A project delivery appears in the inbox of an agent (the *viewer*) when:
 //!
-//! - the viewer is registered in the delivery's project and is not retired;
+//! - the viewer is registered in the delivery's project and is neither retired
+//!   nor permanently deregistered;
 //! - the viewer is not the sender;
 //! - the viewer registered at or before the message was sent
 //!   (`inception_ts <= created_ts`). A shared mailbox delivers to the agents
@@ -64,6 +65,14 @@ pub const INSERT_PROJECT_MAILBOX_EVENT_SQL: &str = "INSERT OR IGNORE INTO inbox_
 
 const MAX_IN_CLAUSE_ITEMS: usize = 500;
 
+/// Bounded identity lookup shared by the paged inbox and pending-ACK readers.
+/// The lifecycle ledger is authoritative even when an imported profile keeps
+/// `retired_at = NULL` and an ordinary contact policy. This filters only virtual
+/// project deliveries; historical direct recipients remain readable.
+pub(crate) const SHARED_VIEWER_SQL: &str = "SELECT project_id, inception_ts, retired_at, contact_policy FROM agents WHERE id = ? \
+     AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
+                     WHERE lifecycle.agent_id = agents.id)";
+
 /// SQL predicate selecting the deliveries (`d`, joined to their message `m`)
 /// that the agent `viewer` may see. See the module docs for the rule. A macro
 /// so `concat!` can embed it in other `const` SQL (the retention predicate).
@@ -73,6 +82,8 @@ macro_rules! visible_to_viewer_sql {
          AND m.project_id = d.project_id \
          AND m.sender_id <> viewer.id \
          AND viewer.retired_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
+                         WHERE lifecycle.agent_id = viewer.id) \
          AND viewer.inception_ts <= m.created_ts \
          AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all' \
          AND NOT EXISTS (SELECT 1 FROM message_recipients direct \
@@ -234,6 +245,7 @@ pub fn has_project_mailbox_deliveries(
 }
 
 /// Unread messages for every agent in a project, including eligible shared mail.
+///
 /// Direct and shared receipts are observed together; a direct delivery takes
 /// precedence even when its own receipt is already read. Shared history is
 /// visited in bounded delivery pages instead of rescanned for every agent.
@@ -258,7 +270,8 @@ pub fn project_inbox_unread_counts_from_conn(
         let mut floor = None;
         let mut skip_at_floor = 0;
         loop {
-            let ids = project_mailbox_count_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
+            let ids =
+                project_mailbox_delivery_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
             if ids.is_empty() {
                 return Ok(counts);
             }
@@ -420,7 +433,8 @@ pub fn project_mailbox_inbox_counts_from_conn(
         let mut floor = None;
         let mut skip_at_floor = 0;
         loop {
-            let ids = project_mailbox_count_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
+            let ids =
+                project_mailbox_delivery_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
             if ids.is_empty() {
                 return Ok(counts);
             }
@@ -443,27 +457,29 @@ pub fn project_mailbox_inbox_counts_from_conn(
     })
 }
 
-/// Page in the existing project/timestamp index's order. As in the inbox reader,
-/// a single timestamp sort key keeps the pinned engine on its indexed path;
-/// the offset counts only rows already consumed at the boundary timestamp.
-fn project_mailbox_count_ids(
+pub(crate) const DELIVERY_PAGE_SQL: &str = "SELECT message_id, delivered_ts FROM project_mailbox_deliveries \
+               WHERE project_id = ? AND delivered_ts >= ? \
+               ORDER BY delivered_ts ASC, message_id ASC LIMIT 128 OFFSET ?";
+
+/// Page in the existing project/timestamp index's order. Supply a typed
+/// lower timestamp bound even on the first page so the pinned engine can seek
+/// directly into this project's composite index instead of starting a history
+/// walk. The integer primary key is the deterministic tie break, matching the
+/// index's implicit rowid order. The offset counts only rows already consumed
+/// at the boundary timestamp.
+pub(crate) fn project_mailbox_delivery_ids(
     conn: &impl crate::pool::SyncQuery,
     project_id: i64,
     floor: &mut Option<i64>,
     skip_at_floor: &mut i64,
 ) -> Result<Vec<i64>, DbError> {
-    let mut sql = "SELECT message_id, delivered_ts FROM project_mailbox_deliveries \
-                   WHERE project_id = ?"
-        .to_string();
-    let mut params = vec![Value::BigInt(project_id)];
-    if let Some(timestamp) = *floor {
-        sql.push_str(" AND delivered_ts >= ?");
-        params.push(Value::BigInt(timestamp));
-    }
-    sql.push_str(" ORDER BY delivered_ts ASC LIMIT 128 OFFSET ?");
-    params.push(Value::BigInt(*skip_at_floor));
+    let params = vec![
+        Value::BigInt(project_id),
+        Value::BigInt(floor.unwrap_or(i64::MIN)),
+        Value::BigInt(*skip_at_floor),
+    ];
     let rows = conn
-        .query_sync(&sql, &params)
+        .query_sync(DELIVERY_PAGE_SQL, &params)
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
     if rows.len() > 128 {
         return Err(DbError::Internal(
@@ -1160,19 +1176,45 @@ pub fn mark_project_mailbox_read_batch_sync_conn(
 /// Open `sqlite_path` and run [`mark_project_mailbox_read_batch_sync_conn`].
 pub fn mark_project_mailbox_read_batch_sync(
     sqlite_path: &str,
+    storage_root: &std::path::Path,
     agent_id: i64,
     message_ids: &[i64],
 ) -> Result<Option<ProjectMailboxReadBatch>, DbError> {
     if message_ids.is_empty() {
         return Ok(None);
     }
+    // The direct SQLite path has no pooled writer lease. Exclude recovery
+    // before opening the file, and retain admission through archive publication.
+    let _write_activity = if sqlite_path == ":memory:" {
+        None
+    } else {
+        Some(
+            crate::write_barrier::try_begin_write_activity().ok_or_else(|| {
+                DbError::ResourceBusy(
+                    "shared inbox read receipt is blocked by recovery admission; retry".to_string(),
+                )
+            })?,
+        )
+    };
     let conn = DbConn::open_file(sqlite_path.to_string())
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
     let _ = conn.execute_raw(&format!(
         "PRAGMA busy_timeout = {}",
         mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
     ));
-    let result = mark_project_mailbox_read_batch_sync_conn(&conn, agent_id, message_ids);
+    let result =
+        mark_project_mailbox_read_batch_sync_conn(&conn, agent_id, message_ids).and_then(|batch| {
+            // Repeated reads also finish a prior failed post-commit publication.
+            if sqlite_path != ":memory:" {
+                crate::recovery_state::persist_receipts(
+                    &conn,
+                    storage_root,
+                    agent_id,
+                    message_ids,
+                )?;
+            }
+            Ok(batch)
+        });
     crate::close_db_conn(conn, "mark_project_mailbox_read_batch_sync connection");
     result
 }
@@ -1307,7 +1349,74 @@ mod tests {
              PRAGMA query_only = ON;",
         )
         .unwrap();
-        let counts = project_mailbox_inbox_counts_from_conn(&conn, 1, 2, 150_000).unwrap();
+        struct Observed<'a> {
+            conn: &'a DbConn,
+            pages: std::cell::Cell<usize>,
+        }
+        impl crate::pool::SyncQuery for Observed<'_> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+                if sql
+                    .starts_with("SELECT message_id, delivered_ts FROM project_mailbox_deliveries")
+                {
+                    self.pages.set(self.pages.get() + 1);
+                    let program = self.conn.query_sync(&format!("EXPLAIN {sql}"), params)?;
+                    let ops = program
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.get_as::<String>(1).unwrap(),
+                                row.get_as::<i64>(3).unwrap_or(0),
+                                row.get_as::<i64>(4).unwrap_or(0),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let bounded_seek = ops.iter().any(|(op, _, key)| {
+                        op == "SeekGE"
+                            && ops.iter().any(|(producer, fields, output)| {
+                                producer == "MakeRecord" && output == key && *fields >= 2
+                            })
+                    });
+                    assert!(
+                        bounded_seek,
+                        "{sql} must seek by project/timestamp: {ops:?}"
+                    );
+                    assert!(
+                        ops.iter().all(|(op, _, _)| {
+                            !matches!(
+                                op.as_str(),
+                                "Rewind"
+                                    | "Last"
+                                    | "OpenEphemeral"
+                                    | "SorterOpen"
+                                    | "SorterInsert"
+                                    | "SorterSort"
+                                    | "Sort"
+                            )
+                        }),
+                        "{sql} must not walk history or sort: {ops:?}"
+                    );
+                }
+                self.conn.query_sync(sql, params)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+                self.conn.execute_raw(sql)
+            }
+        }
+        let observed = Observed {
+            conn: &conn,
+            pages: std::cell::Cell::new(0),
+        };
+        let counts = project_mailbox_inbox_counts_from_conn(&observed, 1, 2, 150_000).unwrap();
+        assert_eq!(
+            observed.pages.get(),
+            3,
+            "257 deliveries require three bounded pages"
+        );
         assert_eq!(
             counts,
             ProjectMailboxInboxCounts {
@@ -1454,6 +1563,7 @@ mod tests {
             "PRAGMA foreign_keys = ON",
             "CREATE TABLE projects (id INTEGER PRIMARY KEY)",
             "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), inception_ts INTEGER NOT NULL, retired_at INTEGER, contact_policy TEXT)",
+            "CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY REFERENCES agents(id), deregistered_at INTEGER NOT NULL)",
             "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), sender_id INTEGER NOT NULL REFERENCES agents(id), created_ts INTEGER NOT NULL)",
             "CREATE TABLE message_recipients (message_id INTEGER REFERENCES messages(id), agent_id INTEGER REFERENCES agents(id), PRIMARY KEY(message_id, agent_id))",
             "CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY REFERENCES messages(id), project_id INTEGER NOT NULL REFERENCES projects(id))",
@@ -2240,6 +2350,132 @@ mod tests {
     }
 
     #[test]
+    fn deregistration_ledger_excludes_shared_mail_without_erasing_direct_history() {
+        let conn = test_conn();
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'lifecycle','/lifecycle',0);
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES
+             (1,1,'Sender','test','test',0,0),(2,1,'Active','test','test',0,0),
+             (3,1,'Ended','test','test',0,0),(4,1,'Retired','test','test',0,0);
+             INSERT INTO agent_deregistrations(agent_id,deregistered_at) VALUES(3,50);
+             UPDATE agents SET retired_at=50 WHERE id=4;
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,importance,ack_required) VALUES
+             (100,1,1,'shared','shared body',100,'urgent',1),
+             (101,1,1,'mixed','retained body',200,'high',1);
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES
+             (100,1,'to',100),(101,1,'to',200);
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(101,3,'bcc');
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(100,3,500,NULL);
+             INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) VALUES
+             (1,NULL,100,'project',100),(1,NULL,101,'project',200);",
+        )
+        .unwrap();
+        let ended = conn
+            .query_sync(
+                "SELECT retired_at, contact_policy FROM agents WHERE id=3",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            ended[0].get_named::<Option<i64>>("retired_at").unwrap(),
+            None
+        );
+        assert_eq!(
+            ended[0].get_named::<String>("contact_policy").unwrap(),
+            "auto"
+        );
+        assert_eq!(visible_ids(&conn, 1, 2), [101, 100]);
+        for inactive in [3, 4] {
+            assert_eq!(visible_ids(&conn, 1, inactive), Vec::<i64>::new());
+            assert!(
+                reference_project_mailbox_rows_from_conn(&conn, 1, inactive, None, 50, options())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                project_mailbox_inbox_counts_from_conn(&conn, 1, inactive, 1_000).unwrap(),
+                ProjectMailboxInboxCounts::default()
+            );
+            let (sql, params) = visible_receipt_query(inactive, 100);
+            assert!(conn.query_sync(&sql, &params).unwrap().is_empty());
+            let (sql, params) = unread_visible_query(inactive, 1, None, 50);
+            assert!(conn.query_sync(&sql, &params).unwrap().is_empty());
+            assert_eq!(
+                mark_project_mailbox_read_batch_sync_conn(&conn, inactive, &[100, 101]).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 2), (3, 1)]),
+            "only the retained explicit delivery contributes to the ended agent's unread count"
+        );
+        assert_eq!(
+            project_mailbox_inbox_counts_from_conn(&conn, 1, 2, 1_000).unwrap(),
+            ProjectMailboxInboxCounts {
+                unread: 2,
+                urgent: 2,
+                ack_required: 2,
+                ack_overdue: 2,
+            }
+        );
+        for message in [100, 101] {
+            let delivery = project_mailbox_delivery_from_conn(&conn, message)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                delivery
+                    .agents
+                    .iter()
+                    .map(|agent| agent.agent_id)
+                    .collect::<Vec<_>>(),
+                [2]
+            );
+        }
+        let ended_inbox =
+            crate::sync::fetch_inbox_rows_from_conn(&conn, 1, 3, false, false, false, None, 50)
+                .unwrap();
+        assert_eq!(ended_inbox.len(), 1);
+        assert_eq!(ended_inbox[0].message.id, Some(101));
+        assert_eq!(ended_inbox[0].message.body_md, "retained body");
+        assert_eq!(ended_inbox[0].kind, "bcc");
+        let ended_events =
+            crate::sync::inbox_delivery_events_from_conn(&conn, 1, 3, None, 50).unwrap();
+        assert_eq!(ended_events.events.len(), 1);
+        assert_eq!(ended_events.events[0].message_id, 101);
+        assert_eq!(ended_events.events[0].kind, "bcc");
+        let active_events =
+            crate::sync::inbox_delivery_events_from_conn(&conn, 1, 2, None, 50).unwrap();
+        assert_eq!(active_events.events.len(), 2);
+        assert!(
+            active_events
+                .events
+                .iter()
+                .all(|event| event.kind == PROJECT_MAILBOX_KIND)
+        );
+
+        // Unretirement restores an ordinary identity; it cannot remove the
+        // separate permanent tombstone or manufacture receipts for that agent.
+        conn.execute_raw("UPDATE agents SET retired_at=NULL WHERE id IN (3,4)")
+            .unwrap();
+        assert_eq!(visible_ids(&conn, 1, 4), [101, 100]);
+        assert_eq!(visible_ids(&conn, 1, 3), Vec::<i64>::new());
+        let receipts = conn
+            .query_sync(
+                "SELECT agent_id, read_ts, ack_ts FROM project_mailbox_receipts",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].get_named::<i64>("agent_id").unwrap(), 3);
+        assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 500);
+        assert_eq!(
+            receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn read_batch_records_only_visible_unread_receipts() {
         let conn = test_conn();
         let project = insert(
@@ -2617,7 +2853,7 @@ mod tests {
             && *rows <= 128));
         let pages: Vec<_> = calls
             .iter()
-            .filter(|(sql, _, _)| sql.contains("ORDER BY created_ts DESC LIMIT 128"))
+            .filter(|(sql, _, _)| sql.contains("ORDER BY created_ts DESC, id DESC LIMIT 128"))
             .collect();
         assert_eq!(
             pages.len(),
@@ -2677,6 +2913,11 @@ mod tests {
 
     #[test]
     fn shared_inbox_snapshot_keeps_membership_body_and_receipts_consistent() {
+        assert_shared_inbox_snapshot_race(false);
+        assert_shared_inbox_snapshot_race(true);
+    }
+
+    fn assert_shared_inbox_snapshot_race(use_delivery_index: bool) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("shared-snapshot.sqlite3");
         let reader = crate::guard_db_conn(
@@ -2702,6 +2943,25 @@ mod tests {
             )
             .unwrap();
         seed_shared_reader(&reader, 1, 1);
+        if use_delivery_index {
+            // The one old shared message lies beyond the speculative header
+            // page, so the unread read must reach the indexed fallback.
+            reader.execute_raw("BEGIN IMMEDIATE").unwrap();
+            for first in (2..=301).step_by(100) {
+                let last = (first + 99).min(301);
+                let rows = (first..=last)
+                    .map(|id| format!("({id},1,1,'unrelated-{id}','unrelated body',{})", id * 1000))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                reader
+                    .execute_raw(&format!(
+                        "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                         VALUES {rows}"
+                    ))
+                    .unwrap();
+            }
+            reader.execute_raw("COMMIT").unwrap();
+        }
         let writer = crate::guard_db_conn(
             DbConn::open_file(path.to_str().unwrap()).unwrap(),
             "shared peer",
@@ -2709,7 +2969,10 @@ mod tests {
         struct Racing<'a> {
             reader: &'a DbConn,
             writer: &'a DbConn,
+            use_delivery_index: bool,
             committed: std::cell::Cell<bool>,
+            header_pages: std::cell::Cell<usize>,
+            delivery_pages: std::cell::Cell<usize>,
         }
         impl crate::pool::SyncQuery for Racing<'_> {
             fn query_sync(
@@ -2718,9 +2981,20 @@ mod tests {
                 params: &[Value],
             ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
                 let rows = self.reader.query_sync(sql, params)?;
-                if sql.contains("ORDER BY created_ts DESC LIMIT 128")
-                    && !self.committed.replace(true)
-                {
+                let is_header = sql.contains("ORDER BY created_ts DESC, id DESC LIMIT 128");
+                let is_delivery = sql == DELIVERY_PAGE_SQL;
+                if is_header {
+                    self.header_pages.set(self.header_pages.get() + 1);
+                }
+                if is_delivery {
+                    self.delivery_pages.set(self.delivery_pages.get() + 1);
+                }
+                let inject = if self.use_delivery_index {
+                    is_delivery
+                } else {
+                    is_header
+                };
+                if inject && !self.committed.replace(true) {
                     self.writer.execute_raw("BEGIN IMMEDIATE;
                         UPDATE agents SET retired_at=99 WHERE id=2;
                         UPDATE messages SET body_md='changed body' WHERE id=1;
@@ -2736,15 +3010,25 @@ mod tests {
         let race = Racing {
             reader: &reader,
             writer: &writer,
+            use_delivery_index,
             committed: std::cell::Cell::new(false),
+            header_pages: std::cell::Cell::new(0),
+            delivery_pages: std::cell::Cell::new(0),
         };
         let filters = InboxFetchOptions {
+            unread_only: use_delivery_index,
             body_policy: InboxBodyPolicy::Full,
             ..options()
         };
         let old = fetch_project_mailbox_rows_from_conn(&race, 1, 2, None, 20, filters).unwrap();
         assert!(race.committed.get());
+        assert_eq!(
+            (race.header_pages.get(), race.delivery_pages.get()),
+            if use_delivery_index { (1, 1) } else { (1, 0) },
+            "the peer commit must occur on the intended reader path"
+        );
         assert_eq!(old.len(), 1);
+        assert_eq!(old[0].message.id, Some(1));
         assert_eq!(old[0].message.body_md, "body-1");
         assert_eq!((old[0].read_ts, old[0].ack_ts), (None, None));
         assert!(
@@ -2755,8 +3039,27 @@ mod tests {
         writer
             .execute_raw("UPDATE agents SET retired_at=NULL WHERE id=2")
             .unwrap();
-        let current =
-            fetch_project_mailbox_rows_from_conn(&*reader, 1, 2, None, 20, filters).unwrap();
+        if use_delivery_index {
+            assert!(
+                fetch_project_mailbox_rows_from_conn(&*reader, 1, 2, None, 20, filters)
+                    .unwrap()
+                    .is_empty(),
+                "the next unread snapshot observes the committed read receipt"
+            );
+        }
+        let current = fetch_project_mailbox_rows_from_conn(
+            &*reader,
+            1,
+            2,
+            None,
+            20,
+            InboxFetchOptions {
+                unread_only: false,
+                ..filters
+            },
+        )
+        .unwrap();
+        assert_eq!(current.len(), 1);
         assert_eq!(current[0].message.body_md, "changed body");
         assert_eq!(
             (current[0].read_ts, current[0].ack_ts),

@@ -778,12 +778,16 @@ fn utf8_env_value_for_setup(key: &str) -> Result<Option<String>, SetupError> {
 }
 
 /// Resolve the bearer token from multiple sources in priority order:
-/// explicit flag > config.env file > `HTTP_BEARER_TOKEN` env var > generate new.
+/// explicit flag > `HTTP_BEARER_TOKEN_FILE` > config.env token >
+/// `HTTP_BEARER_TOKEN` env var > generate new.
 pub fn resolve_token(explicit: Option<&str>, env_file: &Path) -> Result<String, SetupError> {
     if let Some(t) = explicit
         && !t.is_empty()
     {
         return Ok(t.to_string());
+    }
+    if let Some(token) = read_configured_bearer_token_file()? {
+        return Ok(token);
     }
     if let Some(t) = read_env_file_token(env_file)? {
         return Ok(t);
@@ -796,11 +800,11 @@ pub fn resolve_token(explicit: Option<&str>, env_file: &Path) -> Result<String, 
     generate_token()
 }
 
-/// A setup token bound to the file generation from which it was resolved.
+/// A setup token bound to the env-file generation that its save will replace.
 ///
-/// Explicit tokens choose the replacement value, but do not bypass concurrent
-/// edits or unsafe file authorities. This intentionally does not implement
-/// `Debug`: its contents include a credential.
+/// Explicit tokens and token-file credentials choose the replacement value,
+/// but do not bypass concurrent edits or unsafe destination authorities. This
+/// intentionally does not implement `Debug`: its contents include a credential.
 pub struct ResolvedSetupToken {
     token: String,
     path: PathBuf,
@@ -842,6 +846,8 @@ pub fn resolve_token_for_save(
     }
     let token = if let Some(token) = explicit.filter(|token| !token.is_empty()) {
         token.to_owned()
+    } else if let Some(token) = read_configured_bearer_token_file()? {
+        token
     } else if let Some(token) = snapshot
         .as_ref()
         .and_then(|snapshot| token_from_env_text(&snapshot.content))
@@ -872,10 +878,28 @@ pub fn resolve_existing_token(
     {
         return Ok(Some(token.to_string()));
     }
+    if let Some(token) = read_configured_bearer_token_file()? {
+        return Ok(Some(token));
+    }
     if let Some(file_token) = read_env_file_token(env_file)? {
         return Ok(Some(file_token));
     }
     Ok(utf8_env_value_for_setup("HTTP_BEARER_TOKEN")?.filter(|token| !token.is_empty()))
+}
+
+fn read_configured_bearer_token_file() -> Result<Option<String>, SetupError> {
+    // Preserve the setup tests' thread-local process-value seam. Production
+    // uses Config's parser, including its source precedence and fail-closed
+    // UTF-8/file validation, instead of reading this knob a second way.
+    #[cfg(test)]
+    if TEST_ENV_OVERRIDES.with(|cell| cell.borrow().contains_key("HTTP_BEARER_TOKEN_FILE"))
+        && let Some(path) = utf8_env_value_for_setup("HTTP_BEARER_TOKEN_FILE")?
+    {
+        return crate::config::read_http_bearer_token_file(Path::new(&path))
+            .map(Some)
+            .map_err(SetupError::from);
+    }
+    crate::config::configured_http_bearer_token_file().map_err(SetupError::from)
 }
 
 /// Read `HTTP_BEARER_TOKEN=...` from a .env file.
@@ -887,16 +911,9 @@ fn read_env_file_token(path: &Path) -> Result<Option<String>, SetupError> {
 }
 
 fn token_from_env_text(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("HTTP_BEARER_TOKEN=") {
-            let val = val.trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
+    crate::config::parse_dotenv_contents(content)
+        .remove("HTTP_BEARER_TOKEN")
+        .filter(|token| !token.is_empty())
 }
 
 /// Save only if the token authority still matches the resolution generation.
@@ -904,9 +921,23 @@ fn token_from_env_text(content: &str) -> Option<String> {
 pub fn save_token_to_env_file(resolved: &ResolvedSetupToken) -> Result<(), SetupError> {
     let env_path = &resolved.path;
     let token = resolved.token();
-    if token.contains('\n') || token.contains('\r') {
-        return Err(SetupError::Other("Token must not contain newlines".into()));
+    if token.contains(['\n', '\r', '\0']) {
+        return Err(SetupError::Other(
+            "Token must not contain newlines or NUL bytes".into(),
+        ));
     }
+    // Keep generated tokens readable while preserving literal punctuation,
+    // whitespace, quotes, and backslashes from an authoritative token file.
+    // Adjacent single/double-quoted segments are understood by both the runtime
+    // dotenv parser and shells, without expanding dollar signs or backticks.
+    let serialized_token = if token
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        token.to_owned()
+    } else {
+        format!("'{}'", token.replace('\'', "'\"'\"'"))
+    };
     let verify = |authority: Option<&SetupDirectoryAuthority>| {
         let observed = read_setup_file_with_authority(env_path, "token env file", authority)?;
         let matches = match (&resolved.snapshot, &observed) {
@@ -938,15 +969,20 @@ pub fn save_token_to_env_file(resolved: &ResolvedSetupToken) -> Result<(), Setup
             .map(|snapshot| snapshot.content.as_str());
 
         let content = existing_content.map_or_else(
-            || format!("HTTP_BEARER_TOKEN={token}\n"),
+            || format!("HTTP_BEARER_TOKEN={serialized_token}\n"),
             |existing| {
                 let mut found = false;
                 let updated: Vec<String> = existing
                     .lines()
                     .map(|line| {
-                        if line.trim_start().starts_with("HTTP_BEARER_TOKEN=") {
+                        let assignment = line.trim_start();
+                        let assignment = assignment.strip_prefix("export ").unwrap_or(assignment);
+                        if assignment
+                            .split_once('=')
+                            .is_some_and(|(key, _)| key.trim() == "HTTP_BEARER_TOKEN")
+                        {
                             found = true;
-                            format!("HTTP_BEARER_TOKEN={token}")
+                            format!("HTTP_BEARER_TOKEN={serialized_token}")
                         } else {
                             line.to_string()
                         }
@@ -956,7 +992,7 @@ pub fn save_token_to_env_file(resolved: &ResolvedSetupToken) -> Result<(), Setup
                     updated.join("\n") + "\n"
                 } else {
                     let sep = if existing.ends_with('\n') { "" } else { "\n" };
-                    format!("{existing}{sep}HTTP_BEARER_TOKEN={token}\n")
+                    format!("{existing}{sep}HTTP_BEARER_TOKEN={serialized_token}\n")
                 }
             },
         );
@@ -2034,6 +2070,7 @@ fn claude_user_base(cwd: &Path, home: &Path) -> Result<(PathBuf, PathBuf), PathB
 fn omp_mcp_authority_sources(
     params: &SetupParams,
     extension_sources: Vec<OmpMcpAuthoritySource>,
+    switches: OmpProviderSwitches<'_>,
 ) -> Vec<OmpMcpAuthoritySource> {
     use OmpMcpAuthorityFormat::{
         CodexToml, Native, OpenCodeJsonc, Standalone, StandardJson, Unsupported, VsCodeJson,
@@ -2263,6 +2300,27 @@ fn omp_mcp_authority_sources(
         true,
     );
 
+    sources.retain(|source| {
+        let id = match source.provider {
+            NativeProvider => "native",
+            OmpMcpAuthorityProvider::Extension => "omp-plugins",
+            ClaudeProject | ClaudeUser => "claude",
+            Codex => "codex",
+            Gemini => "gemini",
+            OpenCode => "opencode",
+            Cursor => "cursor",
+            Windsurf => "windsurf",
+            VsCode => "vscode",
+            StandaloneProvider => "mcp-json",
+        };
+        switches.allows(id)
+            && (source.project_level
+                || matches!(
+                    source.provider,
+                    NativeProvider | OmpMcpAuthorityProvider::Extension
+                )
+                || switches.foreign_user_enabled(id))
+    });
     sources
 }
 
@@ -2278,9 +2336,12 @@ pub fn omp_mcp_authority_paths(params: &SetupParams) -> Vec<PathBuf> {
     let settings = inspect_omp_settings_authority(params);
     let extensions = inspect_omp_configured_extensions(params, &settings);
     let mut paths = Vec::new();
-    for source in omp_mcp_authority_sources(params, extensions.sources) {
-        if source.format != OmpMcpAuthorityFormat::Unsupported && !paths.contains(&source.path) {
-            paths.push(source.path);
+    if let Ok(switches) = settings.provider_switches() {
+        for source in omp_mcp_authority_sources(params, extensions.sources, switches) {
+            if source.format != OmpMcpAuthorityFormat::Unsupported && !paths.contains(&source.path)
+            {
+                paths.push(source.path);
+            }
         }
     }
     for observation in settings.observations.iter().chain(&extensions.observations) {
@@ -5765,6 +5826,7 @@ struct OmpSettingsAuthorityInspection {
     merged_mcp_settings: Option<Value>,
     configured_extensions: Option<OmpSourcedSetting>,
     disabled_providers: Option<OmpSourcedSetting>,
+    enabled_providers: Option<OmpSourcedSetting>,
     project_config_enabled: bool,
     effective_source: Option<PathBuf>,
     unsupported_path: Option<PathBuf>,
@@ -5774,6 +5836,49 @@ struct OmpSourcedSetting {
     value: Value,
     source_path: PathBuf,
     project_level: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OmpProviderSwitches<'a> {
+    disabled: &'a [Value],
+    enabled: &'a [Value],
+}
+
+impl OmpSettingsAuthorityInspection {
+    fn provider_switches(&self) -> Result<OmpProviderSwitches<'_>, &Path> {
+        fn ids(setting: Option<&OmpSourcedSetting>) -> Result<&[Value], &Path> {
+            let Some(setting) = setting else {
+                return Ok(&[]);
+            };
+            setting
+                .value
+                .as_array()
+                .filter(|values| values.iter().all(Value::is_string))
+                .map(Vec::as_slice)
+                .ok_or(setting.source_path.as_path())
+        }
+        Ok(OmpProviderSwitches {
+            disabled: ids(self.disabled_providers.as_ref())?,
+            enabled: ids(self.enabled_providers.as_ref())?,
+        })
+    }
+}
+
+impl OmpProviderSwitches<'_> {
+    fn allows(self, provider: &str) -> bool {
+        !self.disabled.iter().any(|id| id == provider)
+    }
+
+    fn foreign_user_enabled(self, provider: &str) -> bool {
+        self.allows(provider)
+            && (self.enabled.iter().any(|id| {
+                id == provider
+                    || id == "*"
+                    || id == "all"
+                    || (provider == "claude-plugins" && id == "claude")
+            }) || (provider == "claude"
+                && std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|dir| !dir.trim().is_empty())))
+    }
 }
 
 #[derive(Default)]
@@ -6238,15 +6343,20 @@ fn omp_marketplace_enabled_overrides(
     Ok(overrides)
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+struct OmpMarketplaceInstall {
+    id: String,
+    path: String,
+    registry: PathBuf,
+    foreign_user: bool,
+}
+
 fn read_omp_marketplace_roots(
     path: &Path,
-    claude: bool,
+    claude_dir: Option<&Path>,
     project: bool,
-    active_project: &Path,
+    project_root: Option<&Path>,
     params: &SetupParams,
-    overrides: &Map<String, Value>,
-    roots: &mut Vec<(String, PathBuf)>,
+    roots: &mut Vec<OmpMarketplaceInstall>,
     inspection: &mut OmpExtensionAuthorityInspection,
 ) -> Result<(), ()> {
     let Some(document) = read_omp_plugin_json(path, inspection)? else {
@@ -6263,21 +6373,29 @@ fn read_omp_marketplace_roots(
         inspection.unsupported_paths.push(path.to_path_buf());
         return Err(());
     };
+    let active_project = project_root
+        .and_then(|root| root.parent()?.parent())
+        .unwrap_or(&params.project_dir);
+    let overrides = if let Some(dir) = claude_dir.filter(|_| !plugins.is_empty()) {
+        omp_marketplace_enabled_overrides(params, dir, project_root, inspection)?
+    } else {
+        Map::new()
+    };
     let mut remaining = OMP_CONFIGURED_EXTENSION_MAX_ROOTS;
     for (id, entries) in plugins {
         let Some(entries) = entries.as_array().filter(|entries| !entries.is_empty()) else {
             continue;
         };
-        let Some((plugin_name, _)) = id.rsplit_once('@') else {
+        if !id.contains('@') {
             continue;
-        };
+        }
         remaining = remaining.checked_sub(entries.len()).ok_or_else(|| {
             inspection.unsupported_paths.push(path.to_path_buf());
         })?;
         // OMP user installs replace Claude entries even if all are disabled.
         // Project installs replace user entries only when one remains enabled.
-        if !claude && !project {
-            roots.retain(|(existing, _)| existing != id);
+        if claude_dir.is_none() && !project {
+            roots.retain(|existing| &existing.id != id);
         }
         let mut selected = Vec::new();
         for entry in entries {
@@ -6291,7 +6409,7 @@ fn read_omp_marketplace_roots(
             if entry.get("enabled") == Some(&Value::Bool(false)) {
                 continue;
             }
-            if claude {
+            if claude_dir.is_some() {
                 let enabled = overrides.get(id).and_then(Value::as_bool);
                 if enabled == Some(false) {
                     continue;
@@ -6311,89 +6429,96 @@ fn read_omp_marketplace_roots(
                     }
                 }
             }
-            if plugin_name.is_empty() {
-                // claude-plugins only prefixes MCP names for a nonempty
-                // plugin name. An active malformed entry cannot justify an
-                // exclusion; disabled and out-of-scope entries stay inert.
-                inspection.unsupported_paths.push(path.to_path_buf());
-                return Err(());
-            }
-            let install_path = resolve_omp_agent_dir_override(&params.project_dir, install_path)
-                .map_err(|_| inspection.unsupported_paths.push(path.to_path_buf()))?;
-            // Registry precedence is decided before probing the filesystem.
-            // An enabled project install still shadows the same user ID when
-            // its directory is missing; otherwise a stale user registration
-            // could incorrectly hide an independently enabled npm package.
-            let canonical = if observe_omp_plugin_path(&install_path, inspection)?.is_some() {
-                std::fs::canonicalize(&install_path).map_err(|_| {
-                    inspection.unsupported_paths.push(path.to_path_buf());
-                })?
-            } else {
-                install_path
-            };
-            selected.push((id.clone(), canonical));
+            selected.push(OmpMarketplaceInstall {
+                id: id.clone(),
+                path: install_path.to_owned(),
+                registry: path.to_path_buf(),
+                foreign_user: claude_dir.is_some()
+                    && !matches!(
+                        entry.get("scope").and_then(Value::as_str),
+                        Some("project" | "local")
+                    ),
+            });
         }
         if project && !selected.is_empty() {
-            roots.retain(|(existing, _)| existing != id);
+            roots.retain(|existing| &existing.id != id);
         }
         roots.extend(selected);
     }
     Ok(())
 }
 
-fn exclude_omp_marketplace_extensions(
+fn inspect_omp_marketplace(
     params: &SetupParams,
     home: &Path,
     user_root: &Path,
     project_root: Option<&Path>,
     extensions: &mut Vec<OmpInstalledExtension>,
+    switches: OmpProviderSwitches<'_>,
     inspection: &mut OmpExtensionAuthorityInspection,
 ) -> Result<(), ()> {
-    if extensions.is_empty() {
+    if !switches.allows("claude-plugins") && extensions.is_empty() {
         return Ok(());
     }
     let (_, claude_dir) = claude_user_base(&params.project_dir, home).map_err(|path| {
         inspection.unsupported_paths.push(path);
     })?;
-    let overrides =
-        omp_marketplace_enabled_overrides(params, &claude_dir, project_root, inspection)?;
-    let active_project = project_root
-        .and_then(|root| root.parent()?.parent())
-        .unwrap_or(&params.project_dir);
     let mut roots = Vec::new();
     let mut registries = vec![
         (
             claude_dir.join("plugins/installed_plugins.json"),
-            true,
+            Some(claude_dir.as_path()),
             false,
         ),
-        (user_root.join("installed_plugins.json"), false, false),
+        (user_root.join("installed_plugins.json"), None, false),
     ];
     if let Some(project_root) = project_root {
-        registries.push((project_root.join("installed_plugins.json"), false, true));
+        registries.push((project_root.join("installed_plugins.json"), None, true));
     }
     for (path, claude, project) in registries {
         read_omp_marketplace_roots(
             &path,
             claude,
             project,
-            active_project,
+            project_root,
             params,
-            &overrides,
             &mut roots,
             inspection,
         )?;
     }
-    extensions.retain(|extension| {
-        !roots
-            .iter()
-            .any(|(_, root)| omp_plugin_paths_equal(&extension.root, root))
-    });
+    for install in roots {
+        // Only the winning registry entries can expose an unqualified MCP
+        // alias or suppress an independently installed npm package.
+        if switches.allows("claude-plugins")
+            && (!install.foreign_user
+                || switches.foreign_user_enabled("claude-plugins")
+                || switches.foreign_user_enabled("claude"))
+            && install
+                .id
+                .rsplit_once('@')
+                .is_some_and(|(name, _)| name.is_empty())
+        {
+            inspection.unsupported_paths.push(install.registry);
+            return Err(());
+        }
+        if !extensions.is_empty() {
+            let path = resolve_omp_agent_dir_override(&params.project_dir, &install.path)
+                .map_err(|_| inspection.unsupported_paths.push(install.registry.clone()))?;
+            let canonical = if observe_omp_plugin_path(&path, inspection)?.is_some() {
+                std::fs::canonicalize(&path)
+                    .map_err(|_| inspection.unsupported_paths.push(install.registry))?
+            } else {
+                path
+            };
+            extensions.retain(|extension| !omp_plugin_paths_equal(&extension.root, &canonical));
+        }
+    }
     Ok(())
 }
 
 fn inspect_omp_installed_extensions(
     params: &SetupParams,
+    switches: OmpProviderSwitches<'_>,
     inspection: &mut OmpExtensionAuthorityInspection,
 ) -> Result<Vec<OmpInstalledExtension>, ()> {
     let home = omp_provider_home(params).ok_or_else(|| {
@@ -6414,27 +6539,30 @@ fn inspect_omp_installed_extensions(
     let user_root = omp_user_plugins_root(params, config_dir, &home, inspection)?;
     let project_root = omp_project_plugins_root(params, &home, config_dir, &user_root, inspection)?
         .filter(|root| !omp_plugin_paths_equal(root, &user_root));
-    let disabled = omp_project_disabled_plugins(params, inspection)?;
-    let mut extensions =
-        collect_omp_installed_extensions(&user_root, false, &disabled, inspection)?;
-    if let Some(root) = &project_root {
-        for extension in collect_omp_installed_extensions(root, true, &disabled, inspection)? {
-            if let Some(existing) = extensions
-                .iter_mut()
-                .find(|existing| existing.name == extension.name)
-            {
-                *existing = extension;
-            } else {
-                extensions.push(extension);
+    let mut extensions = Vec::new();
+    if switches.allows("omp-plugins") {
+        let disabled = omp_project_disabled_plugins(params, inspection)?;
+        extensions = collect_omp_installed_extensions(&user_root, false, &disabled, inspection)?;
+        if let Some(root) = &project_root {
+            for extension in collect_omp_installed_extensions(root, true, &disabled, inspection)? {
+                if let Some(existing) = extensions
+                    .iter_mut()
+                    .find(|existing| existing.name == extension.name)
+                {
+                    *existing = extension;
+                } else {
+                    extensions.push(extension);
+                }
             }
         }
     }
-    exclude_omp_marketplace_extensions(
+    inspect_omp_marketplace(
         params,
         &home,
         &user_root,
         project_root.as_deref(),
         &mut extensions,
+        switches,
         inspection,
     )?;
     Ok(extensions)
@@ -6492,28 +6620,16 @@ fn inspect_omp_configured_extensions(
     if settings.unsupported_path.is_some() {
         return inspection;
     }
-    if let Some(disabled) = &settings.disabled_providers {
-        let Some(providers) = disabled
-            .value
-            .as_array()
-            .filter(|providers| providers.iter().all(Value::is_string))
-        else {
-            // Path-scoped provider rules need OMP's own path matcher; do not
-            // silently interpret an unmodeled effective value as enabled.
-            inspection
-                .unsupported_paths
-                .push(disabled.source_path.clone());
-            return inspection;
-        };
-        if providers
-            .iter()
-            .any(|provider| provider.as_str() == Some("omp-plugins"))
-        {
-            return inspection;
-        }
+    let Ok(switches) = settings.provider_switches() else {
+        return inspection;
+    };
+    if !switches.allows("omp-plugins") && !switches.allows("claude-plugins") {
+        return inspection;
     }
     let mut roots = Vec::new();
-    if let Some(configured) = &settings.configured_extensions {
+    if switches.allows("omp-plugins")
+        && let Some(configured) = &settings.configured_extensions
+    {
         let Some(entries) = configured
             .value
             .as_array()
@@ -6538,7 +6654,7 @@ fn inspect_omp_configured_extensions(
             }
         }
     }
-    if let Ok(installed) = inspect_omp_installed_extensions(params, &mut inspection) {
+    if let Ok(installed) = inspect_omp_installed_extensions(params, switches, &mut inspection) {
         roots.extend(installed.into_iter().map(|extension| {
             (
                 extension.root,
@@ -7293,18 +7409,28 @@ fn omp_mcp_json_connection(
     provider: OmpMcpAuthorityProvider,
 ) -> OmpMcpConnection {
     let mut invalid_endpoint_shape = false;
-    let mut command = if format == OmpMcpAuthorityFormat::OpenCodeJsonc
-        && entry.get("command").is_some_and(Value::is_array)
-    {
-        None
+    let mut command = if format == OmpMcpAuthorityFormat::OpenCodeJsonc {
+        entry
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
     } else {
         omp_mcp_optional_string(entry, "command", &mut invalid_endpoint_shape)
     };
     let mut args = entry.get("args").cloned();
     let mut env = entry.get("env").cloned();
     let mut cwd = None;
-    let url = omp_mcp_optional_string(entry, "url", &mut invalid_endpoint_shape);
-    let headers = entry.get("headers").cloned();
+    let url = if format == OmpMcpAuthorityFormat::OpenCodeJsonc {
+        entry
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        omp_mcp_optional_string(entry, "url", &mut invalid_endpoint_shape)
+    };
+    let mut headers = entry.get("headers").cloned();
     let mut auth = None;
     let mut oauth = None;
     let mut request_id_format = None;
@@ -7317,6 +7443,8 @@ fn omp_mcp_json_connection(
         OmpMcpAuthorityFormat::OpenCodeJsonc => match entry.get("type").and_then(Value::as_str) {
             Some("local") => Some("stdio".to_string()),
             Some("remote") => Some("http".to_string()),
+            _ if entry.get("url").is_some_and(omp_json_truthy) => Some("http".to_string()),
+            _ if entry.get("command").is_some_and(omp_json_truthy) => Some("stdio".to_string()),
             _ => None,
         },
         OmpMcpAuthorityFormat::CodexToml => {
@@ -7360,28 +7488,60 @@ fn omp_mcp_json_connection(
             env = entry.get("env").cloned();
         }
         OmpMcpAuthorityFormat::OpenCodeJsonc => {
+            // Match discovery/opencode.ts at the pinned OMP revision above:
+            // malformed optional fields are dropped, not endpoint vetoes.
+            // An empty command array must still permit a valid remote URL.
+            let configured_args = args
+                .as_ref()
+                .and_then(Value::as_array)
+                .filter(|values| values.iter().all(Value::is_string));
             if let Some(Value::Array(command_parts)) = entry.get("command") {
                 command = command_parts
                     .first()
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string);
-                if command.is_none() || command_parts[1..].iter().any(|value| !value.is_string()) {
-                    invalid_endpoint_shape = true;
-                }
-                let mut combined = command_parts[1..].to_vec();
-                if let Some(Value::Array(configured_args)) = &args {
+                let command_args = command_parts.get(1..).unwrap_or_default();
+                let mut combined = command_args.to_vec();
+                if let Some(configured_args) = configured_args {
                     combined.extend(configured_args.iter().cloned());
-                } else if args.is_some() {
-                    invalid_endpoint_shape = true;
                 }
                 args = (!combined.is_empty()).then_some(Value::Array(combined));
+            } else {
+                args = configured_args
+                    .filter(|values| !values.is_empty())
+                    .cloned()
+                    .map(Value::Array);
             }
-            env = entry
-                .get("environment")
-                .filter(|value| value.is_object())
-                .cloned()
-                .or_else(|| entry.get("env").filter(|value| value.is_object()).cloned());
+            env = ["environment", "env"].into_iter().find_map(|key| {
+                entry
+                    .get(key)
+                    .filter(|value| {
+                        value
+                            .as_object()
+                            .is_some_and(|values| values.values().all(Value::is_string))
+                    })
+                    .cloned()
+            });
+            headers = entry
+                .get("headers")
+                .filter(|value| value.is_object() || value.is_array())
+                .cloned();
+            oauth = entry
+                .get("oauth")
+                .and_then(Value::as_object)
+                .and_then(|value| {
+                    let mut normalized = Map::new();
+                    for key in ["clientId", "clientSecret", "scope", "redirectUri"] {
+                        if let Some(field) = value.get(key).filter(|field| field.is_string()) {
+                            normalized.insert(key.to_string(), field.clone());
+                        }
+                    }
+                    if let Some(port) = value.get("callbackPort").filter(|port| port.is_number()) {
+                        normalized.insert("callbackPort".to_string(), port.clone());
+                    }
+                    (!normalized.is_empty()).then_some(Value::Object(normalized))
+                });
         }
         OmpMcpAuthorityFormat::StandardJson
         | OmpMcpAuthorityFormat::VsCodeJson
@@ -7674,10 +7834,26 @@ fn inspect_omp_mcp_aliases(params: &SetupParams, action_path: &Path) -> OmpMcpAl
     inspection
         .unsupported_paths
         .extend(extensions.unsupported_paths);
-    if let Some(path) = settings.unsupported_path {
-        inspection.unsupported_paths.push(path);
+    if let Some(path) = &settings.unsupported_path {
+        inspection.unsupported_paths.push(path.clone());
     }
     let project_config_enabled = settings.project_config_enabled;
+    let switches = match settings.provider_switches() {
+        Ok(switches) => switches,
+        Err(path) => {
+            inspection.unsupported_paths.push(path.to_path_buf());
+            return inspection;
+        }
+    };
+    if !switches.allows("native")
+        && let Some(disabled) = &settings.disabled_providers
+    {
+        // Setup writes native MCP config. A correct-looking entry from a
+        // disabled provider cannot establish a working connection.
+        inspection
+            .unsupported_paths
+            .push(disabled.source_path.clone());
+    }
 
     let (disabled_servers, forced_enabled) = inspect_omp_runtime_server_lists(params)
         .unwrap_or_else(|path| {
@@ -7711,7 +7887,7 @@ fn inspect_omp_mcp_aliases(params: &SetupParams, action_path: &Path) -> OmpMcpAl
         };
 
     let mut in_open_code = false;
-    for source in omp_mcp_authority_sources(params, extensions.sources) {
+    for source in omp_mcp_authority_sources(params, extensions.sources, switches) {
         if in_open_code && source.provider != OmpMcpAuthorityProvider::OpenCode {
             flush_open_code(
                 &mut candidates,
@@ -8105,6 +8281,13 @@ fn merge_omp_settings_document(
             project_level,
         });
     }
+    if let Some(value) = root.remove("enabledProviders") {
+        inspection.enabled_providers = Some(OmpSourcedSetting {
+            value,
+            source_path: path.to_path_buf(),
+            project_level,
+        });
+    }
     let Some(incoming_mcp) = root.remove("mcp") else {
         return;
     };
@@ -8181,6 +8364,7 @@ fn inspect_omp_settings_authority(params: &SetupParams) -> OmpSettingsAuthorityI
         merged_mcp_settings: None,
         configured_extensions: None,
         disabled_providers: None,
+        enabled_providers: None,
         project_config_enabled: true,
         effective_source: None,
         unsupported_path: None,
@@ -10047,6 +10231,185 @@ mod tests {
         let missing = tmp.path().join("no-env");
         let error = resolve_token(None, &missing).expect_err("rng failure should surface");
         assert!(error.to_string().contains("CSPRNG failure"));
+    }
+
+    #[test]
+    fn setup_token_file_precedes_inline_and_config_env_tokens() {
+        let tmp = setup_real_tempdir();
+        let token_path = tmp.path().join("service-token");
+        let env_path = tmp.path().join("config.env");
+        std::fs::write(&token_path, "actual-service-token\n").unwrap();
+        std::fs::write(&env_path, "HTTP_BEARER_TOKEN=stale-config-token\n").unwrap();
+        let _file = EnvVarGuard::set("HTTP_BEARER_TOKEN_FILE", token_path.as_os_str());
+        let _inline = EnvVarGuard::set("HTTP_BEARER_TOKEN", "stale-process-token");
+
+        assert_eq!(
+            resolve_token(None, &env_path).unwrap(),
+            "actual-service-token"
+        );
+        assert_eq!(
+            resolve_existing_token(None, &env_path).unwrap().as_deref(),
+            Some("actual-service-token")
+        );
+        assert_eq!(
+            resolve_token_for_save(None, &env_path).unwrap().token(),
+            "actual-service-token"
+        );
+    }
+
+    #[test]
+    fn setup_and_runtime_share_configured_token_file_authority() {
+        let tmp = setup_real_tempdir();
+        let token_path = tmp.path().join("service-token");
+        let env_path = tmp.path().join("config.env");
+        std::fs::write(&token_path, "shared-file-token\n").unwrap();
+        std::fs::write(&env_path, "HTTP_BEARER_TOKEN=stale-config-token\n").unwrap();
+        crate::config::with_process_env_overrides_for_test(
+            &[
+                ("HTTP_BEARER_TOKEN_FILE", token_path.to_str().unwrap()),
+                ("HTTP_BEARER_TOKEN", "stale-inline-token"),
+                ("STORAGE_ROOT", tmp.path().to_str().unwrap()),
+            ],
+            || {
+                let config = crate::Config::from_env();
+                assert_eq!(
+                    config.http_bearer_token.as_deref(),
+                    Some("shared-file-token")
+                );
+                assert_eq!(resolve_token(None, &env_path).unwrap(), "shared-file-token");
+                assert_eq!(
+                    resolve_existing_token(None, &env_path).unwrap(),
+                    config.http_bearer_token
+                );
+                assert_eq!(
+                    resolve_token_for_save(None, &env_path).unwrap().token(),
+                    "shared-file-token"
+                );
+
+                // Re-reading an invalid file must reject setup just as startup
+                // does, without falling back to either stale inline token.
+                std::fs::write(&token_path, "private-sentinel\nsecond-line\n").unwrap();
+                let rejected = crate::Config::from_env();
+                assert!(rejected.http_bearer_token.is_none());
+                assert!(rejected.validate_user_env_authority().is_err());
+                for error in [
+                    resolve_token(None, &env_path).err().unwrap(),
+                    resolve_existing_token(None, &env_path).err().unwrap(),
+                    resolve_token_for_save(None, &env_path).err().unwrap(),
+                ] {
+                    assert!(error.to_string().contains("HTTP_BEARER_TOKEN_FILE"));
+                    assert!(!error.to_string().contains("private-sentinel"));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn setup_token_file_explicit_override_bypasses_invalid_file() {
+        let tmp = setup_real_tempdir();
+        let env_path = tmp.path().join("config.env");
+        let _file = EnvVarGuard::set("HTTP_BEARER_TOKEN_FILE", "");
+        assert_eq!(
+            resolve_token(Some("operator-token"), &env_path).unwrap(),
+            "operator-token"
+        );
+        assert_eq!(
+            resolve_existing_token(Some("operator-token"), &env_path)
+                .unwrap()
+                .as_deref(),
+            Some("operator-token")
+        );
+        assert_eq!(
+            resolve_token_for_save(Some("operator-token"), &env_path)
+                .unwrap()
+                .token(),
+            "operator-token"
+        );
+    }
+
+    #[test]
+    fn setup_token_file_errors_prevent_fallback_or_generation() {
+        let tmp = setup_real_tempdir();
+        let env_path = tmp.path().join("config.env");
+        let missing = tmp.path().join("missing-token");
+        let invalid = tmp.path().join("invalid-token");
+        std::fs::write(&env_path, "HTTP_BEARER_TOKEN=stale-config-token\n").unwrap();
+        std::fs::write(&invalid, b"private-sentinel\xff").unwrap();
+        let _inline = EnvVarGuard::set("HTTP_BEARER_TOKEN", "stale-process-token");
+        for path in [Path::new(""), missing.as_path(), invalid.as_path()] {
+            let _file = EnvVarGuard::set("HTTP_BEARER_TOKEN_FILE", path.as_os_str());
+            for error in [
+                resolve_token(Some(""), &env_path).err().unwrap(),
+                resolve_existing_token(None, &env_path).err().unwrap(),
+                resolve_token_for_save(None, &env_path).err().unwrap(),
+            ] {
+                let message = error.to_string();
+                assert!(message.contains("HTTP_BEARER_TOKEN_FILE"), "{message}");
+                assert!(!message.contains("private-sentinel"));
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn setup_token_file_rejects_non_utf8_process_path() {
+        let tmp = setup_real_tempdir();
+        let env_path = tmp.path().join("config.env");
+        let _file = EnvVarGuard::set_os("HTTP_BEARER_TOKEN_FILE", non_utf8_os_string());
+        for error in [
+            resolve_token(None, &env_path).err().unwrap(),
+            resolve_existing_token(None, &env_path).err().unwrap(),
+            resolve_token_for_save(None, &env_path).err().unwrap(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("HTTP_BEARER_TOKEN_FILE"), "{message}");
+            assert!(message.contains("valid UTF-8"), "{message}");
+        }
+    }
+
+    #[test]
+    fn setup_token_file_save_roundtrips_literal_values() {
+        let tmp = setup_real_tempdir();
+        let token_path = tmp.path().join("service-token");
+        let env_path = tmp.path().join("config.env");
+        std::fs::write(
+            &env_path,
+            "# preserve this comment\nOTHER=value\nHTTP_BEARER_TOKEN=old\n\
+             export HTTP_BEARER_TOKEN = 'stale-later-assignment'\n",
+        )
+        .unwrap();
+        let _file = EnvVarGuard::set("HTTP_BEARER_TOKEN_FILE", token_path.as_os_str());
+        for token in [
+            "0123456789abcdef",
+            " token #hash 'quote' \"double\" \\slash $d `backtick` % <> =\t ",
+            "'starts-and-ends-with-quotes'",
+            "\"quoted\"",
+            "literal\\n\\t",
+            "non-ascii-é",
+        ] {
+            std::fs::write(&token_path, token).unwrap();
+            let resolved = resolve_token_for_save(None, &env_path).unwrap();
+            save_token_to_env_file(&resolved).unwrap();
+            assert_eq!(
+                read_env_file_token(&env_path).unwrap().as_deref(),
+                Some(token)
+            );
+            let runtime_values = crate::config::load_dotenv_file(&env_path);
+            assert_eq!(
+                runtime_values.get("HTTP_BEARER_TOKEN").map(String::as_str),
+                Some(token)
+            );
+            assert_eq!(
+                runtime_values.get("OTHER").map(String::as_str),
+                Some("value")
+            );
+            let contents = std::fs::read_to_string(&env_path).unwrap();
+            assert!(contents.starts_with("# preserve this comment\n"));
+            assert!(!contents.contains("stale-later-assignment"));
+            if token == "0123456789abcdef" {
+                assert!(contents.contains("HTTP_BEARER_TOKEN=0123456789abcdef\n"));
+            }
+        }
     }
 
     #[test]
@@ -15117,6 +15480,111 @@ http_headers = { Authorization = "Bearer tok" }
     }
 
     #[test]
+    fn omp_status_respects_mcp_provider_switches_before_alias_deduplication() {
+        let tmp = setup_real_tempdir();
+        let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
+        write_healthy_omp_project_config(&params);
+        let settings = params.project_dir.join(".omp/config.yml");
+        let root = params.project_dir.join("mcp.json");
+        let cursor = params
+            .home_dir_override
+            .as_ref()
+            .unwrap()
+            .join(".cursor/mcp.json");
+        std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+        let alias = r#"{"mcpServers":{"agent-mail":{"url":"http://localhost:9999/mcp/"}}}"#;
+        std::fs::write(&root, alias).unwrap();
+        std::fs::write(&cursor, alias).unwrap();
+        for (config, root_active, user_active) in [
+            ("disabledProviders: [mcp-json]", false, false),
+            ("disabledProviders: []", true, false),
+            (
+                "disabledProviders: [mcp-json]\nenabledProviders: [cursor]",
+                false,
+                true,
+            ),
+            (
+                "disabledProviders: [mcp-json, cursor]\nenabledProviders: ['*']",
+                false,
+                false,
+            ),
+        ] {
+            std::fs::write(&settings, config).unwrap();
+            let paths = omp_mcp_authority_paths(&params);
+            assert_eq!(paths.contains(&root), root_active, "{config}");
+            assert_eq!(paths.contains(&cursor), user_active, "{config}");
+            assert_eq!(
+                first_setup_status_file(&params).omp_mcp_alias_drift,
+                root_active || user_active,
+                "{config}"
+            );
+        }
+        std::fs::write(&settings, "disabledProviders: [native]").unwrap();
+        let status = first_setup_status_file(&params);
+        assert!(
+            status
+                .drift_reasons
+                .contains(&ConfigDriftReason::UnsupportedConfig)
+        );
+        assert!(status.remediation.contains(".omp/config.yml"));
+    }
+
+    #[test]
+    fn omp_marketplace_only_registry_is_authoritative_without_npm_packages() {
+        let tmp = setup_real_tempdir();
+        let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
+        write_healthy_omp_project_config(&params);
+        let home = params.home_dir_override.as_ref().unwrap();
+        let registry = home.join(".omp/plugins/installed_plugins.json");
+        let claude = home.join(".claude/plugins/installed_plugins.json");
+        let root = params.project_dir.join("market-plugin");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers":{"agent-mail":{"url":"http://localhost:9999/mcp/"}}}"#,
+        )
+        .unwrap();
+        let install = |enabled| {
+            serde_json::to_string(&json!({
+                "version": 2, "plugins": {"@local": [{"installPath": root, "enabled": enabled}]}
+            }))
+            .unwrap()
+        };
+        let check = || first_setup_status_file(&params);
+        assert!(omp_mcp_authority_paths(&params).contains(&registry));
+        for path in [&claude, &registry] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let settings = params.project_dir.join(".omp/config.yml");
+        std::fs::write(&settings, "enabledProviders: [claude]\n").unwrap();
+        std::fs::write(&claude, install(true)).unwrap();
+        assert!(
+            check()
+                .drift_reasons
+                .contains(&ConfigDriftReason::UnsupportedConfig)
+        );
+        std::fs::write(&registry, install(false)).unwrap();
+        assert!(
+            check().drift_reasons.is_empty(),
+            "disabled OMP registration overrides the Claude install"
+        );
+        std::fs::write(&registry, install(true)).unwrap();
+        std::fs::write(&settings, "disabledProviders: [omp-plugins]\n").unwrap();
+        let active = check();
+        assert!(
+            active
+                .drift_reasons
+                .contains(&ConfigDriftReason::UnsupportedConfig)
+        );
+        assert!(active.remediation.contains("installed_plugins.json"));
+        std::fs::write(&settings, "disabledProviders: [claude-plugins]\n").unwrap();
+        assert!(
+            check().drift_reasons.is_empty(),
+            "the disabled marketplace cannot expose an alias"
+        );
+    }
+
+    #[test]
     fn omp_installed_plugins_preserve_missing_project_marketplace_precedence() {
         let tmp = setup_real_tempdir();
         let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
@@ -15857,6 +16325,134 @@ http_headers = { Authorization = "Bearer tok" }
     }
 
     #[test]
+    fn omp_opencode_empty_commands_preserve_status_and_remote_alias_detection() {
+        let tmp = setup_real_tempdir();
+        let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
+        write_healthy_omp_project_config(&params);
+        let imported = params.project_dir.join("opencode.jsonc");
+
+        for (entry, expected_conflict) in [
+            (serde_json::json!({"type": "local", "command": []}), false),
+            (
+                serde_json::json!({"type": "local", "command": [null]}),
+                false,
+            ),
+            (
+                serde_json::json!({"type": "remote", "command": [], "url": "http://stale.example/mcp"}),
+                true,
+            ),
+            (
+                serde_json::json!({"type": "remote", "command": false, "url": "http://stale.example/mcp"}),
+                true,
+            ),
+            (
+                serde_json::json!({"type": "local", "command": ["mail-server"], "args": "ignored", "url": false}),
+                true,
+            ),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "mcp": {
+                    "unrelated": {"type": "local", "command": []},
+                    "mcp_agent_mail": entry,
+                },
+            }))
+            .unwrap();
+            std::fs::write(&imported, &bytes).unwrap();
+            let status = first_setup_status_file(&params);
+            assert_eq!(status.omp_mcp_alias_drift, expected_conflict, "{entry}");
+            if expected_conflict {
+                assert!(status.remediation.contains("opencode.jsonc"));
+            } else {
+                assert!(status.drift_reasons.is_empty(), "{status:?}");
+            }
+            assert_eq!(std::fs::read(&imported).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn omp_opencode_oauth_and_inferred_transport_keep_distinct_connections_visible() {
+        let tmp = setup_real_tempdir();
+        let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
+        write_healthy_omp_project_config(&params);
+        let imported = params.project_dir.join("opencode.json");
+        for (oauth, expected_conflict) in [
+            (Value::Null, false),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"clientId": 17, "scope": false}), false),
+            (serde_json::json!({"clientId": "alternate-client"}), true),
+            (serde_json::json!({"clientSecret": "fixture-only"}), true),
+            (serde_json::json!({"scope": "mail.read"}), true),
+            (
+                serde_json::json!({"redirectUri": "http://localhost/callback"}),
+                true,
+            ),
+            (serde_json::json!({"callbackPort": 7654}), true),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "mcp": {"mcp_agent_mail": {
+                    "type": "remote",
+                    "url": params.server_url(),
+                    "headers": {"Authorization": "Bearer tok"},
+                    "oauth": oauth,
+                }},
+            }))
+            .unwrap();
+            std::fs::write(&imported, &bytes).unwrap();
+            let status = first_setup_status_file(&params);
+            assert_eq!(status.omp_mcp_alias_drift, expected_conflict, "{oauth}");
+            assert_eq!(std::fs::read(&imported).unwrap(), bytes);
+        }
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "mcp": {"mcp_agent_mail": {
+                // With no explicit type, OpenCode prefers the URL even
+                // when a command is also present.
+                "command": ["unused-server"],
+                "url": params.server_url(),
+                "headers": {"Authorization": "Bearer tok"},
+            }},
+        }))
+        .unwrap();
+        std::fs::write(&imported, &bytes).unwrap();
+        assert_eq!(
+            first_setup_status_file(&params).drift_reasons,
+            [] as [ConfigDriftReason; 0]
+        );
+        assert_eq!(std::fs::read(&imported).unwrap(), bytes);
+    }
+
+    #[test]
+    fn omp_opencode_command_and_environment_normalization_matches_connection_dedup() {
+        let tmp = setup_real_tempdir();
+        let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
+        write_healthy_omp_project_config(&params);
+        std::fs::write(
+            params.project_dir.join(".omp/.mcp.json"),
+            r#"{"mcpServers":{"helper":{"command":"mail-server","args":["serve","--quiet"],"env":{"KEPT":"yes"}}}}"#,
+        )
+        .unwrap();
+        let imported = params.project_dir.join("opencode.json");
+        for (argument, expected_conflict) in [("--quiet", false), ("--other", true)] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "mcp": {"mcp_agent_mail": {
+                    "type": "local",
+                    "command": ["mail-server", "serve"],
+                    "args": [argument],
+                    // Invalid environment values make OMP use the valid env
+                    // fallback as a complete record, not partially merge it.
+                    "environment": {"IGNORED": 0},
+                    "env": {"KEPT": "yes"},
+                }},
+            }))
+            .unwrap();
+            std::fs::write(&imported, &bytes).unwrap();
+            let status = first_setup_status_file(&params);
+            assert_eq!(status.omp_mcp_alias_drift, expected_conflict, "{argument}");
+            assert_eq!(std::fs::read(&imported).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn omp_opencode_layers_deep_merge_and_project_filter_before_dedupe() {
         let tmp = setup_real_tempdir();
         let params = setup_status_test_params(tmp.path(), AgentPlatform::Omp);
@@ -15876,6 +16472,15 @@ http_headers = { Authorization = "Bearer tok" }
         )
         .unwrap();
 
+        assert!(
+            !first_setup_status_file(&params).omp_mcp_alias_drift,
+            "without the user opt-in, the project layer has no endpoint to inherit"
+        );
+        std::fs::write(
+            params.project_dir.join(".omp/config.yml"),
+            "enabledProviders: [opencode]\n",
+        )
+        .unwrap();
         let merged = first_setup_status_file(&params);
         assert!(merged.omp_mcp_alias_drift);
         assert!(merged.remediation.contains("opencode.jsonc"));
@@ -17157,7 +17762,8 @@ url = \"http://127.0.0.1:8766/old/\"
 
     #[test]
     fn setup_toml_refusal_never_echoes_existing_or_generated_credentials() {
-        let existing_secret = "fixture-existing-bearer-secret";
+        let existing_secret = generate_token().unwrap();
+        let replacement = generate_token().unwrap();
         let corrupted = format!(
             "[other]\n\
              http_headers = {{ Authorization = \"Bearer {existing_secret}\" }}\n\
@@ -17166,18 +17772,18 @@ url = \"http://127.0.0.1:8766/old/\"
         let error = merge_toml_section(
             Some(&corrupted),
             "[mcp_servers.mcp_agent_mail]",
-            &codex_http_key_values("fixture-replacement-token"),
+            &codex_http_key_values(&replacement),
         )
         .expect_err("unmanaged duplicate keys must still refuse publication");
         for message in [error.to_string(), format!("{error:?}")] {
             assert!(message.contains("not valid TOML"), "{message}");
             assert!(message.contains("duplicate key"), "{message}");
             assert!(message.contains("bytes "), "{message}");
-            assert!(!message.contains(existing_secret), "{message}");
-            assert!(!message.contains("fixture-replacement-token"), "{message}");
+            assert!(!message.contains(&existing_secret), "{message}");
+            assert!(!message.contains(&replacement), "{message}");
         }
 
-        let generated_secret = "fixture-generated-bearer-secret";
+        let generated_secret = generate_token().unwrap();
         let invalid_value =
             format!("{{ Authorization = \"Bearer {generated_secret}\", invalid = }}");
         let error = merge_toml_section(
@@ -17189,7 +17795,7 @@ url = \"http://127.0.0.1:8766/old/\"
         for message in [error.to_string(), format!("{error:?}")] {
             assert!(message.contains("merged TOML does not parse"), "{message}");
             assert!(message.contains("bytes "), "{message}");
-            assert!(!message.contains(generated_secret), "{message}");
+            assert!(!message.contains(&generated_secret), "{message}");
         }
     }
 

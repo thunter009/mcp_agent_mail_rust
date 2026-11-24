@@ -101,13 +101,13 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 | Crate | Purpose |
 |-------|---------|
-| `asupersync` (`=0.5.0`, crates.io) | Structured async runtime (channels, sync, regions, HTTP, testing) |
+| `asupersync` (`=0.5.0`, Git revision `2946438a5d2bd164c9aee73a5ea079afe0c13907`) | Structured async runtime (channels, sync, regions, HTTP, testing); immutable 0.5 repair returns HTTP errors for malformed request heads and includes the resume-factory Send fix, without splitting the shared runtime type graph |
 | `fastmcp-rust` (`0.13.0`, crates.io; imported as `fastmcp`) | MCP protocol implementation; `Cargo.lock` selects the 0.13.0 registry family on Asupersync 0.5 |
-| `sqlmodel` (`=0.5.0`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; registry FrankenSQLite `=0.4.10` is the runtime `DbConn`. The `[patch]` Git revision `2633b38a` in `Cargo.toml` applies only to embedded Beads' separate 0.3.18 engine |
-| `sqlmodel-sqlite` (`=0.5.0`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
+| `sqlmodel` (`=0.5.1`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; core/pool/FrankenSQLite driver use immutable revision `ca959f89` for cancellation-safe acquisition, bounded teardown and synchronous driver retirement. Runtime `DbConn` uses FrankenSQLite `=0.4.13` with only `fsqlite-core` patched to immutable Git revision `e7ffeff4` (package version 0.4.14) for transaction-bound archive headers and bounded zero-filled WAL certificate recovery with validated enclosing records; its other 19 engine packages remain registry 0.4.13 |
+| `sqlmodel-sqlite` (`=0.5.1`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
 | `ftui` / `ftui-*` (`0.7.0`, FrankenTUI) | TUI rendering for operations console; facade defaults disabled, platform-specific backends selected by the server |
 | `frankensearch` (`0.6.1`, git revision `616c9a7a6bdada97d81f760808996911ba3be294`, aligned with dist.yml's `FRANKENSEARCH_COMMIT`) | Optional `hybrid` integration for semantic retrieval and reranking; portable lexical Search V3 uses the local `TantivyBridge`. Cargo uses the immutable revision directly; no sibling checkout is required. Its reranker shares the Asupersync 0.5 caller context, and its rustix 1.1.5 requirement agrees with FastMCP |
-| `beads_rust` (`=0.6.0`, default features disabled) | Issue tracking integration; separate patched FrankenSQLite 0.3.18 engine |
+| `br` (installed external CLI) | Issue tracking integration; database-free directory discovery through `br --no-db config path --json`, then workspace-pinned read-only queries. No embedded Beads storage engine |
 | `franken-agent-detection` (`0.3.7`) | Installed coding-agent detection for setup/doctor |
 | `serde` + `serde_json` | JSON serialization for MCP protocol |
 | `chrono` | Timestamp handling (i64 microseconds since epoch) |
@@ -128,6 +128,13 @@ strip = true        # Remove debug symbols
 ```
 
 ### Release Coordination
+
+Explicit `install.sh --from-source` and release builds use Cargo.lock directly,
+without sibling checkouts. Source-install receipts bind its SHA-256 alongside
+the exact tag, source commit and both binary hashes; the lockfile must stay
+unchanged through the locked build. Full Cargo metadata must show that every
+local path dependency resolves inside the tagged checkout, including through
+symlinks; Python 3 or Perl with JSON::PP performs that verification.
 
 Whenever the `mcp_agent_mail_rust` version changes, you must also refresh the pinned installer checksums in `/dp/agentic_coding_flywheel_setup`, even if you expect the `mcp_agent_mail` hash to stay the same.
 
@@ -285,16 +292,16 @@ scripts/e2e_cli.sh            # CLI integration (99 assertions)
 | `mcp-agent-mail-db` | SQL queries, pool, cache coherency, FTS sanitization, stress tests (concurrent ops, pool exhaustion) |
 | `mcp-agent-mail-storage` | Git archive, commit coalescer, notification signals |
 | `mcp-agent-mail-guard` | Pre-commit reservation enforcement, symmetric fnmatch, archive reading, rename handling |
-| `mcp-agent-mail-tools` | 49 MCP tool implementations via conformance fixtures |
+| `mcp-agent-mail-tools` | 51 MCP tool implementations via conformance fixtures |
 | `mcp-agent-mail-share` | Snapshot, scrub, bundle, crypto pipeline |
 | `mcp-agent-mail-server` | HTTP handler, dispatch, TUI widgets, property tests |
 | `mcp-agent-mail-cli` | 40+ CLI commands, dual-mode matrix |
-| `mcp-agent-mail-conformance` | Supported Python compatibility (42 tools) plus 7 Rust-native tools and 25 resources |
+| `mcp-agent-mail-conformance` | Supported Python compatibility (42 tools) plus 9 Rust-native tools and 25 resources |
 | `tests/e2e/` | Cross-component E2E via stdio/HTTP transport |
 
 ### Test Fixtures
 
-Conformance tests use Python-generated fixtures in `tests/conformance/fixtures/` to protect supported wire compatibility across 37 captured behavior tools and 25 resources. Five additional Python-compatible tools retain inventory/input-schema compatibility, Rust-owned non-empty descriptions, and focused coverage: `fetch_topic`, `list_window_identities`, `sweep_stale_agents`, `summarize_recent`, and `fetch_summary`. Seven additional Rust-native tools are tested separately. These fixtures do not overrule Rust-native reliability or architecture decisions.
+Conformance tests use Python-generated fixtures in `tests/conformance/fixtures/` to protect supported wire compatibility across 37 captured behavior tools and 25 resources. `fetch_topic` is the 38th compatibility tool and has retained schema/description plus topic-bearing router coverage; 9 additional Rust-native tools are tested separately. These fixtures do not overrule Rust-native reliability or architecture decisions.
 
 ---
 
@@ -314,7 +321,7 @@ If you aren't 100% sure how to use a third-party library, **SEARCH ONLINE** to f
 
 | Verb | Mutates? | Default exit |
 |------|----------|--------------|
-| `am doctor check` (`--json`, `--verbose`, `[PROJECT]`) | No | 0 healthy / 1 findings |
+| `am doctor check` (`--json`, `--verbose`, `[PROJECT]`) | No | Table: 0 healthy / 1 findings; JSON/TOON: 0 report produced (inspect `healthy`) |
 | `am doctor drain` | No (read-only) | 0 |
 | `am doctor locks` (`--json`) | No (read-only owner intelligence — D1) | 0 |
 | `am doctor fix --yes` | Yes (via `mutate()`) | 0 / 2 / 3 / 4 |
@@ -515,7 +522,7 @@ reflection surface:
 
 ## MCP Agent Mail — This Project
 
-**This is the project you're working on.** MCP Agent Mail is a mail-like coordination layer for coding agents, providing an MCP server with 49 tools and 25 resources, Git-backed archive, SQLite indexing, and an interactive TUI operations console.
+**This is the project you're working on.** MCP Agent Mail is a mail-like coordination layer for coding agents, providing an MCP server with 51 tools and 25 resources, Git-backed archive, SQLite indexing, and an interactive TUI operations console.
 
 ### What It Does
 
@@ -537,7 +544,7 @@ MCP Client (agent) ──── stdio/HTTP ────► mcp-agent-mail-server
                                               │
                                     ┌─────────┼─────────┐
                                     ▼         ▼         ▼
-                               49 Tools   25 Resources   TUI
+                               51 Tools   25 Resources   TUI
                                     │         │
                               mcp-agent-mail-tools
                                     │
@@ -562,7 +569,7 @@ mcp_agent_mail_rust/
 │   ├── mcp-agent-mail-search-core/         # Pluggable search traits
 │   ├── mcp-agent-mail-guard/               # Pre-commit guard, reservation enforcement
 │   ├── mcp-agent-mail-share/               # Snapshot, scrub, bundle, crypto, export
-│   ├── mcp-agent-mail-tools/               # 49 MCP tool implementations
+│   ├── mcp-agent-mail-tools/               # 51 MCP tool implementations
 │   ├── mcp-agent-mail-server/              # HTTP/MCP runtime, dispatch, TUI
 │   ├── mcp-agent-mail/                     # Server binary (mcp-agent-mail)
 │   ├── mcp-agent-mail-cli/                 # CLI binary (am)
@@ -591,18 +598,18 @@ mcp_agent_mail_rust/
 | `mcp-agent-mail-storage` | `src/coalesce.rs` | Async git commit coalescer (WBQ) |
 | `mcp-agent-mail-guard` | `src/lib.rs` | Pre-commit hook, reservation conflict detection |
 | `mcp-agent-mail-share` | `src/` | 8 modules: snapshot, scrub, bundle, crypto, finalize, hosting, scope |
-| `mcp-agent-mail-tools` | `src/` | 49 MCP tool implementations across 9 clusters |
+| `mcp-agent-mail-tools` | `src/` | 51 MCP tool implementations across 9 clusters |
 | `mcp-agent-mail-server` | `src/lib.rs` | Server dispatch, HTTP handler |
 | `mcp-agent-mail-server` | `src/tui_*.rs` | TUI operations console (16 screens) |
 | `mcp-agent-mail` | `src/main.rs` | Server binary entry point (dual-mode) |
 | `mcp-agent-mail-cli` | `src/main.rs` | CLI binary (`am`) entry point |
 
-### 49 MCP Tools (9 Clusters)
+### 51 MCP Tools (9 Clusters)
 
 | Cluster | Count | Tools |
 |---------|-------|-------|
 | Infrastructure | 4 | health_check, ensure_project, install_precommit_guard, uninstall_precommit_guard |
-| Identity | 11 | register_agent, create_agent_identity, list_window_identities, sweep_stale_agents, retire_agent, unretire_agent, deregister_agent, whois, resolve_pane_identity, cleanup_pane_identities, list_agents |
+| Identity | 13 | register_agent, create_agent_identity, list_window_identities, sweep_stale_agents, rotate_agent_token, revoke_agent_token, retire_agent, unretire_agent, deregister_agent, whois, resolve_pane_identity, cleanup_pane_identities, list_agents |
 | Messaging | 9 | send_message, reply_message, fetch_inbox, fetch_topic, fetch_inbox_events, get_message_delivery_receipt, acknowledge_message, mark_message_read, mark_all_read |
 | Contacts | 4 | request_contact, respond_contact, list_contacts, set_contact_policy |
 | File Reservations | 5 | check_file_reservation_conflicts, file_reservation_paths, renew_file_reservations, release_file_reservations, force_release_file_reservation |

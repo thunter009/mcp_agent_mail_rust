@@ -147,6 +147,7 @@ pub enum SignalClearOutcome {
     Disabled,
     InvalidTarget,
     Missing,
+    Retained,
     RemoveFailed,
 }
 
@@ -444,7 +445,7 @@ enum WbqMsg {
     // `WriteOp` is large (contains `Config` + payloads). Boxing keeps the channel
     // messages small and avoids repeatedly moving ~KB-sized values around.
     Op(WbqOpEnvelope),
-    Flush(std::sync::mpsc::SyncSender<()>),
+    Flush(std::sync::mpsc::SyncSender<WbqFlushOutcome>),
     Shutdown,
 }
 
@@ -611,6 +612,26 @@ fn publish_oldest_fence_wait(waits: &BTreeMap<u64, u64>) {
 /// (see [`admit_direct_publication`]).
 static DIRECT_FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Bounded message-repair admissions use the same give-way window as direct
+/// requests. A single unsuccessful try on each worker tick otherwise lets
+/// continuously reacquiring background writers starve deferred repair forever.
+static REPAIR_FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct RepairFenceWaiter;
+
+impl RepairFenceWaiter {
+    fn register() -> Self {
+        REPAIR_FENCE_WAITERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for RepairFenceWaiter {
+    fn drop(&mut self) {
+        REPAIR_FENCE_WAITERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Longest a blocking fence acquirer gives way to waiting direct writers.
 ///
 /// The fence is a plain `Mutex`. A writer that releases it and takes it again
@@ -640,14 +661,19 @@ impl Drop for DirectFenceWaiter {
 }
 
 /// Before a blocking acquisition, wait up to [`DIRECT_WAITER_GIVE_WAY`] for
-/// waiting direct writers to take and release the fence. One atomic load when
-/// none is waiting.
+/// waiting direct writers or bounded repair admissions to take the fence.
+/// The pause is bounded even if requests or repairs keep arriving; it grants
+/// an execution opportunity without reserving the fence or a project lock.
 fn give_way_to_direct_writers() {
-    if DIRECT_FENCE_WAITERS.load(Ordering::Acquire) == 0 {
+    let waiting = || {
+        DIRECT_FENCE_WAITERS.load(Ordering::Acquire) != 0
+            || REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
+    };
+    if !waiting() {
         return;
     }
     let deadline = Instant::now() + DIRECT_WAITER_GIVE_WAY;
-    while DIRECT_FENCE_WAITERS.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+    while waiting() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_micros(200));
     }
 }
@@ -718,7 +744,6 @@ pub const ARCHIVE_EPOCH_FILE_NAME: &str = "agent-mail-archive-epoch";
 const ARCHIVE_EPOCH_FORMAT_VERSION: u8 = b'1';
 const ARCHIVE_EPOCH_GIT_DIR_CACHE_CAP: usize = 64;
 
-static ARCHIVE_EPOCH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static ARCHIVE_EPOCH_GIT_DIR_CACHE: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -781,6 +806,48 @@ fn resolve_archive_epoch_git_dir(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Atomically publish an advisory control file using a private, newly created
+/// staging file inside the Git directory. This must not use the ordinary
+/// archive atomic writer: that writer enters a mutation guard and would
+/// recursively rewrite the epoch marker.
+fn write_archive_control_file(
+    git_dir: &Path,
+    file_name: &str,
+    content: &[u8],
+) -> std::io::Result<()> {
+    let destination = git_dir.join(file_name);
+    let validate_destination = || -> std::io::Result<()> {
+        if path_existing_prefix_has_symlink(&destination)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "archive control path must not include symlinks",
+            ));
+        }
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) if !metadata.is_file() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "archive control path must be a regular file",
+            )),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    validate_destination()?;
+    // A predictable PID/counter path can already belong to another file or
+    // symlink. create_new staging owns its name and cleans up only that file
+    // when writing or publishing fails; it never truncates a foreign entry.
+    let mut staged = tempfile::Builder::new()
+        .prefix("agent-mail-control.tmp-")
+        .tempfile_in(git_dir)?;
+    staged.write_all(content)?;
+    validate_destination()?;
+    staged.persist(&destination).map_err(|error| error.error)?;
+    // These markers are advisory, not durability receipts. Preserve their
+    // existing no-fsync contract; archive payload publication owns durability.
+    Ok(())
+}
+
 /// Rewrite the persisted mutation-epoch token inside `git_dir` with fresh
 /// randomness, via temp-file-in-git-dir + atomic rename. Best-effort: any
 /// failure is logged and swallowed — the in-process
@@ -797,15 +864,8 @@ fn rewrite_archive_epoch_file(git_dir: &Path) {
     let mut content = String::with_capacity(33);
     content.push(char::from(ARCHIVE_EPOCH_FORMAT_VERSION));
     content.push_str(&token[..32]);
-    let seq = ARCHIVE_EPOCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = git_dir.join(format!(
-        "{ARCHIVE_EPOCH_FILE_NAME}.tmp-{}-{seq}",
-        std::process::id()
-    ));
-    let result = fs::write(&tmp, content.as_bytes())
-        .and_then(|()| fs::rename(&tmp, git_dir.join(ARCHIVE_EPOCH_FILE_NAME)));
+    let result = write_archive_control_file(git_dir, ARCHIVE_EPOCH_FILE_NAME, content.as_bytes());
     if let Err(error) = result {
-        let _ = fs::remove_file(&tmp);
         tracing::warn!(
             "archive epoch token rewrite failed at {}: {error}",
             git_dir.display()
@@ -906,6 +966,16 @@ impl Drop for ArchiveMutationGuard {
         ARCHIVE_MUTATION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
         drop(self.fence.take());
     }
+}
+
+/// Run a cross-crate test action inside the real physical mutation window.
+/// The private guard remains on this thread and unwinds with the action.
+#[cfg(any(test, feature = "test-internals"))]
+#[doc(hidden)]
+#[track_caller]
+pub fn with_archive_mutation_for_test<T>(path: &Path, action: impl FnOnce() -> T) -> T {
+    let _mutation = ArchiveMutationGuard::begin_at(path);
+    action()
 }
 
 /// Run a non-blocking snapshot publication check while physical archive
@@ -1184,6 +1254,35 @@ pub fn archive_epoch_read_stamp(storage_root: &Path) -> Result<Option<ArchiveEpo
     }))
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+type CoalescerAfterSpawnHook = Box<dyn FnMut(usize)>;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+std::thread_local! {
+    static STORAGE_WORKER_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static COALESCER_AFTER_SPAWN_TEST_HOOK: std::cell::RefCell<Option<CoalescerAfterSpawnHook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn storage_worker_stack_size() -> usize {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    if STORAGE_WORKER_FAIL_AFTER.with(|remaining| match remaining.get() {
+        Some(0) => {
+            remaining.set(None);
+            true
+        }
+        Some(count) => {
+            remaining.set(Some(count - 1));
+            false
+        }
+        None => false,
+    }) {
+        // Page-aligned and larger than Linux x86_64's entire user address
+        // space. Exercise the real OS spawn error, not an injected Result.
+        return 1_usize << 62;
+    }
+    mcp_agent_mail_core::worker_stack_size()
+}
+
 fn new_write_behind_queue() -> WriteBehindQueue {
     let op_depth = Arc::new(AtomicU64::new(0));
     let channel_capacity = Config::get().wbq_channel_capacity;
@@ -1231,10 +1330,6 @@ fn wbq_start_locked(wbq: &WriteBehindQueue, _lifecycle: &std::sync::MutexGuard<'
     let channel_capacity = config.wbq_channel_capacity;
     let drain_batch_cap = config.wbq_drain_batch_cap;
     let (tx, rx) = std::sync::mpsc::sync_channel(channel_capacity);
-    // A (re)started drain is the progress baseline: salvaged ops it never
-    // drains still read as stalled (br-kp1in.23).
-    WBQ_LAST_PROGRESS_US.store(now_micros_u64().max(1), Ordering::Relaxed);
-
     // br-b9x63: a dead drain thread leaves its buffered ops in the old
     // channel. Salvage them into the fresh channel instead of silently
     // dropping them, and reconcile op_depth/wbq_depth to what the fresh
@@ -1303,9 +1398,11 @@ fn wbq_start_locked(wbq: &WriteBehindQueue, _lifecycle: &std::sync::MutexGuard<'
     });
     let receiver_slot = Arc::clone(&wbq.receiver_slot);
     let op_depth_worker = Arc::clone(&wbq.op_depth);
+    let previous_progress_us = WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed);
+    let started_at_us = now_micros_u64().max(1);
     let handle = std::thread::Builder::new()
         .name("wbq-drain".into())
-        .stack_size(mcp_agent_mail_core::worker_stack_size())
+        .stack_size(storage_worker_stack_size())
         .spawn(move || {
             wbq_drain_loop(
                 receiver_slot,
@@ -1313,9 +1410,29 @@ fn wbq_start_locked(wbq: &WriteBehindQueue, _lifecycle: &std::sync::MutexGuard<'
                 channel_capacity,
                 drain_batch_cap,
             );
-        })
-        .unwrap_or_else(|error| panic!("failed to spawn wbq-drain thread: {error}"));
+        });
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(error) => {
+            // The staged receiver retains salvaged operations. Do not publish
+            // a sender without its consumer: callers already handle rejection.
+            *wbq.sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            tracing::error!(%error, "wbq drain could not start; retained work remains retryable");
+            return;
+        }
+    };
 
+    // A successfully (re)started drain establishes a progress baseline for
+    // salvaged ops (br-kp1in.23). A failed attempt is not progress, and a
+    // newly running worker may already have recorded actual progress.
+    let _ = WBQ_LAST_PROGRESS_US.compare_exchange(
+        previous_progress_us,
+        started_at_us,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
     *wbq.sender
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
@@ -1676,11 +1793,43 @@ const DIRECT_FENCE_ADMISSION_BUDGET: Duration = Duration::from_secs(5);
 /// blocking acquirers leave it.
 const DIRECT_FENCE_ADMISSION_MAX_PAUSE: Duration = Duration::from_millis(1);
 
+#[cfg(test)]
+type DirectPublicationAfterRepairProbeTestHook = Box<dyn FnOnce(bool)>;
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_PUBLICATION_AFTER_REPAIR_PROBE_TEST_HOOK:
+        std::cell::RefCell<Option<DirectPublicationAfterRepairProbeTestHook>> =
+            const { std::cell::RefCell::new(None) };
+}
+
+/// A scheduling hint only: never reserve the fence or change holder metadata
+/// or mutation epochs while deciding whether to give a repair an opening.
+fn publication_fence_available_for_repair_turn() -> bool {
+    let guard = match ARCHIVE_PUBLICATION_FENCE.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    let available = guard.is_some();
+    drop(guard);
+    #[cfg(test)]
+    if let Some(hook) =
+        DIRECT_PUBLICATION_AFTER_REPAIR_PROBE_TEST_HOOK.with(|slot| slot.borrow_mut().take())
+    {
+        hook(available);
+    }
+    available
+}
+
 /// Admit a direct write to the publication fence. Contention is retried with a
 /// doubling pause until `deadline` (normally [`DIRECT_FENCE_ADMISSION_BUDGET`]
 /// after the write began); every attempt checks `cancelled` first, and any
 /// other error returns at once. While it retries, the writer is registered so
 /// blocking acquirers give way to it ([`give_way_to_direct_writers`]).
+/// A waiting message repair also receives one short opening per direct
+/// admission. Without it, back-to-back direct requests can take every release
+/// gap even when background publishers yield to the repair.
 fn admit_direct_publication(
     path: &Path,
     deadline: Instant,
@@ -1688,10 +1837,55 @@ fn admit_direct_publication(
 ) -> Result<ArchiveMutationGuard> {
     let mut pause = Duration::from_micros(200);
     let mut waiting = None;
+    let mut repair_turn_given = false;
     loop {
-        let contention = match ArchiveMutationGuard::try_begin_repair(path, &mut *cancelled) {
-            Err(error @ StorageError::LockContention { .. }) => error,
-            admitted_or_failed => return admitted_or_failed,
+        let repair_turn_pending = !repair_turn_given
+            && REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
+            && ARCHIVE_MUTATION_DEPTH
+                .try_with(std::cell::Cell::get)
+                .is_ok_and(|depth| depth == 0);
+        let fence_busy_before_repair_turn =
+            repair_turn_pending && !publication_fence_available_for_repair_turn();
+        if repair_turn_pending && !fence_busy_before_repair_turn {
+            repair_turn_given = true;
+            let turn_deadline = deadline.min(Instant::now() + DIRECT_WAITER_GIVE_WAY);
+            while REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0 {
+                if cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "direct archive publication admission cancelled",
+                    )
+                    .into());
+                }
+                let remaining = turn_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_micros(200)));
+            }
+        }
+        let contention = if fence_busy_before_repair_turn {
+            // The owner can release after the scheduling probe. A second
+            // acquisition here would then barge ahead of the waiting repair
+            // without giving its opening. Retain the ordinary cancellable
+            // contention path and start that bounded opening only after a
+            // later probe actually observes the fence free.
+            if cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "direct archive publication admission cancelled",
+                )
+                .into());
+            }
+            StorageError::LockContention {
+                message: "archive repair publication admission deferred: publication fence busy"
+                    .to_string(),
+            }
+        } else {
+            match ArchiveMutationGuard::try_begin_repair(path, &mut *cancelled) {
+                Err(error @ StorageError::LockContention { .. }) => error,
+                admitted_or_failed => return admitted_or_failed,
+            }
         };
         waiting.get_or_insert_with(DirectFenceWaiter::register);
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2149,8 +2343,18 @@ impl PersistedWriteOp {
     }
 }
 
+#[derive(Clone)]
+enum ArchiveBacklogPayload {
+    Ready(Arc<WriteOp>),
+    /// Recovery retains only the path and a shared runtime configuration until
+    /// this entry reaches the front. Historical bodies stay on disk.
+    Journal(Arc<Config>),
+    /// Retirement retries never need the decoded payload again.
+    Released,
+}
+
 struct ArchiveBacklogEntry {
-    op: WriteOp,
+    payload: ArchiveBacklogPayload,
     /// On-disk journal candidate backing this entry. Retain it even when a
     /// post-rename directory sync failed: recovery can replay it, and successful
     /// materialization must retire it. None means no complete candidate was
@@ -2170,6 +2374,7 @@ struct ArchiveBacklogEntry {
 enum ArchiveBacklogRetirement {
     Resolved,
     Failed,
+    Corrupt,
 }
 
 struct ArchiveRetryBacklog {
@@ -2180,6 +2385,9 @@ struct ArchiveRetryBacklog {
     owned_journals: Mutex<BTreeSet<PathBuf>>,
     drain_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     lifecycle: Mutex<()>,
+    /// Claim and admit each sorted recovery batch together. Ordinary producers
+    /// do not take this gate, and no journal payload is read while it is held.
+    recovery_admission: Mutex<()>,
     depth: AtomicU64,
     /// Slots reserved by in-flight pushers between the capacity check and the
     /// enqueue. Mutated ONLY while holding the `queue` lock, so the capacity
@@ -2189,10 +2397,9 @@ struct ArchiveRetryBacklog {
     enqueued_total: AtomicU64,
     drained_total: AtomicU64,
     dropped_total: AtomicU64,
-    /// Ops abandoned after [`ARCHIVE_BACKLOG_MAX_ATTEMPTS`] failed
-    /// materializations and appended to the dead-letter ledger (F3). Nonzero
-    /// means an operator has archive work to inspect/replay from
-    /// `<storage_root>/doctor/backlog_dead_letter.jsonl`.
+    /// Ops retired after permanent materialization or journal read/decode
+    /// failure. Nonzero means an operator has work to inspect in the
+    /// dead-letter ledger and preserved failed/corrupt journals.
     dead_lettered_total: AtomicU64,
     /// Ops enqueued in memory whose durable journal could not be written
     /// (returned [`ArchiveBacklogPush::QueuedEphemeral`]). Surfaced through the
@@ -2208,8 +2415,8 @@ enum ArchiveBacklogDrainStep {
     Empty,
     Materialized,
     RetryLater(u32),
-    /// The front op exhausted [`ARCHIVE_BACKLOG_MAX_ATTEMPTS`] and was moved to
-    /// the dead-letter ledger; the queue advanced to the next entry.
+    /// The front op exhausted its attempts or its journal could not be decoded;
+    /// its evidence was quarantined and the queue advanced to the next entry.
     DeadLettered,
     /// A completed op still owns a journal whose retirement failed. It was
     /// rotated behind unprocessed work, so the drainer should continue now.
@@ -2223,6 +2430,7 @@ impl ArchiveRetryBacklog {
             owned_journals: Mutex::new(BTreeSet::new()),
             drain_handle: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            recovery_admission: Mutex::new(()),
             depth: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
             enqueued_total: AtomicU64::new(0),
@@ -2287,7 +2495,7 @@ impl ArchiveRetryBacklog {
             // Release the reservation and enqueue the real entry atomically.
             self.reserved.fetch_sub(1, Ordering::Relaxed);
             queue.push_back(ArchiveBacklogEntry {
-                op,
+                payload: ArchiveBacklogPayload::Ready(Arc::new(op)),
                 journal_path,
                 first_enqueued_at: Instant::now(),
                 attempts: 0,
@@ -2333,50 +2541,87 @@ impl ArchiveRetryBacklog {
         })
     }
 
-    /// Enqueue an unowned surviving journal. Repeated recovery must not append
-    /// another copy of work already publishing, queued, executing, or retiring.
-    fn push_recovered(&self, op: WriteOp, journal_path: PathBuf) -> bool {
-        let journal_path = match archive_backlog_journal_key(&journal_path) {
-            Ok(path) => path,
-            Err(error) => {
-                tracing::warn!(error = %error, path = %journal_path.display(), "archive backlog: recovery candidate is no longer available");
-                return false;
+    /// Admit a complete sorted recovery batch without decoding its payloads.
+    /// Claims cover queued, executing and retiring entries, including aliases.
+    /// Batching prevents newer live enqueues from splitting recovered order;
+    /// it does not reorder live work already admitted before this batch.
+    fn push_recovered(&self, config: &Config, files: Vec<PathBuf>) -> u64 {
+        let _admission = self
+            .recovery_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = Arc::new(config.clone());
+        let mut prepared = Vec::new();
+        for path in files {
+            if self.owns_journal(&path) {
+                continue;
             }
-        };
-        let Some(claim) = self.claim_journal(journal_path.clone()) else {
-            return false;
-        };
-        // A scanner can have read this candidate before the preceding owner
-        // retired it. Revalidate after taking exclusive ownership, rather than
-        // enqueueing its stale parsed payload once that owner releases the key.
-        if let Err(error) = mcp_agent_mail_core::disk::open_regular_file_no_follow(&journal_path) {
-            tracing::warn!(error = %error, path = %journal_path.display(), "archive backlog: recovery candidate changed before admission");
-            return false;
+            let journal_path = match archive_backlog_journal_key(&path) {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(error = %error, path = %path.display(), "archive backlog: recovery candidate is no longer available");
+                    continue;
+                }
+            };
+            let Some(claim) = self.claim_journal(journal_path.clone()) else {
+                continue;
+            };
+            // A previous owner may have retired this candidate after the scan.
+            // Do not follow a replacement symlink, and do not reopen payloads
+            // here: permission/read failures belong to the bounded drain retry.
+            match fs::symlink_metadata(&journal_path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => {
+                    tracing::warn!(path = %journal_path.display(), "archive backlog: recovery candidate is not a regular file");
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::warn!(error = %error, path = %journal_path.display(), "archive backlog: recovery candidate changed before admission");
+                    continue;
+                }
+                Err(error) => {
+                    // A transient stat failure must not silently strand an
+                    // otherwise claimed candidate outside the retry queue.
+                    tracing::warn!(error = %error, path = %journal_path.display(), "archive backlog: cannot inspect recovery candidate; deferring to checked read");
+                }
+            }
+            prepared.push((
+                ArchiveBacklogEntry {
+                    payload: ArchiveBacklogPayload::Journal(Arc::clone(&config)),
+                    journal_path: Some(journal_path),
+                    first_enqueued_at: Instant::now(),
+                    attempts: 0,
+                    retirement: None,
+                },
+                claim,
+            ));
         }
+        let recovered = u64::try_from(prepared.len()).unwrap_or(u64::MAX);
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.push_back(ArchiveBacklogEntry {
-            op,
-            journal_path: Some(journal_path),
-            first_enqueued_at: Instant::now(),
-            attempts: 0,
-            retirement: None,
-        });
+        for (entry, claim) in prepared {
+            queue.push_back(entry);
+            claim.retain();
+        }
         self.store_depth(&queue);
         drop(queue);
-        claim.retain();
-        self.enqueued_total.fetch_add(1, Ordering::Relaxed);
-        true
+        self.enqueued_total.fetch_add(recovered, Ordering::Relaxed);
+        recovered
     }
 
     /// Current `(depth, oldest_age_us)` of the backlog.
     fn backlog_state(&self) -> (u64, u64) {
-        let queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sample_backlog_state(ArchiveLagLockPolicy::Wait)
+            .unwrap_or_default()
+    }
+
+    fn sample_backlog_state(
+        &self,
+        policy: ArchiveLagLockPolicy,
+    ) -> std::result::Result<(u64, u64), &'static str> {
+        let queue = archive_lag_lock(&self.queue, policy, "archive_backlog.queue")?;
         let depth = u64::try_from(queue.len()).unwrap_or(u64::MAX);
         let oldest = queue
             .iter()
@@ -2385,7 +2630,7 @@ impl ArchiveRetryBacklog {
             .map_or(0, |enqueued_at| {
                 duration_as_micros_u64(enqueued_at.elapsed())
             });
-        (depth, oldest)
+        Ok((depth, oldest))
     }
 
     /// Process the front entry once (single-drainer; the front is stable across
@@ -2408,16 +2653,55 @@ impl ArchiveRetryBacklog {
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queue
-                .front()
-                .map(|entry| (entry.op.clone(), entry.attempts))
+            queue.front().map(|entry| {
+                (
+                    entry.payload.clone(),
+                    entry.journal_path.clone(),
+                    entry.attempts,
+                )
+            })
         };
-        let Some((op, attempts)) = front else {
+        let Some((payload, journal_path, attempts)) = front else {
             return ArchiveBacklogDrainStep::Empty;
         };
-        match write_op_sync(&op) {
+        let op = match payload {
+            ArchiveBacklogPayload::Ready(op) => op,
+            ArchiveBacklogPayload::Released => return self.retire_front(),
+            ArchiveBacklogPayload::Journal(config) => {
+                let loaded = journal_path
+                    .as_deref()
+                    .ok_or_else(|| {
+                        ArchiveBacklogReadError::Io(std::io::Error::other(
+                            "recovery journal path is missing",
+                        ))
+                    })
+                    .and_then(|path| archive_backlog_read_journal(&config, path));
+                let op = match loaded {
+                    Ok(op) => Arc::new(op),
+                    Err(error) => {
+                        return self.recovery_read_failed(
+                            &config,
+                            journal_path.as_deref(),
+                            attempts,
+                            error,
+                        );
+                    }
+                };
+                if let Some(front) = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .front_mut()
+                {
+                    front.payload = ArchiveBacklogPayload::Ready(Arc::clone(&op));
+                }
+                op
+            }
+        };
+        match archive_backlog_write_op(&op) {
             Ok(()) => {
                 self.mark_front_for_retirement(ArchiveBacklogRetirement::Resolved);
+                drop(op);
                 self.retire_front()
             }
             Err(error) => {
@@ -2425,7 +2709,7 @@ impl ArchiveRetryBacklog {
                 if next_attempts >= ARCHIVE_BACKLOG_MAX_ATTEMPTS {
                     // F3: a permanently-failing head must not block the queue
                     // forever. Move it to the dead-letter ledger and advance.
-                    return self.dead_letter_front(&op, next_attempts, &error);
+                    return self.dead_letter_front(op, next_attempts, &error);
                 }
                 tracing::warn!(
                     error = %error,
@@ -2447,6 +2731,48 @@ impl ArchiveRetryBacklog {
         }
     }
 
+    fn recovery_read_failed(
+        &self,
+        config: &Config,
+        journal_path: Option<&Path>,
+        attempts: u32,
+        error: ArchiveBacklogReadError,
+    ) -> ArchiveBacklogDrainStep {
+        let (error, corrupt) = match error {
+            ArchiveBacklogReadError::Io(error) => (error.to_string(), false),
+            ArchiveBacklogReadError::Corrupt { line, column } => (
+                format!("invalid archive journal JSON at line {line}, column {column}"),
+                true,
+            ),
+        };
+        let next_attempts = attempts.saturating_add(1);
+        if !corrupt && next_attempts < ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            if let Some(front) = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .front_mut()
+            {
+                front.attempts = next_attempts;
+            }
+            tracing::warn!(error = %error, path = ?journal_path, attempts = next_attempts, "archive backlog: recovery journal read failed; retaining it for retry");
+            return ArchiveBacklogDrainStep::RetryLater(next_attempts);
+        }
+        archive_backlog_dead_letter_append_record(
+            config,
+            None,
+            journal_path,
+            next_attempts,
+            &error,
+        );
+        self.mark_front_for_retirement(if corrupt {
+            ArchiveBacklogRetirement::Corrupt
+        } else {
+            ArchiveBacklogRetirement::Failed
+        });
+        self.retire_front()
+    }
+
     /// Move the permanently-failing front entry to the dead-letter ledger and
     /// advance the queue (concurrency audit F3). Work is never silently thrown
     /// away: the serialized op plus failure context is appended to
@@ -2460,12 +2786,13 @@ impl ArchiveRetryBacklog {
     /// idempotently and, at worst, appends a duplicate ledger line.
     fn dead_letter_front(
         &self,
-        op: &WriteOp,
+        op: Arc<WriteOp>,
         attempts: u32,
         error: &StorageError,
     ) -> ArchiveBacklogDrainStep {
-        archive_backlog_dead_letter_append(op, attempts, error);
+        archive_backlog_dead_letter_append(&op, attempts, error);
         self.mark_front_for_retirement(ArchiveBacklogRetirement::Failed);
+        drop(op);
         self.retire_front()
     }
 
@@ -2477,6 +2804,7 @@ impl ArchiveRetryBacklog {
             .front_mut()
         {
             front.retirement = Some(retirement);
+            front.payload = ArchiveBacklogPayload::Released;
         }
     }
 
@@ -2498,6 +2826,7 @@ impl ArchiveRetryBacklog {
             let result = match retirement {
                 ArchiveBacklogRetirement::Resolved => archive_backlog_journal_resolve(path),
                 ArchiveBacklogRetirement::Failed => archive_backlog_quarantine_file(path, "failed"),
+                ArchiveBacklogRetirement::Corrupt => archive_backlog_quarantine_corrupt(path),
             };
             if let Err(error) = result {
                 let mut queue = self
@@ -2544,12 +2873,85 @@ impl ArchiveRetryBacklog {
                 self.drained_total.fetch_add(1, Ordering::Relaxed);
                 ArchiveBacklogDrainStep::Materialized
             }
-            ArchiveBacklogRetirement::Failed => {
+            ArchiveBacklogRetirement::Failed | ArchiveBacklogRetirement::Corrupt => {
                 self.dead_lettered_total.fetch_add(1, Ordering::Relaxed);
                 ArchiveBacklogDrainStep::DeadLettered
             }
         }
     }
+}
+
+/// A journal written before sender-project metadata was introduced can outlive
+/// the process that queued it. Repair may have already materialized the same
+/// message with those additive fields. Adopt that canonical envelope only for
+/// backlog replay; ordinary immutable-message checks remain byte-strict.
+fn archive_backlog_canonical_replay(op: &WriteOp) -> Option<WriteOp> {
+    let WriteOp::MessageBundle {
+        project_slug,
+        config,
+        message_json,
+        body_md,
+        sender,
+        recipients,
+        ..
+    } = op
+    else {
+        return None;
+    };
+    const SENDER_PROJECT_FIELDS: [&str; 2] = ["sender_project", "sender_project_slug"];
+    if SENDER_PROJECT_FIELDS
+        .iter()
+        .any(|&key| message_json.get(key).is_some())
+    {
+        return None;
+    }
+    positive_message_id(message_json)?;
+    let archive = open_archive(config, project_slug).ok()??;
+    let paths = message_paths_for_bundle(&archive, message_json, sender, recipients)
+        .ok()?
+        .0;
+    let (canonical, body) = read_message_file_inner(&paths.canonical, true).ok()?;
+    if body != *body_md {
+        return None;
+    }
+    let mut legacy = canonical.clone();
+    for key in SENDER_PROJECT_FIELDS {
+        let value = canonical.get(key)?;
+        value.as_str().filter(|value| !value.is_empty())?;
+        // Retain every other field's original position as well as value.
+        let _ = legacy.as_object_mut()?.shift_remove(key);
+    }
+    if serde_json::to_vec(&legacy).ok()? != serde_json::to_vec(message_json).ok()? {
+        return None;
+    }
+    let content = render_message_bundle_content(&canonical, body_md).ok()?;
+    let _existing =
+        existing_immutable_message_copy(&paths.canonical, content.as_bytes(), false).ok()??;
+
+    // The normal writer checks this exact canonical again under its publication
+    // locks and derives every full/redacted mirror from the same envelope. An
+    // unavailable, changed, or conflicting copy never authorizes an overwrite.
+    let mut replay = op.clone();
+    if let WriteOp::MessageBundle { message_json, .. } = &mut replay {
+        *message_json = canonical;
+    }
+    Some(replay)
+}
+
+fn archive_backlog_write_op(op: &WriteOp) -> Result<()> {
+    let replay = archive_backlog_canonical_replay(op);
+    let result = write_op_sync(replay.as_ref().unwrap_or(op));
+    if replay.is_none()
+        && matches!(&result, Err(StorageError::InvalidPath(message))
+            if message.starts_with("canonical message id "))
+        && let Some(replay) = archive_backlog_canonical_replay(op)
+    {
+        // Repair can publish between the optimistic read and the writer's
+        // locked check. Recheck once in this attempt: even a journal on its
+        // final retry must not dead-letter an otherwise identical legacy op.
+        return write_op_sync(&replay);
+    }
+    result
 }
 
 /// Releases an unpublished/rejected claim on early return or unwind. Once its
@@ -2584,24 +2986,41 @@ impl Drop for ArchiveBacklogJournalClaim<'_> {
 /// queue, and the entry's quarantined journal under
 /// `.archive_backlog/failed/` preserves the op regardless.
 fn archive_backlog_dead_letter_append(op: &WriteOp, attempts: u32, error: &StorageError) {
-    let config = write_op_config(op);
+    archive_backlog_dead_letter_append_record(
+        write_op_config(op),
+        Some(op),
+        None,
+        attempts,
+        &error.to_string(),
+    );
+}
+
+/// Undecodable journals retain their raw evidence on disk. Record the path and
+/// failure without loading the body again or exposing it in an error message.
+fn archive_backlog_dead_letter_append_record(
+    config: &Config,
+    op: Option<&WriteOp>,
+    journal_path: Option<&Path>,
+    attempts: u32,
+    error: &str,
+) {
     let doctor_dir = archive_storage_root(config).join("doctor");
     let ledger_path = doctor_dir.join("backlog_dead_letter.jsonl");
     tracing::error!(
         ledger = %ledger_path.display(),
         attempts,
         error = %error,
-        storage_root = %write_op_storage_root(op).display(),
+        storage_root = %archive_storage_root(config).display(),
         "archive backlog: head op failed permanently; dead-lettering it and \
          advancing the queue (op NOT applied to the archive; DB remains \
-         authoritative — replay from the ledger or .archive_backlog/failed/)"
+         authoritative — inspect the ledger and quarantined journal)"
     );
     if let Err(create_error) = fs::create_dir_all(&doctor_dir) {
         tracing::error!(
             error = %create_error,
             dir = %doctor_dir.display(),
             "archive backlog: cannot create doctor dir for dead-letter ledger; \
-             op record survives only in .archive_backlog/failed/"
+             op record survives only in its quarantined journal"
         );
         return;
     }
@@ -2613,29 +3032,35 @@ fn archive_backlog_dead_letter_append(op: &WriteOp, attempts: u32, error: &Stora
             cap = ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES,
             "archive backlog: dead-letter ledger at size cap; SKIPPING append \
              (entry still advanced past; op record survives only in \
-             .archive_backlog/failed/ — operator should rotate the ledger)"
+             its quarantined journal — operator should rotate the ledger)"
         );
         return;
     }
     // Serialize the op fallibly BEFORE building the record: `json!` would
     // panic on a serialize error, and the drain thread must never panic here.
-    let op_value = match serde_json::to_value(PersistedWriteOp::from_op(op)) {
+    let op_value = match op
+        .map(|op| serde_json::to_value(PersistedWriteOp::from_op(op)))
+        .transpose()
+    {
         Ok(value) => value,
         Err(serialize_error) => {
             tracing::error!(
                 error = %serialize_error,
                 "archive backlog: dead-letter op serialize failed; op record \
-                 survives only in .archive_backlog/failed/"
+                 survives only in its quarantined journal"
             );
             return;
         }
     };
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "dead_lettered_at_us": now_micros_u64(),
         "attempts": attempts,
-        "error": error.to_string(),
+        "error": error,
         "op": op_value,
     });
+    if let Some(path) = journal_path {
+        record["journal_path"] = serde_json::Value::String(path.display().to_string());
+    }
     let mut bytes = record.to_string().into_bytes();
     bytes.push(b'\n');
     let append = fs::OpenOptions::new()
@@ -2651,7 +3076,7 @@ fn archive_backlog_dead_letter_append(op: &WriteOp, attempts: u32, error: &Stora
             error = %io_error,
             ledger = %ledger_path.display(),
             "archive backlog: dead-letter ledger append failed; op record \
-             survives only in .archive_backlog/failed/"
+             survives only in its quarantined journal"
         );
     }
 }
@@ -2667,6 +3092,33 @@ static ARCHIVE_BACKLOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn archive_backlog_journal_dir_for(config: &Config) -> PathBuf {
     archive_storage_root(config).join(".archive_backlog")
+}
+
+enum ArchiveBacklogReadError {
+    Io(std::io::Error),
+    Corrupt { line: usize, column: usize },
+}
+
+/// Hydrate only the claimed front entry, through a checked file handle. A
+/// buffered reader avoids retaining another full encoded copy of a large body.
+fn archive_backlog_read_journal(
+    config: &Config,
+    path: &Path,
+) -> std::result::Result<WriteOp, ArchiveBacklogReadError> {
+    let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)
+        .map_err(ArchiveBacklogReadError::Io)?;
+    let persisted: PersistedWriteOp = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|error| {
+            if error.is_io() {
+                ArchiveBacklogReadError::Io(std::io::Error::other(error))
+            } else {
+                ArchiveBacklogReadError::Corrupt {
+                    line: error.line(),
+                    column: error.column(),
+                }
+            }
+        })?;
+    Ok(persisted.into_op(config.clone()))
 }
 
 /// Alias spellings of the directory share one key, but the leaf is never
@@ -2856,7 +3308,19 @@ fn archive_backlog_quarantine_file(path: &Path, subdir: &str) -> std::io::Result
         .file_name()
         .ok_or_else(|| std::io::Error::other("journal path has no filename"))?;
     let dest = quarantine_dir.join(name);
-    match fs::rename(path, &dest) {
+    archive_backlog_move_journal(path, &dest)
+}
+
+/// Preserve the established sibling `.corrupt` evidence path while retaining
+/// the claim if the move is temporarily blocked.
+fn archive_backlog_quarantine_corrupt(path: &Path) -> std::io::Result<()> {
+    archive_backlog_move_journal(path, &path.with_extension("corrupt"))
+}
+
+fn archive_backlog_move_journal(path: &Path, dest: &Path) -> std::io::Result<()> {
+    // An older quarantine record is evidence too. Refuse occupied targets
+    // atomically and let retirement retain its claim until the conflict clears.
+    match mcp_agent_mail_db::pool::rename_noreplace_preserving_source(path, dest) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // The destination directory can disappear too. Do not release
@@ -2893,9 +3357,17 @@ fn archive_backlog_ensure_drain(backlog: &'static ArchiveRetryBacklog) {
     }
     let handle = std::thread::Builder::new()
         .name("archive-backlog-drain".into())
-        .stack_size(mcp_agent_mail_core::worker_stack_size())
-        .spawn(move || archive_backlog_drain_loop(backlog))
-        .unwrap_or_else(|error| panic!("failed to spawn archive-backlog-drain thread: {error}"));
+        .stack_size(storage_worker_stack_size())
+        .spawn(move || archive_backlog_drain_loop(backlog));
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(error) => {
+            // Journal ownership and queued entries remain intact. Another
+            // handoff, recovery or flush can retry creating the consumer.
+            tracing::error!(%error, "archive backlog drain could not start; journals remain retained");
+            return;
+        }
+    };
     *backlog
         .drain_handle
         .lock()
@@ -2961,7 +3433,11 @@ pub fn archive_backlog_push(op: WriteOp) -> ArchiveBacklogPush {
 /// after the DB commit but before the archive materialized. Idempotent and safe
 /// to call at every boot; message re-materialization is path-keyed by message id
 /// so a replay after a partially-written bundle rewrites the same files (never a
-/// duplicate).
+/// duplicate). Recovery queues sorted path metadata and decodes only the front
+/// journal when the worker reaches it. Payload memory is bounded by one
+/// recovered operation plus the bounded live queue; path metadata remains
+/// proportional to the number of pending journals. The whole recovery batch
+/// precedes subsequently admitted writes, including mutable profiles/signals.
 pub fn archive_backlog_recover(config: &Config) {
     let dir = archive_backlog_journal_dir_for(config);
     let read_dir = match fs::read_dir(&dir) {
@@ -2984,45 +3460,18 @@ pub fn archive_backlog_recover(config: &Config) {
     files.sort();
 
     let backlog = &*ARCHIVE_BACKLOG;
-    let mut recovered = 0u64;
-    for path in files {
-        if backlog.owns_journal(&path) {
-            continue;
-        }
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(error = %error, path = %path.display(), "archive backlog: unreadable journal entry");
-                continue;
-            }
-        };
-        let persisted: PersistedWriteOp = match serde_json::from_slice(&bytes) {
-            Ok(persisted) => persisted,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    path = %path.display(),
-                    "archive backlog: corrupt journal entry; quarantining"
-                );
-                let _ = fs::rename(&path, path.with_extension("corrupt"));
-                continue;
-            }
-        };
-        let op = persisted.into_op(config.clone());
-        if backlog.push_recovered(op, path) {
-            recovered = recovered.saturating_add(1);
-        }
-    }
+    let recovered = backlog.push_recovered(config, files);
     if recovered > 0 {
         tracing::warn!(
             recovered,
-            "archive backlog: recovered pending archive writes from journal after restart"
+            "archive backlog: admitted pending journals for background recovery after restart"
         );
         archive_backlog_ensure_drain(backlog);
     }
 }
 
-/// Current number of ops waiting in the archive retry backlog.
+/// Current number of entries in the archive retry backlog, including journals
+/// awaiting hydration and completed operations awaiting journal retirement.
 #[must_use]
 pub fn archive_backlog_depth() -> u64 {
     ARCHIVE_BACKLOG.depth.load(Ordering::Relaxed)
@@ -3058,7 +3507,8 @@ pub fn archive_backlog_flush_blocking(timeout: Duration) -> bool {
 /// unmaterialized-write backlog. Surfaced via `health_check` (br-hpv61 ask #1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveLagSnapshot {
-    /// Ops in the durable retry backlog (WBQ-unavailable fallback path).
+    /// Entries in the retry backlog, including unhydrated recovery journals
+    /// and pending retirements (WBQ-unavailable fallback path).
     pub backlog_depth: u64,
     /// Age (microseconds) of the oldest op in the retry backlog, 0 if empty.
     pub backlog_oldest_age_us: u64,
@@ -3079,9 +3529,9 @@ pub struct ArchiveLagSnapshot {
     pub drained_total: u64,
     /// Lifetime count of ops dropped because the retry backlog was full.
     pub dropped_total: u64,
-    /// Lifetime count of ops moved to the dead-letter ledger after exhausting
-    /// their materialization attempts (F3). Nonzero means
-    /// `<storage_root>/doctor/backlog_dead_letter.jsonl` has operator work.
+    /// Lifetime count of ops retired after permanent materialization or journal
+    /// read/decode failure. Nonzero means the dead-letter ledger and preserved
+    /// failed/corrupt journals have operator work.
     #[serde(default)]
     pub dead_lettered_total: u64,
     /// Lifetime count of ops enqueued WITHOUT a durable journal (local-disk
@@ -3105,6 +3555,34 @@ pub struct ArchiveLagSnapshot {
     /// age this also grows when the drain thread is dead or never dequeues.
     #[serde(default)]
     pub wbq_since_progress_us: u64,
+}
+
+/// A diagnostic sample could not inspect a queue without waiting for its owner.
+#[derive(Debug, Clone, Copy, Error)]
+#[error("archive lag sample unavailable at {unavailable_lock}")]
+pub struct ArchiveLagSnapshotUnavailable {
+    pub unavailable_lock: &'static str,
+    /// Confirmed lower bounds only. Missing queue evidence is not an empty queue.
+    pub lower_bound: ArchiveLagSnapshot,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveLagLockPolicy {
+    Wait,
+    Try,
+}
+
+fn archive_lag_lock<'a, T>(
+    mutex: &'a Mutex<T>,
+    policy: ArchiveLagLockPolicy,
+    site: &'static str,
+) -> std::result::Result<std::sync::MutexGuard<'a, T>, &'static str> {
+    match policy {
+        ArchiveLagLockPolicy::Wait => Ok(mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)),
+        ArchiveLagLockPolicy::Try => mutex.try_lock().map_err(|_| site),
+    }
 }
 
 /// Wall-clock µs at which the WBQ drain dequeued the batch it is executing
@@ -3184,7 +3662,9 @@ fn wbq_inflight_ages_us(now_us: u64) -> (u64, u64) {
     )
 }
 
-/// Snapshot the live archive-materialization lag for `health_check`.
+/// Blocking archive-materialization lag snapshot for accounting.
+///
+/// Health diagnostics use [`try_archive_lag_snapshot`] to avoid queue waits.
 ///
 /// `oldest_unmaterialized_us` covers the retry backlog, the commit coalescer
 /// AND the batch the WBQ drain is executing. Before br-kp1in.23 the WBQ was
@@ -3192,13 +3672,41 @@ fn wbq_inflight_ages_us(now_us: u64) -> (u64, u64) {
 /// reported 0 ms of lag (observed 2026-09-23).
 #[must_use]
 pub fn archive_lag_snapshot() -> ArchiveLagSnapshot {
+    sample_archive_lag(ArchiveLagLockPolicy::Wait).0
+}
+
+/// Sample health without waiting for an archive queue mutex.
+///
+/// Unavailable queue ages must remain unknown. The error retains already
+/// observed lower bounds, including the lock-free WBQ stall signals.
+///
+/// # Errors
+/// Returns the unavailable lock and confirmed lower bounds on contention or
+/// a poisoned queue mutex.
+pub fn try_archive_lag_snapshot()
+-> std::result::Result<ArchiveLagSnapshot, Box<ArchiveLagSnapshotUnavailable>> {
+    let (snapshot, unavailable_lock) = sample_archive_lag(ArchiveLagLockPolicy::Try);
+    unavailable_lock.map_or(Ok(snapshot), |unavailable_lock| {
+        Err(Box::new(ArchiveLagSnapshotUnavailable {
+            unavailable_lock,
+            lower_bound: snapshot,
+        }))
+    })
+}
+
+fn sample_archive_lag(policy: ArchiveLagLockPolicy) -> (ArchiveLagSnapshot, Option<&'static str>) {
     let backlog = &*ARCHIVE_BACKLOG;
-    let (backlog_depth, backlog_oldest_age_us) = backlog.backlog_state();
-    let (coalescer_pending, coalescer_lag) = COMMIT_COALESCER
-        .get()
-        .map_or((0, CoalescerLagState::default()), |c| {
-            (c.pending_requests(), c.lag_state())
-        });
+    // Blocking accounting samples WBQ ages after queue waits, as before.
+    // Diagnostics need those lock-free lower bounds before any try-lock fails.
+    let blocking = matches!(policy, ArchiveLagLockPolicy::Wait).then(|| {
+        let backlog_state = backlog.backlog_state();
+        let coalescer = COMMIT_COALESCER
+            .get()
+            .map_or((0, CoalescerLagState::default()), |coalescer| {
+                (coalescer.pending_requests(), coalescer.lag_state())
+            });
+        (backlog_state, coalescer)
+    });
     let now_us = now_micros_u64();
     let (wbq_inflight_oldest_age_us, wbq_inflight_execution_us) = wbq_inflight_ages_us(now_us);
     let wbq_depth = mcp_agent_mail_core::global_metrics()
@@ -3211,18 +3719,18 @@ pub fn archive_lag_snapshot() -> ArchiveLagSnapshot {
         WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed),
         WBQ_BACKLOG_SINCE_US.load(Ordering::Relaxed),
     );
-    ArchiveLagSnapshot {
-        backlog_depth,
-        backlog_oldest_age_us,
-        coalescer_pending,
-        coalescer_oldest_age_us: coalescer_lag.oldest_age_us,
-        coalescer_since_progress_us: coalescer_lag.since_progress_us,
+    let mut snapshot = ArchiveLagSnapshot {
+        coalescer_pending: blocking.map_or_else(
+            || {
+                COMMIT_COALESCER
+                    .get()
+                    .map_or(0, CommitCoalescer::pending_requests)
+            },
+            |(_, (pending, _))| pending,
+        ),
         // Queued work that has not advanced for this long is at least this
         // stale, even when no batch is in flight (dead or idle drain).
-        oldest_unmaterialized_us: backlog_oldest_age_us
-            .max(coalescer_lag.oldest_age_us)
-            .max(wbq_inflight_oldest_age_us)
-            .max(wbq_since_progress_us),
+        oldest_unmaterialized_us: wbq_inflight_oldest_age_us.max(wbq_since_progress_us),
         wbq_depth,
         wbq_inflight_oldest_age_us,
         wbq_inflight_execution_us,
@@ -3232,7 +3740,40 @@ pub fn archive_lag_snapshot() -> ArchiveLagSnapshot {
         dropped_total: backlog.dropped_total.load(Ordering::Relaxed),
         dead_lettered_total: backlog.dead_lettered_total.load(Ordering::Relaxed),
         ephemeral_total: backlog.ephemeral_total.load(Ordering::Relaxed),
+        ..ArchiveLagSnapshot::default()
+    };
+    let backlog_state = blocking.map_or_else(
+        || backlog.sample_backlog_state(policy),
+        |(state, _)| Ok(state),
+    );
+    let mut unavailable_lock = None;
+    match backlog_state {
+        Ok((depth, age)) => {
+            snapshot.backlog_depth = depth;
+            snapshot.backlog_oldest_age_us = age;
+            snapshot.oldest_unmaterialized_us = snapshot.oldest_unmaterialized_us.max(age);
+        }
+        Err(site) => unavailable_lock = Some(site),
     }
+    // A busy retry queue does not make the independent coalescer evidence
+    // unavailable. Keep collecting confirmed bounds without waiting, while
+    // retaining the first refusal so this never becomes a complete sample.
+    if let Some(coalescer) = COMMIT_COALESCER.get() {
+        let (lag, unavailable) = if let Some((_, (_, lag))) = blocking {
+            (lag, None)
+        } else {
+            match coalescer.sample_lag_state(policy) {
+                Ok(lag) => (lag, None),
+                Err((site, lag)) => (lag, Some(site)),
+            }
+        };
+        snapshot.coalescer_oldest_age_us = lag.oldest_age_us;
+        snapshot.coalescer_since_progress_us = lag.since_progress_us;
+        snapshot.oldest_unmaterialized_us =
+            snapshot.oldest_unmaterialized_us.max(lag.oldest_age_us);
+        unavailable_lock = unavailable_lock.or(unavailable);
+    }
+    (snapshot, unavailable_lock)
 }
 
 /// Failure modes for delivering a control message (`Flush`/`Shutdown`) to the
@@ -3284,8 +3825,9 @@ fn wbq_send_control_with_deadline(
     }
 }
 
-/// Outcome of a write-behind-queue flush, so a durability-sensitive caller can
-/// tell "the archive is now on disk" from "the drain thread never confirmed".
+/// Outcome of a write-behind-queue flush, including unresolved persistence
+/// failures. This covers archive materialization, not the separate async Git
+/// commit coalescer; use [`flush_async_commits`] before depending on Git history.
 ///
 /// [`wbq_flush`] discards this and only warns. Callers that MUST see their write
 /// land before returning should prefer [`write_op_sync_direct`] (GH#178) — the
@@ -3294,16 +3836,50 @@ fn wbq_send_control_with_deadline(
 /// `wbq_flush_status` remains for drain-the-world callers (shutdown, tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WbqFlushOutcome {
-    /// The drain thread acknowledged the flush; all enqueued ops are on disk.
+    /// All operations preceding this FIFO barrier finished and no known WBQ
+    /// persistence failure remains unverified. Later enqueues are not covered.
     Drained,
+    /// The barrier was reached, but an earlier operation failed to persist and
+    /// has not been verified repaired. A later successful write or empty flush
+    /// does not discharge this failure; see [`durability_degraded`].
+    PersistenceFailed,
     /// The flush did not complete within the 30s budget — the drain thread is
     /// stuck (e.g. a wedged git index lock). Enqueued ops may not be durable.
     TimedOut,
     /// The drain thread's channel is gone (it panicked / shut down). Enqueued
     /// ops after the disconnect are not durable.
     Disconnected,
-    /// The queue was never initialized (or its sender is gone). Nothing to flush.
+    /// The queue was never initialized or has stopped with no retained worker,
+    /// queued operations, or known unverified persistence failure.
     NoQueue,
+}
+
+fn wbq_persistence_status() -> WbqFlushOutcome {
+    if durability_degraded() {
+        WbqFlushOutcome::PersistenceFailed
+    } else {
+        WbqFlushOutcome::Drained
+    }
+}
+
+fn wbq_empty_status() -> WbqFlushOutcome {
+    if durability_degraded() {
+        WbqFlushOutcome::PersistenceFailed
+    } else {
+        WbqFlushOutcome::NoQueue
+    }
+}
+
+fn wbq_absent_sender_status(wbq: &WriteBehindQueue) -> WbqFlushOutcome {
+    // A timed-out shutdown retains its worker; failed startup can retain a
+    // staged receiver without any worker. Neither is an empty, flushed queue.
+    // Even a finished but unreaped worker may have panicked before persisting
+    // its in-flight operation, so only a fully retired queue is empty.
+    if wbq.op_depth.load(Ordering::Relaxed) > 0 || wbq.drain_handle.lock().is_some() {
+        WbqFlushOutcome::Disconnected
+    } else {
+        wbq_empty_status()
+    }
 }
 
 /// Block until all pending write ops have been drained, reporting the outcome.
@@ -3315,10 +3891,10 @@ pub enum WbqFlushOutcome {
 #[must_use]
 pub fn wbq_flush_status() -> WbqFlushOutcome {
     let Some(wbq) = WBQ.get() else {
-        return WbqFlushOutcome::NoQueue;
+        return wbq_empty_status();
     };
     let Some(sender) = wbq_sender_clone(wbq) else {
-        return WbqFlushOutcome::NoQueue;
+        return wbq_absent_sender_status(wbq);
     };
     let deadline = Instant::now() + Duration::from_secs(WBQ_FLUSH_BUDGET_SECS);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -3334,7 +3910,7 @@ pub fn wbq_flush_status() -> WbqFlushOutcome {
         Err(WbqControlSendError::Disconnected) => return WbqFlushOutcome::Disconnected,
     }
     match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(()) => WbqFlushOutcome::Drained,
+        Ok(outcome) => outcome,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             tracing::warn!(
                 "wbq_flush timed out after {WBQ_FLUSH_BUDGET_SECS}s; drain thread may be stuck"
@@ -3351,10 +3927,15 @@ pub fn wbq_flush_status() -> WbqFlushOutcome {
 /// Block until all pending write ops have been drained.
 ///
 /// Best-effort variant of [`wbq_flush_status`]: it waits for the drain
-/// acknowledgement and only warns on timeout/disconnect. Durability-sensitive
-/// callers should prefer [`wbq_flush_status`].
+/// acknowledgement and warns on unverified persistence failure, timeout or
+/// disconnect. Durability-sensitive callers should prefer [`wbq_flush_status`].
 pub fn wbq_flush() {
-    let _ = wbq_flush_status();
+    if wbq_flush_status() == WbqFlushOutcome::PersistenceFailed {
+        tracing::warn!(
+            "wbq_flush: queue reached its barrier with unverified persistence failures; \
+             archive repair is still required"
+        );
+    }
 }
 
 /// Drain remaining ops, stop the drain thread, and join it.
@@ -3366,20 +3947,35 @@ pub fn wbq_flush() {
 /// An unfinished worker remains registered after an unsuccessful shutdown;
 /// startup can reap it and salvage its channel only after it actually exits.
 pub fn wbq_shutdown() {
-    if let Some(wbq) = WBQ.get() {
+    if wbq_shutdown_status() == WbqFlushOutcome::PersistenceFailed {
+        tracing::warn!(
+            "wbq_shutdown: archive persistence failures remain unverified after drain; \
+             queue shutdown does not establish durability"
+        );
+    }
+}
+
+/// Stop the queue using bounded control-message waits and report whether its
+/// persistence barrier succeeded. Once acknowledged and told to stop, the
+/// worker is joined; operation admission stays closed throughout. A failed
+/// persistence acknowledgement still proves worker progress, allowing that
+/// join. It does not clear the failure ledger or confirm async Git commits.
+#[must_use]
+pub fn wbq_shutdown_status() -> WbqFlushOutcome {
+    WBQ.get().map_or_else(wbq_empty_status, |wbq| {
         wbq_shutdown_inner(
             wbq,
             Duration::from_secs(WBQ_FLUSH_BUDGET_SECS),
             Duration::from_secs(WBQ_SHUTDOWN_SEND_BUDGET_SECS),
-        );
-    }
+        )
+    })
 }
 
 fn wbq_shutdown_inner(
     wbq: &WriteBehindQueue,
     flush_budget: Duration,
     shutdown_send_budget: Duration,
-) {
+) -> WbqFlushOutcome {
     let _lifecycle = wbq
         .lifecycle
         .lock()
@@ -3387,35 +3983,46 @@ fn wbq_shutdown_inner(
     // Join only when the drain thread demonstrably keeps consuming (flush
     // acknowledged and Shutdown delivered) or is already gone. A wedged
     // thread with a full channel must not hang shutdown forever (br-lrrry).
+    // The lifecycle guard excludes all operation admission until the sender
+    // closes, so this flush covers every operation the worker can still own.
     // In particular, a second shutdown with no sender must not join a
     // still-running worker retained by an earlier timeout.
     let mut flush_acked = false;
     let mut shutdown_delivered = false;
+    let mut outcome = wbq_absent_sender_status(wbq);
     if let Some(sender) = wbq_sender_clone(wbq) {
         let deadline = Instant::now() + flush_budget;
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         match wbq_send_control_with_deadline(&sender, WbqMsg::Flush(done_tx), deadline) {
             Ok(()) => {
                 match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(()) => flush_acked = true,
+                    Ok(acknowledged) => {
+                        flush_acked = true;
+                        outcome = acknowledged;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        outcome = WbqFlushOutcome::TimedOut;
                         tracing::warn!(
                             "wbq_shutdown: flush timed out after {flush_budget:?}; \
                              drain thread may be stuck"
                         );
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        outcome = WbqFlushOutcome::Disconnected;
                         tracing::warn!("wbq_shutdown: drain thread channel disconnected");
                     }
                 }
             }
             Err(WbqControlSendError::TimedOut) => {
+                outcome = WbqFlushOutcome::TimedOut;
                 tracing::warn!(
                     "wbq_shutdown: could not deliver flush request within \
                      {flush_budget:?} (channel full); drain thread may be stuck"
                 );
             }
-            Err(WbqControlSendError::Disconnected) => {}
+            Err(WbqControlSendError::Disconnected) => {
+                outcome = WbqFlushOutcome::Disconnected;
+            }
         }
         // Tell the drain thread to exit, bounded for the same reason.
         match wbq_send_control_with_deadline(
@@ -3425,13 +4032,16 @@ fn wbq_shutdown_inner(
         ) {
             Ok(()) => shutdown_delivered = true,
             Err(WbqControlSendError::TimedOut) => {
+                outcome = WbqFlushOutcome::TimedOut;
                 tracing::warn!(
                     "wbq_shutdown: could not deliver Shutdown within \
                      {shutdown_send_budget:?} (channel full); retaining drain \
                      thread for later reaping"
                 );
             }
-            Err(WbqControlSendError::Disconnected) => {}
+            Err(WbqControlSendError::Disconnected) => {
+                outcome = WbqFlushOutcome::Disconnected;
+            }
         }
     }
     // Dropping the stored sender (and our clone above, at scope end) lets
@@ -3453,8 +4063,10 @@ fn wbq_shutdown_inner(
             (None, guard.is_some())
         }
     };
-    if let Some(h) = handle {
-        let _ = h.join();
+    if let Some(h) = handle
+        && h.join().is_err()
+    {
+        outcome = WbqFlushOutcome::Disconnected;
     }
     if retained {
         // The worker still reads the shared receiver slot between batches.
@@ -3464,6 +4076,16 @@ fn wbq_shutdown_inner(
             "wbq_shutdown: retaining unfinished drain thread; queue restart remains \
              unavailable until it exits"
         );
+        if outcome == WbqFlushOutcome::Drained {
+            outcome = WbqFlushOutcome::Disconnected;
+        }
+    }
+    // The final drain may process operations after the first flush barrier.
+    // Its failures must not be hidden by an earlier successful acknowledgement.
+    if outcome == WbqFlushOutcome::Drained {
+        wbq_persistence_status()
+    } else {
+        outcome
     }
 }
 
@@ -3935,11 +4557,11 @@ fn wbq_drain_loop(
     drain_batch_cap: usize,
 ) {
     let flush_interval = Duration::from_millis(Config::get().wbq_flush_interval_ms);
-    let mut flush_waiters: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
     let mut shutting_down = false;
 
     loop {
         let mut batch: Vec<WbqOpEnvelope> = Vec::new();
+        let mut flush_waiter = None;
 
         // Receive under the slot lock but execute outside it (br-b9x63): if an
         // op panics this thread, the receiver survives in the slot and the
@@ -3954,14 +4576,16 @@ fn wbq_drain_loop(
                     Ok(first) => {
                         match first {
                             WbqMsg::Op(op) => batch.push(op),
-                            WbqMsg::Flush(done_tx) => flush_waiters.push(done_tx),
+                            WbqMsg::Flush(done_tx) => flush_waiter = Some(done_tx),
                             WbqMsg::Shutdown => shutting_down = true,
                         }
-                        // Drain remaining items from the channel (up to batch cap).
-                        while batch.len() < drain_batch_cap {
+                        // A flush is a FIFO boundary. Do not batch later writes
+                        // with its predecessors: later work may block or fail,
+                        // and must not delay or contaminate this acknowledgement.
+                        while batch.len() < drain_batch_cap && flush_waiter.is_none() {
                             match rx.try_recv() {
                                 Ok(WbqMsg::Op(op)) => batch.push(op),
-                                Ok(WbqMsg::Flush(done_tx)) => flush_waiters.push(done_tx),
+                                Ok(WbqMsg::Flush(done_tx)) => flush_waiter = Some(done_tx),
                                 Ok(WbqMsg::Shutdown) => shutting_down = true,
                                 Err(_) => break,
                             }
@@ -3977,12 +4601,7 @@ fn wbq_drain_loop(
         };
         match pass {
             WbqRecvPass::Work => {}
-            WbqRecvPass::Tick => {
-                for w in flush_waiters.drain(..) {
-                    let _ = w.try_send(());
-                }
-                continue;
-            }
+            WbqRecvPass::Tick => continue,
             WbqRecvPass::Disconnected => break,
             WbqRecvPass::Stolen => return,
         }
@@ -4086,8 +4705,8 @@ fn wbq_drain_loop(
             .wbq_errors_total
             .add(u64::try_from(errors).unwrap_or(u64::MAX));
 
-        for w in flush_waiters.drain(..) {
-            let _ = w.try_send(());
+        if let Some(waiter) = flush_waiter {
+            let _ = waiter.try_send(wbq_persistence_status());
         }
 
         if shutting_down {
@@ -4160,7 +4779,7 @@ fn wbq_drain_loop(
                 }
             }
             WbqMsg::Flush(done_tx) => {
-                let _ = done_tx.try_send(());
+                let _ = done_tx.try_send(wbq_persistence_status());
             }
             WbqMsg::Shutdown => {} // already shutting down
         }
@@ -4519,7 +5138,7 @@ fn wbq_execute_op_inner(op: &WriteOp) -> Result<()> {
             | SignalClearOutcome::Disabled
             | SignalClearOutcome::InvalidTarget
             | SignalClearOutcome::Missing => Ok(()),
-            SignalClearOutcome::RemoveFailed => {
+            SignalClearOutcome::Retained | SignalClearOutcome::RemoveFailed => {
                 Err(StorageError::Io(std::io::Error::other(format!(
                     "failed to clear notification signal for project={project_slug} agent={agent_name}"
                 ))))
@@ -4679,25 +5298,176 @@ fn quarantine_startup_artifact_if_exists(
     path: &Path,
     fallback_name: &str,
     context: &str,
+    absent_counterpart: &Path,
 ) -> Option<PathBuf> {
-    if !path_is_occupied(path) {
-        return None;
-    }
-
-    let quarantine = next_startup_quarantine_path(path, fallback_name);
-    match fs::rename(path, &quarantine) {
-        Ok(()) => Some(quarantine),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+    let file = match mcp_agent_mail_core::disk::open_regular_file_no_follow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             tracing::warn!(
                 path = %path.display(),
-                quarantine = %quarantine.display(),
                 error = %error,
-                "[startup-heal] failed to quarantine {context}"
+                "[startup-heal] failed to inspect {context}; preserving it"
             );
-            None
+            return None;
+        }
+    };
+    quarantine_startup_artifact_with_witness(
+        path,
+        fallback_name,
+        context,
+        &file,
+        Some(absent_counterpart),
+    )
+}
+
+/// Bind cleanup to an opened regular file, not a pathname that another owner
+/// may have replaced while we inspected its metadata or waited for its lock.
+fn startup_artifact_matches_file(path: &Path, file: &fs::File) -> std::io::Result<bool> {
+    if path_existing_prefix_has_symlink(path)? || !file.metadata()?.file_type().is_file() {
+        return Ok(false);
+    }
+    let observed = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let expected = file.metadata()?;
+        Ok(expected.dev() == observed.dev() && expected.ino() == observed.ino())
+    }
+    #[cfg(windows)]
+    {
+        let _ = observed;
+        let current = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
+        Ok(mcp_agent_mail_core::disk::windows_file_identity(file)?
+            == mcp_agent_mail_core::disk::windows_file_identity(&current)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = observed;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "startup quarantine requires a stable file identity",
+        ))
+    }
+}
+
+fn move_startup_artifact_noreplace(
+    path: &Path,
+    quarantine: &Path,
+    file: &fs::File,
+) -> std::io::Result<bool> {
+    move_startup_artifact_noreplace_with_parent_sync(
+        path,
+        quarantine,
+        file,
+        sync_startup_artifact_move_parents,
+    )
+}
+
+fn sync_startup_artifact_move_parents(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fn parent(path: &Path) -> &Path {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        }
+        let source_parent = parent(source);
+        let destination_parent = parent(destination);
+        fs::File::open(destination_parent)?.sync_all()?;
+        if destination_parent != source_parent {
+            fs::File::open(source_parent)?.sync_all()?;
         }
     }
+    // The Windows no-replace primitive uses MOVEFILE_WRITE_THROUGH. Portable
+    // File::open cannot open Windows directories; match recovery's Unix-only
+    // additional parent-directory durability barrier.
+    #[cfg(not(unix))]
+    let _ = (source, destination);
+    Ok(())
+}
+
+fn move_startup_artifact_noreplace_with_parent_sync(
+    path: &Path,
+    quarantine: &Path,
+    file: &fs::File,
+    sync_parents: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if !startup_artifact_matches_file(path, file)? {
+        return Ok(false);
+    }
+    mcp_agent_mail_db::pool::rename_noreplace_preserving_source(path, quarantine)?;
+    // A replacement that wins after the pre-move check is not our evidence.
+    // Restore it without overwriting a subsequently installed source path.
+    if !matches!(startup_artifact_matches_file(quarantine, file), Ok(true)) {
+        let mut detail = match mcp_agent_mail_db::pool::rename_noreplace_preserving_source(
+            quarantine, path,
+        ) {
+            Ok(()) => "startup artifact changed during quarantine; restored raced file".to_string(),
+            Err(error) => format!(
+                "startup artifact changed during quarantine; retained {} because restoring {} without replacement failed: {error}",
+                quarantine.display(),
+                path.display(),
+            ),
+        };
+        // Sync the final namespace even when restoration failed and the raced
+        // artifact must remain at the quarantine name for recovery.
+        if let Err(error) = sync_parents(path, quarantine) {
+            detail.push_str(&format!(
+                "; failed to sync affected parent directories: {error}"
+            ));
+        }
+        return Err(std::io::Error::other(detail));
+    }
+    sync_parents(path, quarantine).map_err(|error| {
+        // The move already happened. Do not let a NotFound or AlreadyExists
+        // sync error look like a harmless pre-publication race to the caller.
+        std::io::Error::other(format!(
+            "startup artifact remains at {} after moving from {}, but parent directory sync failed: {error}",
+            quarantine.display(),
+            path.display(),
+        ))
+    })?;
+    Ok(true)
+}
+
+fn quarantine_startup_artifact_with_witness(
+    path: &Path,
+    fallback_name: &str,
+    context: &str,
+    file: &fs::File,
+    absent_counterpart: Option<&Path>,
+) -> Option<PathBuf> {
+    for _ in 0..1024 {
+        // A new lock owner may have installed its metadata after the old lock
+        // moved. Do not quarantine that owner's sidecar as an orphan.
+        if absent_counterpart.is_some_and(path_is_occupied) {
+            return None;
+        }
+        let quarantine = next_startup_quarantine_path(path, fallback_name);
+        match move_startup_artifact_noreplace(path, &quarantine, file) {
+            Ok(true) => return Some(quarantine),
+            Ok(false) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    quarantine = %quarantine.display(),
+                    error = %error,
+                    "[startup-heal] failed to quarantine {context}; preserving evidence"
+                );
+                return None;
+            }
+        }
+    }
+    tracing::warn!(path = %path.display(), "[startup-heal] no unoccupied quarantine destination for {context}");
+    None
 }
 
 static FILE_LOCK_GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, Arc<AtomicU64>>>> =
@@ -5041,10 +5811,11 @@ impl FileLock {
             return Ok(false);
         }
 
-        let file = match fs::OpenOptions::new().write(true).open(&self.path) {
-            Ok(f) => f,
-            Err(_) => return Ok(false),
-        };
+        let file =
+            match mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&self.path) {
+                Ok(f) => f,
+                Err(_) => return Ok(false),
+            };
         if file.try_lock_exclusive().is_err() {
             return Ok(false);
         }
@@ -5093,25 +5864,29 @@ impl FileLock {
             return Ok(false);
         }
 
-        // Try quarantining while lock is held (best race safety).
-        let quarantine = next_startup_quarantine_path(&self.path, "archive-lock-artifact");
-        let quarantined = match fs::rename(&self.path, &quarantine) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                // Windows can require closing/unlocking first before renaming.
-                let _ = file.unlock();
-                drop(file);
-                fs::rename(&self.path, &quarantine).is_ok()
-            }
-            Err(_) => false,
-        };
+        let metadata_file =
+            mcp_agent_mail_core::disk::open_regular_file_no_follow(&self.metadata_path).ok();
+        // Retain the exclusive lock through publication. An unlock-and-retry
+        // fallback would let a live owner acquire the inode before we move it.
+        let quarantined = quarantine_startup_artifact_with_witness(
+            &self.path,
+            "archive-lock-artifact",
+            "stale archive lock",
+            &file,
+            None,
+        )
+        .is_some();
 
         if quarantined {
-            let _ = quarantine_startup_artifact_if_exists(
-                &self.metadata_path,
-                "archive-lock-artifact",
-                "stale lock owner metadata",
-            );
+            if let Some(metadata_file) = metadata_file {
+                let _ = quarantine_startup_artifact_with_witness(
+                    &self.metadata_path,
+                    "archive-lock-artifact",
+                    "stale lock owner metadata",
+                    &metadata_file,
+                    Some(&self.path),
+                );
+            }
             return Ok(true);
         }
 
@@ -5768,7 +6543,9 @@ const MIN_COALESCER_FLUSH_INTERVAL: Duration = Duration::from_millis(MIN_COALESC
 const DEFAULT_COALESCER_ADAPTIVE_FLUSH_ENABLED: bool = false;
 const DEFAULT_COALESCER_TARGET_ARCHIVE_LAG_MS: u64 = DEFAULT_ARCHIVE_BATCH_MS;
 
-const COMMIT_COALESCER_SOFT_CAP: u64 = 8_192;
+/// Configured outstanding-request bound, available before lazy worker startup
+/// so health reporting can remain observational.
+pub const COMMIT_COALESCER_SOFT_CAP: u64 = 8_192;
 
 const COALESCER_SPILL_PATH_CAP: usize = 4_096;
 const COALESCER_SPILL_MESSAGE_CAP: usize = 32;
@@ -5997,6 +6774,34 @@ fn coalescer_worker_count() -> usize {
         .clamp(2, max_workers)
 }
 
+struct CoalescerStartup {
+    handles: Vec<std::thread::JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+    work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    committed: bool,
+}
+
+impl Drop for CoalescerStartup {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        {
+            let (lock, wake) = &*self.work_cv;
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shutdown.store(true, Ordering::Release);
+            wake.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            if handle.join().is_err() {
+                tracing::warn!("coalescer startup worker panicked during rollback");
+            }
+        }
+    }
+}
+
 impl CommitCoalescer {
     /// Create a new coalescer and spawn the worker pool.
     pub fn new(flush_interval: Duration) -> Self {
@@ -6011,6 +6816,12 @@ impl CommitCoalescer {
         let force_flush = Arc::new(AtomicBool::new(false));
 
         let worker_count = coalescer_worker_count();
+        let mut startup = CoalescerStartup {
+            handles: Vec::with_capacity(worker_count),
+            shutdown: Arc::clone(&shutdown),
+            work_cv: Arc::clone(&work_cv),
+            committed: false,
+        };
 
         for worker_idx in 0..worker_count {
             let w_repos = Arc::clone(&repos);
@@ -6021,9 +6832,9 @@ impl CommitCoalescer {
             let w_sizes = Arc::clone(&batch_sizes);
             let w_pending = Arc::clone(&pending_requests);
 
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name(format!("commit-coalescer-{worker_idx}"))
-                .stack_size(mcp_agent_mail_core::worker_stack_size())
+                .stack_size(storage_worker_stack_size())
                 .spawn(move || {
                     // I5 (br-bvq1x.9.5): mark this worker alive for its whole
                     // lifetime. The guard's Drop decrements even on panic unwind,
@@ -6042,8 +6853,15 @@ impl CommitCoalescer {
                     );
                 })
                 .unwrap_or_else(|error| {
-                    panic!("failed to spawn commit-coalescer-{worker_idx} thread: {error}")
+                    panic!("failed to spawn commit-coalescer-{worker_idx} thread: {error}") // ubs:ignore -- constructor refuses an unavailable pool; startup rollback joins all earlier workers before unwinding completes.
                 });
+            startup.handles.push(handle);
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            COALESCER_AFTER_SPAWN_TEST_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook(worker_idx);
+                }
+            });
         }
 
         // I5: record how many workers should stay alive so health can detect
@@ -6055,7 +6873,7 @@ impl CommitCoalescer {
             .commit_soft_cap
             .set(COMMIT_COALESCER_SOFT_CAP);
 
-        Self {
+        let coalescer = Self {
             repos,
             work_cv,
             shutdown,
@@ -6064,7 +6882,9 @@ impl CommitCoalescer {
             pending_requests,
             _batch_sizes: batch_sizes,
             worker_count,
-        }
+        };
+        startup.committed = true;
+        coalescer
     }
 
     /// Get or create a per-repo queue for the given `repo_root`.
@@ -6312,50 +7132,68 @@ impl CommitCoalescer {
     }
 
     fn lag_state(&self) -> CoalescerLagState {
+        self.sample_lag_state(ArchiveLagLockPolicy::Wait)
+            .unwrap_or_else(|(_, lower_bound)| lower_bound)
+    }
+
+    fn sample_lag_state(
+        &self,
+        policy: ArchiveLagLockPolicy,
+    ) -> std::result::Result<CoalescerLagState, (&'static str, CoalescerLagState)> {
         let now = Instant::now();
-        let repos = self
-            .repos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut lag = CoalescerLagState::default();
+        let repos = archive_lag_lock(&self.repos, policy, "commit_coalescer.repos")
+            .map_err(|site| (site, lag))?;
+        let mut unavailable_lock = None;
         for rq in repos.values() {
-            // Keep all three ownership locations locked together. In
-            // particular, a failed commit can move from in-flight back into
-            // the queue while this snapshot is being sampled.
-            let queue = rq
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let spill = rq
-                .spill
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut oldest = queue.iter().map(|request| request.enqueued_at).min();
-            if let Some(repo) = spill.inner.as_ref() {
-                oldest = Some(oldest.map_or(repo.earliest_enqueued_at, |o| {
-                    o.min(repo.earliest_enqueued_at)
-                }));
-            }
-            let progress = rq
-                .progress
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(inflight) = progress.inflight_oldest {
-                oldest = Some(oldest.map_or(inflight, |current| current.min(inflight)));
-            }
-            if let Some(oldest) = oldest {
-                lag.oldest_age_us = lag.oldest_age_us.max(duration_as_micros_u64(
-                    now.saturating_duration_since(oldest),
-                ));
-                let last_progress = progress
-                    .last_completed
-                    .map_or(oldest, |completed| completed.max(oldest));
-                lag.since_progress_us = lag.since_progress_us.max(duration_as_micros_u64(
-                    now.saturating_duration_since(last_progress),
-                ));
+            let sampled = (|| {
+                // Keep all three ownership locations locked together. In
+                // particular, a failed commit can move from in-flight back into
+                // the queue while this snapshot is being sampled.
+                let queue = archive_lag_lock(&rq.queue, policy, "commit_coalescer.queue")?;
+                let mut oldest = queue.iter().map(|request| request.enqueued_at).min();
+                if let Some(oldest) = oldest {
+                    lag.oldest_age_us = lag.oldest_age_us.max(duration_as_micros_u64(
+                        now.saturating_duration_since(oldest),
+                    ));
+                }
+                let spill = archive_lag_lock(&rq.spill, policy, "commit_coalescer.spill")?;
+                if let Some(repo) = spill.inner.as_ref() {
+                    oldest = Some(oldest.map_or(repo.earliest_enqueued_at, |o| {
+                        o.min(repo.earliest_enqueued_at)
+                    }));
+                }
+                // Queued work is already confirmed pending while these
+                // guards are held. Preserve its age if progress is unavailable.
+                if let Some(oldest) = oldest {
+                    lag.oldest_age_us = lag.oldest_age_us.max(duration_as_micros_u64(
+                        now.saturating_duration_since(oldest),
+                    ));
+                }
+                let progress = archive_lag_lock(&rq.progress, policy, "commit_coalescer.progress")?;
+                if let Some(inflight) = progress.inflight_oldest {
+                    oldest = Some(oldest.map_or(inflight, |current| current.min(inflight)));
+                }
+                if let Some(oldest) = oldest {
+                    lag.oldest_age_us = lag.oldest_age_us.max(duration_as_micros_u64(
+                        now.saturating_duration_since(oldest),
+                    ));
+                    let last_progress = progress
+                        .last_completed
+                        .map_or(oldest, |completed| completed.max(oldest));
+                    lag.since_progress_us = lag.since_progress_us.max(duration_as_micros_u64(
+                        now.saturating_duration_since(last_progress),
+                    ));
+                }
+                Ok(())
+            })();
+            // Each repository has independent ownership locations. A busy
+            // one must not hide another repository's confirmed stalled work.
+            if let Err(site) = sampled {
+                unavailable_lock = unavailable_lock.or(Some(site));
             }
         }
-        lag
+        unavailable_lock.map_or(Ok(lag), |site| Err((site, lag)))
     }
 
     /// Get coalescer statistics (aggregate across all repos).
@@ -6622,6 +7460,11 @@ fn coalescer_pool_worker(
             return;
         }
 
+        // DB receipt/contact mutations have no dependency on the storage
+        // crate. Their durable files enter Git here, including when no new
+        // message arrives to wake the archive queue (GH#404).
+        publish_pending_recovery_state();
+
         // Phase 2: Pick a repo via LRS (least-recently-serviced) scheduling
         loop {
             let max_batch_size = configured_coalescer_batch_size();
@@ -6702,17 +7545,39 @@ fn coalescer_pool_worker(
                 continue;
             }
 
-            // Successfully claimed repo.
-            let had_failure = self_process_repo(
-                &repo_root,
-                &rq,
-                &stats,
-                &batch_sizes,
-                &pending_requests,
-                worker_count,
-                &repos,
-                &work_cv,
-            );
+            // Keep the fixed worker pool alive after a repository-local panic.
+            // self_process_repo's guards restore unfinished queue/spill work
+            // and install retry backoff before releasing the repository claim.
+            let had_failure = std::panic::catch_unwind(|| {
+                self_process_repo(
+                    &repo_root,
+                    &rq,
+                    &stats,
+                    &batch_sizes,
+                    &pending_requests,
+                    worker_count,
+                    &repos,
+                    &work_cv,
+                )
+            })
+            .unwrap_or_else(|_| {
+                rq.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                mcp_agent_mail_core::global_metrics()
+                    .storage
+                    .commit_errors_total
+                    .inc();
+                {
+                    let mut stats = stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stats.errors = stats.errors.saturating_add(1);
+                }
+                tracing::error!(
+                    repo = %repo_root.display(),
+                    "[commit-coalescer] commit processing panicked; retaining work for retry"
+                );
+                true
+            });
             if had_failure {
                 heartbeat.finish_failure();
             } else {
@@ -6735,7 +7600,6 @@ fn self_process_repo(
     work_cv: &Arc<(Mutex<u64>, std::sync::Condvar)>,
 ) -> bool {
     let mut had_failure = false;
-    let max_batch_size = configured_coalescer_batch_size();
 
     // RAII guard to ensure processing flag is cleared even on panic
     struct ProcessingGuard<'a> {
@@ -6747,6 +7611,14 @@ fn self_process_repo(
     impl Drop for ProcessingGuard<'_> {
         fn drop(&mut self) {
             // PanicGuard restores uncommitted work before this guard drops.
+            // Back off before publishing the repository as available: another
+            // worker must not immediately retry a repeatedly panicking commit.
+            if std::thread::panicking() {
+                coalescer_note_commit_failure(self.rq);
+            }
+            self.rq
+                .last_serviced_us
+                .store(now_micros_u64(), Ordering::Relaxed);
             // Release the claim before waking peers; otherwise a peer can
             // consume the notification while the repository is unselectable.
             self.rq.set_inflight_oldest(None);
@@ -6768,6 +7640,7 @@ fn self_process_repo(
         work_cv,
         worker_count,
     };
+    let max_batch_size = configured_coalescer_batch_size();
 
     // Phase 3: Drain queue + spill for this repo
     let mut batch: Vec<CoalescerCommitFields> = Vec::new();
@@ -6989,11 +7862,6 @@ fn self_process_repo(
         }
         panic_guard.inflight_spilled = None;
     }
-
-    // ProcessingGuard releases the claim and then wakes peers, including on
-    // panic after PanicGuard has restored unfinished work.
-    rq.last_serviced_us
-        .store(now_micros_u64(), Ordering::Relaxed);
 
     had_failure
 }
@@ -7581,6 +8449,15 @@ fn coalescer_commit_batch(
     }
 }
 
+#[cfg(test)]
+type CoalescerBeforeCommitTestHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static COALESCER_BEFORE_COMMIT_TEST_HOOK:
+        std::cell::RefCell<Option<CoalescerBeforeCommitTestHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Commit with retry and jittered backoff for index.lock contention.
 ///
 /// Unlike `commit_paths_with_retry`, this uses jitter to prevent thundering
@@ -7592,6 +8469,12 @@ fn coalescer_commit_with_retry(
     rel_paths: &[String],
 ) -> Result<()> {
     const MAX_RETRIES: usize = 7;
+    #[cfg(test)]
+    COALESCER_BEFORE_COMMIT_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(repo_root);
+        }
+    });
     let sm = &mcp_agent_mail_core::global_metrics().storage;
     sm.commit_attempts_total.inc();
     sm.commit_batch_size_last.set(rel_paths.len() as u64);
@@ -7802,8 +8685,49 @@ pub fn enqueue_async_commit(
 /// Call this in tests, during graceful shutdown, or before reading git history
 /// that depends on recent writes.
 pub fn flush_async_commits() {
+    publish_pending_recovery_state();
     if let Some(coalescer) = COMMIT_COALESCER.get() {
         coalescer.flush_sync();
+    }
+}
+
+/// Commit each recovery publication as one consistent generation. Holding the
+/// DB-owned publication lock binds the current witness to durable per-key debt
+/// from every producer; temporary files, the outbox and locks stay out of Git.
+fn publish_pending_recovery_state() {
+    for (root, paths) in mcp_agent_mail_db::recovery_state::take_pending_archive_paths() {
+        // A healthy database may be checkpointed before the first archive is
+        // initialized. Retain that work; never manufacture a Git repository
+        // merely because a database read opened its recovery state.
+        if !root.join(".git").exists() {
+            if root.exists() {
+                mcp_agent_mail_db::recovery_state::note_pending_archive_paths(&root, paths);
+            }
+            continue;
+        }
+        // Match ordinary archive writers: enter the global publication fence
+        // before retaining recovery's state lock. A busy archive must not
+        // consume the receipt/contact writers' bounded lock budget. Nested
+        // commit guards on this thread reuse the outer mutation lease.
+        let _mutation = ArchiveMutationGuard::begin_at(&root);
+        let result = mcp_agent_mail_db::recovery_state::with_archive_publication(
+            &root,
+            &paths,
+            |publication| {
+                let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
+                commit_paths_with_retry(
+                    &root,
+                    &Config::get(),
+                    "Preserve mailbox recovery state",
+                    &references,
+                )
+                .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
+            },
+        );
+        if let Err(error) = result {
+            tracing::warn!(root = %root.display(), %error, "recovery state Git publication deferred");
+            mcp_agent_mail_db::recovery_state::note_pending_archive_paths(&root, paths);
+        }
     }
 }
 
@@ -8371,12 +9295,15 @@ fn quarantine_stale_ref_lock(repo: &Repository, refname: &str) -> bool {
             .join(format!("{}.lock", refname.replace('/', "-"))),
         "stale-ref-lock",
     );
+    let Ok(file) = mcp_agent_mail_core::disk::open_regular_file_no_follow(&lock_path) else {
+        return false;
+    };
     // The decision was made on this exact file; a replaced lock is left alone.
     if git_lock_identity(&lock_path).as_ref() != Some(&identity) {
         return false;
     }
-    match fs::rename(&lock_path, &quarantine) {
-        Ok(()) => {
+    match move_startup_artifact_noreplace(&lock_path, &quarantine, &file) {
+        Ok(true) => {
             tracing::warn!(
                 lock = %lock_path.display(),
                 quarantine = %quarantine.display(),
@@ -8385,6 +9312,7 @@ fn quarantine_stale_ref_lock(repo: &Repository, refname: &str) -> bool {
             );
             true
         }
+        Ok(false) => false,
         Err(error) => {
             tracing::warn!(
                 lock = %lock_path.display(),
@@ -8697,6 +9625,37 @@ pub fn commit_paths_with_retry(
 ///
 /// Should be called at application startup.
 pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
+    heal_archive_locks_with_checkpoint(config, &|| Ok(()))
+}
+
+/// Heal startup lock artifacts until shutdown is requested.
+///
+/// Completed quarantines are preserved, but an interrupted scan is never
+/// reported as a completed scan. The owner must join the caller before
+/// releasing authority.
+pub fn heal_archive_locks_cancellable(
+    config: &Config,
+    cancelled: &AtomicBool,
+) -> Result<HealResult> {
+    heal_archive_locks_with_checkpoint(config, &|| archive_scan_checkpoint(cancelled))
+}
+
+fn archive_scan_checkpoint(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "startup archive scan cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn heal_archive_locks_with_checkpoint(
+    config: &Config,
+    checkpoint: &dyn Fn() -> std::io::Result<()>,
+) -> Result<HealResult> {
+    checkpoint()?;
     let root = archive_storage_root(config);
     if !root.exists() {
         return Ok(HealResult::default());
@@ -8729,9 +9688,14 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
         }
     }
 
-    fn maybe_cleanup_lock(path: &Path, result: &mut HealResult) {
+    fn maybe_cleanup_lock(
+        path: &Path,
+        result: &mut HealResult,
+        checkpoint: &dyn Fn() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        checkpoint()?;
         if path.extension().is_none_or(|e| e != "lock") {
-            return;
+            return Ok(());
         }
         // Never remove Git's existence-based locks via generic flock
         // heuristics. They can be active even when no advisory lock is held.
@@ -8753,41 +9717,41 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
                 .and_then(Path::file_name)
                 .is_some_and(|name| name == std::ffi::OsStr::new("objects"));
         if is_git_index_lock || is_git_maintenance_lock {
-            return;
+            return Ok(());
         }
 
         result.locks_scanned += 1;
 
         // Try to acquire exclusive lock. If successful, it means no one else
         // is holding it, so we can treat it as a stale artifact from a previous run.
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        if let Ok(f) = mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(path) {
             use fs2::FileExt;
             if f.try_lock_exclusive().is_ok() {
-                let quarantine = next_startup_quarantine_path(path, "archive-lock-artifact");
-                let mut quarantined = false;
-                match fs::rename(path, &quarantine) {
-                    Ok(()) => quarantined = true,
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        // Windows can require closing/unlocking first before renaming.
-                        let _ = f.unlock();
-                        drop(f);
-                        quarantined = fs::rename(path, &quarantine).is_ok();
-                    }
-                    Err(_) => {}
-                }
-
-                if quarantined {
+                checkpoint()?;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let meta_path = path.with_file_name(format!("{name}.owner.json"));
+                let metadata_file =
+                    mcp_agent_mail_core::disk::open_regular_file_no_follow(&meta_path).ok();
+                if let Some(quarantine) = quarantine_startup_artifact_with_witness(
+                    path,
+                    "archive-lock-artifact",
+                    "stale archive lock",
+                    &f,
+                    None,
+                ) {
                     result
                         .locks_quarantined
                         .push(quarantine.display().to_string());
-                    // Try to quarantine corresponding metadata file.
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let meta_path = path.with_file_name(format!("{name}.owner.json"));
-                    if let Some(meta_quarantine) = quarantine_startup_artifact_if_exists(
-                        &meta_path,
-                        "archive-lock-artifact",
-                        "archive lock owner metadata",
-                    ) {
+                    checkpoint()?;
+                    if let Some(metadata_file) = metadata_file
+                        && let Some(meta_quarantine) = quarantine_startup_artifact_with_witness(
+                            &meta_path,
+                            "archive-lock-artifact",
+                            "archive lock owner metadata",
+                            &metadata_file,
+                            Some(path),
+                        )
+                    {
                         result
                             .metadata_quarantined
                             .push(meta_quarantine.display().to_string());
@@ -8795,17 +9759,21 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
                 }
             }
         }
+        Ok(())
     }
 
     fn walk_recursive(
         dir: &Path,
         result: &mut HealResult,
         metadata_candidates: &mut Vec<PathBuf>,
+        checkpoint: &dyn Fn() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        checkpoint()?;
         if path_existing_prefix_has_symlink(dir)? || !path_is_nonsymlink_dir(dir) {
             return Ok(());
         }
         for entry in fs::read_dir(dir)? {
+            checkpoint()?;
             let entry = entry?;
             let Some(file_type) = entry_file_type(&entry)? else {
                 continue;
@@ -8816,9 +9784,9 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                walk_recursive(&path, result, metadata_candidates)?;
+                walk_recursive(&path, result, metadata_candidates, checkpoint)?;
             } else if file_type.is_file() {
-                maybe_cleanup_lock(&path, result);
+                maybe_cleanup_lock(&path, result, checkpoint)?;
                 maybe_collect_metadata(&path, metadata_candidates);
             }
         }
@@ -8829,11 +9797,14 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
         dir: &Path,
         result: &mut HealResult,
         metadata_candidates: &mut Vec<PathBuf>,
+        checkpoint: &dyn Fn() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        checkpoint()?;
         if path_existing_prefix_has_symlink(dir)? || !path_is_nonsymlink_dir(dir) {
             return Ok(());
         }
         for entry in fs::read_dir(dir)? {
+            checkpoint()?;
             let entry = entry?;
             let Some(file_type) = entry_file_type(&entry)? else {
                 continue;
@@ -8842,13 +9813,17 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
                 continue;
             }
             let path = entry.path();
-            maybe_cleanup_lock(&path, result);
+            maybe_cleanup_lock(&path, result, checkpoint)?;
             maybe_collect_metadata(&path, metadata_candidates);
         }
         Ok(())
     }
 
-    fn gather_lock_scan_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn gather_lock_scan_dirs(
+        root: &Path,
+        checkpoint: &dyn Fn() -> std::io::Result<()>,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        checkpoint()?;
         let mut dirs = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
 
@@ -8865,6 +9840,7 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
         push_dir(projects_dir.clone());
         if path_is_nonsymlink_dir(&projects_dir) {
             for entry in fs::read_dir(&projects_dir)? {
+                checkpoint()?;
                 let entry = entry?;
                 let Some(file_type) = entry_file_type(&entry)? else {
                     continue;
@@ -8879,15 +9855,16 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
     }
 
     if should_force_deep_scan() {
-        walk_recursive(&root, &mut result, &mut metadata_candidates)?;
+        walk_recursive(&root, &mut result, &mut metadata_candidates, checkpoint)?;
     } else {
-        for dir in gather_lock_scan_dirs(&root)? {
-            scan_dir_shallow(&dir, &mut result, &mut metadata_candidates)?;
+        for dir in gather_lock_scan_dirs(&root, checkpoint)? {
+            scan_dir_shallow(&dir, &mut result, &mut metadata_candidates, checkpoint)?;
         }
     }
 
     // Quarantine orphaned metadata files (no matching lock) without re-walking.
     for path in metadata_candidates {
+        checkpoint()?;
         if !path_is_occupied(&path) {
             continue;
         }
@@ -8899,11 +9876,13 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
             continue;
         };
         let lock_candidate = parent.join(lock_name);
+        checkpoint()?;
         if !path_is_occupied(&lock_candidate)
             && let Some(quarantine) = quarantine_startup_artifact_if_exists(
                 &path,
                 "archive-lock-artifact",
                 "orphan archive lock owner metadata",
+                &lock_candidate,
             )
         {
             result
@@ -8912,6 +9891,7 @@ pub fn heal_archive_locks(config: &Config) -> Result<HealResult> {
         }
     }
 
+    checkpoint()?;
     Ok(result)
 }
 
@@ -9135,6 +10115,15 @@ const ARCHIVE_GITIGNORE_ENTRIES: &[&str] = &[
     ".mailbox.activity.lock",
     "diagnostics/",
     "search_index/",
+    // Reconciliation records and their writer locks live beside the archive
+    // data so doctor can read them across mailbox owner restarts.
+    "/doctor/active-reservation-reconcile.json",
+    "/doctor/active-reservation-reconcile.json.lock",
+    "/doctor/reservation-reconcile.json",
+    "/doctor/reservation-reconcile.json.lock",
+    // Durable publication debt is local runtime state, never checkout input.
+    "/recovery-state/.git-pending.jsonl",
+    "/recovery-state/..git-pending.jsonl.*.pending",
     ".tmp-*",
 ];
 
@@ -9244,16 +10233,24 @@ pub fn ensure_archive(config: &Config, slug: &str) -> Result<ProjectArchive> {
 
 /// Persist stable project metadata used by DB reconstruction.
 ///
-/// Writes `projects/{slug}/project.json` containing the canonical `human_key`.
+/// Writes `projects/{slug}/project.json` containing the canonical identity,
+/// including the database ID needed to preserve recovery cursors and links.
 /// If the file already exists with identical content, this is a no-op.
 pub fn write_project_metadata_with_config(
     archive: &ProjectArchive,
     config: &Config,
     human_key: &str,
+    project_id: i64,
+    created_at: i64,
 ) -> Result<()> {
     if !Path::new(human_key).is_absolute() {
         return Err(StorageError::InvalidPath(
             "project human_key must be an absolute path".to_string(),
+        ));
+    }
+    if project_id <= 0 {
+        return Err(StorageError::InvalidPath(
+            "archived project id must be positive".to_string(),
         ));
     }
 
@@ -9261,8 +10258,10 @@ pub fn write_project_metadata_with_config(
     let project_root = archive_project_root_checked(archive)?;
     let metadata_path = project_root.join("project.json");
     let metadata = serde_json::json!({
+        "id": project_id,
         "slug": archive.slug,
         "human_key": human_key,
+        "created_at": created_at,
     });
 
     // Avoid needless commits when ensure_project is called repeatedly.
@@ -9503,7 +10502,194 @@ pub fn write_agent_profile(archive: &ProjectArchive, agent: &serde_json::Value) 
     write_agent_profile_with_config(archive, &Config::get(), agent)
 }
 
+const MAX_AGENT_PROFILE_PUBLICATION_BYTES: u64 = 1024 * 1024;
+
+fn agent_profile_publication_conflict(message: &str) -> StorageError {
+    StorageError::InvalidPath(format!(
+        "agent profile publication refused: {message}; existing evidence retained"
+    ))
+}
+
+fn agent_profile_publication_inception(profile: &serde_json::Value) -> Result<Option<i64>> {
+    let mut inception = None;
+    for field in ["inception_ts", "registered_ts"] {
+        if let Some(value) = profile.get(field).filter(|value| !value.is_null()) {
+            let timestamp = archive_publication_timestamp(value).ok_or_else(|| {
+                agent_profile_publication_conflict("invalid agent inception timestamp")
+            })?;
+            if inception.is_some_and(|prior| prior != timestamp) {
+                return Err(agent_profile_publication_conflict(
+                    "agent inception timestamps disagree",
+                ));
+            }
+            inception = Some(timestamp);
+        }
+    }
+    Ok(inception)
+}
+
+fn agent_profile_publication_deregistration(profile: &serde_json::Value) -> Result<Option<i64>> {
+    if let Some(value) = profile
+        .get("deregistered_at")
+        .filter(|value| !value.is_null())
+    {
+        return archive_publication_timestamp(value)
+            .map(Some)
+            .ok_or_else(|| {
+                agent_profile_publication_conflict("invalid permanent deregistration timestamp")
+            });
+    }
+    // Reconstruction also recognizes this legacy permanent tombstone. A
+    // missing or null newer field must not turn its identity active again.
+    let legacy = profile
+        .get("task_description")
+        .and_then(serde_json::Value::as_str)
+        .filter(|description| {
+            mcp_agent_mail_db::models::task_description_uses_reserved_deregistered_prefix(
+                description,
+            )
+        })
+        .filter(|_| {
+            profile
+                .get("contact_policy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|policy| policy.eq_ignore_ascii_case("block_all"))
+        });
+    legacy
+        .map(|description| {
+            mcp_agent_mail_db::models::deregistered_task_timestamp_micros(description).ok_or_else(
+                || {
+                    agent_profile_publication_conflict(
+                        "unverifiable legacy deregistration tombstone",
+                    )
+                },
+            )
+        })
+        .transpose()
+}
+
+/// Merge only evidence for the same identity. Ordinary queued writes carry a
+/// captured profile, not a lifecycle revision: archive lock order cannot prove
+/// they are newer than a surviving permanent tombstone. Refuse that conflict
+/// rather than silently making stale input appear authoritative. Retirement
+/// remains reversible; only deregistration is monotonic.
+fn merge_agent_profile_publication(
+    incoming: &serde_json::Value,
+    committed: Option<&serde_json::Value>,
+    working: Option<&serde_json::Value>,
+) -> Result<Vec<u8>> {
+    let fields = incoming.as_object().ok_or_else(|| {
+        agent_profile_publication_conflict("incoming profile must be a JSON object")
+    })?;
+    let name = incoming
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| agent_profile_publication_conflict("incoming profile lacks agent name"))?;
+    if incoming
+        .get("agent_name")
+        .filter(|value| !value.is_null())
+        .is_some_and(|value| value.as_str() != Some(name))
+    {
+        return Err(agent_profile_publication_conflict(
+            "incoming agent name aliases conflict",
+        ));
+    }
+    if fields.contains_key("registration_token") {
+        return Err(agent_profile_publication_conflict(
+            "registration credentials must not be archived",
+        ));
+    }
+    let inception = agent_profile_publication_inception(incoming)?;
+    let deregistered_at = agent_profile_publication_deregistration(incoming)?;
+    let mut merged = serde_json::Map::new();
+    for published in [committed, working].into_iter().flatten() {
+        let published_fields = published.as_object().ok_or_else(|| {
+            agent_profile_publication_conflict("archived profile must be a JSON object")
+        })?;
+        // Older archive profiles use agent_name. Every supplied identity
+        // spelling must agree before their extensions or lifecycle are merged.
+        let published_name = published
+            .get("name")
+            .filter(|value| !value.is_null())
+            .or_else(|| published.get("agent_name"));
+        if published_name.and_then(serde_json::Value::as_str) != Some(name)
+            || published
+                .get("agent_name")
+                .filter(|value| !value.is_null())
+                .is_some_and(|value| value.as_str() != Some(name))
+        {
+            return Err(agent_profile_publication_conflict(
+                "archived agent name conflicts with the incoming identity",
+            ));
+        }
+        let published_inception = agent_profile_publication_inception(published)?;
+        if published_inception.is_some() && published_inception != inception {
+            return Err(agent_profile_publication_conflict(
+                "archived agent inception conflicts with the incoming identity",
+            ));
+        }
+        let published_deregistration = agent_profile_publication_deregistration(published)?;
+        if published_deregistration.is_some() && published_deregistration != deregistered_at {
+            return Err(agent_profile_publication_conflict(
+                "permanent deregistration conflicts with the incoming profile",
+            ));
+        }
+        merged.extend(published_fields.clone());
+    }
+    // Working extensions supersede committed extensions; explicit incoming
+    // fields supersede both. Credentials are never carried into a new commit.
+    merged.extend(fields.clone());
+    merged.remove("registration_token");
+    let bytes = serde_json::to_vec_pretty(&merged)?;
+    if bytes.len() as u64 > MAX_AGENT_PROFILE_PUBLICATION_BYTES {
+        return Err(agent_profile_publication_conflict(
+            "merged profile exceeds the artifact byte bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn committed_agent_profile_publication(
+    repo_root: &Path,
+    relative: &str,
+) -> Result<Option<serde_json::Value>> {
+    let repo = Repository::open(repo_root)?;
+    let tree = match repo.head() {
+        Ok(head) => head.peel_to_tree()?,
+        Err(error) if matches!(error.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let entry = match tree.get_path(Path::new(relative)) {
+        Ok(entry) => entry,
+        Err(error) if error.code() == ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if entry.kind() != Some(git2::ObjectType::Blob)
+        || !matches!(entry.filemode(), 0o100644 | 0o100755)
+    {
+        return Err(agent_profile_publication_conflict(
+            "committed profile is not a regular file",
+        ));
+    }
+    let (size, kind) = repo.odb()?.read_header(entry.id())?;
+    if kind != git2::ObjectType::Blob || size as u64 > MAX_AGENT_PROFILE_PUBLICATION_BYTES {
+        return Err(agent_profile_publication_conflict(
+            "committed profile exceeds the artifact byte bound",
+        ));
+    }
+    let blob = repo.find_blob(entry.id())?;
+    serde_json::from_slice(blob.content())
+        .map(Some)
+        .map_err(StorageError::from)
+}
+
 /// Write an agent's profile.json using explicit config for author info.
+///
+/// Permanent lifecycle evidence in both the working file and Git HEAD is
+/// checked under the publication/project locks before replacement. A stale
+/// active write cannot erase a tombstone even when the working file is lost.
 pub fn write_agent_profile_with_config(
     archive: &ProjectArchive,
     config: &Config,
@@ -9512,7 +10698,7 @@ pub fn write_agent_profile_with_config(
     let name = agent
         .get("name")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
+        .ok_or_else(|| agent_profile_publication_conflict("incoming profile lacks agent name"))?;
     let name = validate_archive_component("agent name", name)?;
 
     let repo_root = archive_repo_root_checked(archive)?;
@@ -9523,11 +10709,26 @@ pub fn write_agent_profile_with_config(
     let rel = with_project_lock_inner(archive, true, false, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
-        ensure_dir(&profile_dir)?;
-
         let profile_path = profile_dir.join("profile.json");
-        write_json(&profile_path, agent, true)?;
-        rel_path_cached(&archive.canonical_repo_root, &profile_path)
+        if path_existing_prefix_has_symlink(&profile_path)? {
+            return Err(agent_profile_publication_conflict(
+                "profile path contains a symlink",
+            ));
+        }
+        let relative = rel_path_cached(&archive.canonical_repo_root, &profile_path)?;
+        let committed = committed_agent_profile_publication(repo_root, &relative)?;
+        let working = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+            &profile_path,
+            MAX_AGENT_PROFILE_PUBLICATION_BYTES,
+        ) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = merge_agent_profile_publication(agent, committed.as_ref(), working.as_ref())?;
+        ensure_dir(&profile_dir)?;
+        atomic_write_bytes(&profile_path, &bytes, true)?;
+        Ok(relative)
     })?;
     enqueue_async_commit(repo_root, config, &format!("agent: profile {name}"), &[rel]);
 
@@ -9640,7 +10841,7 @@ fn build_file_reservation_commit_message(entries: &[(String, String)]) -> String
     format!("{subject}\n\n{}", lines.join("\n"))
 }
 
-fn reservation_publication_timestamp(value: &serde_json::Value) -> Option<i64> {
+fn archive_publication_timestamp(value: &serde_json::Value) -> Option<i64> {
     value.as_i64().or_else(|| {
         value.as_str().and_then(|text| {
             let text = text.trim();
@@ -9689,15 +10890,32 @@ fn reservation_publication_conflict(id: i64, message: impl Into<String>) -> Stor
 // the guard itself) cannot read.
 const MAX_RESERVATION_PUBLICATION_BYTES: u64 = 1024 * 1024;
 
+/// Legacy artifacts precede the durable row revision and therefore occupy
+/// revision zero. A malformed explicit value is uncertainty, never permission
+/// to replace a newer guard-visible lease with an older snapshot.
+fn reservation_publication_revision(id: i64, record: &serde_json::Value) -> Result<i64> {
+    match record.get("revision") {
+        None => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .filter(|revision| *revision >= 0)
+            .ok_or_else(|| {
+                reservation_publication_conflict(id, "reservation revision is invalid; retained")
+            }),
+    }
+}
+
 /// A generation-stamped row has an immutable owner and creation identity.
-/// Expiry only increases; release is terminal. Reacquisition can change the
-/// reason and exclusive mode without increasing expiry, so neither field can
-/// serve as an immutable identity or a revision number here.
+/// Expiry only increases; release is terminal. The database revision orders
+/// reacquisitions even when their expiry is unchanged and their reason or
+/// exclusive mode changes. It never substitutes for generation or identity.
 fn validate_reservation_publication_version(
     id: i64,
     incoming: &serde_json::Value,
     published: &serde_json::Value,
 ) -> Result<()> {
+    let incoming_revision = reservation_publication_revision(id, incoming)?;
+    let published_revision = reservation_publication_revision(id, published)?;
     for field in ["id", "project", "agent", "path_pattern", "db_generation"] {
         if let (Some(before), Some(after)) = (published.get(field), incoming.get(field)) {
             if !before.is_null() && !after.is_null() && before != after {
@@ -9735,8 +10953,8 @@ fn validate_reservation_publication_version(
     }
     if let (Some(before), Some(after)) = (published.get("created_ts"), incoming.get("created_ts")) {
         let same = match (
-            reservation_publication_timestamp(before),
-            reservation_publication_timestamp(after),
+            archive_publication_timestamp(before),
+            archive_publication_timestamp(after),
         ) {
             (Some(before), Some(after)) => before == after,
             _ => before == after || before.is_null() || after.is_null(),
@@ -9755,12 +10973,39 @@ fn validate_reservation_publication_version(
             "a terminal release is already published; refusing the stale active snapshot",
         ));
     }
+    if !incoming_released {
+        if incoming_revision < published_revision {
+            return Err(reservation_publication_conflict(
+                id,
+                "a later reservation revision is already published; refusing the stale active snapshot",
+            ));
+        }
+        if incoming_revision > 0 && incoming_revision == published_revision {
+            for field in ["exclusive", "reason"] {
+                if incoming.get(field) != published.get(field) {
+                    return Err(reservation_publication_conflict(
+                        id,
+                        format!("equal reservation revision has conflicting {field}; retained"),
+                    ));
+                }
+            }
+            if archive_publication_timestamp(&incoming["expires_ts"])
+                != archive_publication_timestamp(&published["expires_ts"])
+                || archive_publication_timestamp(&incoming["expires_ts"]).is_none()
+            {
+                return Err(reservation_publication_conflict(
+                    id,
+                    "equal reservation revision has conflicting expiry; retained",
+                ));
+            }
+        }
+    }
     // A terminal release must win even if its captured expiry predates a
     // concurrent renewal. Only two ACTIVE versions are ordered by expiry.
     if !incoming_released
         && let (Some(before), Some(after)) = (
-            reservation_publication_timestamp(&published["expires_ts"]),
-            reservation_publication_timestamp(&incoming["expires_ts"]),
+            archive_publication_timestamp(&published["expires_ts"]),
+            archive_publication_timestamp(&incoming["expires_ts"]),
         )
         && after < before
     {
@@ -9778,6 +11023,7 @@ fn validate_reservation_publication_version(
 fn validate_reservation_publications(checks: &[(PathBuf, i64, serde_json::Value)]) -> Result<()> {
     let mut previous: HashMap<&Path, &serde_json::Value> = HashMap::new();
     for (path, id, incoming) in checks {
+        reservation_publication_revision(*id, incoming)?;
         if let Some(published) = previous.get(path.as_path()) {
             validate_reservation_publication_version(*id, incoming, published)?;
         } else {
@@ -9937,9 +11183,9 @@ fn publish_reservation_writes(
 /// exactly as `atomic_write_bytes` does it.
 /// Canonical generation-stamped working artifacts are checked under the
 /// project lock as well: a delayed ACTIVE snapshot cannot erase a terminal
-/// release or shorten a published renewal. This does not order equal-expiry
-/// intent changes, reconstruct missing working artifacts from Git, or make
-/// the separate database mutation atomic with publication.
+/// release, shorten a published renewal, or overwrite a newer intent revision.
+/// This does not reconstruct missing working artifacts from Git or make the
+/// separate database mutation atomic with publication.
 pub fn write_file_reservation_records(
     archive: &ProjectArchive,
     config: &Config,
@@ -9969,6 +11215,30 @@ fn write_file_reservation_records_admitted(
     let mut publication_checks = Vec::new();
     let mut normalized_reservations = Vec::with_capacity(reservations.len());
     for res in reservations {
+        let id = res
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let revision = reservation_publication_revision(id, res)?;
+        if revision > 0
+            && (id <= 0
+                || !res
+                    .get("db_generation")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|generation| {
+                        !generation.is_empty()
+                            && generation.len() <= 128
+                            && generation.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }))
+        {
+            // A failed generation lookup must not silently route a versioned
+            // snapshot through the unordered legacy publication path. Without
+            // the common generation/id key its revision proves no ordering.
+            return Err(reservation_publication_conflict(
+                id,
+                "positive reservation revision requires a positive id and valid database generation; nothing published",
+            ));
+        }
         let path_pattern = res
             .get("path_pattern")
             .or_else(|| res.get("path"))
@@ -10252,9 +11522,11 @@ pub fn message_paths(
 /// bytes. The tool-side writers and the DB-to-archive reconciler must therefore
 /// render a message identically. Otherwise a reconciler repair that races a
 /// still-queued write turns that write into a durability failure.
-pub const MESSAGE_ARCHIVE_ENVELOPE_KEYS: [&str; 14] = [
+pub const MESSAGE_ARCHIVE_ENVELOPE_KEYS: [&str; 16] = [
     "id",
     "from",
+    "sender_project",
+    "sender_project_slug",
     "to",
     "cc",
     "bcc",
@@ -12018,6 +13290,57 @@ impl EmbedPolicy {
     }
 }
 
+/// Read the bytes used for both attachment classification and storage. Keeping
+/// one bounded, no-follow read avoids a second path lookup after sniffing and
+/// also catches files that grow after the tool layer's size preflight.
+fn read_attachment_bytes(file_path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    // Preserve the conversion safety bound; configured per-file and total
+    // message limits are enforced by the tool layer before archive work.
+    let effective_limit = max_bytes.max(FALLBACK_MAX_ATTACHMENT_BYTES);
+    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        file_path,
+        effective_limit as u64,
+    )
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => StorageError::InvalidPath(format!(
+            "Attachment too large (max {effective_limit} bytes): {error}"
+        )),
+        std::io::ErrorKind::InvalidInput => {
+            StorageError::InvalidPath(format!("Invalid attachment file: {error}"))
+        }
+        _ => StorageError::Io(error),
+    })?;
+    if bytes.is_empty() {
+        return Err(StorageError::InvalidPath(
+            "Attachment file is empty".to_string(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Explicit attachments may be documents as well as images. Content takes
+/// precedence over the extension, so extensionless/misnamed images still
+/// convert. A supported image extension remains a decoding claim when its
+/// signature is damaged; a decoder error must not silently turn it into a raw
+/// file. Formats without a compiled decoder (including SVG) stay byte-exact.
+fn store_explicit_attachment(
+    archive: &ProjectArchive,
+    config: &Config,
+    file_path: &Path,
+    embed_policy: EmbedPolicy,
+) -> Result<StoredAttachment> {
+    let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+    let bytes = read_attachment_bytes(file_path, config.max_attachment_bytes)?;
+    let convert = image::guess_format(&bytes)
+        .or_else(|_| image::ImageFormat::from_path(file_path))
+        .is_ok_and(|format| format.reading_enabled());
+    if convert {
+        store_image_attachment_bytes(archive, config, file_path, &bytes, embed_policy)
+    } else {
+        store_raw_attachment_bytes(archive, file_path, &bytes)
+    }
+}
+
 /// Reconstruct a [`StoredAttachment`] from cached WebP + manifest on disk.
 ///
 /// Called when the SHA1-based cache check finds that the WebP and manifest
@@ -12153,43 +13476,24 @@ pub fn store_attachment(
     embed_policy: EmbedPolicy,
 ) -> Result<StoredAttachment> {
     let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+    let original_bytes = read_attachment_bytes(file_path, config.max_attachment_bytes)?;
+    store_image_attachment_bytes(archive, config, file_path, &original_bytes, embed_policy)
+}
+
+fn store_image_attachment_bytes(
+    archive: &ProjectArchive,
+    config: &Config,
+    file_path: &Path,
+    original_bytes: &[u8],
+    embed_policy: EmbedPolicy,
+) -> Result<StoredAttachment> {
     use base64::Engine;
     use image::GenericImageView;
-
-    // Guard against pathological decode times during WebP conversion.
-    // Use whichever is larger: the config limit (tool-layer) or the
-    // conversion-safety fallback.  The tool layer already validates
-    // against config.max_attachment_bytes; this guard is about OOM
-    // prevention in the image decoder, so it should never be MORE
-    // restrictive than the old hard-coded 50 MiB.
-    let effective_limit = if config.max_attachment_bytes > 0 {
-        config
-            .max_attachment_bytes
-            .max(FALLBACK_MAX_ATTACHMENT_BYTES)
-    } else {
-        FALLBACK_MAX_ATTACHMENT_BYTES
-    };
-    let meta = fs::metadata(file_path)?;
-    if meta.len() > effective_limit as u64 {
-        return Err(StorageError::InvalidPath(format!(
-            "Attachment too large ({} bytes, max {})",
-            meta.len(),
-            effective_limit,
-        )));
-    }
-
-    // Read original file
-    let original_bytes = fs::read(file_path)?;
-    if original_bytes.is_empty() {
-        return Err(StorageError::InvalidPath(
-            "Attachment file is empty".to_string(),
-        ));
-    }
 
     // Compute SHA1 of original bytes
     let digest = {
         let mut hasher = sha1::Sha1::new();
-        hasher.update(&original_bytes);
+        hasher.update(original_bytes);
         hex::encode(hasher.finalize())
     };
 
@@ -12224,19 +13528,10 @@ pub fn store_attachment(
         );
     }
 
-    // -- File size guard: reject pathologically large files --
-    if original_bytes.len() > effective_limit {
-        return Err(StorageError::InvalidPath(format!(
-            "Attachment too large for conversion ({} bytes, max {})",
-            original_bytes.len(),
-            effective_limit,
-        )));
-    }
-
     let mut rel_paths = Vec::new();
 
     // Convert to WebP
-    let img = image::load_from_memory(&original_bytes)
+    let img = image::load_from_memory(original_bytes)
         .map_err(|e| StorageError::InvalidPath(format!("Failed to decode image: {e}")))?;
     let (width, height) = img.dimensions();
 
@@ -12258,7 +13553,7 @@ pub fn store_attachment(
         let orig_dir = attach_dir.join("originals").join(prefix);
         ensure_dir(&orig_dir)?;
         let orig_path = orig_dir.join(format!("{digest}{original_ext}"));
-        atomic_write_bytes(&orig_path, &original_bytes, true)?;
+        atomic_write_bytes(&orig_path, original_bytes, true)?;
         let rel = rel_path_cached(&archive.canonical_repo_root, &orig_path)?;
         rel_paths.push(rel.clone());
         Some(rel)
@@ -12348,33 +13643,19 @@ pub fn store_raw_attachment(
     max_bytes: usize,
 ) -> Result<StoredAttachment> {
     let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
-    let effective_limit = if max_bytes > 0 {
-        max_bytes.max(FALLBACK_MAX_ATTACHMENT_BYTES)
-    } else {
-        FALLBACK_MAX_ATTACHMENT_BYTES
-    };
-    // Check size before reading entire file to prevent OOM
-    let meta = fs::metadata(file_path)?;
-    if meta.len() > effective_limit as u64 {
-        return Err(StorageError::InvalidPath(format!(
-            "Attachment too large ({} bytes, max {})",
-            meta.len(),
-            effective_limit,
-        )));
-    }
+    let bytes = read_attachment_bytes(file_path, max_bytes)?;
+    store_raw_attachment_bytes(archive, file_path, &bytes)
+}
 
-    // Read file
-    let bytes = fs::read(file_path)?;
-    if bytes.is_empty() {
-        return Err(StorageError::InvalidPath(
-            "Attachment file is empty".to_string(),
-        ));
-    }
-
+fn store_raw_attachment_bytes(
+    archive: &ProjectArchive,
+    file_path: &Path,
+    bytes: &[u8],
+) -> Result<StoredAttachment> {
     // Compute SHA1
     let digest = {
         let mut hasher = sha1::Sha1::new();
-        hasher.update(&bytes);
+        hasher.update(bytes);
         hex::encode(hasher.finalize())
     };
 
@@ -12412,7 +13693,7 @@ pub fn store_raw_attachment(
     };
 
     if needs_write {
-        atomic_write_bytes(&target_path, &bytes, true)?;
+        atomic_write_bytes(&target_path, bytes, true)?;
     }
 
     let rel_path = rel_path_cached(&archive.canonical_repo_root, &target_path)?;
@@ -12422,7 +13703,7 @@ pub fn store_raw_attachment(
         media_type: "application/octet-stream".to_string(),
         bytes: bytes.len(),
         sha1: digest,
-        content_sha256: Some(hex::encode(Sha256::digest(&bytes))),
+        content_sha256: Some(hex::encode(Sha256::digest(bytes))),
         width: 0,
         height: 0,
         data_base64: None,
@@ -12438,7 +13719,9 @@ pub fn store_raw_attachment(
 
 /// Process attachment paths and store them in the archive.
 ///
-/// Resolves paths sequentially (fast), then converts up to
+/// Supported images are converted to WebP; other files retain their original
+/// bytes regardless of the image embed policy. Resolves paths sequentially
+/// (fast), then processes up to
 /// `MAX_CONCURRENT_CONVERSIONS` attachments in parallel using
 /// `std::thread::scope` with chunk-based concurrency limiting.
 ///
@@ -12467,7 +13750,7 @@ pub fn process_attachments(
         .map(|p| resolve_attachment_source_path_from_canonical_base(&canonical_base, config, p))
         .collect::<Result<Vec<_>>>()?;
 
-    // Phase 2: convert in parallel chunks
+    // Phase 2: classify and store in parallel chunks
     let mut all_meta = Vec::with_capacity(resolved.len());
     let mut all_rel_paths = Vec::new();
 
@@ -12475,7 +13758,9 @@ pub fn process_attachments(
         let results: Vec<Result<StoredAttachment>> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|path| s.spawn(|| store_attachment(archive, config, path, embed_policy)))
+                .map(|path| {
+                    s.spawn(|| store_explicit_attachment(archive, config, path, embed_policy))
+                })
                 .collect();
             handles
                 .into_iter()
@@ -12813,35 +14098,14 @@ fn resolve_source_attachment_path_opt(
 // Notification signals (legacy parity)
 // ---------------------------------------------------------------------------
 
-type SignalDebounceKey = (PathBuf, String, String);
+const SIGNAL_CLEAR_BUDGET: Duration = Duration::from_millis(100);
+const SIGNAL_EMIT_LOCK_WAIT: Duration = Duration::from_millis(500);
 
-static SIGNAL_DEBOUNCE: OnceLock<OrderedMutex<HashMap<SignalDebounceKey, u128>>> = OnceLock::new();
-
-fn signal_debounce() -> &'static OrderedMutex<HashMap<SignalDebounceKey, u128>> {
-    SIGNAL_DEBOUNCE
-        .get_or_init(|| OrderedMutex::new(LockLevel::StorageSignalDebounce, HashMap::new()))
-}
-
-fn signal_debounce_key(config: &Config, project_slug: &str, agent_name: &str) -> SignalDebounceKey {
-    (
-        config.notifications_signals_dir.clone(),
-        project_slug.to_string(),
-        agent_name.to_string(),
-    )
-}
-
-/// Emit a notification signal file for a project/agent.
-#[must_use]
-pub fn emit_notification_signal(
+fn notification_signal_path(
     config: &Config,
     project_slug: &str,
     agent_name: &str,
-    message_metadata: Option<&NotificationMessage>,
-) -> SignalEmitOutcome {
-    if !config.notifications_enabled {
-        return SignalEmitOutcome::Disabled;
-    }
-
+) -> Option<PathBuf> {
     // Reject empty, whitespace-only, or path-traversal values to prevent writing
     // outside the signals directory.
     if project_slug.trim().is_empty()
@@ -12857,31 +14121,117 @@ pub fn emit_notification_signal(
         || agent_name == "."
         || agent_name.starts_with('.')
     {
-        return SignalEmitOutcome::InvalidTarget;
+        return None;
     }
 
-    let debounce_ms = u128::from(config.notifications_debounce_ms);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    Some(
+        config
+            .notifications_signals_dir
+            .join("projects")
+            .join(project_slug)
+            .join("agents")
+            .join(format!("{agent_name}.signal")),
+    )
+}
 
-    let key = signal_debounce_key(config, project_slug, agent_name);
-    {
-        let mut map = signal_debounce().lock();
-        let last = map.get(&key).copied().unwrap_or(0);
-        if debounce_ms > 0 && now_ms.saturating_sub(last) < debounce_ms {
-            return SignalEmitOutcome::Debounced;
+// The signal inode changes on every publish. The adjacent lock stays in place
+// across publish, debounce and clear so all processes synchronize on one inode.
+fn lock_notification_signal(path: &Path, wait: Duration) -> std::io::Result<fs::File> {
+    use mcp_agent_mail_core::disk::{
+        create_new_private_file_no_follow, open_regular_file_read_write_no_follow,
+    };
+
+    let lock_path = path.with_extension("signal.lock");
+    let lock = match open_regular_file_read_write_no_follow(&lock_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match create_new_private_file_no_follow(&lock_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open_regular_file_read_write_no_follow(&lock_path)
+                }
+                result => result,
+            }
         }
-        map.insert(key.clone(), now_ms);
-    }
+        result => result,
+    }?;
 
-    let signal_path = config
-        .notifications_signals_dir
-        .join("projects")
-        .join(project_slug)
-        .join("agents")
-        .join(format!("{agent_name}.signal"));
+    let started = Instant::now();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Ok(lock),
+            Err(err) if signal_lock_contended(&err) && started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn signal_lock_contended(err: &std::io::Error) -> bool {
+    err.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+fn notification_signal_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(std::io::Error::other(
+            "notification signal is not a regular file",
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// A cheap preflight before acquiring a database connection for a clear.
+/// Leave filesystem diagnostics and the authoritative check to the clear.
+#[must_use]
+pub fn notification_signal_may_exist(
+    config: &Config,
+    project_slug: &str,
+    agent_name: &str,
+) -> bool {
+    config.notifications_enabled
+        && notification_signal_path(config, project_slug, agent_name).is_some_and(|path| {
+            !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+/// Emit a notification signal file for a project/agent.
+#[must_use]
+pub fn emit_notification_signal(
+    config: &Config,
+    project_slug: &str,
+    agent_name: &str,
+    message_metadata: Option<&NotificationMessage>,
+) -> SignalEmitOutcome {
+    if !config.notifications_enabled {
+        return SignalEmitOutcome::Disabled;
+    }
+    let Some(signal_path) = notification_signal_path(config, project_slug, agent_name) else {
+        return SignalEmitOutcome::InvalidTarget;
+    };
+    let parent = signal_path.parent().unwrap_or(Path::new("."));
+    if path_existing_prefix_has_symlink(parent).unwrap_or(true)
+        || fs::create_dir_all(parent).is_err()
+    {
+        return SignalEmitOutcome::WriteFailed;
+    }
+    let Ok(_guard) = lock_notification_signal(&signal_path, SIGNAL_EMIT_LOCK_WAIT) else {
+        return SignalEmitOutcome::WriteFailed;
+    };
+    let Ok(signal) = notification_signal_metadata(&signal_path) else {
+        return SignalEmitOutcome::WriteFailed;
+    };
+    // The file is the debounce state, including across processes. A missing
+    // file always permits the next committed delivery to publish.
+    let debounce = Duration::from_millis(config.notifications_debounce_ms);
+    if !debounce.is_zero()
+        && signal
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < debounce)
+    {
+        return SignalEmitOutcome::Debounced;
+    }
 
     let mut signal_data = serde_json::json!({
         "timestamp": Utc::now().to_rfc3339(),
@@ -12912,13 +14262,15 @@ pub fn emit_notification_signal(
         });
     }
 
-    if let Ok(()) = write_json(&signal_path, &signal_data, false) {
+    // These files are outside archive publication. Reuse the atomic staging
+    // and rename without taking the archive mutation fence.
+    let result = (|| {
+        let content = serde_json::to_vec_pretty(&signal_data)?;
+        publish_atomic_write(&signal_path, &content, false)
+    })();
+    if result.is_ok() {
         SignalEmitOutcome::Emitted
     } else {
-        let mut map = signal_debounce().lock();
-        if map.get(&key).copied() == Some(now_ms) {
-            map.remove(&key);
-        }
         SignalEmitOutcome::WriteFailed
     }
 }
@@ -12930,59 +14282,56 @@ pub fn clear_notification_signal(
     project_slug: &str,
     agent_name: &str,
 ) -> SignalClearOutcome {
-    // No archive mutation guard: a signal file is a wake-up hint outside the
-    // Git archive, and fetch_inbox calls this on every read. Holding the global
-    // publication fence here queued inbox reads behind whole write-behind
-    // batches, 25-30 s under load (br-kp1in.13).
+    clear_notification_signal_if(config, project_slug, agent_name, || true)
+}
+
+/// Clear an existing signal only if the caller confirms it is safe while
+/// publication is excluded. The callback must run synchronously and should
+/// return false if it cannot establish that the inbox is drained.
+#[must_use]
+pub fn clear_notification_signal_if(
+    config: &Config,
+    project_slug: &str,
+    agent_name: &str,
+    can_clear: impl FnOnce() -> bool,
+) -> SignalClearOutcome {
     if !config.notifications_enabled {
         return SignalClearOutcome::Disabled;
     }
 
-    // Reject path-traversal characters and dot-prefix names.
-    if project_slug.trim().is_empty()
-        || agent_name.trim().is_empty()
-        || project_slug.contains('/')
-        || project_slug.contains('\\')
-        || project_slug.contains("..")
-        || project_slug == "."
-        || project_slug.starts_with('.')
-        || agent_name.contains('/')
-        || agent_name.contains('\\')
-        || agent_name.contains("..")
-        || agent_name == "."
-        || agent_name.starts_with('.')
-    {
+    let Some(signal_path) = notification_signal_path(config, project_slug, agent_name) else {
         return SignalClearOutcome::InvalidTarget;
-    }
-
-    let signal_path = config
-        .notifications_signals_dir
-        .join("projects")
-        .join(project_slug)
-        .join("agents")
-        .join(format!("{agent_name}.signal"));
-    let signal_key = signal_debounce_key(config, project_slug, agent_name);
+    };
     let parent = signal_path.parent().unwrap_or(Path::new("."));
 
     if path_existing_prefix_has_symlink(parent).unwrap_or(true) {
         return SignalClearOutcome::RemoveFailed;
     }
-    if let Ok(meta) = fs::symlink_metadata(&signal_path)
-        && meta.file_type().is_symlink()
-    {
-        return SignalClearOutcome::RemoveFailed;
+    match notification_signal_metadata(&signal_path) {
+        Ok(None) => return SignalClearOutcome::Missing,
+        Err(_) => return SignalClearOutcome::RemoveFailed,
+        Ok(Some(_)) => {}
     }
-
-    if !signal_path.exists() {
-        signal_debounce().lock().remove(&signal_key);
-        return SignalClearOutcome::Missing;
+    let started = Instant::now();
+    let _guard = match lock_notification_signal(&signal_path, Duration::ZERO) {
+        Ok(guard) => guard,
+        Err(err) if signal_lock_contended(&err) => return SignalClearOutcome::Retained,
+        Err(_) => return SignalClearOutcome::RemoveFailed,
+    };
+    match notification_signal_metadata(&signal_path) {
+        Ok(None) => return SignalClearOutcome::Missing,
+        Err(_) => return SignalClearOutcome::RemoveFailed,
+        Ok(Some(_)) => {}
+    }
+    // A slow probe should leave the wakeup in place, including for writers
+    // that may have exhausted their lock wait while it ran.
+    if !can_clear() || started.elapsed() >= SIGNAL_CLEAR_BUDGET {
+        return SignalClearOutcome::Retained;
     }
 
     match fs::remove_file(&signal_path) {
-        Ok(()) => {
-            signal_debounce().lock().remove(&signal_key);
-            SignalClearOutcome::Cleared
-        }
+        Ok(()) => SignalClearOutcome::Cleared,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SignalClearOutcome::Missing,
         Err(_) => SignalClearOutcome::RemoveFailed,
     }
 }
@@ -14863,8 +16212,29 @@ fn mark_archive_index_pending(state: &mut ArchiveIndexSyncState, git_dir: &Path,
         });
 }
 
+/// Keep a failed attempt owed without treating its retry as a new commit.
+/// Commits arriving while the index was being synchronized retain their newer
+/// quiet-period deadline, while the original lag bound remains in force.
+fn restore_archive_index_pending(
+    state: &mut ArchiveIndexSyncState,
+    git_dir: &Path,
+    attempted: ArchiveIndexLag,
+) {
+    state
+        .pending
+        .entry(git_dir.to_path_buf())
+        .and_modify(|pending| {
+            pending.since = pending.since.min(attempted.since);
+            pending.last_commit = pending.last_commit.max(attempted.last_commit);
+        })
+        .or_insert(attempted);
+}
+
 static ARCHIVE_INDEX_SYNC: LazyLock<(Mutex<ArchiveIndexSyncState>, Condvar)> =
     LazyLock::new(|| (Mutex::new(ArchiveIndexSyncState::default()), Condvar::new()));
+
+#[cfg(test)]
+type ArchiveIndexSyncAfterLockTestHook = Box<dyn FnMut(&Path)>;
 
 #[cfg(test)]
 thread_local! {
@@ -14872,6 +16242,8 @@ thread_local! {
     /// fixtures always find a current `.git/index`. Tests of the background
     /// contract switch this off for their thread.
     static ARCHIVE_INDEX_SYNC_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static ARCHIVE_INDEX_SYNC_AFTER_LOCK_TEST_HOOK:
+        std::cell::RefCell<Option<ArchiveIndexSyncAfterLockTestHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Mark `git_dir`'s shared index as behind HEAD and wake the sync worker.
@@ -14963,7 +16335,7 @@ fn archive_index_sync_backoff(elapsed: Duration) -> Duration {
 fn archive_index_sync_worker() {
     let (state_lock, wake) = &*ARCHIVE_INDEX_SYNC;
     loop {
-        let git_dir = {
+        let (git_dir, attempted) = {
             let mut state = state_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -14973,9 +16345,12 @@ fn archive_index_sync_worker() {
                 }
                 match next_archive_index_sync(&state, Instant::now()) {
                     Ok(git_dir) => {
-                        state.pending.remove(&git_dir);
+                        let attempted = state
+                            .pending
+                            .remove(&git_dir)
+                            .expect("selected archive index sync must be pending");
                         state.in_flight = true;
-                        break git_dir;
+                        break (git_dir, attempted);
                     }
                     Err(Some(wait)) => {
                         state = wake
@@ -15007,17 +16382,21 @@ fn archive_index_sync_worker() {
             git_dir.clone(),
             Instant::now() + archive_index_sync_backoff(started.elapsed()),
         );
+        // Only a settled sync discharges this attempt. Contention, ordinary
+        // I/O/Git failures, and caught panics all leave the index work owed.
+        // Reuse one pending entry and the normal rewrite backoff: recovery
+        // needs no further commit and cannot spin while a failure persists.
+        if !matches!(&result, Ok(ArchiveIndexSync::Settled)) {
+            restore_archive_index_pending(&mut state, &git_dir, attempted);
+        }
         match result {
             Ok(ArchiveIndexSync::Settled) => {
                 state.warned.remove(&git_dir);
             }
-            // Someone else holds the lock: this commit's sync is still owed.
-            Ok(ArchiveIndexSync::Locked) => {
-                mark_archive_index_pending(&mut state, &git_dir, Instant::now());
-            }
+            Ok(ArchiveIndexSync::Locked) => {}
             Err(error) if state.warned.insert(git_dir.clone()) => tracing::warn!(
                 git_dir = %git_dir.display(),
-                "could not bring the archive's .git/index up to HEAD: {error}; repeats are logged at debug level until it succeeds"
+                "could not bring the archive's .git/index up to HEAD: {error}; retaining for retry, repeats are logged at debug level until it succeeds"
             ),
             Err(error) => tracing::debug!(
                 git_dir = %git_dir.display(),
@@ -15073,17 +16452,8 @@ fn write_archive_index_sync_record(
     tree: git2::Oid,
     identity: &str,
 ) -> std::io::Result<()> {
-    let seq = ARCHIVE_EPOCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = git_dir.join(format!(
-        "{ARCHIVE_INDEX_SYNC_FILE_NAME}.tmp-{}-{seq}",
-        std::process::id()
-    ));
     let content = format!("{ARCHIVE_INDEX_SYNC_FORMAT_VERSION}\n{tree}\n{identity}\n");
-    fs::write(&tmp, content)
-        .and_then(|()| fs::rename(&tmp, git_dir.join(ARCHIVE_INDEX_SYNC_FILE_NAME)))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })
+    write_archive_control_file(git_dir, ARCHIVE_INDEX_SYNC_FILE_NAME, content.as_bytes())
 }
 
 /// Whether `tree` is the tree of `head` or of one of its recent first-parent
@@ -15131,9 +16501,201 @@ enum ArchiveIndexSync {
     Locked,
 }
 
-/// Age after which an `index.lock` whose owner is gone may be reclaimed: the
-/// rule commits apply on their first retry.
-const ARCHIVE_INDEX_SYNC_STALE_LOCK_SECS: f64 = 30.0;
+const INDEX_SYNC_LOCK_WITNESS_PREFIX: &str = "am-index-sync-lock-v1 ";
+const INDEX_SYNC_OWNER_MAX_BYTES: u64 = 1024;
+
+/// Bind a sync's ownership to its opened lock, including writes and metadata
+/// changes. An old advisory PID file cannot identify a later Git writer's lock.
+fn index_sync_lock_witness(file: &fs::File) -> std::io::Result<String> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(
+            "index sync lock is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(format!(
+            "unix:{}:{}:{}:{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        let (volume, index) = mcp_agent_mail_core::disk::windows_file_identity(file)?;
+        Ok(format!(
+            "windows:{volume}:{index}:{}:{}:{}",
+            metadata.len(),
+            metadata.creation_time(),
+            metadata.last_write_time(),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "index sync cannot establish file identity on this platform",
+    ))
+}
+
+fn index_sync_lock_witness_at(path: &Path) -> std::io::Result<String> {
+    index_sync_lock_witness(&mcp_agent_mail_core::disk::open_regular_file_no_follow(
+        path,
+    )?)
+}
+
+/// Only positive process evidence authorizes automatic reclamation. Permission
+/// and I/O errors are inconclusive; portable explicit cleanup keeps its policy.
+fn index_sync_owner_is_gone(pid: u32, expected_ticks: u64) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        // Signal zero asks the kernel about ownership without signalling the
+        // process. Only ESRCH proves absence; EPERM and all other errors fail
+        // closed. Linux can additionally prove that a live PID was recycled.
+        match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+            Err(nix::errno::Errno::ESRCH) => true,
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    expected_ticks > 0
+                        && process_start_ticks(pid as u32)
+                            .is_some_and(|actual| actual != expected_ticks)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = expected_ticks;
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No positive native ownership probe is available here. In particular,
+        // Windows must not infer abandonment from the age of an owner record.
+        let _ = (pid, expected_ticks);
+        false
+    }
+}
+
+/// Background housekeeping reclaims only a sync's exact witnessed lock whose
+/// recorded process is provably gone. Legacy owner files are advisory: ordinary
+/// commit attempts write them before acquiring a lock. They cannot authorize
+/// removal of a concurrent external Git writer's lock, however old it is.
+fn reclaim_abandoned_index_sync_lock(repo_root: &Path) -> bool {
+    let Some((_, owner_path)) = git_index_lock_paths_checked(repo_root) else {
+        return false;
+    };
+    let Ok(owner_file) = mcp_agent_mail_core::disk::open_regular_file_no_follow(&owner_path) else {
+        return false;
+    };
+    reclaim_index_sync_lock_with_owner(repo_root, owner_file)
+}
+
+fn reclaim_index_sync_lock_with_owner(repo_root: &Path, owner_file: fs::File) -> bool {
+    // Two automatic cleaners must not both approve the same abandoned pair,
+    // then let the later unlink hit a newly acquired lock. Claim its retained
+    // owner descriptor without waiting; keep that claim through removal.
+    if fs2::FileExt::try_lock_exclusive(&owner_file).is_err() {
+        return false;
+    }
+    let Some((lock_path, owner_path)) = git_index_lock_paths_checked(repo_root) else {
+        return false;
+    };
+    let Ok(owner_identity) = index_sync_lock_witness(&owner_file) else {
+        return false;
+    };
+    if index_sync_lock_witness_at(&owner_path).ok().as_ref() != Some(&owner_identity) {
+        // Another cleaner may have released this old descriptor's lock before
+        // we claimed it; it must still be the currently named owner file.
+        return false;
+    }
+    if !path_is_nonsymlink_file(&lock_path) {
+        return false;
+    }
+    let Some(identity) = git_lock_identity(&lock_path) else {
+        return false;
+    };
+    let mut owner = Vec::new();
+    if (&owner_file)
+        .take(INDEX_SYNC_OWNER_MAX_BYTES + 1)
+        .read_to_end(&mut owner)
+        .is_err()
+        || owner.len() as u64 > INDEX_SYNC_OWNER_MAX_BYTES
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&owner) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(pid_text) = lines.next() else {
+        return false;
+    };
+    let Some(pid) = pid_text.trim().parse::<u32>().ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    if lines
+        .next()
+        .and_then(|timestamp| timestamp.trim().parse::<u64>().ok())
+        .is_none()
+    {
+        return false;
+    }
+    let Some(expected_ticks) = lines
+        .next()
+        .and_then(|ticks| ticks.trim().parse::<u64>().ok())
+    else {
+        return false;
+    };
+    let Some(witness) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(INDEX_SYNC_LOCK_WITNESS_PREFIX))
+    else {
+        return false;
+    };
+    if lines.next().is_some()
+        || index_sync_lock_witness_at(&lock_path).ok().as_deref() != Some(witness)
+        || !index_sync_owner_is_gone(pid, expected_ticks)
+    {
+        return false;
+    }
+    // Revalidate both complete pieces of evidence immediately before the
+    // existing conditional removal primitive's final PID/file identity checks.
+    if mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        &owner_path,
+        INDEX_SYNC_OWNER_MAX_BYTES,
+    )
+    .ok()
+    .as_ref()
+        != Some(&owner)
+        || index_sync_lock_witness_at(&owner_path).ok().as_ref() != Some(&owner_identity)
+        || index_sync_lock_witness(&owner_file).ok().as_ref() != Some(&owner_identity)
+        || index_sync_lock_witness_at(&lock_path).ok().as_deref() != Some(witness)
+    {
+        return false;
+    }
+    remove_verified_stale_pair(
+        &lock_path,
+        &owner_path,
+        Some(&identity),
+        Some(pid_text.trim()),
+    )
+}
 
 fn create_index_lock(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new()
@@ -15142,13 +16704,90 @@ fn create_index_lock(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
-/// Removes this process's `index.lock.owner` record when dropped.
-struct IndexLockOwner<'a>(Option<&'a Path>);
+fn write_index_sync_lock_witness(
+    repo_root: &Path,
+    lock: &fs::File,
+    pid: u32,
+    start_ticks: u64,
+) -> std::io::Result<Vec<u8>> {
+    let (lock_path, owner_path) = git_index_lock_paths_checked(repo_root)
+        .ok_or_else(|| std::io::Error::other("unsafe index sync owner path"))?;
+    let witness = index_sync_lock_witness(lock)?;
+    if index_sync_lock_witness_at(&lock_path)? != witness {
+        return Err(std::io::Error::other(
+            "index sync no longer owns the lock path",
+        ));
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let bytes =
+        format!("{pid}\n{timestamp}\n{start_ticks}\n{INDEX_SYNC_LOCK_WITNESS_PREFIX}{witness}\n")
+            .into_bytes();
+    // This maintenance runs outside the archive fence. Publish a private owner
+    // candidate directly; the ordinary archive atomic writer takes that fence.
+    let mut staged = tempfile::NamedTempFile::new_in(owner_path.parent().unwrap())?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    if index_sync_lock_witness_at(&lock_path)? != witness
+        || path_existing_prefix_has_symlink(&owner_path).unwrap_or(true)
+    {
+        return Err(std::io::Error::other(
+            "index sync ownership changed before recording",
+        ));
+    }
+    staged.persist(&owner_path).map_err(|error| error.error)?;
+    Ok(bytes)
+}
 
-impl Drop for IndexLockOwner<'_> {
+/// Remove only the exact sync record we published, before releasing our lock.
+/// An ordinary commit may write an advisory owner while sync runs outside the
+/// fence; it is not this guard's record to remove.
+struct IndexSyncLockOwner<'a> {
+    root: Option<&'a Path>,
+    recorded: Option<Vec<u8>>,
+}
+
+impl<'a> IndexSyncLockOwner<'a> {
+    fn new(root: Option<&'a Path>, lock: &fs::File) -> Self {
+        let mut owner = Self {
+            root,
+            recorded: None,
+        };
+        owner.refresh(lock);
+        owner
+    }
+
+    fn refresh(&mut self, lock: &fs::File) {
+        let Some(root) = self.root else { return };
+        match write_index_sync_lock_witness(
+            root,
+            lock,
+            std::process::id(),
+            process_start_ticks(std::process::id()).unwrap_or(0),
+        ) {
+            Ok(bytes) => self.recorded = Some(bytes),
+            Err(error) => tracing::debug!(
+                "could not witness index sync ownership; abandoned lock will require explicit cleanup: {error}"
+            ),
+        }
+    }
+}
+
+impl Drop for IndexSyncLockOwner<'_> {
     fn drop(&mut self) {
-        if let Some(repo_root) = self.0 {
-            remove_lock_owner(repo_root);
+        if let (Some(root), Some(expected)) = (self.root, self.recorded.as_ref())
+            && let Some((_, owner_path)) = git_index_lock_paths_checked(root)
+            && mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+                &owner_path,
+                INDEX_SYNC_OWNER_MAX_BYTES,
+            )
+            .ok()
+            .as_ref()
+                == Some(expected)
+        {
+            let _ = fs::remove_file(owner_path);
         }
     }
 }
@@ -15186,9 +16825,9 @@ fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             // A process that exited mid-sync never releases its lock, which
             // would block every later sync and every archive read stamp.
-            let reclaimed = repo_root.as_deref().is_some_and(|root| {
-                try_clean_stale_git_lock(root, ARCHIVE_INDEX_SYNC_STALE_LOCK_SECS)
-            });
+            let reclaimed = repo_root
+                .as_deref()
+                .is_some_and(reclaim_abandoned_index_sync_lock);
             match reclaimed.then(|| create_index_lock(&lock_path)) {
                 Some(Ok(file)) => file,
                 Some(Err(error)) if error.kind() != std::io::ErrorKind::AlreadyExists => {
@@ -15208,10 +16847,13 @@ fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
     // Written only once the lock is ours and declared after it, so it is
     // removed before the lock is released on every path: it can never erase
     // the record of whoever takes the lock next.
-    if let Some(root) = repo_root.as_deref() {
-        write_lock_owner(root);
-    }
-    let owner = IndexLockOwner(repo_root.as_deref());
+    let mut owner = IndexSyncLockOwner::new(repo_root.as_deref(), lock.as_file());
+    #[cfg(test)]
+    ARCHIVE_INDEX_SYNC_AFTER_LOCK_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(git_dir);
+        }
+    });
     // HEAD is read under the lock, so a slow sync cannot publish a tree older
     // than one another writer synced while this one waited.
     let Some(head_oid) = resolve_head_commit_oid(&repo)? else {
@@ -15309,6 +16951,9 @@ fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
     )?;
     lock.write_all(&bytes)?;
     lock.as_file().sync_all()?;
+    // A crash during a partial write changes the witness and is left for
+    // explicit cleanup. Only the fully written/synced lock gets fresh proof.
+    owner.refresh(lock.as_file());
     // A rename keeps inode, length and mtime, so this is the identity the
     // published index will have.
     let written = archive_index_file_identity(&lock.as_file().metadata()?);
@@ -15396,8 +17041,18 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
 
-        // Respect .gitignore, add all changes under the workdir.
-        index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
+        // Recovery state has its own publication lock and must bind active.json
+        // to one complete baseline. Keep its previously committed tree intact;
+        // the dedicated publisher handles new state and excludes runtime locks
+        // and interrupted temporary files even under coalescer overload.
+        let mut include_path = |path: &Path, _matched: &[u8]| {
+            i32::from(path.starts_with(mcp_agent_mail_db::recovery_state::DIRECTORY))
+        };
+        index.add_all(
+            ["*"].iter(),
+            IndexAddOption::DEFAULT,
+            Some(&mut include_path),
+        )?;
 
         Ok(Some(index.write_tree()?))
     })?;
@@ -15664,6 +17319,10 @@ fn atomic_write_bytes(path: &Path, data: &[u8], sync: bool) -> Result<()> {
     #[cfg(test)]
     let _test_guard = atomic_write_test_guard();
 
+    publish_atomic_write(path, data, sync)
+}
+
+fn publish_atomic_write(path: &Path, data: &[u8], sync: bool) -> Result<()> {
     let tmp_path = stage_atomic_write(path, data, sync)?;
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -16017,10 +17676,14 @@ fn archive_project_root_checked(archive: &ProjectArchive) -> Result<PathBuf> {
 fn archive_project_root_canonical_checked(archive: &ProjectArchive) -> Result<PathBuf> {
     let project_root = archive_project_root_checked(archive)?;
     canonicalize_with_existing_prefix(&project_root).map_err(|err| {
-        StorageError::InvalidPath(format!(
-            "project archive root is not accessible: {} ({err})",
-            project_root.display()
-        ))
+        recovery::contextual_io_error(
+            format!(
+                "project archive root is not accessible: {} ({err})",
+                project_root.display()
+            ),
+            err,
+        )
+        .into()
     })
 }
 
@@ -16307,11 +17970,34 @@ pub fn check_archive_consistency(
     storage_root: &Path,
     messages: &[ConsistencyMessageRef],
 ) -> ConsistencyReport {
+    check_archive_consistency_with_checkpoint(storage_root, messages, &|| Ok(()))
+        .expect("an uncancellable archive consistency scan cannot be interrupted")
+}
+
+/// Check archive references until startup shutdown is requested. Interrupted
+/// scans return an error instead of publishing a partial missing-file metric.
+pub fn check_archive_consistency_cancellable(
+    storage_root: &Path,
+    messages: &[ConsistencyMessageRef],
+    cancelled: &AtomicBool,
+) -> std::io::Result<ConsistencyReport> {
+    check_archive_consistency_with_checkpoint(storage_root, messages, &|| {
+        archive_scan_checkpoint(cancelled)
+    })
+}
+
+fn check_archive_consistency_with_checkpoint(
+    storage_root: &Path,
+    messages: &[ConsistencyMessageRef],
+    checkpoint: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<ConsistencyReport> {
+    checkpoint()?;
     let mut found = 0usize;
     let mut missing = 0usize;
     let mut missing_ids: Vec<i64> = Vec::new();
 
     for msg in messages {
+        checkpoint()?;
         let project_slug = if let Ok(project_slug) =
             validate_archive_component("project slug", &msg.project_slug)
         {
@@ -16344,10 +18030,14 @@ pub fn check_archive_consistency(
         let fallback_subject_marker = format!("__{subject_slug}");
 
         let messages_dir = project_dir.join("messages").join(&year).join(&month);
+        // Native writers use second-resolution UTC filenames. Probe that
+        // exact path first: enumerating a populated month for every recent
+        // message turns a 100-row startup sample into 100 directory walks.
+        let canonical_name = format!("{iso_prefix}Z__{subject_slug}__{}.md", msg.message_id);
 
         // Look for a file matching the pattern: {iso}__{slug}__{id}.md
-        // We check both the computed path and do a directory scan fallback
-        // because the archive ID suffix can vary.
+        // Other timestamp spellings and archive ID suffixes retain the
+        // directory scan fallback.
         //
         // After `doctor reconstruct`, DB IDs may have been remapped from
         // canonical frontmatter IDs, so the `__{id}.md` suffix in the
@@ -16358,31 +18048,45 @@ pub fn check_archive_consistency(
         // See: https://github.com/Dicklesworthstone/mcp_agent_mail_rust/issues/10
         let found_file = if path_existing_prefix_has_symlink(&messages_dir).unwrap_or(true) {
             false
+        } else if validate_archive_component("message filename", &canonical_name).is_ok()
+            && path_is_nonsymlink_file(&messages_dir.join(&canonical_name))
+        {
+            true
         } else if path_is_nonsymlink_dir(&messages_dir) {
             let id_suffix = format!("__{}.md", msg.message_id);
             match std::fs::read_dir(&messages_dir) {
-                Ok(entries) => entries.flatten().any(|entry| {
-                    let Ok(file_type) = entry.file_type() else {
-                        return false;
-                    };
-                    if file_type.is_symlink() || !file_type.is_file() {
-                        return false;
+                Ok(entries) => {
+                    let mut found_file = false;
+                    for entry in entries.flatten() {
+                        checkpoint()?;
+                        let Ok(file_type) = entry.file_type() else {
+                            continue;
+                        };
+                        if file_type.is_symlink() || !file_type.is_file() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        // Primary match: timestamp prefix + exact DB ID suffix
+                        if name_str.starts_with(&iso_prefix) && name_str.ends_with(&id_suffix) {
+                            found_file = true;
+                            break;
+                        }
+                        checkpoint()?;
+                        if archive_fallback_matches_message_ref(
+                            &path,
+                            &name_str,
+                            msg,
+                            &iso_prefix,
+                            &fallback_subject_marker,
+                        ) {
+                            found_file = true;
+                            break;
+                        }
                     }
-                    let path = entry.path();
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    // Primary match: timestamp prefix + exact DB ID suffix
-                    if name_str.starts_with(&iso_prefix) && name_str.ends_with(&id_suffix) {
-                        return true;
-                    }
-                    archive_fallback_matches_message_ref(
-                        &path,
-                        &name_str,
-                        msg,
-                        &iso_prefix,
-                        &fallback_subject_marker,
-                    )
-                }),
+                    found_file
+                }
                 Err(_) => false,
             }
         } else {
@@ -16399,18 +18103,19 @@ pub fn check_archive_consistency(
         }
     }
 
-    // Update global metrics
+    checkpoint()?;
+    // Only a complete scan may update the missing-file metric.
     mcp_agent_mail_core::global_metrics()
         .storage
         .needs_reindex_total
         .store(missing as u64);
 
-    ConsistencyReport {
+    Ok(ConsistencyReport {
         sampled: messages.len(),
         found,
         missing,
         missing_ids,
-    }
+    })
 }
 
 fn archive_filename_timestamp_prefix(iso: &str) -> String {
@@ -17059,10 +18764,6 @@ mod tests {
         assert!(unknown.contains("an unrecorded holder"), "{unknown}");
     }
 
-    /// br-kp1in.13: fetch_inbox clears a notification signal on every read, and
-    /// a cached directory is no mutation. Neither may queue behind the global
-    /// publication fence that a draining write-behind batch holds (observed:
-    /// inbox reads waiting 25-30 s); a real archive mutation still waits.
     #[test]
     fn oldest_fence_wait_is_the_earliest_start_not_the_lowest_sequence() {
         assert_eq!(oldest_fence_wait_start(&BTreeMap::new()), 0);
@@ -17107,7 +18808,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_clears_and_cached_dirs_do_not_wait_for_a_held_fence() {
+    fn signal_io_and_cached_dirs_do_not_wait_for_a_held_fence() {
         let tmp = TempDir::new().unwrap();
         let cached_dir = tmp.path().join("cached");
         ensure_dir(&cached_dir).expect("create and cache the directory");
@@ -17138,8 +18839,10 @@ mod tests {
                 config.notifications_enabled = enabled;
                 outcomes.push(clear_notification_signal(&config, "proj", "BlueLake"));
             }
+            // First delivery creates an uncached directory under a new project.
+            let emitted = emit_notification_signal(&config, "cold-project", "BlueLake", None);
             ensure_dir(&cached_dir).expect("cached directory");
-            done_tx.send(outcomes).expect("report outcomes");
+            done_tx.send((outcomes, emitted)).expect("report outcomes");
         });
         let outcomes = done_rx.recv_timeout(Duration::from_secs(5));
 
@@ -17158,10 +18861,13 @@ mod tests {
         mutator.join().expect("mutator thread");
         probe.join().expect("probe thread");
 
+        let (clears, emitted) =
+            outcomes.expect("signal I/O and a cached ensure_dir must finish under the fence");
         assert_eq!(
-            outcomes.expect("signal clears and a cached ensure_dir must not wait for the fence"),
+            clears,
             vec![SignalClearOutcome::Disabled, SignalClearOutcome::Cleared]
         );
+        assert_eq!(emitted, SignalEmitOutcome::Emitted);
         assert!(!signal.exists(), "the enabled clear removed the signal");
         assert!(
             mutation_waited,
@@ -17404,7 +19110,7 @@ mod tests {
         let config = test_config(tmp.path());
         let archive = ensure_archive(&config, "proj").unwrap();
 
-        write_project_metadata_with_config(&archive, &config, "/tmp/proj").unwrap();
+        write_project_metadata_with_config(&archive, &config, "/tmp/proj", 42, 123).unwrap();
         let metadata_path = archive.root.join("project.json");
         assert!(metadata_path.exists());
 
@@ -17412,9 +19118,358 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
         assert_eq!(metadata["slug"], "proj");
         assert_eq!(metadata["human_key"], "/tmp/proj");
+        assert_eq!(metadata["id"], 42);
+        assert_eq!(metadata["created_at"], 123);
 
         // Rewriting with the same data should remain a no-op and still succeed.
-        write_project_metadata_with_config(&archive, &config, "/tmp/proj").unwrap();
+        write_project_metadata_with_config(&archive, &config, "/tmp/proj", 42, 123).unwrap();
+    }
+
+    #[test]
+    fn gh404_flush_commits_complete_recovery_state_without_runtime_files() {
+        const CHILD: &str = "AM_TEST_GH404_RECOVERY_PUBLICATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The pending recovery queue and commit workers are process-wide.
+            // Other parallel libtests must not consume this test's publication
+            // before we can assert that one commit contains the entire state.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::gh404_flush_commits_complete_recovery_state_without_runtime_files",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "recovery publication failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state::{self, RecoveryRecord};
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp.path().join("archive"));
+        let archive = ensure_archive(&config, "receiver").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let before = repo.head().unwrap().target().unwrap();
+        assert!(COMMIT_COALESCER.get().is_none());
+
+        // Use the actual canonical schema and durable publication APIs. The
+        // baseline intentionally precedes the read/ACK and contact decision.
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+             (7,'sender','/work/sender',1),(19,'receiver','/work/receiver',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (17,7,'BlueLake','codex','test',1,1),(29,19,'RedFox','codex','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) VALUES \
+             (41,19,17,'Publication regression','Retain receipt state',100); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES (41,29,'to'); \
+             INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+             VALUES (93,7,17,19,29,'pending','review',10,20);",
+        )
+        .unwrap();
+        let manifest = recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        conn.execute_raw(
+            "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=41; \
+             UPDATE agent_links SET status='blocked',updated_ts=30 WHERE id=93;",
+        )
+        .unwrap();
+        recovery_state::persist_receipts(&conn, &config.storage_root, 29, &[41]).unwrap();
+        recovery_state::persist_contact(&conn, &config.storage_root, 17, 29).unwrap();
+        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&config.storage_root, 321)
+            .unwrap();
+        drop(conn);
+
+        let generation = format!("recovery-state/g{}", manifest.generation);
+        let generation_path = config.storage_root.join(&generation);
+        let mut expected = vec![
+            "recovery-state/active.json".to_string(),
+            "recovery-state/delivery-cursor.json".to_string(),
+            format!("{generation}/baseline.jsonl"),
+        ];
+        for entry in fs::read_dir(&generation_path).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("receipt-") || name.starts_with("contact-") {
+                expected.push(format!("{generation}/{name}"));
+            }
+        }
+        assert_eq!(expected.len(), 5, "baseline plus both incremental records");
+        let untracked = [
+            "recovery-state/.state.lock".to_string(),
+            "recovery-state/delivery-cursor.lock".to_string(),
+            "recovery-state/.active.json.incomplete.tmp".to_string(),
+            format!("{generation}/.receipt-incomplete.tmp"),
+            "recovery-state/unpublished.json".to_string(),
+        ];
+        assert!(config.storage_root.join(&untracked[0]).is_file());
+        assert!(config.storage_root.join(&untracked[1]).is_file());
+        for path in &untracked[2..] {
+            fs::write(config.storage_root.join(path), b"unfinished publication").unwrap();
+        }
+        assert_eq!(repo.head().unwrap().target().unwrap(), before);
+
+        // A one-shot CLI flush must publish even without starting workers or
+        // receiving a later message that could wake the ordinary queue.
+        flush_async_commits();
+        assert!(COMMIT_COALESCER.get().is_none());
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(commit.parent_id(0).unwrap(), before);
+        let tree = commit.tree().unwrap();
+        for path in &expected {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(config.storage_root.join(path)).unwrap(),
+                "committed recovery bytes for {path}"
+            );
+        }
+        for path in &untracked {
+            assert!(
+                tree.get_path(Path::new(path)).is_err(),
+                "runtime file {path}"
+            );
+        }
+
+        // The overload fallback snapshots ordinary archive files but cannot
+        // bypass the recovery publisher or accidentally commit runtime state.
+        fs::write(
+            config.storage_root.join("publication-control.txt"),
+            b"ordinary archive file",
+        )
+        .unwrap();
+        commit_all(&repo, &config, "overload publication regression").unwrap();
+        let overload = repo.head().unwrap().peel_to_commit().unwrap();
+        let overload_tree = overload.tree().unwrap();
+        assert!(
+            overload_tree
+                .get_path(Path::new("publication-control.txt"))
+                .is_ok()
+        );
+        for path in &untracked {
+            assert!(
+                overload_tree.get_path(Path::new(path)).is_err(),
+                "runtime file {path}"
+            );
+        }
+
+        // A fresh checkout contains the entire proof independently of the
+        // source database and working files, including the latest decisions.
+        let recovered_root = tmp.path().join("recovered");
+        let cloned =
+            Repository::clone(config.storage_root.to_str().unwrap(), &recovered_root).unwrap();
+        drop(cloned);
+        let mut records = Vec::new();
+        let recovered_manifest = recovery_state::visit_records(&recovered_root, |record| {
+            records.push(record);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered_manifest, manifest);
+        assert!(records.iter().any(|record| matches!(record,
+            RecoveryRecord::Receipt(receipt)
+                if receipt.message_id == 41 && receipt.agent.id == 29
+                    && receipt.read_ts == Some(111) && receipt.ack_ts == Some(222)
+        )));
+        assert!(
+            matches!(records.iter().rev().find(|record| matches!(record, RecoveryRecord::Contact(_))),
+                Some(RecoveryRecord::Contact(contact)) if contact.status == "blocked"
+            )
+        );
+        let cursor: serde_json::Value = serde_json::from_slice(
+            &fs::read(recovered_root.join("recovery-state/delivery-cursor.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cursor["issued_through"], 321);
+    }
+
+    #[test]
+    fn gh404_git_publication_keeps_exited_producer_receipts_with_their_witness() {
+        const MODE: &str = "AM_TEST_GH404_GIT_DEBT_MODE";
+        const ROOT: &str = "AM_TEST_GH404_GIT_DEBT_ROOT";
+        const DATABASE: &str = "AM_TEST_GH404_GIT_DEBT_DATABASE";
+        const NAME: &str =
+            "tests::gh404_git_publication_keeps_exited_producer_receipts_with_their_witness";
+        let mode = std::env::var(MODE);
+        if mode.is_err() {
+            // Isolate process-wide coalescer hints from parallel libtests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, "observer")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "cross-process recovery publication failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state::{self, RecoveryRecord};
+        if matches!(mode.as_deref(), Ok("producer")) {
+            let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+            let database = PathBuf::from(std::env::var_os(DATABASE).unwrap());
+            let conn =
+                mcp_agent_mail_db::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=41; \
+                 UPDATE project_mailbox_receipts SET read_ts=333,ack_ts=444 WHERE message_id=52; \
+                 UPDATE agent_links SET status='blocked',updated_ts=30 WHERE id=93;",
+            )
+            .unwrap();
+            recovery_state::persist_receipts(&conn, &root, 29, &[41, 52]).unwrap();
+            recovery_state::persist_contact(&conn, &root, 17, 29).unwrap();
+            assert!(COMMIT_COALESCER.get().is_none());
+            // Exit without flushing. This process's in-memory hints disappear.
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp.path().join("archive"));
+        let archive = ensure_archive(&config, "receiver").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let database = tmp.path().join("mailbox.sqlite3");
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+             (7,'sender','/work/sender',1),(19,'receiver','/work/receiver',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (17,7,'BlueLake','codex','test',1,1),(29,19,'RedFox','codex','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) VALUES \
+             (41,19,17,'Direct receipt','Direct message',100), \
+             (52,19,17,'Shared receipt','Shared message',200); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES (41,29,'to'); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES (52,19,'to',200); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id) VALUES (52,29); \
+             INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+             VALUES (93,7,17,19,29,'pending','review',10,20);",
+        )
+        .unwrap();
+        let manifest = recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        flush_async_commits();
+        drop(conn);
+        let baseline_commit = repo.head().unwrap().target().unwrap();
+
+        // The publisher has already drained an older wakeup hint when a
+        // different process publishes three mutable records and a new witness.
+        recovery_state::note_pending_archive_paths(
+            &config.storage_root,
+            ["recovery-state/active.json".to_string()],
+        );
+        let (_, stale_paths) = recovery_state::take_pending_archive_paths()
+            .into_iter()
+            .find(|(root, _)| root == &config.storage_root)
+            .unwrap();
+        assert_eq!(stale_paths, ["recovery-state/active.json"]);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(MODE, "producer")
+            .env(ROOT, &config.storage_root)
+            .env(DATABASE, &database)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "independent receipt producer failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(repo.head().unwrap().target().unwrap(), baseline_commit);
+        assert!(recovery_state::take_pending_archive_paths().is_empty());
+        let witness = recovery_state::read_revision_witness(&config.storage_root)
+            .unwrap()
+            .unwrap();
+        {
+            let _mutation = ArchiveMutationGuard::begin_at(&config.storage_root);
+            recovery_state::with_archive_publication(
+                &config.storage_root,
+                &stale_paths,
+                |publication| {
+                    let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
+                    commit_paths_with_retry(
+                        &config.storage_root,
+                        &config,
+                        "Publish recovery after producer exit",
+                        &references,
+                    )
+                    .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
+                },
+            )
+            .unwrap();
+        }
+        // Even the generic overload snapshot must keep this runtime outbox out
+        // of Git; a checkout bootstraps its own publication inventory.
+        fs::write(
+            config.storage_root.join("ordinary.txt"),
+            b"ordinary archive bytes",
+        )
+        .unwrap();
+        commit_all(&repo, &config, "Publish ordinary archive bytes").unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("ordinary.txt")).is_ok());
+        assert!(
+            tree.get_path(Path::new("recovery-state/.git-pending.jsonl"))
+                .is_err()
+        );
+
+        let recovered_root = tmp.path().join("recovered");
+        let cloned =
+            Repository::clone(config.storage_root.to_str().unwrap(), &recovered_root).unwrap();
+        drop(cloned);
+        assert_eq!(
+            recovery_state::read_revision_witness(&recovered_root).unwrap(),
+            Some(witness)
+        );
+        let mut records = Vec::new();
+        assert_eq!(
+            recovery_state::visit_records(&recovered_root, |record| {
+                records.push(record);
+                Ok(())
+            })
+            .unwrap(),
+            Some(manifest)
+        );
+        assert!(records.iter().any(|record| matches!(
+            record,
+            RecoveryRecord::Receipt(receipt)
+                if receipt.message_id == 41 && receipt.agent.id == 29
+                    && !receipt.shared
+                    && receipt.read_ts == Some(111) && receipt.ack_ts == Some(222)
+        )));
+        assert!(records.iter().any(|record| matches!(
+            record,
+            RecoveryRecord::Receipt(receipt)
+                if receipt.message_id == 52 && receipt.agent.id == 29
+                    && receipt.shared
+                    && receipt.read_ts == Some(333) && receipt.ack_ts == Some(444)
+        )));
+        assert!(matches!(
+            records.iter().rev().find(|record| matches!(record, RecoveryRecord::Contact(_))),
+            Some(RecoveryRecord::Contact(contact)) if contact.status == "blocked"
+        ));
+        let journal = config
+            .storage_root
+            .join("recovery-state/.git-pending.jsonl");
+        assert!(fs::read(&journal).unwrap().is_empty());
+        for runtime in [
+            "recovery-state/.git-pending.jsonl",
+            "recovery-state/..git-pending.jsonl.123.1.pending",
+        ] {
+            assert!(repo.status_should_ignore(Path::new(runtime)).unwrap());
+        }
     }
 
     #[test]
@@ -17426,7 +19481,7 @@ mod tests {
         let forged_root = tmp.path().join("outside-project");
 
         archive.root = forged_root.clone();
-        write_project_metadata_with_config(&archive, &config, "/tmp/proj").unwrap();
+        write_project_metadata_with_config(&archive, &config, "/tmp/proj", 1, 1).unwrap();
 
         assert!(real_root.join("project.json").exists());
         assert!(
@@ -17451,6 +19506,271 @@ mod tests {
 
         let profile_path = archive.root.join("agents/TestAgent/profile.json");
         assert!(profile_path.exists());
+    }
+
+    fn publication_agent_profile() -> serde_json::Value {
+        serde_json::json!({
+            "name": "BlueLake",
+            "program": "test",
+            "model": "test-model",
+            "task_description": "preserve this identity's history",
+            "inception_ts": "2026-01-01T00:00:00Z",
+            "last_active_ts": "2026-01-02T00:00:00Z",
+            "attachments_policy": "auto",
+            "contact_policy": "auto",
+            "reaper_exempt": false,
+            "retired_at": null,
+            "deregistered_at": null,
+        })
+    }
+
+    fn publication_deregistered_profile() -> serde_json::Value {
+        let mut profile = publication_agent_profile();
+        profile["deregistered_at"] = serde_json::json!("2026-01-03T00:00:00Z");
+        profile["contact_policy"] = serde_json::json!("block_all");
+        profile["task_description"] =
+            serde_json::json!("[DEREGISTERED 2026-01-03T00:00:00Z] preserve history");
+        profile
+    }
+
+    fn committed_publication_profile(archive: &ProjectArchive) -> Vec<u8> {
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let relative = format!("projects/{}/agents/BlueLake/profile.json", archive.slug);
+        let entry = tree.get_path(Path::new(&relative)).unwrap();
+        repo.find_blob(entry.id()).unwrap().content().to_vec()
+    }
+
+    #[test]
+    fn agent_profile_publication_rejects_delayed_active_write_before_reconstruction() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp.path().join("archive"));
+        let archive = ensure_archive(&config, "profile-publication").unwrap();
+        write_project_metadata_with_config(&archive, &config, "/profile-publication", 1, 1)
+            .unwrap();
+
+        // Capture the actual mutable WBQ operation before deregistration. Its
+        // producer can be delayed after committing SQLite but before enqueue,
+        // so acquisition order of the archive locks is not lifecycle order.
+        let delayed = WriteOp::AgentProfile {
+            project_slug: archive.slug.clone(),
+            config: config.clone(),
+            agent_json: publication_agent_profile(),
+        };
+        wbq_execute_op(&delayed, "profile publication regression").unwrap();
+        let deregistered = publication_deregistered_profile();
+        write_agent_profile_with_config(&archive, &config, &deregistered).unwrap();
+        flush_async_commits();
+        let path = archive.root.join("agents/BlueLake/profile.json");
+        let before = fs::read(&path).unwrap();
+        assert_eq!(committed_publication_profile(&archive), before);
+
+        let result = wbq_execute_op(&delayed, "delayed profile publication regression");
+        assert!(
+            result.is_err(),
+            "an old active write must refuse to erase durable deregistration"
+        );
+        flush_async_commits();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(committed_publication_profile(&archive), before);
+
+        // Recovery has no live DB or queued lifecycle write to repair from.
+        // The retained artifact alone must prevent resurrection.
+        let recovered = tmp.path().join("reconstructed.sqlite3");
+        let stats = mcp_agent_mail_db::reconstruct::reconstruct_from_archive(
+            &recovered,
+            &config.storage_root,
+        )
+        .unwrap();
+        assert_eq!(stats.agents, 1);
+        let conn = mcp_agent_mail_db::guard_db_conn(
+            mcp_agent_mail_db::DbConn::open_file(recovered.to_string_lossy()).unwrap(),
+            "agent publication reconstruction regression",
+        );
+        let rows = conn
+            .query_sync(
+                "SELECT a.name, d.deregistered_at FROM agents a \
+                 JOIN agent_deregistrations d ON d.agent_id = a.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("name").unwrap(), "BlueLake");
+        assert_eq!(
+            rows[0].get_named::<i64>("deregistered_at").unwrap(),
+            mcp_agent_mail_core::iso_to_micros("2026-01-03T00:00:00Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn agent_profile_publication_preserves_committed_tombstones_when_working_copy_regresses() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        for regressed in [false, true] {
+            let slug = if regressed { "regressed" } else { "missing" };
+            let archive = ensure_archive(&config, slug).unwrap();
+            write_agent_profile_with_config(&archive, &config, &publication_deregistered_profile())
+                .unwrap();
+            flush_async_commits();
+            let path = archive.root.join("agents/BlueLake/profile.json");
+            let committed = committed_publication_profile(&archive);
+            fs::rename(&path, path.with_file_name("retained-profile.json")).unwrap();
+            let working = regressed.then(|| {
+                let bytes = serde_json::to_vec(&publication_agent_profile()).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                bytes
+            });
+
+            assert!(
+                write_agent_profile_with_config(&archive, &config, &publication_agent_profile())
+                    .is_err(),
+                "committed evidence survives a {slug} working profile"
+            );
+            flush_async_commits();
+            match working {
+                Some(bytes) => assert_eq!(fs::read(&path).unwrap(), bytes),
+                None => assert!(!path.exists()),
+            }
+            assert_eq!(committed_publication_profile(&archive), committed);
+        }
+        // A tombstone in another project is never authority over this one.
+        let separate = ensure_archive(&config, "separate").unwrap();
+        write_agent_profile_with_config(&separate, &config, &publication_agent_profile()).unwrap();
+        assert_eq!(
+            read_agent_profile(&separate, "BlueLake").unwrap(),
+            Some(publication_agent_profile())
+        );
+    }
+
+    #[test]
+    fn agent_profile_publication_upgrades_legacy_name_without_merging_alias_conflicts() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        for null_name in [false, true] {
+            let slug = if null_name {
+                "legacy-null-name"
+            } else {
+                "legacy-name"
+            };
+            let archive = ensure_archive(&config, slug).unwrap();
+            let canonical = publication_deregistered_profile();
+            let mut legacy = canonical.clone();
+            let fields = legacy.as_object_mut().unwrap();
+            let inception = fields.remove("inception_ts").unwrap();
+            fields.remove("name");
+            fields.remove("deregistered_at");
+            fields.insert("agent_name".to_string(), serde_json::json!("BlueLake"));
+            fields.insert("registered_ts".to_string(), inception);
+            fields.insert(
+                "extension".to_string(),
+                serde_json::json!({"note": "retain"}),
+            );
+            if null_name {
+                fields.insert("name".to_string(), serde_json::Value::Null);
+            }
+            let path = archive.root.join("agents/BlueLake/profile.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let legacy_bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+            fs::write(&path, &legacy_bytes).unwrap();
+            let relative = format!("projects/{slug}/agents/BlueLake/profile.json");
+            enqueue_async_commit(
+                &archive.repo_root,
+                &config,
+                "legacy profile fixture",
+                &[relative],
+            );
+            flush_async_commits();
+            assert_eq!(committed_publication_profile(&archive), legacy_bytes);
+
+            let error =
+                write_agent_profile_with_config(&archive, &config, &publication_agent_profile())
+                    .unwrap_err();
+            assert!(error.to_string().contains("permanent deregistration"));
+            assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+            assert_eq!(committed_publication_profile(&archive), legacy_bytes);
+
+            write_agent_profile_with_config(&archive, &config, &canonical).unwrap();
+            flush_async_commits();
+            let before = fs::read(&path).unwrap();
+            let stored: serde_json::Value = serde_json::from_slice(&before).unwrap();
+            assert_eq!(stored["name"], "BlueLake");
+            assert_eq!(stored["agent_name"], "BlueLake");
+            assert_eq!(stored["registered_ts"], legacy["registered_ts"]);
+            assert_eq!(stored["extension"], legacy["extension"]);
+            assert_eq!(stored["deregistered_at"], canonical["deregistered_at"]);
+            assert_eq!(committed_publication_profile(&archive), before);
+
+            for alias in [serde_json::json!("RedStone"), serde_json::json!(false)] {
+                let mut incoming = canonical.clone();
+                incoming["agent_name"] = alias;
+                assert!(write_agent_profile_with_config(&archive, &config, &incoming).is_err());
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert_eq!(committed_publication_profile(&archive), before);
+            }
+            for alias in [serde_json::json!("RedStone"), serde_json::json!(false)] {
+                let mut foreign = stored.clone();
+                foreign["agent_name"] = alias;
+                let foreign_bytes = serde_json::to_vec_pretty(&foreign).unwrap();
+                fs::write(&path, &foreign_bytes).unwrap();
+                assert!(write_agent_profile_with_config(&archive, &config, &canonical).is_err());
+                assert_eq!(fs::read(&path).unwrap(), foreign_bytes);
+                assert_eq!(committed_publication_profile(&archive), before);
+            }
+        }
+    }
+
+    #[test]
+    fn agent_profile_publication_preserves_extensions_and_allows_reversible_retirement() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "profile-updates").unwrap();
+        let mut original = publication_agent_profile();
+        original["extension"] = serde_json::json!({"operator_note": "retain", "values": [1, 2]});
+        write_agent_profile_with_config(&archive, &config, &original).unwrap();
+        flush_async_commits();
+
+        let mut update = publication_agent_profile();
+        update["inception_ts"] = serde_json::json!(
+            mcp_agent_mail_core::iso_to_micros("2026-01-01T00:00:00Z")
+                .unwrap()
+                .to_string()
+        );
+        update["program"] = serde_json::json!("updated-client");
+        update["retired_at"] = serde_json::json!("2026-01-03T00:00:00Z");
+        for retired_at in [update["retired_at"].clone(), serde_json::Value::Null] {
+            update["retired_at"] = retired_at.clone();
+            write_agent_profile_with_config(&archive, &config, &update).unwrap();
+            flush_async_commits();
+            let stored = read_agent_profile(&archive, "BlueLake").unwrap().unwrap();
+            assert_eq!(stored["retired_at"], retired_at);
+            assert_eq!(stored["program"], "updated-client");
+            assert_eq!(stored["extension"], original["extension"]);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&committed_publication_profile(
+                    &archive
+                ))
+                .unwrap(),
+                stored
+            );
+        }
+
+        let deregistered = publication_deregistered_profile();
+        write_agent_profile_with_config(&archive, &config, &deregistered).unwrap();
+        flush_async_commits();
+        let mut equivalent = deregistered.clone();
+        equivalent["deregistered_at"] =
+            serde_json::json!(mcp_agent_mail_core::iso_to_micros("2026-01-03T00:00:00Z").unwrap());
+        equivalent["reaper_exempt"] = serde_json::Value::Bool(true);
+        write_agent_profile_with_config(&archive, &config, &equivalent).unwrap();
+        flush_async_commits();
+        let stored = read_agent_profile(&archive, "BlueLake").unwrap().unwrap();
+        assert_eq!(stored["reaper_exempt"], true);
+        assert_eq!(stored["extension"], original["extension"]);
+        assert_eq!(stored["deregistered_at"], equivalent["deregistered_at"]);
     }
 
     #[test]
@@ -18133,8 +20453,8 @@ mod tests {
         assert_eq!(fs::read(&stable).unwrap(), latest);
         assert_eq!(fs::read(&alias).unwrap(), latest);
 
-        // Reacquisition can change intent with the same expiry. No revision
-        // number exists for ordering those changes, so they remain supported.
+        // Legacy revision-zero artifacts retain their historical semantics.
+        // Versioned reacquisitions are ordered independently of expiry below.
         renewed["exclusive"] = serde_json::json!(false);
         renewed["reason"] = serde_json::json!("observe");
         renewed["created_ts"] = serde_json::json!(
@@ -18176,6 +20496,167 @@ mod tests {
         assert!(!fresh_stable.exists());
         assert!(!fresh_alias.exists());
         assert!(staged_temp_files(stable.parent().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn reservation_revisions_order_intent_changes_without_extending_the_lease() {
+        let temp = TempDir::new().unwrap();
+        let config = test_config(temp.path());
+        let archive = ensure_archive(&config, "publication-revision").unwrap();
+        let mut shared = publication_test_reservation(18, "aabbccdd");
+        shared["revision"] = serde_json::json!(1);
+        shared["exclusive"] = serde_json::json!(false);
+        shared["reason"] = serde_json::json!("observing");
+        write_file_reservation_record(&archive, &config, &shared).unwrap();
+        let mut exclusive = shared.clone();
+        exclusive["revision"] = serde_json::json!(2);
+        exclusive["exclusive"] = serde_json::json!(true);
+        exclusive["reason"] = serde_json::json!("editing");
+        assert_eq!(exclusive["expires_ts"], shared["expires_ts"]);
+        write_file_reservation_record(&archive, &config, &exclusive).unwrap();
+        let (stable, alias) = publication_test_paths(&archive, &shared);
+        let protected = fs::read(&stable).unwrap();
+
+        // An older DB grant reaches publication after a newer exclusive grant.
+        // It must not make the guard lose the newer exclusive protection.
+        let error = write_file_reservation_record(&archive, &config, &shared).unwrap_err();
+        assert!(error.to_string().contains("later reservation revision"));
+        assert_eq!(fs::read(&stable).unwrap(), protected);
+        assert_eq!(fs::read(&alias).unwrap(), protected);
+        let mut legacy = shared.clone();
+        legacy.as_object_mut().unwrap().remove("revision");
+        assert!(write_file_reservation_record(&archive, &config, &legacy).is_err());
+        assert_eq!(fs::read(&stable).unwrap(), protected);
+
+        for field in ["exclusive", "reason", "expires_ts"] {
+            let mut conflicting = exclusive.clone();
+            conflicting[field] = match field {
+                "exclusive" => serde_json::json!(false),
+                "reason" => serde_json::json!("different intent"),
+                "expires_ts" => serde_json::json!("2031-10-01T00:00:00Z"),
+                _ => unreachable!(),
+            };
+            assert!(write_file_reservation_record(&archive, &config, &conflicting).is_err());
+            assert_eq!(fs::read(&stable).unwrap(), protected, "{field}");
+            assert_eq!(fs::read(&alias).unwrap(), protected, "{field}");
+        }
+
+        // A newer downgrade is valid; a delayed exclusive snapshot cannot undo
+        // it. Terminal release still dominates every ACTIVE revision, even
+        // when the terminal payload was captured before a concurrent renewal.
+        shared["revision"] = serde_json::json!(3);
+        write_file_reservation_record(&archive, &config, &shared).unwrap();
+        let downgraded = fs::read(&stable).unwrap();
+        assert!(write_file_reservation_record(&archive, &config, &exclusive).is_err());
+        assert_eq!(fs::read(&stable).unwrap(), downgraded);
+        exclusive["released_ts"] = serde_json::json!(42);
+        write_file_reservation_record(&archive, &config, &exclusive).unwrap();
+        let terminal = fs::read(&stable).unwrap();
+        shared["revision"] = serde_json::json!(4);
+        assert!(write_file_reservation_record(&archive, &config, &shared).is_err());
+        assert_eq!(fs::read(&stable).unwrap(), terminal);
+        assert_eq!(fs::read(&alias).unwrap(), terminal);
+    }
+
+    #[test]
+    fn reservation_publication_refuses_malformed_revisions_before_first_publication() {
+        let temp = TempDir::new().unwrap();
+        let config = test_config(temp.path());
+        let archive = ensure_archive(&config, "publication-invalid-revision").unwrap();
+        let original = publication_test_reservation(19, "aabbccdd");
+        let (stable, alias) = publication_test_paths(&archive, &original);
+        for naming in ["stamped", "legacy", "digest-only"] {
+            for revision in [
+                serde_json::Value::Null,
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!("2"),
+                serde_json::json!(true),
+                serde_json::json!(u64::MAX),
+            ] {
+                let mut value = original.clone();
+                if naming != "stamped" {
+                    value.as_object_mut().unwrap().remove("db_generation");
+                }
+                if naming == "digest-only" {
+                    value.as_object_mut().unwrap().remove("id");
+                }
+                value["revision"] = revision;
+                let error = write_file_reservation_record(&archive, &config, &value).unwrap_err();
+                assert!(
+                    error.to_string().contains("revision is invalid"),
+                    "{naming}"
+                );
+                assert!(!stable.exists());
+                assert!(!archive.root.join("file_reservations/id-19.json").exists());
+                assert!(!alias.exists());
+                assert!(staged_temp_files(stable.parent().unwrap()).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn positive_reservation_revisions_require_generation_and_id_before_any_publication() {
+        let temp = TempDir::new().unwrap();
+        let config = test_config(temp.path());
+        let archive = ensure_archive(&config, "publication-revision-identity").unwrap();
+        let mut original = publication_test_reservation(20, "aabbccdd");
+        original["revision"] = serde_json::json!(1);
+        write_file_reservation_record(&archive, &config, &original).unwrap();
+        let (stable, alias) = publication_test_paths(&archive, &original);
+        let protected = fs::read(&stable).unwrap();
+        let mut fresh = publication_test_reservation(21, "aabbccdd");
+        fresh["revision"] = serde_json::json!(1);
+        let (fresh_stable, fresh_alias) = publication_test_paths(&archive, &fresh);
+
+        for released in [false, true] {
+            for (field, replacement) in [
+                ("id", None),
+                ("id", Some(serde_json::Value::Null)),
+                ("id", Some(serde_json::json!(0))),
+                ("id", Some(serde_json::json!(-1))),
+                ("id", Some(serde_json::json!("20"))),
+                ("id", Some(serde_json::json!(u64::MAX))),
+                ("db_generation", None),
+                ("db_generation", Some(serde_json::Value::Null)),
+                ("db_generation", Some(serde_json::json!(42))),
+                ("db_generation", Some(serde_json::json!(""))),
+                ("db_generation", Some(serde_json::json!("not-a-generation"))),
+                ("db_generation", Some(serde_json::json!("../aabb"))),
+                ("db_generation", Some(serde_json::json!("a".repeat(129)))),
+            ] {
+                let mut invalid = original.clone();
+                if let Some(replacement) = replacement {
+                    invalid[field] = replacement;
+                } else {
+                    invalid.as_object_mut().unwrap().remove(field);
+                }
+                if released {
+                    invalid["released_ts"] = serde_json::json!(42);
+                }
+                let error =
+                    write_file_reservation_records(&archive, &config, &[fresh.clone(), invalid])
+                        .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("positive reservation revision requires")
+                );
+                assert_eq!(
+                    fs::read(&stable).unwrap(),
+                    protected,
+                    "{field}, released={released}"
+                );
+                assert_eq!(
+                    fs::read(&alias).unwrap(),
+                    protected,
+                    "{field}, released={released}"
+                );
+                assert!(!fresh_stable.exists());
+                assert!(!fresh_alias.exists());
+                assert_eq!(fs::read_dir(stable.parent().unwrap()).unwrap().count(), 2);
+            }
+        }
     }
 
     #[test]
@@ -18688,6 +21169,73 @@ mod tests {
         assert_eq!(committed, ["id-2.json"]);
         drop(staged);
         assert!(staged_temp_files(&reservation_dir).is_empty());
+    }
+
+    #[test]
+    fn archive_reconcile_progress_stays_out_of_git() {
+        use crate::recovery::{active_reservations, reservation_reconcile};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let config = test_config(root);
+        let repo = Repository::init(root).unwrap();
+        let operator_rule = "# Operator rule\n*.operator\n";
+        fs::write(root.join(".gitignore"), operator_rule).unwrap();
+        assert!(!ensure_repo(root, &config).unwrap());
+        assert!(
+            fs::read_to_string(root.join(".gitignore"))
+                .unwrap()
+                .starts_with(operator_rule)
+        );
+
+        active_reservations::record_progress(
+            root,
+            &active_reservations::ActiveReservationProgress {
+                pid: std::process::id(),
+                pass_us: 123,
+                last_repair_us: None,
+            },
+        )
+        .unwrap();
+        reservation_reconcile::record_progress(
+            root,
+            &reservation_reconcile::ReservationReconcileProgress {
+                pid: std::process::id(),
+                pass_us: 456,
+                last_repair_us: Some(321),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            active_reservations::read_progress(root).unwrap().pass_us,
+            123
+        );
+        assert_eq!(
+            reservation_reconcile::read_progress(root).unwrap().pass_us,
+            456
+        );
+
+        let operator_note = Path::new("doctor/operator-note.md");
+        fs::write(root.join(operator_note), "retain this archive file").unwrap();
+        let project_note = Path::new("projects/doctor/reservation-reconcile.json");
+        ensure_dir(&root.join("projects/doctor")).unwrap();
+        fs::write(root.join(project_note), "{}").unwrap();
+
+        commit_all(&repo, &config, "overload snapshot").unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(operator_note).is_ok());
+        assert!(tree.get_path(project_note).is_ok());
+        for progress in [
+            active_reservations::progress_path(root),
+            reservation_reconcile::progress_path(root),
+        ] {
+            for path in [progress.with_extension("json.lock"), progress] {
+                let relative = path.strip_prefix(root).unwrap();
+                assert!(path.is_file(), "{} was not written", relative.display());
+                assert!(repo.status_should_ignore(relative).unwrap());
+                assert!(tree.get_path(relative).is_err());
+            }
+        }
     }
 
     /// A failed publication stops at the failing rename and removes every
@@ -20734,6 +23282,191 @@ mod tests {
             emit_notification_signal(&config, "proj", "Agent", None),
             SignalEmitOutcome::Debounced
         );
+
+        // Simulate an external consumer removing the wakeup within the debounce window.
+        let signal_path = config
+            .notifications_signals_dir
+            .join("projects/proj/agents/Agent.signal");
+        fs::rename(&signal_path, tmp.path().join("retained.signal")).unwrap();
+        assert_eq!(
+            emit_notification_signal(&config, "proj", "Agent", None),
+            SignalEmitOutcome::Emitted
+        );
+        assert!(signal_path.is_file());
+    }
+
+    #[test]
+    fn concurrent_signal_delivery_after_drain_check_survives_across_processes() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::process::{Command, Stdio};
+
+        const ROOT_VAR: &str = "AM_TEST_SIGNAL_RACE_ROOT";
+        const DEBOUNCE_VAR: &str = "AM_TEST_SIGNAL_RACE_DEBOUNCE";
+        const TEST: &str =
+            "tests::concurrent_signal_delivery_after_drain_check_survives_across_processes";
+        let delivery = |id| NotificationMessage {
+            id: Some(id),
+            from: None,
+            subject: None,
+            importance: None,
+        };
+
+        if let Some(root) = std::env::var_os(ROOT_VAR) {
+            let root = PathBuf::from(root);
+            let config = Config {
+                notifications_enabled: true,
+                notifications_signals_dir: root,
+                notifications_debounce_ms: std::env::var(DEBOUNCE_VAR).unwrap().parse().unwrap(),
+                ..Config::default()
+            };
+            assert_eq!(
+                emit_notification_signal(&config, "proj", "Agent", Some(&delivery(1))),
+                SignalEmitOutcome::Emitted
+            );
+            eprintln!("signal-ready");
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            let path = notification_signal_path(&config, "proj", "Agent").unwrap();
+            let err = lock_notification_signal(&path, Duration::ZERO).unwrap_err();
+            assert!(signal_lock_contended(&err));
+            eprintln!("signal-contended");
+            assert_eq!(
+                emit_notification_signal(&config, "proj", "Agent", Some(&delivery(2))),
+                SignalEmitOutcome::Emitted
+            );
+            return;
+        }
+
+        for debounce in [0, 60_000] {
+            let tmp = TempDir::new().unwrap();
+            let config = Config {
+                notifications_enabled: true,
+                notifications_signals_dir: tmp.path().join("signals"),
+                notifications_debounce_ms: debounce,
+                ..Config::default()
+            };
+            let mut writer = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ROOT_VAR, &config.notifications_signals_dir)
+                .env(DEBOUNCE_VAR, debounce.to_string())
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut start_delivery = writer.stdin.take().unwrap();
+            let stderr = writer.stderr.take().unwrap();
+            let (events_tx, events_rx) = std::sync::mpsc::channel();
+            let drain_stderr = std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stderr)
+                    .lines()
+                    .map_while(|line| line.ok())
+                {
+                    if line.starts_with("signal-") {
+                        let _ = events_tx.send(line);
+                    } else {
+                        eprintln!("{line}");
+                    }
+                }
+            });
+            assert_eq!(
+                events_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                "signal-ready"
+            );
+            let path = notification_signal_path(&config, "proj", "Agent").unwrap();
+            let original: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(original["message_id"], 1);
+            assert_eq!(
+                clear_notification_signal_if(&config, "proj", "Agent", || {
+                    // Simulate delivery after the live inbox check saw it drained.
+                    start_delivery.write_all(&[1]).unwrap();
+                    assert_eq!(
+                        events_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        "signal-contended"
+                    );
+                    true
+                }),
+                SignalClearOutcome::Cleared
+            );
+            assert!(writer.wait().unwrap().success());
+            drain_stderr.join().unwrap();
+            let signal: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(signal["message_id"], 2, "debounce {debounce} ms");
+            assert_eq!(
+                clear_notification_signal(&config, "proj", "Agent"),
+                SignalClearOutcome::Cleared
+            );
+            assert!(!path.exists());
+            assert!(path.with_extension("signal.lock").is_file());
+        }
+    }
+
+    #[test]
+    fn uncertain_or_contended_signal_clear_preserves_file_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            notifications_enabled: true,
+            notifications_signals_dir: tmp.path().join("signals"),
+            ..Config::default()
+        };
+        assert_eq!(
+            emit_notification_signal(&config, "proj", "Agent", None),
+            SignalEmitOutcome::Emitted
+        );
+        let path = notification_signal_path(&config, "proj", "Agent").unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            clear_notification_signal_if(&config, "proj", "Agent", || false),
+            SignalClearOutcome::Retained
+        );
+        assert_eq!(
+            clear_notification_signal_if(&config, "proj", "Agent", || {
+                std::thread::sleep(SIGNAL_CLEAR_BUDGET);
+                true
+            }),
+            SignalClearOutcome::Retained
+        );
+        let lock = lock_notification_signal(&path, Duration::ZERO).unwrap();
+        assert_eq!(
+            clear_notification_signal_if(&config, "proj", "Agent", || {
+                panic!("a contended clear must skip the unread check");
+            }),
+            SignalClearOutcome::Retained
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(lock);
+        assert_eq!(
+            clear_notification_signal(&config, "proj", "Agent"),
+            SignalClearOutcome::Cleared
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_lock_refuses_symlinks_without_touching_signal_or_target() {
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            notifications_enabled: true,
+            notifications_signals_dir: tmp.path().join("signals"),
+            ..Config::default()
+        };
+        let path = notification_signal_path(&config, "proj", "Agent").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "existing wakeup").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, path.with_extension("signal.lock")).unwrap();
+
+        assert_eq!(
+            clear_notification_signal(&config, "proj", "Agent"),
+            SignalClearOutcome::RemoveFailed
+        );
+        assert_eq!(
+            emit_notification_signal(&config, "proj", "Agent", None),
+            SignalEmitOutcome::WriteFailed
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing wakeup");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
     }
 
     #[test]
@@ -21642,7 +24375,19 @@ mod tests {
                 std::env::var_os("AM_STORAGE_PERMISSION_TEST_CHILD").is_none(),
                 "permission child must actually drop root privileges"
             );
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            // Keep the exact ELF reachable after dropping privileges even when
+            // the build target has root-private ancestors. Linux resolves this
+            // retained descriptor before closing it on exec.
+            #[cfg(target_os = "linux")]
+            let executable = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+            #[cfg(target_os = "linux")]
+            let executable_path = {
+                use std::os::fd::AsRawFd as _;
+                format!("/proc/self/fd/{}", executable.as_raw_fd())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let executable_path = std::env::current_exe().unwrap();
+            let output = std::process::Command::new(executable_path) // ubs:ignore -- retained current_exe descriptor, no external program input; child drops uid/gid.
                 .args([
                     "--exact",
                     "tests::test_file_lock_stale_cleanup_permission_denied_returns_false",
@@ -21655,6 +24400,8 @@ mod tests {
                 .current_dir("/tmp")
                 .output()
                 .expect("run stale-lock denial without root DAC bypass");
+            #[cfg(target_os = "linux")]
+            drop(executable);
             assert!(
                 output.status.success(),
                 "unprivileged permission test failed: {}\n{}",
@@ -22060,6 +24807,163 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn startup_quarantine_preserves_destination_created_after_allocation() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("stale.lock");
+        fs::write(&path, "source evidence").unwrap();
+        let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(&path).unwrap();
+        let occupied = next_startup_quarantine_path(&path, "lock");
+        // A competing publisher wins after the allocation's occupancy check.
+        fs::write(&occupied, "competing evidence").unwrap();
+        let error = move_startup_artifact_noreplace(&path, &occupied, &file).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "source evidence");
+        assert_eq!(fs::read_to_string(&occupied).unwrap(), "competing evidence");
+
+        let published =
+            quarantine_startup_artifact_with_witness(&path, "lock", "test evidence", &file, None)
+                .unwrap();
+        assert_ne!(published, occupied);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&published).unwrap(), "source evidence");
+        assert_eq!(fs::read_to_string(&occupied).unwrap(), "competing evidence");
+    }
+
+    #[test]
+    fn startup_quarantine_preserves_moved_evidence_on_parent_sync_failure() {
+        for error_kind in [
+            std::io::ErrorKind::Other,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::AlreadyExists,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let source_parent = tmp.path().join("refs/heads");
+            fs::create_dir_all(&source_parent).unwrap();
+            let source = source_parent.join("main.lock");
+            let quarantine = tmp.path().join("retained-ref-lock");
+            fs::write(&source, "ref lock evidence").unwrap();
+            let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(&source).unwrap();
+            let sync_attempted = std::cell::Cell::new(false);
+            let error = move_startup_artifact_noreplace_with_parent_sync(
+                &source,
+                &quarantine,
+                &file,
+                |from, to| {
+                    assert_eq!(from, source);
+                    assert_eq!(to, quarantine);
+                    assert!(!source.exists(), "sync follows the actual move");
+                    assert_eq!(
+                        fs::read_to_string(&quarantine).unwrap(),
+                        "ref lock evidence"
+                    );
+                    sync_attempted.set(true);
+                    Err(std::io::Error::new(
+                        error_kind,
+                        "injected directory sync failure",
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert!(sync_attempted.get());
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert!(error.to_string().contains("parent directory sync failed"));
+            assert!(!source.exists());
+            assert_eq!(
+                fs::read_to_string(&quarantine).unwrap(),
+                "ref lock evidence"
+            );
+            assert!(startup_artifact_matches_file(&quarantine, &file).unwrap());
+            // A later durability retry can sync both real parent directories
+            // without moving or replacing the preserved evidence again.
+            sync_startup_artifact_move_parents(&source, &quarantine).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_quarantine_refuses_replaced_inode_and_rebound_owner_metadata() {
+        use fs2::FileExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("stale.lock");
+        fs::write(&path, "equal bytes").unwrap();
+        let file =
+            mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&path).unwrap();
+        file.try_lock_exclusive().unwrap();
+        let retained = path.with_file_name("retained-old-lock");
+        fs::rename(&path, &retained).unwrap();
+        fs::write(&path, "equal bytes").unwrap();
+        let owner =
+            mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&path).unwrap();
+        owner.try_lock_exclusive().unwrap();
+        let destination = next_startup_quarantine_path(&path, "lock");
+        assert!(!move_startup_artifact_noreplace(&path, &destination, &file).unwrap());
+        assert!(!destination.exists());
+        assert!(startup_artifact_matches_file(&path, &owner).unwrap());
+        assert!(startup_artifact_matches_file(&retained, &file).unwrap());
+
+        let metadata = path.with_extension("lock.owner.json");
+        fs::write(&metadata, "new owner metadata").unwrap();
+        assert!(
+            quarantine_startup_artifact_if_exists(
+                &metadata,
+                "metadata",
+                "new owner metadata",
+                &path,
+            )
+            .is_none()
+        );
+        assert_eq!(fs::read_to_string(&metadata).unwrap(), "new owner metadata");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "equal bytes");
+        assert_eq!(fs::read_to_string(&retained).unwrap(), "equal bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_lock_healer_preserves_replacement_while_old_inode_is_locked() {
+        use fs2::FileExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let project = tmp.path().join("projects/raced-heal");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join(".archive.lock");
+        let metadata = project.join(".archive.lock.owner.json");
+        let retained = project.join("retained-old-lock");
+        fs::write(&path, "old lock evidence").unwrap();
+        fs::write(&metadata, "old owner metadata").unwrap();
+        let replacement = std::cell::RefCell::new(None);
+        let report = heal_archive_locks_with_checkpoint(&config, &|| {
+            if replacement.borrow().is_none() {
+                let probe =
+                    mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&path)?;
+                // Synchronize with the real exclusive lock, rather than
+                // assuming a directory order or replacing any I/O operation.
+                if probe.try_lock_exclusive().is_err() {
+                    fs::rename(&path, &retained)?;
+                    fs::write(&path, "new lock evidence")?;
+                    fs::write(&metadata, "new owner metadata")?;
+                    let owner =
+                        mcp_agent_mail_core::disk::open_regular_file_read_write_no_follow(&path)?;
+                    owner.try_lock_exclusive()?;
+                    *replacement.borrow_mut() = Some(owner);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            replacement.borrow().is_some(),
+            "the locked-inode race must run"
+        );
+        assert!(report.locks_quarantined.is_empty());
+        assert!(report.metadata_quarantined.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new lock evidence");
+        assert_eq!(fs::read_to_string(&metadata).unwrap(), "new owner metadata");
+        assert_eq!(fs::read_to_string(&retained).unwrap(), "old lock evidence");
+    }
+
+    #[test]
     fn test_heal_archive_locks_empty() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
@@ -22099,6 +25003,59 @@ mod tests {
             "unexpected metadata quarantine path: {}",
             quarantined.display()
         );
+    }
+
+    #[test]
+    fn cancelled_archive_lock_healing_preserves_quarantine_and_retries() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let project = tmp.path().join("projects/cancelled-heal");
+        fs::create_dir_all(&project).unwrap();
+        let locks = [project.join("first.lock"), project.join("second.lock")];
+        for (index, lock) in locks.iter().enumerate() {
+            fs::write(lock, format!("lock-{index}")).unwrap();
+            fs::write(
+                lock.with_extension("lock.owner.json"),
+                format!("owner-{index}"),
+            )
+            .unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let result = heal_archive_locks_with_checkpoint(&config, &|| {
+            // Stop after the real first rename, before its metadata rename or
+            // the next file. Do not replace any filesystem operation.
+            if locks.iter().any(|lock| !lock.exists()) {
+                cancelled.store(true, Ordering::Release);
+            }
+            archive_scan_checkpoint(&cancelled)
+        });
+        assert!(
+            matches!(result, Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        assert_eq!(locks.iter().filter(|lock| lock.exists()).count(), 1);
+        let quarantine: Vec<_> = fs::read_dir(&project)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".startup-quarantine-")
+            })
+            .collect();
+        assert_eq!(quarantine.len(), 1, "completed rename remains preserved");
+        let content = fs::read_to_string(&quarantine[0]).unwrap();
+        assert!(content == "lock-0" || content == "lock-1");
+        assert!(heal_archive_locks_cancellable(&config, &cancelled).is_err());
+        assert_eq!(locks.iter().filter(|lock| lock.exists()).count(), 1);
+
+        cancelled.store(false, Ordering::Release);
+        let resumed = heal_archive_locks_cancellable(&config, &cancelled).unwrap();
+        assert_eq!(resumed.locks_quarantined.len(), 1);
+        assert_eq!(resumed.metadata_quarantined.len(), 2);
+        assert!(locks.iter().all(|lock| !lock.exists()));
+        assert_eq!(fs::read_to_string(&quarantine[0]).unwrap(), content);
     }
 
     #[test]
@@ -22500,6 +25457,198 @@ mod tests {
 
         assert_eq!(meta.len(), 2);
         assert!(!rel_paths.is_empty());
+    }
+
+    #[test]
+    fn test_process_attachments_preserves_documents_alongside_converted_images() {
+        use base64::Engine as _;
+        use image::GenericImageView as _;
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "mixed-attachments").unwrap();
+        let documents: [(&str, &[u8]); 4] = [
+            (
+                "overflow.md",
+                b"# Overflow\n\nThe complete review belongs here.\n",
+            ),
+            ("report.pdf", b"%PDF-1.7\noriginal PDF bytes\n%%EOF\n"),
+            (
+                "diagram.svg",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            ),
+            ("opaque", b"\0\xff\x01\x7f\0\x80"),
+        ];
+        for (name, bytes) in documents {
+            fs::write(archive.root.join(name), bytes).unwrap();
+        }
+        create_test_png(&archive.root.join("image.png"));
+        // Five entries also cross the parallel conversion chunk boundary.
+        let paths = vec![
+            "overflow.md".to_string(),
+            "image.png".to_string(),
+            "report.pdf".to_string(),
+            "diagram.svg".to_string(),
+            "opaque".to_string(),
+        ];
+
+        for policy in [EmbedPolicy::File, EmbedPolicy::Inline, EmbedPolicy::Auto] {
+            let (metadata, rel_paths) =
+                process_attachments(&archive, &config, &archive.root, &paths, policy)
+                    .expect("image conversion must also accept ordinary documents");
+            assert_eq!(metadata.len(), paths.len());
+            assert!(
+                rel_paths
+                    .iter()
+                    .all(|path| archive.repo_root.join(path).is_file())
+            );
+
+            for ((_, bytes), index) in documents.iter().zip([0, 2, 3, 4]) {
+                let meta = &metadata[index];
+                assert_eq!(meta.kind, "file", "image policy must not inline documents");
+                assert_eq!(meta.media_type, "application/octet-stream");
+                assert_eq!(meta.bytes, bytes.len());
+                assert_eq!((meta.width, meta.height), (0, 0));
+                assert!(meta.data_base64.is_none());
+                assert!(meta.original_path.is_none());
+                assert_eq!(meta.sha1, hex::encode(sha1::Sha1::digest(bytes)));
+                assert_eq!(
+                    meta.content_sha256,
+                    Some(hex::encode(Sha256::digest(bytes)))
+                );
+                let path = meta
+                    .path
+                    .as_ref()
+                    .expect("raw attachment has an archive path");
+                assert!(path.contains("/attachments/files/"));
+                assert_eq!(fs::read(archive.repo_root.join(path)).unwrap(), *bytes);
+            }
+
+            let image = &metadata[1];
+            assert_eq!(image.media_type, "image/webp");
+            assert_eq!((image.width, image.height), (4, 4));
+            let stored_image = if let Some(encoded) = &image.data_base64 {
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap()
+            } else {
+                fs::read(archive.repo_root.join(image.path.as_ref().unwrap())).unwrap()
+            };
+            assert_eq!(
+                image::guess_format(&stored_image).unwrap(),
+                image::ImageFormat::WebP
+            );
+            assert_eq!(
+                image::load_from_memory(&stored_image).unwrap().dimensions(),
+                (4, 4)
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_attachments_sniffs_images_without_relying_on_extension() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "sniff-attachments").unwrap();
+        let source = archive.root.join("source.png");
+        create_test_png(&source);
+        let paths = ["extensionless", "named-as-document.md", "UPPERCASE.PNG"].map(String::from);
+        for path in &paths {
+            fs::copy(&source, archive.root.join(path)).unwrap();
+        }
+
+        let (metadata, _) =
+            process_attachments(&archive, &config, &archive.root, &paths, EmbedPolicy::File)
+                .unwrap();
+        assert_eq!(metadata.len(), 3);
+        for meta in metadata {
+            assert_eq!(meta.media_type, "image/webp");
+            assert_eq!((meta.width, meta.height), (4, 4));
+            assert!(meta.path.unwrap().ends_with(".webp"));
+        }
+    }
+
+    #[test]
+    fn test_process_attachments_does_not_hide_corrupt_supported_images() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "corrupt-attachments").unwrap();
+        for (name, bytes) in [
+            ("broken.PNG", b"not a PNG".as_slice()),
+            ("truncated.bin", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ] {
+            fs::write(archive.root.join(name), bytes).unwrap();
+            let error = process_attachments(
+                &archive,
+                &config,
+                &archive.root,
+                &[name.to_string()],
+                EmbedPolicy::Auto,
+            )
+            .expect_err("recognized image corruption must remain a decoding error");
+            assert!(
+                error.to_string().contains("Failed to decode image"),
+                "{error}"
+            );
+        }
+        assert!(
+            !archive.root.join("attachments/files").exists(),
+            "corrupt images must not be accepted as raw documents"
+        );
+    }
+
+    #[test]
+    fn test_process_attachments_rejects_empty_and_oversized_raw_files() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.max_attachment_bytes = 0;
+        let archive = ensure_archive(&config, "bounded-raw-attachments").unwrap();
+        fs::write(archive.root.join("empty.md"), []).unwrap();
+        let oversized = fs::File::create(archive.root.join("oversized.md")).unwrap();
+        oversized
+            .set_len(FALLBACK_MAX_ATTACHMENT_BYTES as u64 + 1)
+            .unwrap();
+
+        for (name, expected) in [("empty.md", "empty"), ("oversized.md", "too large")] {
+            let error = process_attachments(
+                &archive,
+                &config,
+                &archive.root,
+                &[name.to_string()],
+                EmbedPolicy::File,
+            )
+            .unwrap_err();
+            assert!(matches!(error, StorageError::InvalidPath(_)));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(!archive.root.join("attachments/files").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_attachment_read_refuses_symlinks_and_non_regular_sources() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "attachment-source-authority").unwrap();
+        let source = tmp.path().join("source.md");
+        fs::write(&source, b"private source bytes").unwrap();
+        let substituted_path = archive.root.join("substituted.md");
+        symlink(&source, &substituted_path).unwrap();
+        // This is the post-resolution entrypoint: a leaf replaced with a link
+        // after path authorization must not be followed by either read path.
+        assert!(
+            store_explicit_attachment(&archive, &config, &substituted_path, EmbedPolicy::File)
+                .is_err()
+        );
+        assert!(store_raw_attachment(&archive, &substituted_path, 1024).is_err());
+        assert!(store_attachment(&archive, &config, &substituted_path, EmbedPolicy::File).is_err());
+        assert!(
+            store_explicit_attachment(&archive, &config, &archive.root, EmbedPolicy::File).is_err()
+        );
+        assert!(!archive.root.join("attachments/files").exists());
+        assert_eq!(fs::read(source).unwrap(), b"private source bytes");
     }
 
     #[test]
@@ -23732,6 +26881,228 @@ mod tests {
         );
     }
 
+    fn write_archive_control_marker_for_test(
+        git_dir: &Path,
+        file_name: &str,
+    ) -> std::io::Result<()> {
+        match file_name {
+            ARCHIVE_EPOCH_FILE_NAME => {
+                rewrite_archive_epoch_file(git_dir);
+                Ok(())
+            }
+            ARCHIVE_INDEX_SYNC_FILE_NAME => write_archive_index_sync_record(
+                git_dir,
+                git2::Oid::ZERO_SHA1,
+                "test-index-identity",
+            ),
+            _ => panic!("unexpected archive control marker: {file_name}"),
+        }
+    }
+
+    fn assert_archive_control_marker_is_valid(git_dir: &Path, file_name: &str) {
+        match file_name {
+            ARCHIVE_EPOCH_FILE_NAME => {
+                assert!(read_archive_epoch_token(git_dir).is_some());
+            }
+            ARCHIVE_INDEX_SYNC_FILE_NAME => {
+                assert_eq!(
+                    read_archive_index_sync_record(git_dir),
+                    Some((git2::Oid::ZERO_SHA1, "test-index-identity".to_string()))
+                );
+            }
+            _ => panic!("unexpected archive control marker: {file_name}"),
+        }
+    }
+
+    #[test]
+    fn archive_control_publish_preserves_preexisting_staging_files() {
+        if !isolated_coalescer_regression(
+            "tests::archive_control_publish_preserves_preexisting_staging_files",
+        ) {
+            return;
+        }
+        for (seq, file_name) in [ARCHIVE_EPOCH_FILE_NAME, ARCHIVE_INDEX_SYNC_FILE_NAME]
+            .into_iter()
+            .enumerate()
+        {
+            let tmp = TempDir::new().unwrap();
+            let git_dir = tmp.path().canonicalize().unwrap().join(".git");
+            fs::create_dir(&git_dir).unwrap();
+            // The old shared counter starts at zero in the isolated child.
+            // Leave an unrelated file exactly where that writer would stage.
+            let legacy_staging =
+                git_dir.join(format!("{file_name}.tmp-{}-{seq}", std::process::id()));
+            fs::write(&legacy_staging, b"retained staging evidence").unwrap();
+            let destination = git_dir.join(file_name);
+            fs::write(&destination, b"previous marker").unwrap();
+
+            write_archive_control_marker_for_test(&git_dir, file_name).unwrap();
+
+            assert_eq!(
+                fs::read(&legacy_staging).unwrap(),
+                b"retained staging evidence",
+                "publishing {file_name} must not consume or truncate a foreign staging file"
+            );
+            assert_archive_control_marker_is_valid(&git_dir, file_name);
+            assert_eq!(fs::read_dir(&git_dir).unwrap().count(), 2);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "published control markers must retain private staging permissions"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_control_publish_preserves_staging_link_targets() {
+        use std::os::unix::fs::symlink;
+
+        if !isolated_coalescer_regression(
+            "tests::archive_control_publish_preserves_staging_link_targets",
+        ) {
+            return;
+        }
+        for (marker_index, file_name) in [ARCHIVE_EPOCH_FILE_NAME, ARCHIVE_INDEX_SYNC_FILE_NAME]
+            .into_iter()
+            .enumerate()
+        {
+            for (link_index, hardlink) in [false, true].into_iter().enumerate() {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let git_dir = root.join(".git");
+                fs::create_dir(&git_dir).unwrap();
+                let sentinel = root.join("foreign-sentinel");
+                fs::write(&sentinel, b"foreign bytes must survive").unwrap();
+                let seq = marker_index * 2 + link_index;
+                let legacy_staging =
+                    git_dir.join(format!("{file_name}.tmp-{}-{seq}", std::process::id()));
+                if hardlink {
+                    fs::hard_link(&sentinel, &legacy_staging).unwrap();
+                } else {
+                    symlink(&sentinel, &legacy_staging).unwrap();
+                }
+
+                write_archive_control_marker_for_test(&git_dir, file_name).unwrap();
+
+                assert_eq!(
+                    fs::read(&sentinel).unwrap(),
+                    b"foreign bytes must survive",
+                    "publishing {file_name} must not write through a planted staging link"
+                );
+                assert_eq!(
+                    fs::read(&legacy_staging).unwrap(),
+                    b"foreign bytes must survive"
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&legacy_staging)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    !hardlink
+                );
+                assert_archive_control_marker_is_valid(&git_dir, file_name);
+                assert_eq!(fs::read_dir(&git_dir).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_control_publish_refuses_symlinked_destinations_and_parents() {
+        use std::os::unix::fs::symlink;
+
+        for file_name in [ARCHIVE_EPOCH_FILE_NAME, ARCHIVE_INDEX_SYNC_FILE_NAME] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let git_dir = root.join(".git");
+            fs::create_dir(&git_dir).unwrap();
+            let sentinel = root.join("foreign-sentinel");
+            fs::write(&sentinel, b"foreign control bytes").unwrap();
+            let destination = git_dir.join(file_name);
+            symlink(&sentinel, &destination).unwrap();
+
+            let result = write_archive_control_marker_for_test(&git_dir, file_name);
+            if file_name == ARCHIVE_INDEX_SYNC_FILE_NAME {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+            } else {
+                result.unwrap();
+            }
+            assert!(
+                fs::symlink_metadata(&destination)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read(&sentinel).unwrap(), b"foreign control bytes");
+            assert_eq!(fs::read_dir(&git_dir).unwrap().count(), 1);
+
+            let real_git = root.join("real-git");
+            fs::create_dir(&real_git).unwrap();
+            let retained = real_git.join(file_name);
+            fs::write(&retained, b"retained marker bytes").unwrap();
+            let alias = root.join("git-alias");
+            symlink(&real_git, &alias).unwrap();
+
+            let result = write_archive_control_marker_for_test(&alias, file_name);
+            if file_name == ARCHIVE_INDEX_SYNC_FILE_NAME {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(fs::read(&retained).unwrap(), b"retained marker bytes");
+            assert_eq!(fs::read_dir(&real_git).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn archive_control_publish_failure_preserves_foreign_staging_and_destination() {
+        if !isolated_coalescer_regression(
+            "tests::archive_control_publish_failure_preserves_foreign_staging_and_destination",
+        ) {
+            return;
+        }
+        for (seq, file_name) in [ARCHIVE_EPOCH_FILE_NAME, ARCHIVE_INDEX_SYNC_FILE_NAME]
+            .into_iter()
+            .enumerate()
+        {
+            let tmp = TempDir::new().unwrap();
+            let git_dir = tmp.path().canonicalize().unwrap().join(".git");
+            fs::create_dir(&git_dir).unwrap();
+            let legacy_staging =
+                git_dir.join(format!("{file_name}.tmp-{}-{seq}", std::process::id()));
+            fs::write(&legacy_staging, b"retained staging evidence").unwrap();
+            // A nonempty directory makes the old rename fail after it has
+            // already truncated the foreign staging file. Its error cleanup
+            // then unlinks that foreign file; neither action is ours to take.
+            let destination = git_dir.join(file_name);
+            fs::create_dir(&destination).unwrap();
+            let retained = destination.join("owner-data");
+            fs::write(&retained, b"retained destination evidence").unwrap();
+
+            let result = write_archive_control_marker_for_test(&git_dir, file_name);
+
+            if file_name == ARCHIVE_INDEX_SYNC_FILE_NAME {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                fs::read(&legacy_staging).unwrap(),
+                b"retained staging evidence"
+            );
+            assert_eq!(
+                fs::read(&retained).unwrap(),
+                b"retained destination evidence"
+            );
+            assert_eq!(fs::read_dir(&git_dir).unwrap().count(), 2);
+        }
+    }
+
     #[test]
     fn atomic_write_and_commit_paths_rewrite_persisted_epoch_token() {
         // Doctor/reconstruct route through atomic_write_bytes + commit_paths;
@@ -23882,6 +27253,13 @@ mod tests {
             "overall lag must include the blocked WBQ batch: {stuck:?}"
         );
 
+        let backlog = ARCHIVE_BACKLOG.queue.lock().unwrap();
+        let unavailable = try_archive_lag_snapshot().unwrap_err();
+        assert_eq!(unavailable.unavailable_lock, "archive_backlog.queue");
+        assert!(unavailable.lower_bound.wbq_inflight_execution_us >= 1_000_000);
+        assert!(unavailable.lower_bound.oldest_unmaterialized_us >= 1_000_000);
+        drop(backlog);
+
         drop(fence);
         assert_eq!(
             wbq_flush_status(),
@@ -23964,9 +27342,7 @@ mod tests {
 
     #[test]
     fn wbq_flush_status_reports_drained_on_healthy_queue() {
-        // The durability-sensitive variant (F1): a healthy enqueue + flush must
-        // report Drained so the reservation chokepoint knows the archive landed
-        // and does NOT need its synchronous write_op_sync fallback.
+        // A healthy enqueue + flush must confirm archive materialization.
         wbq_start();
         let op = wbq_test_clear_signal_op("test-flush-status");
         wbq_enqueue(op);
@@ -23975,6 +27351,69 @@ mod tests {
             WbqFlushOutcome::Drained,
             "a healthy drain thread must acknowledge the flush"
         );
+    }
+
+    #[test]
+    fn wbq_flush_barriers_separate_later_failures() {
+        if !isolated_coalescer_regression("tests::wbq_flush_barriers_separate_later_failures") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "flush-boundary").unwrap();
+        let profile_path =
+            |agent: &str| archive.root.join("agents").join(agent).join("profile.json");
+        fs::create_dir_all(profile_path("BrokenAgent")).unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let depth = Arc::new(AtomicU64::new(0));
+        let mut acknowledgements = Vec::new();
+        for agent in ["BeforeAgent", "BrokenAgent", "AfterAgent"] {
+            assert_eq!(
+                wbq_enqueue_with_sender(
+                    &sender,
+                    &depth,
+                    WriteOp::AgentProfile {
+                        project_slug: "flush-boundary".to_string(),
+                        config: config.clone(),
+                        agent_json: serde_json::json!({"name": agent, "program": "test", "model": "test"}),
+                    },
+                ),
+                WbqEnqueueResult::Enqueued,
+            );
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            sender.send(WbqMsg::Flush(done_tx)).unwrap();
+            acknowledgements.push(done_rx);
+        }
+        sender.send(WbqMsg::Shutdown).unwrap();
+        drop(sender);
+        // Prefill the real channel so batching would otherwise pull all three
+        // operations across their barriers into the same drain pass.
+        wbq_drain_loop(
+            Arc::new(Mutex::new(Some(receiver))),
+            Arc::clone(&depth),
+            8,
+            8,
+        );
+        let outcomes = acknowledgements
+            .into_iter()
+            .map(|receiver| receiver.recv().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            vec![
+                WbqFlushOutcome::Drained,
+                WbqFlushOutcome::PersistenceFailed,
+                WbqFlushOutcome::PersistenceFailed,
+            ],
+            "later failure must not contaminate the first barrier, nor may later success erase it"
+        );
+        assert!(profile_path("BeforeAgent").is_file());
+        assert!(profile_path("BrokenAgent").is_dir());
+        assert!(profile_path("AfterAgent").is_file());
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 3);
+        assert_eq!(wbq_stats().unrecoverable_errors, 1);
+        flush_async_commits();
     }
 
     #[test]
@@ -24142,7 +27581,7 @@ mod tests {
                 "root" => config.storage_root.push("other"),
                 "author" => config.git_author_name.push_str(" other"),
                 "email" => config.git_author_email.push_str(".other"),
-                "other-op" => batch[1].op = Box::new(wbq_test_clear_signal_op("bounded")),
+                "other-op" => *batch[1].op = wbq_test_clear_signal_op("bounded"),
                 _ => unreachable!(),
             }
             assert_eq!(wbq_message_bundle_batch_end(&batch, 0), 1, "{boundary}");
@@ -24380,7 +27819,7 @@ mod tests {
                 }
             }
             let digest =
-                fs::read_to_string(archive.root.join("messages/threads/ACK-FAST.md")).unwrap();
+                fs::read_to_string(archive.root.join("messages/threads/ack-fast.md")).unwrap();
             let mut previous = None;
             for id in 1..=count {
                 let marker = format!("### ack-fast backlog {id}\n");
@@ -24918,9 +28357,13 @@ mod tests {
                 if final_drain { 1 } else { 8 },
             );
         });
-        done_rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("a panicked write must not lose later writes or the flush acknowledgement");
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("a panicked write must not lose later writes or the flush acknowledgement"),
+            WbqFlushOutcome::PersistenceFailed,
+            "containing a writer panic must not turn its failed publication into flush success"
+        );
         if !final_drain {
             assert!(
                 !worker.is_finished(),
@@ -25294,6 +28737,375 @@ mod tests {
         assert_eq!(fs::read(resolved).unwrap(), candidate);
     }
 
+    #[test]
+    fn archive_backlog_recovery_keeps_large_payloads_lazy_across_retry_and_retirement() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovery_keeps_large_payloads_lazy_across_retry_and_retirement",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_include_metadata = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        fs::write(&config.notifications_signals_dir, b"signal write blocker").unwrap();
+        let mut journals = Vec::new();
+        for id in 0..24 {
+            let op = WriteOp::NotificationSignal {
+                config: config.clone(),
+                project_slug: "lazy-recovery".into(),
+                agent_name: format!("Agent{id}"),
+                metadata: Some(NotificationMessage {
+                    id: Some(id),
+                    from: None,
+                    subject: Some("large historical payload ".repeat(5_000)),
+                    importance: None,
+                }),
+            };
+            journals.push(archive_backlog_journal_write(&op, None).unwrap().path);
+        }
+        journals.sort();
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 24);
+        {
+            let queue = backlog.queue.lock().unwrap();
+            let ArchiveBacklogPayload::Journal(shared_config) = &queue[0].payload else {
+                panic!("recovery must not decode a journal during admission");
+            };
+            for (entry, path) in queue.iter().zip(&journals) {
+                let ArchiveBacklogPayload::Journal(config) = &entry.payload else {
+                    panic!("historical payloads must remain on disk");
+                };
+                assert!(Arc::ptr_eq(config, shared_config));
+                assert_eq!(entry.journal_path.as_ref(), Some(path));
+            }
+        }
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 0);
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(1)
+        ));
+        let decoded = {
+            let queue = backlog.queue.lock().unwrap();
+            let ArchiveBacklogPayload::Ready(op) = &queue[0].payload else {
+                panic!("only the front journal should be decoded");
+            };
+            assert!(
+                queue
+                    .iter()
+                    .skip(1)
+                    .all(|entry| matches!(&entry.payload, ArchiveBacklogPayload::Journal(_)))
+            );
+            Arc::downgrade(op)
+        };
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(2)
+        ));
+        {
+            let queue = backlog.queue.lock().unwrap();
+            let ArchiveBacklogPayload::Ready(op) = &queue[0].payload else {
+                panic!("retry must retain the decoded front");
+            };
+            assert!(Arc::ptr_eq(&decoded.upgrade().unwrap(), op));
+        }
+
+        fs::rename(
+            &config.notifications_signals_dir,
+            tmp.path().join("signal-blocker-preserved"),
+        )
+        .unwrap();
+        let journal_dir = journals[0].parent().unwrap();
+        fs::write(journal_dir.join("resolved"), b"retirement blocker").unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetirementDeferred
+        ));
+        assert!(
+            decoded.upgrade().is_none(),
+            "retirement must release the body"
+        );
+        {
+            let queue = backlog.queue.lock().unwrap();
+            assert!(matches!(
+                queue.back().unwrap().payload,
+                ArchiveBacklogPayload::Released
+            ));
+            assert!(
+                queue
+                    .iter()
+                    .take(23)
+                    .all(|entry| matches!(&entry.payload, ArchiveBacklogPayload::Journal(_)))
+            );
+        }
+        assert_eq!(backlog.backlog_state().0, 24);
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 24);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(backlog.owned_journals.lock().unwrap().len(), 24);
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 0);
+
+        // A retired mutation must never overwrite a later value when its move
+        // finally succeeds, even after rotation behind many unhydrated entries.
+        let first_signal = config
+            .notifications_signals_dir
+            .join("projects/lazy-recovery/agents/Agent0.signal");
+        fs::write(&first_signal, b"newer archive state").unwrap();
+        fs::rename(
+            journal_dir.join("resolved"),
+            journal_dir.join("resolved-blocker-preserved"),
+        )
+        .unwrap();
+        for _ in 0..24 {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::Materialized
+            ));
+        }
+        assert_eq!(fs::read(first_signal).unwrap(), b"newer archive state");
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 24);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 24);
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_recovery_preserves_mutable_fifo_and_alias_ownership() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovery_preserves_mutable_fifo_and_alias_ownership",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp.path().join("storage"));
+        config.notifications_enabled = true;
+        config.notifications_include_metadata = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let signal_op = |id| WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "recovery-fifo".into(),
+            agent_name: "OrderedSignal".into(),
+            metadata: Some(NotificationMessage {
+                id: Some(id),
+                from: None,
+                subject: None,
+                importance: None,
+            }),
+        };
+        let mut journals: Vec<_> = (1..=3)
+            .map(|id| {
+                archive_backlog_journal_write(&signal_op(id), None)
+                    .unwrap()
+                    .path
+            })
+            .collect();
+        journals.sort();
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 3);
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&config.storage_root, &alias).unwrap();
+        let mut aliased = config.clone();
+        aliased.storage_root = alias;
+        let aliased_journals: Vec<_> = journals
+            .iter()
+            .map(|path| archive_backlog_journal_dir_for(&aliased).join(path.file_name().unwrap()))
+            .collect();
+        assert_eq!(
+            backlog.push_recovered(&aliased, aliased_journals.clone()),
+            0
+        );
+        assert_eq!(backlog.push(signal_op(4), 8), ArchiveBacklogPush::Queued);
+        let signal = config
+            .notifications_signals_dir
+            .join("projects/recovery-fifo/agents/OrderedSignal.signal");
+        for expected in 1..=4 {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::Materialized
+            ));
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&signal).unwrap()).unwrap();
+            assert_eq!(value["message"]["id"], expected);
+            assert_eq!(backlog.push_recovered(&config, journals.clone()), 0);
+            assert_eq!(
+                backlog.push_recovered(&aliased, aliased_journals.clone()),
+                0
+            );
+        }
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 4);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 4);
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 0);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_backlog_recovery_corrupt_front_keeps_evidence_and_allows_progress() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovery_corrupt_front_keeps_evidence_and_allows_progress",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let healthy_op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "corrupt-recovery".into(),
+            agent_name: "HealthySignal".into(),
+            metadata: None,
+        };
+        let healthy = archive_backlog_journal_write(&healthy_op, None)
+            .unwrap()
+            .path;
+        let corrupt = healthy.parent().unwrap().join("000-corrupt.json");
+        let bytes = b"{invalid private body must not enter diagnostics";
+        fs::write(&corrupt, bytes).unwrap();
+        let destination = corrupt.with_extension("corrupt");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("evidence"), b"retirement blocker").unwrap();
+        let journals = vec![corrupt.clone(), healthy.clone()];
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 2);
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetirementDeferred
+        ));
+        assert!(backlog.owns_journal(&corrupt));
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert_eq!(backlog.backlog_state().0, 2);
+        let ledger_path = config.storage_root.join("doctor/backlog_dead_letter.jsonl");
+        let ledger = fs::read(&ledger_path).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+        assert_eq!(record["attempts"], 1);
+        assert!(record["op"].is_null());
+        assert_eq!(record["journal_path"], corrupt.display().to_string());
+        assert!(!record["error"].as_str().unwrap().contains("private body"));
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 0);
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/corrupt-recovery/agents/HealthySignal.signal")
+                .is_file()
+        );
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(_)
+        ));
+        assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+        assert_eq!(fs::read(&corrupt).unwrap(), bytes);
+        fs::rename(
+            &destination,
+            destination.with_extension("blocker-preserved"),
+        )
+        .unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        assert_eq!(fs::read(&destination).unwrap(), bytes);
+        assert_eq!(fs::read(&ledger_path).unwrap(), ledger);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 0);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        assert_eq!(
+            ArchiveRetryBacklog::new().push_recovered(&config, journals),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_recovery_rejects_late_symlinks_with_bounded_read_retries() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovery_rejects_late_symlinks_with_bounded_read_retries",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let signal_op = |agent: &str| WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "unreadable-recovery".into(),
+            agent_name: agent.into(),
+            metadata: None,
+        };
+        let first = archive_backlog_journal_write(&signal_op("Original"), None)
+            .unwrap()
+            .path;
+        let second = archive_backlog_journal_write(&signal_op("Healthy"), None)
+            .unwrap()
+            .path;
+        let journals = vec![first.clone(), second];
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push_recovered(&config, journals.clone()), 2);
+        let preserved = first.with_extension("preserved");
+        fs::rename(&first, &preserved).unwrap();
+        let outside = tmp.path().join("outside.json");
+        let outside_bytes =
+            serde_json::to_vec(&PersistedWriteOp::from_op(&signal_op("Untrusted"))).unwrap();
+        fs::write(&outside, &outside_bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, &first).unwrap();
+        for attempt in 1..ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(actual) if actual == attempt
+            ));
+            assert!(backlog.owns_journal(&first));
+            assert_eq!(backlog.push_recovered(&config, journals.clone()), 0);
+        }
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        assert!(!backlog.owns_journal(&first));
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        let signal_dir = config
+            .notifications_signals_dir
+            .join("projects/unreadable-recovery/agents");
+        assert!(!signal_dir.join("Untrusted.signal").exists());
+        assert!(!signal_dir.join("Original.signal").exists());
+        assert!(signal_dir.join("Healthy.signal").is_file());
+        assert_eq!(fs::read(&outside).unwrap(), outside_bytes);
+        assert!(preserved.is_file());
+        assert_eq!(
+            fs::read_link(
+                first
+                    .parent()
+                    .unwrap()
+                    .join("failed")
+                    .join(first.file_name().unwrap())
+            )
+            .unwrap(),
+            outside
+        );
+        let ledger: serde_json::Value = serde_json::from_slice(
+            &fs::read(config.storage_root.join("doctor/backlog_dead_letter.jsonl")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ledger["attempts"], ARCHIVE_BACKLOG_MAX_ATTEMPTS);
+        assert!(ledger["op"].is_null());
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 0);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn archive_backlog_recovery_cannot_duplicate_a_live_publisher() {
@@ -25342,9 +29154,6 @@ mod tests {
             .first()
             .unwrap()
             .clone();
-        let parsed: PersistedWriteOp =
-            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
-
         // The actual recovery entrypoint must ignore both the in-flight
         // publisher and an alias spelling of its configured directory.
         archive_backlog_recover(&config);
@@ -25376,9 +29185,9 @@ mod tests {
                 .is_file()
         );
         assert!(backlog.owned_journals.lock().unwrap().is_empty());
-        // This parsed observation predates retirement. Once the old owner
+        // This scan observation predates retirement. Once the old owner
         // releases its key, it still must not become a new queued mutation.
-        assert!(!backlog.push_recovered(parsed.into_op(config), journal));
+        assert_eq!(backlog.push_recovered(&config, vec![journal]), 0);
         assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
         assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
         assert_eq!(backlog.backlog_state().0, 0);
@@ -25433,8 +29242,8 @@ mod tests {
         assert!(signal_path("OldSignal").is_file());
         assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
         assert!(backlog.owns_journal(&journal));
-        assert!(!backlog.push_recovered(signal_op("OldSignal"), journal.clone()));
-        assert!(!backlog.push_recovered(signal_op("OldSignal"), journal.clone()));
+        assert_eq!(backlog.push_recovered(&config, vec![journal.clone()]), 0);
+        assert_eq!(backlog.push_recovered(&config, vec![journal.clone()]), 0);
         assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 2);
         assert_eq!(backlog.backlog_state().0, 2);
         let old_age = duration_as_micros_u64(oldest.elapsed());
@@ -25561,6 +29370,127 @@ mod tests {
         assert_eq!(backlog.backlog_state().0, 0);
         assert!(!config.notifications_signals_dir.exists());
         assert!(backlog.owned_journals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_backlog_retirement_preserves_occupied_evidence_for_every_outcome() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_retirement_preserves_occupied_evidence_for_every_outcome",
+        ) {
+            return;
+        }
+        for retirement in [
+            ArchiveBacklogRetirement::Resolved,
+            ArchiveBacklogRetirement::Failed,
+            ArchiveBacklogRetirement::Corrupt,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = test_config(tmp.path());
+            config.notifications_enabled = true;
+            config.notifications_debounce_ms = 0;
+            config.notifications_signals_dir = tmp.path().join("signals");
+            let op = WriteOp::NotificationSignal {
+                config: config.clone(),
+                project_slug: "occupied-retirement".into(),
+                agent_name: "PreservedSignal".into(),
+                metadata: None,
+            };
+            let journal_dir = archive_backlog_journal_dir_for(&config);
+            fs::create_dir_all(&journal_dir).unwrap();
+            let journal = journal_dir.join("occupied.json");
+            let journal_bytes = if matches!(retirement, ArchiveBacklogRetirement::Corrupt) {
+                b"{invalid historical journal".to_vec()
+            } else {
+                serde_json::to_vec(&PersistedWriteOp::from_op(&op)).unwrap()
+            };
+            fs::write(&journal, &journal_bytes).unwrap();
+            let destination = match retirement {
+                ArchiveBacklogRetirement::Resolved => journal_dir.join("resolved/occupied.json"),
+                ArchiveBacklogRetirement::Failed => journal_dir.join("failed/occupied.json"),
+                ArchiveBacklogRetirement::Corrupt => journal.with_extension("corrupt"),
+            };
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            let existing_evidence = b"previously quarantined evidence";
+            fs::write(&destination, existing_evidence).unwrap();
+            let attempts = if matches!(retirement, ArchiveBacklogRetirement::Failed) {
+                fs::write(&config.notifications_signals_dir, b"write blocker").unwrap();
+                ARCHIVE_BACKLOG_MAX_ATTEMPTS
+            } else {
+                1
+            };
+            let backlog = ArchiveRetryBacklog::new();
+            assert_eq!(backlog.push_recovered(&config, vec![journal.clone()]), 1);
+            for _ in 0..attempts {
+                assert!(matches!(
+                    backlog.drain_step(),
+                    ArchiveBacklogDrainStep::RetryLater(_)
+                ));
+            }
+            assert!(matches!(
+                backlog.queue.lock().unwrap().front().unwrap().payload,
+                ArchiveBacklogPayload::Released
+            ));
+            assert_eq!(backlog.backlog_state().0, 1);
+            assert!(backlog.owns_journal(&journal));
+            assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 0);
+            assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+            let ledger_path = config.storage_root.join("doctor/backlog_dead_letter.jsonl");
+            let ledger = if matches!(retirement, ArchiveBacklogRetirement::Resolved) {
+                assert!(!ledger_path.exists());
+                None
+            } else {
+                let bytes = fs::read(&ledger_path).unwrap();
+                assert_eq!(String::from_utf8_lossy(&bytes).lines().count(), 1);
+                Some(bytes)
+            };
+            if matches!(retirement, ArchiveBacklogRetirement::Failed) {
+                fs::rename(
+                    &config.notifications_signals_dir,
+                    tmp.path().join("write-blocker-preserved"),
+                )
+                .unwrap();
+            }
+            let signal = config
+                .notifications_signals_dir
+                .join("projects/occupied-retirement/agents/PreservedSignal.signal");
+            fs::create_dir_all(signal.parent().unwrap()).unwrap();
+            fs::write(&signal, b"newer archive state").unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    backlog.drain_step(),
+                    ArchiveBacklogDrainStep::RetryLater(_)
+                ));
+                assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+                assert_eq!(fs::read(&destination).unwrap(), existing_evidence);
+                assert_eq!(fs::read(&signal).unwrap(), b"newer archive state");
+                assert_eq!(fs::read(&ledger_path).ok(), ledger);
+                assert!(backlog.owns_journal(&journal));
+                assert_eq!(backlog.push_recovered(&config, vec![journal.clone()]), 0);
+            }
+
+            let preserved_evidence = destination.with_extension("evidence-preserved");
+            fs::rename(&destination, &preserved_evidence).unwrap();
+            let outcome = backlog.drain_step();
+            match retirement {
+                ArchiveBacklogRetirement::Resolved => {
+                    assert!(matches!(outcome, ArchiveBacklogDrainStep::Materialized));
+                    assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+                    assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+                }
+                ArchiveBacklogRetirement::Failed | ArchiveBacklogRetirement::Corrupt => {
+                    assert!(matches!(outcome, ArchiveBacklogDrainStep::DeadLettered));
+                    assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 0);
+                    assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+                }
+            }
+            assert!(!journal.exists());
+            assert_eq!(fs::read(&destination).unwrap(), journal_bytes);
+            assert_eq!(fs::read(preserved_evidence).unwrap(), existing_evidence);
+            assert_eq!(fs::read(signal).unwrap(), b"newer archive state");
+            assert_eq!(fs::read(&ledger_path).ok(), ledger);
+            assert_eq!(backlog.depth.load(Ordering::Relaxed), 0);
+            assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -26027,6 +29957,245 @@ mod tests {
     }
 
     #[test]
+    fn gh404_legacy_backlog_replay_preserves_repaired_sender_identity() {
+        const CHILD: &str = "AM_TEST_GH404_LEGACY_BACKLOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::gh404_legacy_backlog_replay_preserves_repaired_sender_identity",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "legacy backlog replay failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use recovery::message_reconcile::database::{ReconcileCursor, reconcile_message_batch};
+        for repair_during_replay in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = Config {
+                database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                    &tmp.path().join("mail.sqlite3"),
+                ),
+                storage_root: tmp.path().join("archive"),
+                ..Config::default()
+            };
+            let pool = DbPool::new(&DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                ..DbPoolConfig::default()
+            })
+            .unwrap();
+            let cx = Cx::for_testing();
+            let conn = match fastmcp_core::block_on(pool.acquire(&cx)) {
+                Outcome::Ok(conn) => conn,
+                _ => panic!("acquire legacy backlog source"),
+            };
+            conn.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+                 (7,'sender','/work/sender',1),(19,'receiver','/work/receiver',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+                 (17,7,'BlueLake','test','test',1,1),(29,19,'RedFox','test','test',1,1), \
+                 (30,19,'GreenStone','test','test',1,1),(31,19,'GoldLeaf','test','test',1,1); \
+                 INSERT INTO messages(id,project_id,sender_id,subject,body_md,importance,ack_required,created_ts,archive_metadata_json) \
+                 VALUES (41,19,17,'Legacy backlog','Keep this body.','normal',1,1000000,'{}'); \
+                 INSERT INTO message_recipients(message_id,agent_id,kind) VALUES \
+                 (41,29,'to'),(41,30,'cc'),(41,31,'bcc');",
+            )
+            .unwrap();
+            drop(conn);
+
+            // This is the complete, independently written pre-upgrade envelope,
+            // persisted before repair or replay rather than derived from the
+            // new renderer by stripping its fields.
+            let legacy = serde_json::json!({
+                "id": 41,
+                "from": "BlueLake",
+                "to": ["RedFox"],
+                "cc": ["GreenStone"],
+                "bcc": ["GoldLeaf"],
+                "subject": "Legacy backlog",
+                "created": micros_to_iso(1_000_000),
+                "thread_id": null,
+                "topic": null,
+                "project": "/work/receiver",
+                "project_slug": "receiver",
+                "importance": "normal",
+                "ack_required": true,
+                "attachments": [],
+            });
+            assert_eq!(legacy.as_object().unwrap().len(), 14);
+            let recipients = vec![
+                "RedFox".to_string(),
+                "GreenStone".to_string(),
+                "GoldLeaf".to_string(),
+            ];
+            let op = WriteOp::MessageBundle {
+                project_slug: "receiver".to_string(),
+                config: config.clone(),
+                message_json: legacy.clone(),
+                body_md: "Keep this body.".to_string(),
+                sender: "BlueLake".to_string(),
+                recipients: recipients.clone(),
+                extra_paths: vec![],
+            };
+            let journal = archive_backlog_journal_write(&op, None).unwrap();
+            assert!(journal.durable);
+            let journal_bytes = fs::read(&journal.path).unwrap();
+            let archive = ensure_archive(&config, "receiver").unwrap();
+            let paths = message_paths_for_bundle(&archive, &legacy, "BlueLake", &recipients)
+                .unwrap()
+                .0;
+            assert!(!paths.canonical.exists());
+            let copies = [paths.canonical.clone(), paths.outbox.clone()]
+                .into_iter()
+                .chain(paths.inbox.clone())
+                .collect::<Vec<_>>();
+            let repaired_bytes = Arc::new(Mutex::new(Vec::new()));
+            let repair = {
+                let pool = pool.clone();
+                let config = config.clone();
+                let copies = copies.clone();
+                let repaired_bytes = Arc::clone(&repaired_bytes);
+                move || {
+                    let cx = Cx::for_testing();
+                    let mut cursor =
+                        ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
+                    let report = reconcile_message_batch(
+                        &cx,
+                        &pool,
+                        &config,
+                        &mut cursor,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                    assert_eq!(report.repaired, 1);
+                    assert_eq!(report.deferred, 0);
+                    *repaired_bytes.lock().unwrap() = copies
+                        .into_iter()
+                        .map(|path| {
+                            let bytes = fs::read(&path).unwrap();
+                            (path, bytes)
+                        })
+                        .collect::<Vec<_>>();
+                }
+            };
+
+            // Use the same lazy journal hydration and drain used at restart,
+            // with no background thread to make either ordering accidental.
+            let backlog = ArchiveRetryBacklog::new();
+            assert_eq!(
+                backlog.push_recovered(&config, vec![journal.path.clone()]),
+                1
+            );
+            backlog.queue.lock().unwrap().front_mut().unwrap().attempts =
+                ARCHIVE_BACKLOG_MAX_ATTEMPTS - 1;
+            if repair_during_replay {
+                // The first optimistic read sees no canonical. Repair wins
+                // immediately before the normal writer checks the path, on
+                // the journal's final permitted attempt.
+                WBQ_BEFORE_EXECUTE_TEST_HOOK.with(|slot| {
+                    assert!(slot.borrow().is_none());
+                    *slot.borrow_mut() = Some(Box::new(repair));
+                });
+            } else {
+                repair();
+            }
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::Materialized
+            ));
+            assert_eq!(backlog.depth.load(Ordering::Relaxed), 0);
+            assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+            assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+            assert!(!durability_degraded());
+            assert!(!journal.path.exists());
+            let resolved = journal
+                .path
+                .parent()
+                .unwrap()
+                .join("resolved")
+                .join(journal.path.file_name().unwrap());
+            assert_eq!(fs::read(resolved).unwrap(), journal_bytes);
+
+            let before = repaired_bytes.lock().unwrap();
+            assert_eq!(before.len(), 5);
+            for (path, bytes) in before.iter() {
+                assert_eq!(fs::read(path).unwrap(), *bytes);
+                let (message, body) = read_message_file(path).unwrap();
+                assert_eq!(message.as_object().unwrap().len(), 16);
+                assert_eq!(message["sender_project"], "/work/sender");
+                assert_eq!(message["sender_project_slug"], "sender");
+                assert_eq!(body, "Keep this body.");
+                if paths.inbox.contains(path) {
+                    assert_eq!(message["bcc"], serde_json::json!([]));
+                }
+            }
+
+            // Compatibility belongs only to backlog replay. An ordinary
+            // writer still refuses even this otherwise equivalent old bundle.
+            assert!(
+                write_message_bundle(
+                    &archive,
+                    &config,
+                    &legacy,
+                    "Keep this body.",
+                    "BlueLake",
+                    &recipients,
+                    &[],
+                    None,
+                )
+                .is_err()
+            );
+            for key in ["sender_project", "sender_project_slug"] {
+                let mut conflicting = op.clone();
+                if let WriteOp::MessageBundle { message_json, .. } = &mut conflicting {
+                    message_json[key] = serde_json::json!("another-project");
+                }
+                assert!(archive_backlog_canonical_replay(&conflicting).is_none());
+                let conflict = archive_backlog_journal_write(&conflicting, None).unwrap();
+                assert_eq!(backlog.push_recovered(&config, vec![conflict.path]), 1);
+                backlog.queue.lock().unwrap().front_mut().unwrap().attempts =
+                    ARCHIVE_BACKLOG_MAX_ATTEMPTS - 1;
+                assert!(matches!(
+                    backlog.drain_step(),
+                    ArchiveBacklogDrainStep::DeadLettered
+                ));
+            }
+            for changed_field in ["body", "topic"] {
+                let mut conflicting = op.clone();
+                if let WriteOp::MessageBundle {
+                    message_json,
+                    body_md,
+                    ..
+                } = &mut conflicting
+                {
+                    if changed_field == "body" {
+                        body_md.push('\n');
+                    } else {
+                        message_json["topic"] = serde_json::json!("different-topic");
+                    }
+                }
+                assert!(archive_backlog_canonical_replay(&conflicting).is_none());
+            }
+            for (path, bytes) in before.iter() {
+                assert_eq!(fs::read(path).unwrap(), *bytes);
+            }
+            flush_async_commits();
+        }
+    }
+
+    #[test]
     fn archive_backlog_push_without_durable_journal_reports_ephemeral() {
         // br-ack-fast durability gap: when the journal cannot be written, push
         // must report QueuedEphemeral (NOT Queued) so callers never treat a
@@ -26178,6 +30347,54 @@ mod tests {
     }
 
     #[test]
+    fn archive_lag_nonblocking_sample_names_real_held_queue_mutexes() {
+        if !isolated_coalescer_regression(
+            "tests::archive_lag_nonblocking_sample_names_real_held_queue_mutexes",
+        ) {
+            return;
+        }
+        let coalescer = get_commit_coalescer();
+        let root = TempDir::new().unwrap();
+        let rq = coalescer.get_or_create_repo(&normalize_repo_root_key(root.path()));
+        assert!(try_archive_lag_snapshot().is_ok());
+
+        // These are the actual global queues used by production sampling,
+        // not independent fixture mutexes. A blocking regression deadlocks
+        // against this same-thread holder and is terminated by nextest.
+        let backlog = ARCHIVE_BACKLOG.queue.lock().unwrap();
+        assert_eq!(
+            try_archive_lag_snapshot().unwrap_err().unavailable_lock,
+            "archive_backlog.queue"
+        );
+        drop(backlog);
+        let repos = coalescer.repos.lock().unwrap();
+        assert_eq!(
+            try_archive_lag_snapshot().unwrap_err().unavailable_lock,
+            "commit_coalescer.repos"
+        );
+        drop(repos);
+        let queue = rq.queue.lock().unwrap();
+        assert_eq!(
+            try_archive_lag_snapshot().unwrap_err().unavailable_lock,
+            "commit_coalescer.queue"
+        );
+        drop(queue);
+        let spill = rq.spill.lock().unwrap();
+        assert_eq!(
+            try_archive_lag_snapshot().unwrap_err().unavailable_lock,
+            "commit_coalescer.spill"
+        );
+        drop(spill);
+        let progress = rq.progress.lock().unwrap();
+        assert_eq!(
+            try_archive_lag_snapshot().unwrap_err().unavailable_lock,
+            "commit_coalescer.progress"
+        );
+        drop(progress);
+        assert_eq!(try_archive_lag_snapshot().unwrap(), archive_lag_snapshot());
+    }
+
+    #[test]
     fn archive_lag_reports_coalescer_batch_blocked_in_flight() {
         if !isolated_coalescer_regression(
             "tests::archive_lag_reports_coalescer_batch_blocked_in_flight",
@@ -26223,6 +30440,23 @@ mod tests {
                 repo.head().is_err(),
                 "the blocked request must not be committed yet"
             );
+
+            // An unrelated busy backlog must not hide this independently
+            // observable in-flight commit. The sample remains incomplete,
+            // but its confirmed coalescer age/progress bounds must survive.
+            let backlog = ARCHIVE_BACKLOG.queue.lock().unwrap();
+            let unavailable = try_archive_lag_snapshot().unwrap_err();
+            assert_eq!(unavailable.unavailable_lock, "archive_backlog.queue");
+            let lower_bound = unavailable.lower_bound;
+            assert_eq!(lower_bound.coalescer_pending, 1);
+            assert!(lower_bound.coalescer_oldest_age_us >= stuck.coalescer_oldest_age_us);
+            assert!(lower_bound.coalescer_since_progress_us >= stuck.coalescer_since_progress_us);
+            assert!(lower_bound.oldest_unmaterialized_us >= lower_bound.coalescer_oldest_age_us);
+            assert!(
+                repo.head().is_err(),
+                "sampling cannot publish the blocked commit"
+            );
+            drop(backlog);
 
             drop(fence);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -26328,6 +30562,174 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_worker_survives_commit_panic_and_recovers_queue_and_spill() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_worker_survives_commit_panic_and_recovers_queue_and_spill",
+        ) {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let failing_root = tmp.path().join("panicking");
+        let healthy_root = tmp.path().join("healthy");
+        let failing_repo = Repository::init(&failing_root).unwrap();
+        let healthy_repo = Repository::init(&healthy_root).unwrap();
+        let failing = Arc::new(RepoQueue::default());
+        let healthy = Arc::new(RepoQueue::default());
+        for name in ["queued.txt", "spill-a.txt", "spill-b.txt"] {
+            fs::write(failing_root.join(name), format!("retained {name}\n")).unwrap();
+            let request = coalescer_group_test_request(name.to_string(), vec![name.to_string()]);
+            if name == "queued.txt" {
+                coalescer_requeue_requests(&failing, vec![request]);
+            } else {
+                CommitCoalescer::spill_to_repo(&failing, request);
+            }
+        }
+        fs::write(
+            healthy_root.join("healthy.txt"),
+            b"independent repository\n",
+        )
+        .unwrap();
+        coalescer_requeue_requests(
+            &healthy,
+            vec![coalescer_group_test_request(
+                "healthy".to_string(),
+                vec!["healthy.txt".to_string()],
+            )],
+        );
+        // The only worker must hit the panic before it can service its peer.
+        healthy.last_serviced_us.store(1, Ordering::Relaxed);
+        let repos = Arc::new(Mutex::new(HashMap::from([
+            (failing_root.clone(), Arc::clone(&failing)),
+            (healthy_root, Arc::clone(&healthy)),
+        ])));
+        let work_cv = Arc::new((Mutex::new(1), std::sync::Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicU64::new(4));
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let allow_recovery = Arc::new(AtomicBool::new(false));
+        let panic_count = Arc::new(AtomicU64::new(0));
+        let worker_cv = Arc::clone(&work_cv);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_pending = Arc::clone(&pending);
+        let worker_stats = Arc::clone(&stats);
+        let worker_allow_recovery = Arc::clone(&allow_recovery);
+        let worker_panic_count = Arc::clone(&panic_count);
+        let worker = std::thread::Builder::new()
+            .name("coalescer-panic-recovery-regression".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                let _alive = CoalescerAliveGuard::new(&COMMIT_COALESCER_WORKERS_ALIVE);
+                // The hook belongs to this worker and this repository only.
+                // Keep failing until the test observes independent progress.
+                COALESCER_BEFORE_COMMIT_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |repo_root| {
+                        if repo_root == failing_root
+                            && !worker_allow_recovery.load(Ordering::Acquire)
+                        {
+                            worker_panic_count.fetch_add(1, Ordering::Relaxed);
+                            panic!("injected repository commit panic"); // ubs:ignore -- Test-only fault injection exercises real worker unwind recovery.
+                        }
+                    }));
+                });
+                coalescer_pool_worker(
+                    repos,
+                    worker_cv,
+                    worker_shutdown,
+                    Arc::new(AtomicBool::new(true)),
+                    worker_stats,
+                    Arc::new(Mutex::new(VecDeque::new())),
+                    worker_pending,
+                    Duration::from_millis(10),
+                    1,
+                );
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (healthy.metrics.drained_total.load(Ordering::Relaxed) == 0
+            || failing.metrics.errors_total.load(Ordering::Relaxed) == 0
+            || healthy.processing.load(Ordering::Acquire))
+            && !worker.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let peer_progressed = healthy.metrics.drained_total.load(Ordering::Relaxed) == 1;
+        let pending_after_panic = pending.load(Ordering::Relaxed);
+        let alive_after_panic = COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed);
+        let failed_repo_uncommitted = failing_repo.head().is_err();
+
+        // No enqueue, flush, or replacement worker: the restored work must
+        // retry itself after its ordinary per-repository backoff expires.
+        allow_recovery.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(35);
+        while (pending.load(Ordering::Relaxed) != 0
+            || failing.processing.load(Ordering::Acquire)
+            || healthy.processing.load(Ordering::Acquire))
+            && !worker.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let survived = !worker.is_finished();
+        {
+            let _guard = work_cv.0.lock().unwrap();
+            shutdown.store(true, Ordering::Release);
+            work_cv.1.notify_all();
+        }
+        let joined = worker.join();
+
+        assert!(
+            joined.is_ok(),
+            "a commit panic must not kill the pool worker"
+        );
+        assert!(survived, "the same worker must remain alive until shutdown");
+        assert!(
+            peer_progressed,
+            "a failing repository must not starve its peer"
+        );
+        assert!(failed_repo_uncommitted);
+        assert_eq!(
+            pending_after_panic, 3,
+            "all failed queue and spill work remains owed"
+        );
+        assert_eq!(
+            alive_after_panic, 1,
+            "recoverable panics must not reduce worker capacity"
+        );
+        assert_eq!(COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed), 0);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(failing.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(failing.metrics.drained_total.load(Ordering::Relaxed), 3);
+        assert_eq!(failing.failure_streak.load(Ordering::Relaxed), 0);
+        let panics = panic_count.load(Ordering::Relaxed);
+        assert!(panics > 0, "the failure path must actually execute");
+        assert_eq!(failing.metrics.errors_total.load(Ordering::Relaxed), panics);
+        assert_eq!(
+            failing.metrics.retries_total.load(Ordering::Relaxed),
+            panics
+        );
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.batched, 4);
+        assert_eq!(stats.errors as u64, panics);
+        let tree = failing_repo.head().unwrap().peel_to_tree().unwrap();
+        for name in ["queued.txt", "spill-a.txt", "spill-b.txt"] {
+            let entry = tree.get_path(Path::new(name)).unwrap();
+            assert_eq!(
+                failing_repo.find_blob(entry.id()).unwrap().content(),
+                format!("retained {name}\n").as_bytes(),
+            );
+        }
+        let tree = healthy_repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("healthy.txt")).unwrap();
+        assert_eq!(
+            healthy_repo.find_blob(entry.id()).unwrap().content(),
+            b"independent repository\n",
+        );
+    }
+
+    #[test]
     fn coalescer_failed_commit_retains_lag_and_recovers_without_enqueue() {
         if !isolated_coalescer_regression(
             "tests::coalescer_failed_commit_retains_lag_and_recovers_without_enqueue",
@@ -26419,6 +30821,57 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_partial_sample_keeps_other_repositories_confirmed_progress() {
+        // Seed diagnostic ownership state without waking a worker. The real
+        // fenced Git regression above separately exercises in-flight commits.
+        let coalescer = CommitCoalescer::new(Duration::from_secs(3_600));
+        let root = TempDir::new().unwrap();
+        let first = coalescer.get_or_create_repo(&root.path().join("first"));
+        let second = coalescer.get_or_create_repo(&root.path().join("second"));
+        let oldest = Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .unwrap();
+        for rq in [&first, &second] {
+            rq.progress.lock().unwrap().inflight_oldest = Some(oldest);
+        }
+        let minimum_age = duration_as_micros_u64(Duration::from_secs(120));
+        // Exercise both iteration orders without depending on HashMap order:
+        // holding whichever repository is visited first must still sample the
+        // other one. All three actual ownership mutexes are checked in turn.
+        for rq in [&first, &second] {
+            let queue = rq.queue.lock().unwrap();
+            let (site, lag) = coalescer
+                .sample_lag_state(ArchiveLagLockPolicy::Try)
+                .unwrap_err();
+            assert_eq!(site, "commit_coalescer.queue");
+            assert!(lag.oldest_age_us >= minimum_age);
+            assert!(lag.since_progress_us >= minimum_age);
+            drop(queue);
+            let spill = rq.spill.lock().unwrap();
+            let (site, lag) = coalescer
+                .sample_lag_state(ArchiveLagLockPolicy::Try)
+                .unwrap_err();
+            assert_eq!(site, "commit_coalescer.spill");
+            assert!(lag.oldest_age_us >= minimum_age);
+            assert!(lag.since_progress_us >= minimum_age);
+            drop(spill);
+            let progress = rq.progress.lock().unwrap();
+            let (site, lag) = coalescer
+                .sample_lag_state(ArchiveLagLockPolicy::Try)
+                .unwrap_err();
+            assert_eq!(site, "commit_coalescer.progress");
+            assert!(lag.oldest_age_us >= minimum_age);
+            assert!(lag.since_progress_us >= minimum_age);
+            drop(progress);
+        }
+        assert!(
+            coalescer
+                .sample_lag_state(ArchiveLagLockPolicy::Try)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn commit_coalescer_oldest_pending_age_tracks_enqueue() {
         // Long flush interval so the worker cannot drain during the test window.
         let coalescer = CommitCoalescer::new(Duration::from_secs(3_600));
@@ -26429,6 +30882,7 @@ mod tests {
         let config = test_config(tmp.path());
         let repo_root = config.storage_root.join("projects").join("cproj");
         std::fs::create_dir_all(&repo_root).unwrap();
+        let rq = coalescer.get_or_create_repo(&normalize_repo_root_key(&repo_root));
         coalescer.enqueue(
             repo_root,
             &config,
@@ -26444,6 +30898,25 @@ mod tests {
         assert!(
             coalescer.oldest_pending_age_us() > 0,
             "oldest uncommitted request reports commit-lag age"
+        );
+        let spill = rq.spill.lock().unwrap();
+        let (site, lower_bound) = coalescer
+            .sample_lag_state(ArchiveLagLockPolicy::Try)
+            .unwrap_err();
+        assert_eq!(site, "commit_coalescer.spill");
+        assert!(lower_bound.oldest_age_us > 0);
+        drop(spill);
+        let progress = rq.progress.lock().unwrap();
+        let (site, lower_bound) = coalescer
+            .sample_lag_state(ArchiveLagLockPolicy::Try)
+            .unwrap_err();
+        assert_eq!(site, "commit_coalescer.progress");
+        assert!(lower_bound.oldest_age_us > 0);
+        drop(progress);
+        assert!(
+            coalescer
+                .sample_lag_state(ArchiveLagLockPolicy::Try)
+                .is_ok()
         );
     }
 
@@ -26583,6 +31056,223 @@ mod tests {
         if let Some(h) = handle {
             let _ = h.join();
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn wbq_spawn_failure_retains_staged_work_until_retry() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_spawn_failure_retains_staged_work_until_retry",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let signal = config
+            .notifications_signals_dir
+            .join("projects/spawn-retry/agents/Retained.signal");
+        let wbq = new_write_behind_queue();
+        let (old_tx, old_rx) = std::sync::mpsc::sync_channel(1);
+        old_tx
+            .try_send(WbqMsg::Op(WbqOpEnvelope {
+                enqueued_at: Instant::now(),
+                op: Box::new(WriteOp::NotificationSignal {
+                    config,
+                    project_slug: "spawn-retry".to_string(),
+                    agent_name: "Retained".to_string(),
+                    metadata: None,
+                }),
+            }))
+            .unwrap();
+        *wbq.receiver_slot.lock().unwrap() = Some(old_rx);
+        wbq.op_depth.store(1, Ordering::Relaxed);
+
+        let progress_before = WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed);
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| remaining.set(Some(0)));
+        wbq_start_inner(&wbq);
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| assert_eq!(remaining.get(), None));
+        assert!(wbq_sender_clone(&wbq).is_none());
+        assert!(wbq.drain_handle.lock().is_none());
+        assert_eq!(wbq.op_depth.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            wbq_absent_sender_status(&wbq),
+            WbqFlushOutcome::Disconnected
+        );
+        assert!(wbq.receiver_slot.lock().unwrap().is_some());
+        assert!(!signal.exists());
+        assert_eq!(
+            WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed),
+            progress_before
+        );
+
+        wbq_start_inner(&wbq);
+        let sender = wbq_sender_clone(&wbq).expect("retry publishes a working sender");
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(wbq.op_depth.load(Ordering::Relaxed), 0);
+        assert!(signal.is_file(), "retained operation must actually execute");
+        assert!(WBQ_LAST_PROGRESS_US.load(Ordering::Relaxed) > progress_before);
+        wbq_shutdown_inner(&wbq, Duration::from_secs(10), Duration::from_secs(5));
+        assert!(wbq.drain_handle.lock().is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn archive_backlog_spawn_failure_retains_journal_and_claim_until_retry() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_spawn_failure_retains_journal_and_claim_until_retry",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let project = "spawn-retry";
+        let archive = ensure_archive(&config, project).unwrap();
+        let op = backlog_test_message_op(&config, project, 97);
+        let expected = serde_json::to_vec(&PersistedWriteOp::from_op(&op)).unwrap();
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| remaining.set(Some(0)));
+        assert_eq!(archive_backlog_push(op), ArchiveBacklogPush::Queued);
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| assert_eq!(remaining.get(), None));
+        let backlog = &*ARCHIVE_BACKLOG;
+        assert!(backlog.drain_handle.lock().unwrap().is_none());
+        assert_eq!(archive_backlog_depth(), 1);
+        let journal = backlog
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .unwrap()
+            .journal_path
+            .clone()
+            .unwrap();
+        assert_eq!(fs::read(&journal).unwrap(), expected);
+        assert!(backlog.owned_journals.lock().unwrap().contains(&journal));
+
+        // Retirement empties the queue before releasing its claim. Hold that
+        // real mutex to expose this window deterministically: an immediate
+        // post-flush claim-absent assertion would fail despite a healthy drain.
+        let owned = backlog.owned_journals.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(archive_backlog_flush_blocking(
+            deadline.saturating_duration_since(Instant::now())
+        ));
+        assert!(owned.contains(&journal));
+        drop(owned);
+        while backlog.owned_journals.lock().unwrap().contains(&journal) {
+            assert!(
+                Instant::now() < deadline,
+                "journal claim must retire after draining"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(archive_backlog_depth(), 0);
+        assert_eq!(
+            fs::read(
+                journal
+                    .parent()
+                    .unwrap()
+                    .join("resolved")
+                    .join(journal.file_name().unwrap())
+            )
+            .unwrap(),
+            expected
+        );
+        let WriteOp::MessageBundle {
+            message_json,
+            sender,
+            recipients,
+            body_md,
+            ..
+        } = backlog_test_message_op(&config, project, 97)
+        else {
+            unreachable!();
+        };
+        let (paths, _, _) =
+            message_paths_for_bundle(&archive, &message_json, &sender, &recipients).unwrap();
+        for path in [&paths.canonical, &paths.outbox, &paths.inbox[0]] {
+            let (actual, body) = read_message_file(path).unwrap();
+            assert_eq!(actual["id"], 97);
+            assert_eq!(body.trim(), body_md);
+        }
+        flush_async_commits();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn coalescer_spawn_failure_joins_already_started_workers() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spawn_failure_joins_already_started_workers",
+        ) {
+            return;
+        }
+        assert_eq!(coalescer_worker_count(), 2);
+        assert_eq!(COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed), 0);
+        COALESCER_AFTER_SPAWN_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|index| {
+                assert_eq!(index, 0);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed) != 1 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "first worker must actually start"
+                    );
+                    std::thread::yield_now();
+                }
+            }));
+        });
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| remaining.set(Some(1)));
+        let result = std::panic::catch_unwind(|| CommitCoalescer::new(Duration::from_secs(60)));
+        COALESCER_AFTER_SPAWN_TEST_HOOK.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| assert_eq!(remaining.get(), None));
+        let Err(error) = result else {
+            panic!("unavailable pool must refuse construction");
+        };
+        let message = error
+            .downcast_ref::<String>()
+            .expect("formatted spawn error");
+        assert!(
+            message.starts_with("failed to spawn commit-coalescer-1 thread: "),
+            "{message}"
+        );
+        assert_eq!(
+            COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed),
+            0,
+            "earlier worker must be joined before constructor refusal returns"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let repo = Repository::init(tmp.path()).unwrap();
+        fs::write(
+            tmp.path().join("retry.txt"),
+            b"real commit after spawn refusal\n",
+        )
+        .unwrap();
+        let coalescer = CommitCoalescer::new(Duration::from_millis(10));
+        coalescer.enqueue(
+            tmp.path().to_path_buf(),
+            &config,
+            "retry".to_string(),
+            vec!["retry.txt".to_string()],
+        );
+        coalescer.flush_sync();
+        let tree = repo
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .tree()
+            .unwrap();
+        let entry = tree.get_path(Path::new("retry.txt")).unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"real commit after spawn refusal\n"
+        );
     }
 
     #[test]
@@ -26912,6 +31602,62 @@ mod tests {
     }
 
     #[test]
+    fn wbq_shutdown_reports_stop_delivery_failure_after_successful_flush() {
+        for disconnected in [false, true] {
+            let wbq = new_write_behind_queue();
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            *wbq.sender.lock().unwrap() = Some(sender.clone());
+            let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let WbqMsg::Flush(done_tx) = receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+                else {
+                    panic!("shutdown must first request its persistence barrier");
+                };
+                // Exercise control delivery only: a concurrent flush can fill
+                // the channel after the barrier, even though operation
+                // admission is correctly closed by the lifecycle guard.
+                let retained_receiver = if disconnected {
+                    drop(receiver);
+                    None
+                } else {
+                    let (other_tx, _other_rx) = std::sync::mpsc::sync_channel(1);
+                    sender.send(WbqMsg::Flush(other_tx)).unwrap();
+                    Some(receiver)
+                };
+                done_tx.send(WbqFlushOutcome::Drained).unwrap();
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release retained control worker");
+                drop(retained_receiver);
+            });
+            *wbq.drain_handle.lock() = Some(worker);
+            let started = Instant::now();
+            let outcome =
+                wbq_shutdown_inner(&wbq, Duration::from_secs(1), Duration::from_millis(10));
+            assert_eq!(
+                outcome,
+                if disconnected {
+                    WbqFlushOutcome::Disconnected
+                } else {
+                    WbqFlushOutcome::TimedOut
+                },
+                "a completed flush cannot conceal failure to stop the worker"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(wbq_sender_clone(&wbq).is_none());
+            assert!(
+                wbq.drain_handle
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished())
+            );
+            resume_tx.send(()).unwrap();
+            let worker = wbq.drain_handle.lock().take().unwrap();
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn wbq_timed_out_shutdown_retains_worker_until_restart_is_safe() {
         const CHILD: &str = "AM_TEST_WBQ_RETIRED_WORKER";
         const COMPLETED: &str = "WBQ retired worker ownership verified";
@@ -27020,9 +31766,17 @@ mod tests {
         // is delivered but cannot be acknowledged and when both controls find
         // a full channel. Neither outcome grants ownership to a replacement.
         let started = Instant::now();
-        wbq_shutdown_inner(wbq, budget, budget);
+        assert_eq!(
+            wbq_shutdown_inner(wbq, budget, budget),
+            WbqFlushOutcome::TimedOut
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(wbq_sender_clone(wbq).is_none());
+        assert_eq!(
+            wbq_flush_status(),
+            WbqFlushOutcome::Disconnected,
+            "a retained worker and queued writes must not be reported as an empty queue"
+        );
         {
             let handle = wbq.drain_handle.lock();
             let worker = handle.as_ref().expect("unfinished worker must stay owned");
@@ -27032,7 +31786,10 @@ mod tests {
 
         // A repeated shutdown must not infer termination from sender=None.
         let started = Instant::now();
-        wbq_shutdown_inner(wbq, budget, budget);
+        assert_eq!(
+            wbq_shutdown_inner(wbq, budget, budget),
+            WbqFlushOutcome::Disconnected
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(
             wbq_enqueue(signal_op("NewRejected")),
@@ -28233,6 +32990,75 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn cancelled_archive_consistency_scan_does_not_publish_partial_metrics() {
+        const CHILD: &str = "AM_TEST_CANCELLED_ARCHIVE_CONSISTENCY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::cancelled_archive_consistency_scan_does_not_publish_partial_metrics",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let month = dir.path().join("projects/test-project/messages/2026/02");
+        fs::create_dir_all(&month).unwrap();
+        for index in 0..32 {
+            fs::write(
+                month.join(format!("unrelated-{index}.md")),
+                "retained archive body",
+            )
+            .unwrap();
+        }
+        let refs = [ConsistencyMessageRef {
+            project_slug: "test-project".into(),
+            message_id: 42,
+            sender_name: "BlueLake".into(),
+            subject: "hello world".into(),
+            created_ts_iso: "2026-02-08T03:29:30+00:00".into(),
+        }];
+        let metric = &mcp_agent_mail_core::global_metrics()
+            .storage
+            .needs_reindex_total;
+        metric.store(71);
+        let cancelled = AtomicBool::new(false);
+        let checkpoints = std::cell::Cell::new(0);
+        let result = check_archive_consistency_with_checkpoint(dir.path(), &refs, &|| {
+            checkpoints.set(checkpoints.get() + 1);
+            // The scan has entered a real month directory and processed
+            // entries before stopping inside that same message's fallback.
+            if checkpoints.get() == 8 {
+                cancelled.store(true, Ordering::Release);
+            }
+            archive_scan_checkpoint(&cancelled)
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(checkpoints.get(), 8);
+        assert_eq!(
+            metric.load(),
+            71,
+            "partial scan must not replace the last complete result"
+        );
+        assert!(check_archive_consistency_cancellable(dir.path(), &refs, &cancelled).is_err());
+        cancelled.store(false, Ordering::Release);
+        let resumed = check_archive_consistency_cancellable(dir.path(), &refs, &cancelled).unwrap();
+        assert_eq!(resumed.sampled, 1);
+        assert_eq!(resumed.missing_ids, [42]);
+        assert_eq!(metric.load(), 1);
+        assert_eq!(fs::read_dir(&month).unwrap().count(), 32);
+    }
+
+    #[test]
     fn consistency_empty_messages_returns_zero() {
         let dir = tempfile::tempdir().unwrap();
         let report = check_archive_consistency(dir.path(), &[]);
@@ -28291,6 +33117,94 @@ mod tests {
         assert_eq!(report.found, 1);
         assert_eq!(report.missing, 0);
         assert!(report.missing_ids.is_empty());
+    }
+
+    #[test]
+    fn consistency_canonical_probes_do_not_walk_populated_month() {
+        let dir = tempfile::tempdir().unwrap();
+        let month = dir.path().join("projects/test-project/messages/2026/02");
+        fs::create_dir_all(&month).unwrap();
+        for index in 0..4096 {
+            fs::write(
+                month.join(format!("unrelated-{index}.md")),
+                "retained history",
+            )
+            .unwrap();
+        }
+        let refs: Vec<_> = (1..=100)
+            .map(|id| {
+                fs::write(
+                    month.join(format!("2026-02-08T03-29-30Z__hello-world__{id}.md")),
+                    "canonical archive message",
+                )
+                .unwrap();
+                ConsistencyMessageRef {
+                    project_slug: "test-project".into(),
+                    message_id: id,
+                    sender_name: "BlueLake".into(),
+                    subject: "hello world".into(),
+                    created_ts_iso: "2026-02-08T03:29:30.123456Z".into(),
+                }
+            })
+            .collect();
+        let checkpoints = std::cell::Cell::new(0);
+        let report = check_archive_consistency_with_checkpoint(dir.path(), &refs, &|| {
+            checkpoints.set(checkpoints.get() + 1);
+            if checkpoints.get() > refs.len() + 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "canonical archive probes must not enumerate month entries",
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(report.sampled, refs.len());
+        assert_eq!(report.found, refs.len());
+        assert_eq!(report.missing, 0);
+        assert!(report.missing_ids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consistency_canonical_probe_rejects_symlinks_directories_and_timestamp_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let month = dir.path().join("projects/test-project/messages/2026/02");
+        fs::create_dir_all(month.join("2026-02")).unwrap();
+        let outside = dir.path().join("outside.md");
+        fs::write(&outside, "outside evidence").unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            month.join("2026-02-08T03-29-30Z__hello-world__1.md"),
+        )
+        .unwrap();
+        fs::create_dir(month.join("2026-02-08T03-29-30Z__hello-world__2.md")).unwrap();
+        // This would be the fast probe's target if an untrusted timestamp
+        // were joined without validating the complete filename component.
+        let escaped = month.parent().unwrap().join("escapZ__hello-world__3.md");
+        fs::write(&escaped, "foreign month evidence").unwrap();
+        let refs: Vec<_> = (1..=3)
+            .map(|id| ConsistencyMessageRef {
+                project_slug: "test-project".into(),
+                message_id: id,
+                sender_name: "BlueLake".into(),
+                subject: "hello world".into(),
+                created_ts_iso: if id == 3 {
+                    "2026-02/../../escape".into()
+                } else {
+                    "2026-02-08T03:29:30Z".into()
+                },
+            })
+            .collect();
+        let report = check_archive_consistency(dir.path(), &refs);
+        assert_eq!(report.sampled, 3);
+        assert_eq!(report.found, 0);
+        assert_eq!(report.missing_ids, [1, 2, 3]);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside evidence");
+        assert_eq!(
+            fs::read_to_string(&escaped).unwrap(),
+            "foreign month evidence"
+        );
     }
 
     #[test]
@@ -29246,8 +34160,8 @@ mod tests {
             let first = newest.parent(0).expect("second group follows first");
             assert_eq!(newest.parent_count(), 1);
             assert_eq!(first.parent_count(), 0, "exactly two Git commits");
-            assert_eq!(newest.author().name(), Some("Test"));
-            assert_eq!(first.author().email(), Some("test@example.com"));
+            assert_eq!(newest.author().name(), Ok("Test"));
+            assert_eq!(first.author().email(), Ok("test@example.com"));
             let first_tree = first.tree().unwrap();
             let final_tree = newest.tree().unwrap();
             for (index, request) in requests.iter().enumerate() {
@@ -29308,7 +34222,10 @@ mod tests {
             assert!(outcome.failed_requests.is_empty());
             let mut commit = repo.head().unwrap().peel_to_commit().unwrap();
             for index in (0..4).rev() {
-                assert_eq!(commit.summary(), Some(format!("request {index}").as_str()));
+                assert_eq!(
+                    commit.summary(),
+                    Ok(Some(format!("request {index}").as_str()))
+                );
                 let tree = commit.tree().unwrap();
                 for message in 0..4 {
                     assert_eq!(
@@ -29421,12 +34338,12 @@ mod tests {
             assert_eq!(outcome.committed_commits, 3);
             assert!(outcome.failed_requests.is_empty());
             let newest = repo.head().unwrap().peel_to_commit().unwrap();
-            assert_eq!(newest.author().name(), Some("Other"));
-            assert_eq!(newest.author().email(), Some("other@example.com"));
+            assert_eq!(newest.author().name(), Ok("Other"));
+            assert_eq!(newest.author().email(), Ok("other@example.com"));
             let middle = newest.parent(0).unwrap();
             let first = middle.parent(0).unwrap();
-            assert_eq!(middle.author().name(), Some("Test"));
-            assert_eq!(first.author().name(), Some("Test"));
+            assert_eq!(middle.author().name(), Ok("Test"));
+            assert_eq!(first.author().name(), Ok("Test"));
             assert_eq!(first.parent_count(), 0);
             assert!(
                 first
@@ -29846,6 +34763,279 @@ mod tests {
         }
     }
 
+    fn wait_for_archive_index_sync_state(
+        ready: impl Fn(&ArchiveIndexSyncState) -> bool,
+        timeout: Duration,
+    ) -> std::sync::MutexGuard<'static, ArchiveIndexSyncState> {
+        let (state_lock, wake) = &*ARCHIVE_INDEX_SYNC;
+        let mut state = state_lock.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !ready(&state) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = wake.wait_timeout(state, left).unwrap().0;
+        }
+        state
+    }
+
+    #[test]
+    fn archive_index_sync_worker_retries_io_failure_without_another_commit() {
+        if !isolated_coalescer_regression(
+            "tests::archive_index_sync_worker_retries_io_failure_without_another_commit",
+        ) {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let repo = Repository::init(tmp.path()).unwrap();
+        fs::write(tmp.path().join("base.txt"), b"base\n").unwrap();
+        commit_paths_lockfree(&repo, &config, "base", &["base.txt"]).unwrap();
+        let original_tree = shared_index_tree(&repo);
+        let _background = BackgroundIndexSync::enter();
+        fs::write(tmp.path().join("pending.txt"), b"pending sync\n").unwrap();
+        commit_paths_lockfree(&repo, &config, "pending", &["pending.txt"]).unwrap();
+        let head_tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        assert_ne!(original_tree, head_tree);
+        let git_dir = repo.path().to_path_buf();
+        let original_lag = ARCHIVE_INDEX_SYNC.0.lock().unwrap().pending[&git_dir];
+
+        // A directory in place of the index causes a real filesystem read
+        // failure even when the test runs as root. Preserve the old index so
+        // repairing this condition does not itself create another commit.
+        let index_path = git_dir.join("index");
+        let retained_index = tmp.path().join("retained-index");
+        fs::rename(&index_path, &retained_index).unwrap();
+        fs::create_dir(&index_path).unwrap();
+        assert!(matches!(
+            sync_archive_index_to_head(&git_dir),
+            Err(StorageError::Io(_))
+        ));
+        let worker = std::thread::Builder::new()
+            .name("index-sync-io-recovery-regression".to_string())
+            .stack_size(storage_worker_stack_size())
+            .spawn(archive_index_sync_worker)
+            .unwrap();
+
+        let state = wait_for_archive_index_sync_state(
+            |state| state.warned.contains(&git_dir) && !state.in_flight,
+            Duration::from_secs(10),
+        );
+        let observed_failure = state.warned.contains(&git_dir) && !state.in_flight;
+        let retained_lag = state.pending.get(&git_dir).copied();
+        let pending_count = state.pending.len();
+        let has_backoff = state.next_due.contains_key(&git_dir);
+        let released_lock =
+            !git_dir.join("index.lock").exists() && !git_dir.join("index.lock.owner").exists();
+        // Holding the state lock after the completed failure prevents another
+        // attempt from starting between the two fixture-repair renames.
+        if observed_failure {
+            fs::rename(&index_path, tmp.path().join("invalid-index-directory")).unwrap();
+            fs::rename(&retained_index, &index_path).unwrap();
+        }
+        drop(state);
+
+        // No commit, enqueue, or notification follows the filesystem repair.
+        let recovered = if retained_lag.is_some() && observed_failure {
+            let state = wait_for_archive_index_sync_state(
+                |state| {
+                    !state.pending.contains_key(&git_dir)
+                        && !state.warned.contains(&git_dir)
+                        && !state.in_flight
+                },
+                Duration::from_secs(35),
+            );
+            !state.pending.contains_key(&git_dir)
+                && !state.warned.contains(&git_dir)
+                && !state.in_flight
+        } else {
+            false
+        };
+        stop_archive_index_sync(Duration::from_secs(5));
+        worker.join().expect("index sync worker shuts down cleanly");
+
+        assert!(observed_failure, "the actual background read must fail");
+        let retained_lag = retained_lag.expect("a failed sync must remain pending");
+        assert_eq!(retained_lag.since, original_lag.since);
+        assert_eq!(retained_lag.last_commit, original_lag.last_commit);
+        assert_eq!(pending_count, 1, "retries reuse one repository entry");
+        assert!(has_backoff);
+        assert!(released_lock, "failed attempts must release their Git lock");
+        assert!(
+            recovered,
+            "the same worker must retry without another commit"
+        );
+        assert_eq!(shared_index_tree(&repo), head_tree);
+        assert!(!git_dir.join("index.lock").exists());
+        assert!(!git_dir.join("index.lock.owner").exists());
+    }
+
+    #[test]
+    fn archive_index_sync_worker_recovers_panics_merges_lag_and_stops_with_pending_work() {
+        if !isolated_coalescer_regression(
+            "tests::archive_index_sync_worker_recovers_panics_merges_lag_and_stops_with_pending_work",
+        ) {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let repo = Repository::init(tmp.path()).unwrap();
+        fs::write(tmp.path().join("base.txt"), b"base\n").unwrap();
+        commit_paths_lockfree(&repo, &config, "base", &["base.txt"]).unwrap();
+        let git_dir = repo.path().to_path_buf();
+        let original_index = fs::read(git_dir.join("index")).unwrap();
+        let _background = BackgroundIndexSync::enter();
+        fs::write(tmp.path().join("pending.txt"), b"pending sync\n").unwrap();
+        commit_paths_lockfree(&repo, &config, "pending", &["pending.txt"]).unwrap();
+        let original_lag = ARCHIVE_INDEX_SYNC.0.lock().unwrap().pending[&git_dir];
+        let allow_recovery = Arc::new(AtomicBool::new(false));
+        let panic_count = Arc::new(AtomicU64::new(0));
+        let concurrent_lag = Arc::new(Mutex::new(None));
+        let worker_allow_recovery = Arc::clone(&allow_recovery);
+        let worker_panic_count = Arc::clone(&panic_count);
+        let worker_concurrent_lag = Arc::clone(&concurrent_lag);
+        let worker_root = tmp.path().to_path_buf();
+        let worker_git_dir = git_dir.clone();
+        let worker_config = config.clone();
+        let worker = std::thread::Builder::new()
+            .name("index-sync-panic-recovery-regression".to_string())
+            .stack_size(storage_worker_stack_size())
+            .spawn(move || {
+                ARCHIVE_INDEX_SYNC_AFTER_LOCK_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |attempted_git_dir| {
+                        if attempted_git_dir != worker_git_dir
+                            || worker_allow_recovery.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if worker_panic_count.fetch_add(1, Ordering::Relaxed) == 0 {
+                            // A real commit arrives after this attempt removed
+                            // its lag record and while it owns index.lock. The
+                            // lock-free commit path must remain independent of
+                            // shared-index maintenance, and its newer pending
+                            // work must merge with the failed attempt's lag.
+                            let _background = BackgroundIndexSync::enter();
+                            let repo = Repository::open(&worker_root).unwrap();
+                            fs::write(worker_root.join("during-sync.txt"), b"newer commit\n")
+                                .unwrap();
+                            commit_paths_lockfree(
+                                &repo,
+                                &worker_config,
+                                "commit during index sync",
+                                &["during-sync.txt"],
+                            )
+                            .unwrap();
+                            let lag = ARCHIVE_INDEX_SYNC
+                                .0
+                                .lock()
+                                .unwrap()
+                                .pending
+                                .get(attempted_git_dir)
+                                .copied();
+                            *worker_concurrent_lag.lock().unwrap() = lag;
+                        }
+                        panic!("injected index sync panic after acquiring its lock"); // ubs:ignore -- Test-only fault injection exercises real lock cleanup and worker recovery.
+                    }));
+                });
+                archive_index_sync_worker();
+            })
+            .unwrap();
+
+        let state = wait_for_archive_index_sync_state(
+            |state| state.warned.contains(&git_dir) && !state.in_flight,
+            Duration::from_secs(10),
+        );
+        let retained_lag = state.pending.get(&git_dir).copied();
+        let warned_after_panic = state.warned.contains(&git_dir);
+        let pending_count = state.pending.len();
+        let released_lock =
+            !git_dir.join("index.lock").exists() && !git_dir.join("index.lock.owner").exists();
+        let preserved_index = fs::read(git_dir.join("index")).unwrap() == original_index;
+        allow_recovery.store(true, Ordering::Release);
+        drop(state);
+        let state = wait_for_archive_index_sync_state(
+            |state| {
+                !state.pending.contains_key(&git_dir)
+                    && !state.warned.contains(&git_dir)
+                    && !state.in_flight
+            },
+            Duration::from_secs(35),
+        );
+        let recovered = !state.pending.contains_key(&git_dir)
+            && !state.warned.contains(&git_dir)
+            && !state.in_flight;
+        let recovered_tree = shared_index_tree(&repo);
+        let head_after_recovery = repo.head().unwrap().peel_to_tree().unwrap().id();
+        drop(state);
+
+        // Stop with a fresh failed attempt pending, rather than only testing
+        // idle shutdown. Shutdown must wake the backoff wait and start no more
+        // syncs, leaving queued work intact as shutdown returns.
+        allow_recovery.store(false, Ordering::Release);
+        fs::write(
+            tmp.path().join("shutdown-pending.txt"),
+            b"pending at shutdown\n",
+        )
+        .unwrap();
+        commit_paths_lockfree(
+            &repo,
+            &config,
+            "pending at shutdown",
+            &["shutdown-pending.txt"],
+        )
+        .unwrap();
+        let state = wait_for_archive_index_sync_state(
+            |state| state.warned.contains(&git_dir) && !state.in_flight,
+            Duration::from_secs(10),
+        );
+        let pending_at_shutdown = state.pending.contains_key(&git_dir);
+        let warned_at_shutdown = state.warned.contains(&git_dir);
+        drop(state);
+        stop_archive_index_sync(Duration::from_secs(5));
+        worker
+            .join()
+            .expect("panics must not kill the index sync worker");
+
+        assert!(
+            warned_after_panic,
+            "the worker must report the caught panic"
+        );
+        let retained_lag = retained_lag.expect("the failed attempt must remain owed");
+        let concurrent_lag = concurrent_lag
+            .lock()
+            .unwrap()
+            .expect("new commit was queued");
+        assert_eq!(retained_lag.since, original_lag.since);
+        assert_eq!(retained_lag.last_commit, concurrent_lag.last_commit);
+        assert!(concurrent_lag.since > original_lag.since);
+        assert_eq!(pending_count, 1);
+        assert!(
+            released_lock,
+            "unwinding must release the owned lock and witness"
+        );
+        assert!(
+            preserved_index,
+            "a failed sync must leave the index untouched"
+        );
+        assert!(
+            recovered,
+            "the same worker must recover without another notification"
+        );
+        assert_eq!(recovered_tree, head_after_recovery);
+        assert!(panic_count.load(Ordering::Relaxed) >= 2);
+        assert!(pending_at_shutdown && warned_at_shutdown);
+        let state = ARCHIVE_INDEX_SYNC.0.lock().unwrap();
+        assert!(state.stopping);
+        assert!(!state.in_flight);
+        assert!(state.pending.contains_key(&git_dir));
+        assert_eq!(shared_index_tree(&repo), recovered_tree);
+        assert!(!git_dir.join("index.lock").exists());
+        assert!(!git_dir.join("index.lock.owner").exists());
+    }
+
     #[test]
     fn archive_index_sync_catches_up_but_never_overwrites_foreign_state() {
         // br-0i0g4: commits no longer rewrite .git/index; a later sync brings
@@ -29947,7 +35137,9 @@ mod tests {
         let mut exited = std::process::Command::new("true").spawn().unwrap();
         let dead = exited.id();
         exited.wait().unwrap();
-        fs::write(&owner, format!("{dead}\n0\n0\n")).unwrap();
+        let lock_file = mcp_agent_mail_core::disk::open_regular_file_no_follow(&lock).unwrap();
+        write_index_sync_lock_witness(&archive.repo_root, &lock_file, dead, 0).unwrap();
+        drop(lock_file);
         assert_eq!(sync(), ArchiveIndexSync::Settled);
         assert_eq!(shared_index_tree(&repo), head_tree());
         assert!(!lock.exists() && !owner.exists());
@@ -29993,6 +35185,298 @@ mod tests {
         commit("e.txt");
         assert_eq!(sync(), ArchiveIndexSync::Settled);
         assert_eq!(shared_index_tree(&repo), head_tree());
+    }
+
+    struct IndexWriterProcess(std::process::Child);
+
+    impl Drop for IndexWriterProcess {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn archive_index_sync_preserves_an_aged_live_git_writer_without_owner_metadata() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let _background = BackgroundIndexSync::enter();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "live-index-writer").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let git_dir = repo.path().to_path_buf();
+        let note = archive.root.join("ordinary.txt");
+        fs::write(&note, b"ordinary archive work").unwrap();
+        let relative = rel_path_cached(&archive.canonical_repo_root, &note).unwrap();
+        commit_paths_lockfree(&repo, &config, "ordinary", &[&relative]).unwrap();
+        assert_eq!(
+            sync_archive_index_to_head(&git_dir).unwrap(),
+            ArchiveIndexSync::Settled
+        );
+        let mut writer = IndexWriterProcess(
+            Command::new("git")
+                .arg("-C")
+                .arg(&archive.repo_root)
+                .args(["update-index", "--index-info"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let lock_path = git_dir.join("index.lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock_path.is_file() {
+            assert!(writer.0.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "Git did not acquire index.lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Advancing only the timestamp exercises the old automatic 30-second
+        // age-based cleanup without making this regression sleep for minutes.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3_600)),
+            )
+            .unwrap();
+        assert!(!git_dir.join("index.lock.owner").exists());
+        let identity = git_lock_identity(&lock_path);
+        let index_before = fs::read(git_dir.join("index")).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                sync_archive_index_to_head(&git_dir).unwrap(),
+                ArchiveIndexSync::Locked
+            );
+            assert_eq!(git_lock_identity(&lock_path), identity);
+            assert_eq!(fs::read(git_dir.join("index")).unwrap(), index_before);
+            assert!(writer.0.try_wait().unwrap().is_none());
+        }
+        // An advisory record left by a dead commit attempt never identified
+        // this Git writer's lock. A PID alone must not authorize its removal.
+        let mut exited = Command::new("git")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead = exited.id();
+        assert!(exited.wait().unwrap().success());
+        let owner_path = git_dir.join("index.lock.owner");
+        fs::write(&owner_path, format!("{dead}\n0\n0\n")).unwrap();
+        assert_eq!(
+            sync_archive_index_to_head(&git_dir).unwrap(),
+            ArchiveIndexSync::Locked
+        );
+        assert_eq!(git_lock_identity(&lock_path), identity);
+        // A witnessed record from a different lock file is equally powerless.
+        let prior_lock = tempfile::tempfile().unwrap();
+        let prior_witness = index_sync_lock_witness(&prior_lock).unwrap();
+        fs::write(
+            &owner_path,
+            format!("{dead}\n0\n0\n{INDEX_SYNC_LOCK_WITNESS_PREFIX}{prior_witness}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_archive_index_to_head(&git_dir).unwrap(),
+            ArchiveIndexSync::Locked
+        );
+        assert_eq!(git_lock_identity(&lock_path), identity);
+        assert_eq!(fs::read(git_dir.join("index")).unwrap(), index_before);
+
+        // The ordinary fallback also uses a private index: its advisory owner
+        // record and exact-path commit must leave the real Git lock untouched.
+        fs::write(&note, b"ordinary work while external Git owns its index").unwrap();
+        run_with_lock_owner(&archive.repo_root, || {
+            commit_paths(
+                &repo,
+                &config,
+                "ordinary private-index fallback",
+                &[&relative],
+            )
+        })
+        .unwrap();
+        assert_eq!(git_lock_identity(&lock_path), identity);
+        assert_eq!(fs::read(git_dir.join("index")).unwrap(), index_before);
+        let ordinary = repo
+            .head()
+            .unwrap()
+            .peel_to_tree()
+            .unwrap()
+            .get_path(Path::new(&relative))
+            .unwrap();
+        assert_eq!(
+            repo.find_blob(ordinary.id()).unwrap().content(),
+            b"ordinary work while external Git owns its index"
+        );
+        let staged = repo.blob(b"irreplaceable operator staging").unwrap();
+        writeln!(
+            writer.0.stdin.as_mut().unwrap(),
+            "100644 {staged}\toperator-pending.txt"
+        )
+        .unwrap();
+        drop(writer.0.stdin.take());
+        assert!(writer.0.wait().unwrap().success());
+        assert!(!lock_path.exists());
+        let mut index = repo.index().unwrap();
+        index.read(true).unwrap();
+        assert_eq!(
+            index
+                .get_path(Path::new("operator-pending.txt"), 0)
+                .unwrap()
+                .id,
+            staged
+        );
+        let published = fs::read(git_dir.join("index")).unwrap();
+        assert_eq!(
+            sync_archive_index_to_head(&git_dir).unwrap(),
+            ArchiveIndexSync::Settled
+        );
+        assert_eq!(fs::read(git_dir.join("index")).unwrap(), published);
+        assert!(
+            repo.head()
+                .unwrap()
+                .peel_to_tree()
+                .unwrap()
+                .get_path(Path::new("operator-pending.txt"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn archive_index_sync_keeps_old_locks_when_owner_evidence_is_inconclusive() {
+        let _background = BackgroundIndexSync::enter();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "ambiguous-index-owner").unwrap();
+        let git_dir = archive.repo_root.join(".git");
+        let lock_path = git_dir.join("index.lock");
+        let owner_path = git_dir.join("index.lock.owner");
+        fs::write(&lock_path, b"retain uncertain ownership").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3_600)),
+            )
+            .unwrap();
+        let me = std::process::id();
+        for owner in [
+            String::new(),
+            "unknown\n0\n0\n".into(),
+            "0\n0\n0\n".into(),
+            format!("{me}\n0\n"),
+            format!("{me}\n0\n0\n"),
+            "999999999\ninvalid-time\n0\n".into(),
+            "999999999\n0\ninvalid-start\n".into(),
+        ] {
+            fs::write(&owner_path, &owner).unwrap();
+            assert_eq!(
+                sync_archive_index_to_head(&git_dir).unwrap(),
+                ArchiveIndexSync::Locked,
+                "owner {owner:?} is not proof that the lock was abandoned"
+            );
+            assert_eq!(fs::read(&lock_path).unwrap(), b"retain uncertain ownership");
+            assert_eq!(fs::read_to_string(&owner_path).unwrap(), owner);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_index_sync_requires_a_witness_for_the_exact_completed_lock_bytes() {
+        use std::io::Write as _;
+
+        let _background = BackgroundIndexSync::enter();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "witnessed-index-owner").unwrap();
+        let lock_path = archive.repo_root.join(".git/index.lock");
+        let owner_path = archive.repo_root.join(".git/index.lock.owner");
+        let mut lock = create_index_lock(&lock_path).unwrap();
+        let me = std::process::id();
+        assert!(!index_sync_owner_is_gone(0, 0));
+        assert!(!index_sync_owner_is_gone(u32::MAX, 0));
+        for ticks in [0, process_start_ticks(me).unwrap_or(0)] {
+            let live = write_index_sync_lock_witness(&archive.repo_root, &lock, me, ticks).unwrap();
+            assert!(!reclaim_abandoned_index_sync_lock(&archive.repo_root));
+            assert_eq!(fs::read(&owner_path).unwrap(), live);
+            assert!(lock_path.exists());
+        }
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead = exited.id();
+        exited.wait().unwrap();
+        let initial = write_index_sync_lock_witness(&archive.repo_root, &lock, dead, 0).unwrap();
+        lock.write_all(b"partially prepared index").unwrap();
+        lock.sync_all().unwrap();
+        assert!(!reclaim_abandoned_index_sync_lock(&archive.repo_root));
+        assert_eq!(fs::read(&owner_path).unwrap(), initial);
+        assert_eq!(fs::read(&lock_path).unwrap(), b"partially prepared index");
+
+        // A complete, fsynced write refreshes the exact witness. Reclamation
+        // of this abandoned sync does not authorize any staged publication.
+        let refreshed = write_index_sync_lock_witness(&archive.repo_root, &lock, dead, 0).unwrap();
+        assert_ne!(refreshed, initial);
+        assert!(reclaim_abandoned_index_sync_lock(&archive.repo_root));
+        assert!(!lock_path.exists() && !owner_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_index_sync_competing_cleaners_do_not_reclaim_a_replacement_lock() {
+        let _background = BackgroundIndexSync::enter();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "competing-index-cleaners").unwrap();
+        let lock_path = archive.repo_root.join(".git/index.lock");
+        let owner_path = archive.repo_root.join(".git/index.lock.owner");
+        let lock = create_index_lock(&lock_path).unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead = exited.id();
+        exited.wait().unwrap();
+        let bytes = write_index_sync_lock_witness(&archive.repo_root, &lock, dead, 0).unwrap();
+        drop(lock);
+
+        let first = mcp_agent_mail_core::disk::open_regular_file_no_follow(&owner_path).unwrap();
+        fs2::FileExt::try_lock_exclusive(&first).unwrap();
+        std::thread::scope(|scope| {
+            let root = &archive.repo_root;
+            assert!(
+                !scope
+                    .spawn(move || reclaim_abandoned_index_sync_lock(root))
+                    .join()
+                    .unwrap()
+            );
+        });
+        assert_eq!(fs::read(&owner_path).unwrap(), bytes);
+        assert!(lock_path.exists());
+        drop(first);
+
+        // Model a second cleaner paused after opening the old owner. The
+        // first completes cleanup and a writer acquires an entirely new pair.
+        let stale = mcp_agent_mail_core::disk::open_regular_file_no_follow(&owner_path).unwrap();
+        assert!(reclaim_abandoned_index_sync_lock(&archive.repo_root));
+        let replacement = create_index_lock(&lock_path).unwrap();
+        let me = std::process::id();
+        let current = write_index_sync_lock_witness(
+            &archive.repo_root,
+            &replacement,
+            me,
+            process_start_ticks(me).unwrap_or(0),
+        )
+        .unwrap();
+        let identity = index_sync_lock_witness_at(&lock_path).unwrap();
+        assert!(!reclaim_index_sync_lock_with_owner(
+            &archive.repo_root,
+            stale
+        ));
+        assert_eq!(index_sync_lock_witness_at(&lock_path).unwrap(), identity);
+        assert_eq!(fs::read(&owner_path).unwrap(), current);
     }
 
     #[test]
@@ -30146,7 +35630,8 @@ mod tests {
         let archive = ensure_archive(&config, "generation-metadata").unwrap();
         let before = archive_read_generation(&archive.repo_root).unwrap();
 
-        write_project_metadata_with_config(&archive, &config, "/tmp/generation-metadata").unwrap();
+        write_project_metadata_with_config(&archive, &config, "/tmp/generation-metadata", 1, 1)
+            .unwrap();
 
         let after = archive_read_generation(&archive.repo_root).unwrap();
         assert_ne!(before, after);

@@ -17,9 +17,11 @@ use sha2::{Digest, Sha256};
 
 use super::{
     AtomicBool, Config, Cx, DbPool, DeferredRelease, MAX_BACKOFF, MAX_RETRY_IDS,
-    ReservationReconcileCursor, ReservationReconcileReport, ScanPosition, block_on,
-    corruption_circuit_breaker, outcome, source_error,
+    ReservationReconcileCursor, ReservationReconcileReport, ScanPosition,
+    corruption_circuit_breaker, discovery_query, read_discovery, source_error,
 };
+#[cfg(test)]
+use super::{block_on, outcome};
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 128 * 1024;
@@ -37,6 +39,23 @@ pub(super) struct State {
     // Rejoining another owner's checkpoint later could skip its unsaved debt.
     // A fresh worker retries persistence and safely resumes the last snapshot.
     memory_only: bool,
+}
+
+impl State {
+    // The caller holds writable-source admission. Only independently retained
+    // process memory can prove that a new pool still represents this mailbox;
+    // a sidecar snapshot cannot authorize carrying live debt across a rebind.
+    pub(super) fn matches_live_source(
+        &self,
+        cx: &Cx,
+        pool: &DbPool,
+        config: &Config,
+    ) -> Result<bool, String> {
+        let Some(binding) = self.binding.as_ref().filter(|_| self.enabled) else {
+            return Ok(false);
+        };
+        Ok(Binding::capture(cx, pool, config)? == *binding)
+    }
 }
 
 impl ReservationReconcileCursor {
@@ -70,31 +89,30 @@ struct Binding {
 
 impl Binding {
     fn capture(cx: &Cx, pool: &DbPool, config: &Config) -> Result<Self, String> {
-        let conn = outcome(block_on(pool.acquire(cx)))?;
-        // Bound the projection before materializing an untrusted generation.
-        let rows = conn
-            .query_sync(
+        let generation = read_discovery(cx, pool, |conn| {
+            // Bound the projection before materializing an untrusted generation.
+            let rows = discovery_query(
+                conn,
                 "SELECT CASE WHEN length(CAST(generation_id AS BLOB)) BETWEEN 1 AND 128 \
                  THEN generation_id ELSE NULL END AS generation_id \
                  FROM db_identity WHERE singleton = 0",
                 &[],
-            )
-            .map_err(source_error)?;
-        let generation = match rows.as_slice() {
-            [] => None,
-            [row] => Some(
-                row.get_named::<Option<String>>("generation_id")
-                    .map_err(source_error)?
-                    .filter(|value| {
-                        !value.is_empty()
-                            && value.len() <= 128
-                            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                    .ok_or("reservation checkpoint source generation is invalid")?,
-            ),
-            _ => return Err("reservation checkpoint source generation is ambiguous".into()),
-        };
-        drop(conn);
+            )?;
+            match rows.as_slice() {
+                [] => Ok(None),
+                [row] => Ok(Some(
+                    row.get_named::<Option<String>>("generation_id")
+                        .map_err(source_error)?
+                        .filter(|value| {
+                            !value.is_empty()
+                                && value.len() <= 128
+                                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                        .ok_or("reservation checkpoint source generation is invalid")?,
+                )),
+                _ => Err("reservation checkpoint source generation is ambiguous".into()),
+            }
+        })?;
         Self::at(
             Path::new(pool.sqlite_path()),
             &config.storage_root,
@@ -652,6 +670,7 @@ fn save_current(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::tests as release_tests;
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -775,6 +794,545 @@ mod tests {
         );
         cursor.retries.checkpoint = state;
         result
+    }
+
+    fn uncached_pool(config: &Config) -> DbPool {
+        DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+            database_url: config.database_url.clone(),
+            storage_root: Some(config.storage_root.clone()),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn same_source_pool_recreation_preserves_unsaved_release_debt_and_current_authority() {
+        release_tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let rows = (402..=480)
+                .map(|id| {
+                    format!("({id},71,81,'history/{id}.rs',1,'history',1000000,9000000,NULL)")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_raw(&format!("INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,\"exclusive\",reason,created_ts,expires_ts,released_ts) VALUES {rows}")).unwrap();
+            drop(conn);
+            let (mut cursor, binding, previous) = persisted_retry(cx, pool, config);
+            assert_eq!(
+                (cursor.history.after, cursor.history.ceiling),
+                (432, Some(480))
+            );
+            let old: Snapshot = serde_json::from_slice(&previous).unwrap();
+            assert_eq!(
+                old.retries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+                [401]
+            );
+
+            // A release below the saved history watermark is discovered in a
+            // later real finite round. Its refused publication must become new
+            // debt even while the checkpoint destination is unavailable.
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(402,5000000)").unwrap();
+            drop(conn);
+            let source = super::super::super::read_source(cx, pool, 402)
+                .unwrap()
+                .unwrap();
+            let (artifact_path, active_bytes) =
+                release_tests::seed_artifact(config, &source, "aabb", false);
+            let path = binding.path().unwrap();
+            let saved_path = path.with_extension("json.before-failed-save");
+            let blocked_path = path.with_extension("json.retained-directory");
+            std::fs::rename(&path, &saved_path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let archive = crate::ensure_archive(config, "project").unwrap();
+            let process = crate::archive_process_lock(&archive).unwrap();
+            let held = process.lock().unwrap();
+            let stop = AtomicBool::new(false);
+            cursor.retries.pending[0].ready_at = Instant::now() + MAX_BACKOFF;
+            for (after, deferred) in [(464, 0), (480, 0), (432, 1)] {
+                let report = cursor
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap();
+                assert_eq!((report.repaired, report.deferred_transient), (0, deferred));
+                assert_eq!(cursor.history.after, after);
+            }
+            drop(held);
+            assert_eq!(std::fs::read(&artifact_path).unwrap(), active_bytes);
+            assert_eq!(std::fs::read(&saved_path).unwrap(), previous);
+            assert_eq!(
+                cursor
+                    .retries
+                    .pending
+                    .iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>(),
+                [401, 402]
+            );
+            let error = save_pending(cx, pool, config, &mut cursor, &stop).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                error
+                    .to_string()
+                    .contains("checkpoint path is not a regular file")
+            );
+            std::fs::rename(&path, &blocked_path).unwrap();
+            std::fs::rename(&saved_path, &path).unwrap();
+
+            let reopened = uncached_pool(config);
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            assert_eq!(Binding::capture(cx, &reopened, config).unwrap(), binding);
+            let ready_at = Instant::now() + MAX_BACKOFF;
+            for entry in &mut cursor.retries.pending {
+                entry.ready_at = ready_at;
+            }
+            let debt = cursor
+                .retries
+                .pending
+                .iter()
+                .map(|entry| (entry.id, entry.attempts, entry.ready_at))
+                .collect::<Vec<_>>();
+            let priority = (cursor.priority.after, cursor.priority.ceiling);
+            let resumed = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!((resumed.repaired, resumed.retry_len), (0, 2));
+            assert_eq!(cursor.source_identity, reopened.sqlite_identity_key());
+            assert_eq!((cursor.priority.after, cursor.priority.ceiling), priority);
+            assert_eq!(
+                (cursor.history.after, cursor.history.ceiling),
+                (464, Some(480))
+            );
+            assert_eq!(
+                cursor
+                    .retries
+                    .pending
+                    .iter()
+                    .map(|entry| (entry.id, entry.attempts, entry.ready_at))
+                    .collect::<Vec<_>>(),
+                debt
+            );
+            assert!(contended(&Store::open(binding.clone()).unwrap_err()));
+            let saved = cursor
+                .retries
+                .checkpoint
+                .store
+                .as_ref()
+                .unwrap()
+                .load()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved
+                    .retries
+                    .iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>(),
+                [401, 402]
+            );
+            assert_eq!(saved.history.after, 464);
+
+            // Retention carries IDs only. The eventual repair must use the
+            // newer release timestamp and preserve surviving archive fields.
+            let conn = outcome(block_on(reopened.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET reason='fresh after pool turnover' WHERE id=402",
+            )
+            .unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservation_releases SET released_ts=6000000 WHERE reservation_id=402",
+            )
+            .unwrap();
+            drop(conn);
+            let fresh = super::super::super::read_source(cx, &reopened, 402)
+                .unwrap()
+                .unwrap();
+            cursor
+                .retries
+                .pending
+                .iter_mut()
+                .find(|entry| entry.id == 402)
+                .unwrap()
+                .ready_at = Instant::now();
+            let repaired = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!((repaired.repaired, repaired.retry_len), (1, 1));
+            assert!(!cursor.retries.contains(402));
+            let bytes = std::fs::read(&artifact_path).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                super::super::super::timestamp(&value["released_ts"]),
+                Some(6_000_000)
+            );
+            assert_eq!(value["reason"], "fresh after pool turnover");
+            assert_eq!(value["operator_note"], "preserve this note");
+            assert_eq!(value["db_generation"], "aabb");
+            let repo = git2::Repository::open(&config.storage_root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree
+                .get_path(Path::new(
+                    "projects/project/file_reservations/id-402-gaabb.json",
+                ))
+                .unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+            assert_eq!(
+                super::super::super::read_source(cx, &reopened, 402)
+                    .unwrap()
+                    .unwrap(),
+                fresh
+            );
+            assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_source_pool_recreation_keeps_the_terminal_checkpoint_lock_open() {
+        release_tests::fixture(|cx, pool, config| {
+            let (mut cursor, binding, _) = persisted_retry(cx, pool, config);
+            // The duplicate owns the same flock. An accidental drop/reopen of
+            // Store would contend with it instead of hiding a brief lock gap.
+            let _retained = cursor
+                .retries
+                .checkpoint
+                .store
+                .as_ref()
+                .unwrap()
+                .lock
+                .try_clone()
+                .unwrap();
+            let reopened = uncached_pool(config);
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            assert_eq!(Binding::capture(cx, &reopened, config).unwrap(), binding);
+            cursor.retries.pending[0].ready_at = Instant::now() + MAX_BACKOFF;
+            let report = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!((report.repaired, report.retry_len), (0, 1));
+            assert!(contended(&Store::open(binding).unwrap_err()));
+        });
+    }
+
+    #[test]
+    fn pool_recreation_without_a_retained_terminal_binding_starts_fresh() {
+        release_tests::fixture(|cx, pool, config| {
+            let archive = crate::ensure_archive(config, "project").unwrap();
+            let process = crate::archive_process_lock(&archive).unwrap();
+            let held = process.lock().unwrap();
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReservationReconcileCursor::default();
+            let deferred = super::super::super::reconcile_reservation_releases(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &stop,
+            )
+            .unwrap();
+            drop(held);
+            assert_eq!((deferred.deferred_transient, deferred.retry_len), (1, 1));
+            assert!(cursor.retries.checkpoint.binding.is_none());
+            let reopened = uncached_pool(config);
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            Binding::capture(cx, &reopened, config).unwrap();
+            cursor.retries.pending[0].ready_at = Instant::now() + MAX_BACKOFF;
+            let report = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &stop)
+                .unwrap();
+            assert_eq!((report.repaired, report.retry_len), (1, 0));
+            assert_eq!(cursor.source_identity, reopened.sqlite_identity_key());
+        });
+    }
+
+    #[test]
+    fn pool_recreation_with_a_changed_terminal_generation_discards_old_debt() {
+        release_tests::fixture(|cx, pool, config| {
+            let (mut cursor, binding, _) = persisted_retry(cx, pool, config);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE db_identity SET generation_id='ccdd' WHERE singleton=0")
+                .unwrap();
+            drop(conn);
+            let reopened = uncached_pool(config);
+            assert_ne!(pool.sqlite_identity_key(), reopened.sqlite_identity_key());
+            assert_ne!(Binding::capture(cx, &reopened, config).unwrap(), binding);
+            cursor.retries.pending[0].ready_at = Instant::now() + MAX_BACKOFF;
+            let report = cursor
+                .reconcile_checkpointed(cx, &reopened, config, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!((report.repaired, report.retry_len), (1, 0));
+            let old_path = Path::new("projects/project/file_reservations/id-401-gaabb.json");
+            assert_eq!(
+                std::fs::read(config.storage_root.join(old_path))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            let relative = Path::new("projects/project/file_reservations/id-401-gccdd.json");
+            let bytes = std::fs::read(config.storage_root.join(relative)).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["db_generation"], "ccdd");
+            let repo = git2::Repository::open(&config.storage_root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            match tree.get_path(old_path) {
+                Ok(_) => panic!("old-generation release must not be published"),
+                Err(error) => assert_eq!(error.code(), git2::ErrorCode::NotFound),
+            }
+            assert_eq!(
+                repo.find_blob(tree.get_path(relative).unwrap().id())
+                    .unwrap()
+                    .content(),
+                bytes
+            );
+            let saved = cursor
+                .retries
+                .checkpoint
+                .store
+                .as_ref()
+                .unwrap()
+                .load()
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.binding.generation.as_deref(), Some("ccdd"));
+            assert!(saved.retries.is_empty());
+        });
+    }
+
+    #[test]
+    fn discovery_failures_preserve_checkpoint_debt_and_eventually_publish_fresh_release() {
+        if release_tests::isolated_admission_test() {
+            return;
+        }
+        // Real checkpointed entrypoints: writable admission, binding capture,
+        // priority page after its aggregate, and history page after its aggregate.
+        for failing_query in [1, 2, 5, 8] {
+            for panic in [false, true] {
+                release_tests::fixture(|cx, pool, config| {
+                    let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                    let expires = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+                    conn.execute_raw(&format!(
+                        "UPDATE file_reservations SET expires_ts = {expires} WHERE id = 401"
+                    ))
+                    .unwrap();
+                    drop(conn);
+                    let source = super::super::super::read_source(cx, pool, 401)
+                        .unwrap()
+                        .unwrap();
+                    let (path, original) =
+                        release_tests::seed_artifact(config, &source, "aabb", false);
+                    let (mut cursor, binding, _) = persisted_retry(cx, pool, config);
+                    cursor.priority = ScanPosition {
+                        after: 17,
+                        ceiling: None,
+                    };
+                    cursor.history = ScanPosition {
+                        after: 23,
+                        ceiling: None,
+                    };
+                    cursor.retries.pending[0].ready_at = Instant::now() + MAX_BACKOFF;
+                    let stop = AtomicBool::new(false);
+                    save_pending(cx, pool, config, &mut cursor, &stop).unwrap();
+                    let previous = std::fs::read(binding.path().unwrap()).unwrap();
+                    let debt = (
+                        cursor.retries.pending[0].id,
+                        cursor.retries.pending[0].attempts,
+                        cursor.retries.pending[0].ready_at,
+                    );
+
+                    let fault = release_tests::DiscoveryReadFault::new(failing_query, panic);
+                    let error = cursor
+                        .reconcile_checkpointed(cx, pool, config, &stop)
+                        .unwrap_err();
+                    fault.assert_triggered();
+                    drop(fault);
+                    assert!(!error.contains("private-reservation-discovery-panic-payload"));
+                    assert!(error.contains(if panic {
+                        "panicked"
+                    } else {
+                        "source query failed"
+                    }));
+                    assert_eq!(std::fs::read(&path).unwrap(), original);
+                    assert_eq!(cursor.retries.pending.len(), 1);
+                    assert_eq!(
+                        (
+                            cursor.retries.pending[0].id,
+                            cursor.retries.pending[0].attempts,
+                            cursor.retries.pending[0].ready_at,
+                        ),
+                        debt,
+                    );
+                    // A failed selection keeps its old hints. An earlier
+                    // completed priority page is still legitimate progress.
+                    assert_eq!(
+                        (cursor.priority.after, cursor.priority.ceiling),
+                        (if failing_query == 8 { 401 } else { 17 }, None),
+                    );
+                    assert_eq!((cursor.history.after, cursor.history.ceiling), (23, None));
+                    assert!(Store::open(binding.clone()).is_err_and(|error| contended(&error)));
+                    let saved = std::fs::read(binding.path().unwrap()).unwrap();
+                    if failing_query <= 2 {
+                        assert_eq!(saved, previous);
+                    }
+                    let snapshot: Snapshot = serde_json::from_slice(&saved).unwrap();
+                    snapshot.validate(&binding).unwrap();
+                    assert_eq!(snapshot.retries.len(), 1);
+                    assert_eq!(snapshot.retries[0].id, 401);
+                    assert_eq!(snapshot.history.after, 23);
+                    assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+
+                    let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                    assert_eq!(
+                        conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                            .get_as::<i64>(0)
+                            .unwrap(),
+                        0,
+                        "the sole failed reader was returned to the pool",
+                    );
+                    let rows = conn
+                        .query_sync(
+                            "SELECT fr.released_ts, rr.released_ts FROM file_reservations fr \
+                         JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
+                         WHERE fr.id = 401",
+                            &[],
+                        )
+                        .unwrap();
+                    assert_eq!(rows[0].get_as::<Option<i64>>(0).unwrap(), None);
+                    assert_eq!(rows[0].get_as::<i64>(1).unwrap(), 5_000_000);
+                    conn.execute_raw(
+                        "UPDATE file_reservations SET reason = 'fresh source after failure' WHERE id = 401"
+                    ).unwrap();
+                    conn.execute_raw(
+                        "UPDATE file_reservation_releases SET released_ts = 6000000 WHERE reservation_id = 401"
+                    ).unwrap();
+                    drop(conn);
+                    cursor.retries.pending[0].ready_at = Instant::now();
+                    let report = cursor
+                        .reconcile_checkpointed(cx, pool, config, &stop)
+                        .unwrap();
+                    assert_eq!((report.repaired, report.retry_len), (1, 0), "{report:?}");
+                    let bytes = std::fs::read(&path).unwrap();
+                    let artifact: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(
+                        super::super::super::timestamp(&artifact["released_ts"]),
+                        Some(6_000_000),
+                    );
+                    assert_eq!(artifact["reason"], "fresh source after failure");
+                    assert_eq!(artifact["operator_note"], "preserve this note");
+                    assert_eq!(artifact["db_generation"], "aabb");
+                    let repo = git2::Repository::open(&config.storage_root).unwrap();
+                    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                    let entry = tree
+                        .get_path(Path::new(
+                            "projects/project/file_reservations/id-401-gaabb.json",
+                        ))
+                        .unwrap();
+                    assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+                    assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_save_source_failures_preserve_owned_snapshot_until_retry() {
+        if release_tests::isolated_admission_test() {
+            return;
+        }
+        for panic in [false, true] {
+            release_tests::fixture(|cx, pool, config| {
+                let (mut cursor, binding, previous) = persisted_retry(cx, pool, config);
+                cursor.retries.pending[0].attempts = 2;
+                cursor.retries.pending[0].ready_at = Instant::now() + MAX_BACKOFF;
+                let stop = AtomicBool::new(false);
+                let fault = release_tests::DiscoveryReadFault::new(1, panic);
+                let error = save_pending(cx, pool, config, &mut cursor, &stop).unwrap_err();
+                fault.assert_triggered();
+                drop(fault);
+                assert!(
+                    !error
+                        .to_string()
+                        .contains("private-reservation-discovery-panic-payload")
+                );
+                assert_eq!(std::fs::read(binding.path().unwrap()).unwrap(), previous);
+                assert_eq!(cursor.retries.pending.len(), 1);
+                assert_eq!(cursor.retries.pending[0].attempts, 2);
+                assert!(Store::open(binding.clone()).is_err_and(|error| contended(&error)));
+                assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+                let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                assert_eq!(
+                    conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                        .get_as::<i64>(0)
+                        .unwrap(),
+                    0,
+                );
+                drop(conn);
+                save_pending(cx, pool, config, &mut cursor, &stop).unwrap();
+                let snapshot: Snapshot =
+                    serde_json::from_slice(&std::fs::read(binding.path().unwrap()).unwrap())
+                        .unwrap();
+                snapshot.validate(&binding).unwrap();
+                assert_eq!(snapshot.retries[0].attempts, 2);
+                cursor.retries.pending[0].ready_at = Instant::now();
+                let report = cursor
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap();
+                assert_eq!((report.repaired, report.retry_len), (1, 0));
+            });
+        }
+    }
+
+    #[test]
+    fn metadata_refusals_keep_healthy_readers_and_release_debt() {
+        release_tests::fixture(|cx, pool, config| {
+            let (mut cursor, binding, previous) = persisted_retry(cx, pool, config);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            drop(conn);
+            let stop = AtomicBool::new(false);
+            let error = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap_err();
+            assert!(error.contains("query-only snapshots"));
+            assert_eq!(std::fs::read(binding.path().unwrap()).unwrap(), previous);
+            assert_eq!(cursor.retries.pending.len(), 1);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1
+            );
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+            conn.execute_raw(
+                "UPDATE db_identity SET generation_id = 'not-hex' WHERE singleton = 0",
+            )
+            .unwrap();
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            drop(conn);
+            // A successful metadata read of an invalid generation is also a
+            // refusal, without retiring an otherwise healthy source reader.
+            let error = Binding::capture(cx, pool, config).unwrap_err();
+            assert!(error.contains("generation is invalid"));
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1
+            );
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+            conn.execute_raw("UPDATE db_identity SET generation_id = 'aabb' WHERE singleton = 0")
+                .unwrap();
+            drop(conn);
+            assert!(Store::open(binding).is_err_and(|error| contended(&error)));
+            let report = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!((report.repaired, report.retry_len), (1, 0));
+            assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+        });
     }
 
     #[test]
@@ -1041,6 +1599,13 @@ mod tests {
                 now + Duration::from_secs(wait)
             );
             assert_eq!(cursor.retries.pending[1].attempts, 6);
+            assert_eq!(cursor.next_retry_at(), Some(now));
+            assert!(cursor.has_retry_capacity());
+            cursor.retries.pending.pop_front();
+            assert_eq!(
+                cursor.next_retry_at(),
+                Some(now + Duration::from_secs(wait))
+            );
         }
     }
 

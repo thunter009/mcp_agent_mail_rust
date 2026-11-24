@@ -40,7 +40,7 @@ state is unavailable; native invariant tests are authoritative for those fields.
 
 ## Current coverage (as of 2026-08-27)
 
-- The live Rust router exposes 49 tools.
+- The live Rust router exposes 51 tools.
 - 37 tools have Python behavior fixtures in `tests/conformance/fixtures/python_reference.json`.
 - 5 additional Python-compatible tools retain inventory/input-schema compatibility, Rust-owned non-empty descriptions, and focused coverage: `fetch_topic`, `list_window_identities`, `sweep_stale_agents`, `summarize_recent`, and `fetch_summary`.
 - 7 tools are Rust-native extensions: `resolve_pane_identity`, `cleanup_pane_identities`, `list_agents`, `check_file_reservation_conflicts`, `fetch_inbox_events`, `get_message_delivery_receipt`, and `mark_all_read`.

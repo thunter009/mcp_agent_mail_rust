@@ -735,21 +735,15 @@ fi
 
 e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
 
-for cmd in sqlite3 python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        e2e_log "${cmd} not found; skipping suite"
-        e2e_skip "${cmd} required"
-        e2e_summary
-        exit 0
-    fi
-done
-
 e2e_fatal() {
     local msg="$1"
     e2e_fail "${msg}"
     e2e_summary || true
     exit 1
 }
+
+command -v python3 >/dev/null 2>&1 || e2e_fatal "python3 required for the full share suite"
+e2e_has_sqlite_compat || e2e_fatal "sqlite3 or a prepared test_db required for the full share suite"
 
 # ---------------------------------------------------------------------------
 # Build binaries
@@ -1687,9 +1681,9 @@ if [ -z "${CHROMIUM_BIN}" ] || [ "${NODE_MAJOR}" -lt 22 ]; then
     e2e_skip "viewer browser render needs Chromium and Node >= 22 (chromium='${CHROMIUM_BIN}' node=${NODE_MAJOR})"
 else
     # Snap-packaged Chromium can only write a profile inside its own snap dir.
-    if [ -d "${HOME}/snap/chromium" ]; then
-        VIEWER_PROFILE="${HOME}/snap/chromium/common/am-e2e-share-viewer-profile"
-        mkdir -p "${VIEWER_PROFILE}"
+    if [ -n "${HOME:-}" ] && [ -d "${HOME}/snap/chromium" ]; then
+        mkdir -p "${HOME}/snap/chromium/common"
+        VIEWER_PROFILE="$(mktemp -d "${HOME}/snap/chromium/common/am-e2e-share-viewer-profile.XXXXXXXX")"
     else
         VIEWER_PROFILE="$(e2e_mktemp "e2e_share_viewer_profile")"
     fi

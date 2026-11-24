@@ -44,7 +44,7 @@ fn reject_ancestor_entries(
             let entry = index
                 .get(position)
                 .ok_or_else(|| invalid("staged canonical ancestor lost its index entry"))?;
-            // Prefix lookup returns the first stage of an exact name before
+            // Prefix lookup lands on some stage of an exact name before
             // any descendants. Compare raw bytes so sparse trailing slashes
             // are not normalized away by platform Path conversion.
             if &entry.path[..] == name.as_bytes() {
@@ -120,9 +120,11 @@ pub(super) fn preflight(
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(invalid(format!(
-                "staged canonical index read or byte budget failed: {error}",
-            )));
+            return Err(crate::recovery::contextual_io_error(
+                format!("staged canonical index read or byte budget failed: {error}"),
+                error,
+            )
+            .into());
         }
     };
     budget.bytes_left = budget

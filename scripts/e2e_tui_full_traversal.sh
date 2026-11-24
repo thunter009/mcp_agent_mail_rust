@@ -342,6 +342,17 @@ profile_label = os.environ.get("E2E_PROFILE_LABEL", "profile")
 if profile_capture and not profile_dir:
     profile_dir = os.path.join(os.path.dirname(timing_file), "baseline_profile")
 
+strace_path = shutil.which("strace") if profile_capture else None
+strace_log_path = ""
+if profile_capture:
+    os.makedirs(profile_dir, exist_ok=True)
+if strace_path:
+    strace_log_path = os.path.join(profile_dir, f"{profile_label}_strace.log")
+    # Launch the tracee under strace so profiling works with Linux's default
+    # ptrace restrictions. -D keeps the TUI a direct child of the PTY driver:
+    # waitpid, terminal ownership, and pidstat all retain the same PID.
+    cmd = [strace_path, "-D", "-f", "-tt", "-T", "-o", strace_log_path, "--", *cmd]
+
 # Set terminal size (80x24 is standard; 120x40 for more screen detail)
 cols = int(os.environ.get("E2E_PTY_COLS", "120"))
 rows = int(os.environ.get("E2E_PTY_ROWS", "40"))
@@ -381,7 +392,7 @@ else:
         "captured_at_utc": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
         "tools": {
             "pidstat_available": shutil.which("pidstat") is not None,
-            "strace_available": shutil.which("strace") is not None,
+            "strace_available": strace_path is not None,
         },
         "tool_runs": [],
     }
@@ -414,7 +425,6 @@ else:
         })
 
     if profile_capture:
-        os.makedirs(profile_dir, exist_ok=True)
         if profile_meta["tools"]["pidstat_available"]:
             start_profile_tool(
                 "pidstat_process",
@@ -430,12 +440,6 @@ else:
                 "pidstat_wake",
                 ["pidstat", "-w", "-h", "-t", "-p", str(pid), "1"],
                 os.path.join(profile_dir, f"{profile_label}_pidstat_wake.txt"),
-            )
-        if profile_meta["tools"]["strace_available"]:
-            start_profile_tool(
-                "strace",
-                ["strace", "-f", "-tt", "-T", "-p", str(pid), "-o", os.path.join(profile_dir, f"{profile_label}_strace.log")],
-                os.path.join(profile_dir, f"{profile_label}_strace_runner_stdout.txt"),
             )
 
     def capture_chunk(chunk):
@@ -662,14 +666,7 @@ else:
     # Stop profiling tools before tearing down child.
     for entry in profile_processes:
         proc = entry["proc"]
-        if proc.poll() is not None:
-            continue
-        if entry["name"] == "strace":
-            try:
-                proc.send_signal(signal.SIGINT)
-            except ProcessLookupError:
-                pass
-        else:
+        if proc.poll() is None:
             proc.terminate()
     for entry in profile_processes:
         proc = entry["proc"]
@@ -776,16 +773,6 @@ else:
         )[:12]
         return summary
 
-    strace_log_path = ""
-    for entry in profile_processes:
-        if entry["name"] == "strace":
-            # Strace writes real trace to the -o path in its command.
-            try:
-                idx = entry["cmd"].index("-o")
-                strace_log_path = entry["cmd"][idx + 1]
-            except Exception:
-                strace_log_path = ""
-
     strace_summary = summarize_strace(strace_log_path)
     profile_meta["strace_summary"] = strace_summary
     profile_meta["tool_runs"] = [
@@ -886,14 +873,42 @@ setup_server_env() {
 # Creates: 1 project, 5 agents, 30 messages across 6 threads,
 # 3 file reservations, contacts — enough data to fill all screens
 # with realistic content for profiling.
+seed_fixture_tool() {
+    local case_id="$1"
+    local tool="$3"
+    e2e_rpc_call "$@" || e2e_fatal "Fixture ${case_id} HTTP request failed"
+    if ! python3 - "${E2E_ARTIFACT_DIR}/${case_id}/response.json" "${tool}" <<'PY'
+import json
+import sys
+
+response_path, tool = sys.argv[1:]
+with open(response_path, encoding="utf-8") as response_file:
+    response = json.load(response_file)
+result = response.get("result")
+if response.get("id") != 1 or "error" in response or not isinstance(result, dict) or result.get("isError"):
+    raise SystemExit(f"{tool} failed: {response}")
+
+data = json.loads("".join(part["text"] for part in result["content"] if part["type"] == "text"))
+if tool in {"ensure_project", "register_agent"} and not isinstance(data.get("id"), int):
+    raise SystemExit(f"{tool} did not return a fixture ID: {data}")
+if tool == "send_message" and len(data.get("deliveries", [])) != 1:
+    raise SystemExit(f"{tool} did not deliver to the fixture recipient: {data}")
+if tool == "file_reservation_paths" and (len(data.get("granted", [])) != 1 or data.get("conflicts")):
+    raise SystemExit(f"{tool} did not grant the fixture reservation: {data}")
+if tool == "request_contact" and data.get("status") != "approved":
+    raise SystemExit(f"{tool} did not approve the same-project fixture contact: {data}")
+PY
+    then
+        e2e_fatal "Fixture ${case_id} response failed validation"
+    fi
+}
+
 seed_realistic_data() {
     local port="$1"
     local fixture_profile="${2:-medium}"
     local url="http://127.0.0.1:${port}/mcp/"
 
     local project_key="/tmp/e2e-traversal-project"
-    SEED_CALL_SEQ="${SEED_CALL_SEQ:-0}"
-
     e2e_log "Seeding realistic test data..."
 
     local agent_count=5
@@ -921,9 +936,8 @@ seed_realistic_data() {
     esac
 
     # 1. Ensure project
-    SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-    e2e_rpc_call "seed_project" "${url}" "ensure_project" \
-        "{\"human_key\":\"${project_key}\"}" >/dev/null 2>&1 || true
+    seed_fixture_tool "seed_project" "${url}" "ensure_project" \
+        "{\"human_key\":\"${project_key}\"}"
 
     # 2. Register agents with different programs/models
     local all_agents=("RedFox" "BlueLake" "GreenPeak" "GoldCastle" "SwiftHawk" "IvoryWolf" "AmberFinch" "TealComet")
@@ -934,9 +948,8 @@ seed_realistic_data() {
     local models=("${all_models[@]:0:${agent_count}}")
 
     for i in "${!agents[@]}"; do
-        SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-        e2e_rpc_call "seed_agent_${agents[$i]}" "${url}" "register_agent" \
-            "{\"project_key\":\"${project_key}\",\"program\":\"${programs[$i]}\",\"model\":\"${models[$i]}\",\"name\":\"${agents[$i]}\",\"task_description\":\"E2E traversal test agent ${i}\"}" >/dev/null 2>&1 || true
+        seed_fixture_tool "seed_agent_${agents[$i]}" "${url}" "register_agent" \
+            "{\"project_key\":\"${project_key}\",\"program\":\"${programs[$i]}\",\"model\":\"${models[$i]}\",\"name\":\"${agents[$i]}\",\"task_description\":\"E2E traversal test agent ${i}\"}"
     done
 
     # 3. Send messages across multiple threads
@@ -963,43 +976,33 @@ seed_realistic_data() {
         # Initial message
         local from_idx=$((t % ${#agents[@]}))
         local to_idx=$(((t + 1) % ${#agents[@]}))
-        SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-        e2e_rpc_call "seed_msg_${msg_idx}" "${url}" "send_message" \
-            "{\"project_key\":\"${project_key}\",\"sender_name\":\"${agents[$from_idx]}\",\"to\":[\"${agents[$to_idx]}\"],\"subject\":\"[${thread}] ${subj}\",\"body_md\":\"Starting work on ${subj}. This is message ${msg_idx} in thread ${thread}.\",\"thread_id\":\"${thread}\",\"importance\":\"normal\"}" >/dev/null 2>&1 || true
+        seed_fixture_tool "seed_msg_${msg_idx}" "${url}" "send_message" \
+            "{\"project_key\":\"${project_key}\",\"sender_name\":\"${agents[$from_idx]}\",\"to\":[\"${agents[$to_idx]}\"],\"subject\":\"[${thread}] ${subj}\",\"body_md\":\"Starting work on ${subj}. This is message ${msg_idx} in thread ${thread}.\",\"thread_id\":\"${thread}\",\"importance\":\"normal\"}"
         msg_idx=$((msg_idx + 1))
 
         # Configurable number of replies per thread
         for r in $(seq 1 ${replies_per_thread}); do
             local r_from=$((($from_idx + r) % ${#agents[@]}))
             local r_to=$((($to_idx + r) % ${#agents[@]}))
-            SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-            e2e_rpc_call "seed_msg_${msg_idx}" "${url}" "send_message" \
-                "{\"project_key\":\"${project_key}\",\"sender_name\":\"${agents[$r_from]}\",\"to\":[\"${agents[$r_to]}\"],\"subject\":\"Re: [${thread}] ${subj}\",\"body_md\":\"Reply ${r}: Progress update on ${subj}. Benchmark results look promising with ${r}0% improvement.\",\"thread_id\":\"${thread}\",\"importance\":\"normal\"}" >/dev/null 2>&1 || true
+            seed_fixture_tool "seed_msg_${msg_idx}" "${url}" "send_message" \
+                "{\"project_key\":\"${project_key}\",\"sender_name\":\"${agents[$r_from]}\",\"to\":[\"${agents[$r_to]}\"],\"subject\":\"Re: [${thread}] ${subj}\",\"body_md\":\"Reply ${r}: Progress update on ${subj}. Benchmark results look promising with ${r}0% improvement.\",\"thread_id\":\"${thread}\",\"importance\":\"normal\"}"
             msg_idx=$((msg_idx + 1))
         done
     done
 
     # 4. Create file reservations
-    SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-    e2e_rpc_call "seed_reservation_1" "${url}" "file_reservation_paths" \
-        "{\"project_key\":\"${project_key}\",\"agent_name\":\"${agents[0]}\",\"file_paths\":[\"crates/mcp-agent-mail-core/src/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"FEAT-001\"}" >/dev/null 2>&1 || true
+    seed_fixture_tool "seed_reservation_1" "${url}" "file_reservation_paths" \
+        "{\"project_key\":\"${project_key}\",\"agent_name\":\"${agents[0]}\",\"paths\":[\"crates/mcp-agent-mail-core/src/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"FEAT-001\"}"
 
-    SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-    e2e_rpc_call "seed_reservation_2" "${url}" "file_reservation_paths" \
-        "{\"project_key\":\"${project_key}\",\"agent_name\":\"${agents[1]}\",\"file_paths\":[\"crates/mcp-agent-mail-db/src/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"BUG-042\"}" >/dev/null 2>&1 || true
+    seed_fixture_tool "seed_reservation_2" "${url}" "file_reservation_paths" \
+        "{\"project_key\":\"${project_key}\",\"agent_name\":\"${agents[1]}\",\"paths\":[\"crates/mcp-agent-mail-db/src/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"BUG-042\"}"
 
-    SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-    e2e_rpc_call "seed_reservation_3" "${url}" "file_reservation_paths" \
-        "{\"project_key\":\"${project_key}\",\"agent_name\":\"${agents[2]}\",\"file_paths\":[\"crates/mcp-agent-mail-tools/src/**\"],\"ttl_seconds\":1800,\"exclusive\":false,\"reason\":\"DOCS-12\"}" >/dev/null 2>&1 || true
+    seed_fixture_tool "seed_reservation_3" "${url}" "file_reservation_paths" \
+        "{\"project_key\":\"${project_key}\",\"agent_name\":\"${agents[2]}\",\"paths\":[\"crates/mcp-agent-mail-tools/src/**\"],\"ttl_seconds\":1800,\"exclusive\":false,\"reason\":\"DOCS-12\"}"
 
-    # 5. Create contacts
-    SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-    e2e_rpc_call "seed_contact_1" "${url}" "request_contact" \
-        "{\"project_key\":\"${project_key}\",\"from_agent\":\"${agents[0]}\",\"to_agent\":\"${agents[1]}\",\"reason\":\"Need to coordinate on DB changes\"}" >/dev/null 2>&1 || true
-
-    SEED_CALL_SEQ=$((SEED_CALL_SEQ + 1))
-    e2e_rpc_call "seed_contact_accept_1" "${url}" "respond_contact" \
-        "{\"project_key\":\"${project_key}\",\"from_agent\":\"${agents[1]}\",\"to_agent\":\"${agents[0]}\",\"accept\":true}" >/dev/null 2>&1 || true
+    # 5. The same-project contact request is automatically approved.
+    seed_fixture_tool "seed_contact_1" "${url}" "request_contact" \
+        "{\"project_key\":\"${project_key}\",\"from_agent\":\"${agents[0]}\",\"to_agent\":\"${agents[1]}\",\"reason\":\"Need to coordinate on DB changes\"}"
 
     # Save seed summary as artifact
     e2e_save_artifact "seed_data.json" "$(cat <<SEEDJSON
@@ -2190,16 +2193,18 @@ else
     e2e_fail "soak: timing artifact does not contain enough soak steps"
 fi
 
-if python3 - "${TIMINGS}" "${SOAK_REPORT}" "${SOAK_MIN_STEPS}" "${SOAK_DURATION_SECONDS}" \
+if PYTHONPATH="${SCRIPT_DIR}/../tests/e2e/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+    python3 - "${TIMINGS}" "${SOAK_REPORT}" "${SOAK_MIN_STEPS}" "${SOAK_DURATION_SECONDS}" \
     "${SOAK_BUDGET_FIRST_BYTE_P95_MS}" "${SOAK_BUDGET_QUIESCE_P95_MS}" "${SOAK_BUDGET_QUIESCE_P99_MS}" \
     "${SOAK_BUDGET_LATENCY_DRIFT_PCT_MAX}" "${SOAK_BUDGET_CPU_DRIFT_PCT_MAX}" "${SOAK_BUDGET_WAKE_DRIFT_PCT_MAX}" \
     "${SOAK_BUDGET_REPAINT_OPS_PER_KB_MAX}" "${SOAK_BUDGET_LOW_VISIBILITY_FRACTION}" \
     "${SOAK_BUDGET_LOW_VISIBILITY_RATIO_MAX}" "${SOAK_PROFILE_DIR}" <<'PYEOF'
 import datetime
 import json
-import re
 import sys
 from pathlib import Path
+
+from tui_pidstat import read_samples
 
 (
     timing_path,
@@ -2254,44 +2259,6 @@ def drift_pct(start, end):
         return 0.0
     return ((end - start) / start) * 100.0
 
-def parse_pidstat_process(path: Path):
-    series = []
-    if not path.exists():
-        return series
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not re.match(r"^\d{2}:\d{2}:\d{2}\s+(AM|PM)\s+", line):
-                continue
-            parts = line.split()
-            if len(parts) < 9:
-                continue
-            try:
-                series.append(float(parts[8]))
-            except ValueError:
-                continue
-    return series
-
-def parse_pidstat_wake(path: Path):
-    series = []
-    if not path.exists():
-        return series
-    with path.open("r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not re.match(r"^\d{2}:\d{2}:\d{2}\s+(AM|PM)\s+", line):
-                continue
-            parts = line.split()
-            if len(parts) < 7:
-                continue
-            try:
-                cs = float(parts[5])
-                ncs = float(parts[6])
-            except ValueError:
-                continue
-            series.append(cs + ncs)
-    return series
-
 first = [float(s["first_byte_ms"]) for s in steps if s.get("first_byte_ms") is not None]
 quiesce_raw = [float(s.get("quiesce_ms", 0) or 0) for s in steps]
 min_capture = [float(s.get("min_capture_ms", 0) or 0) for s in steps]
@@ -2313,8 +2280,9 @@ end_q = mean(quiesce[-window:]) if quiesce else 0.0
 latency_drift = drift_pct(start_q, end_q)
 latency_growth = max(0.0, latency_drift)
 
-cpu_series = parse_pidstat_process(profile_dir / "soak_pidstat_process.txt")
-wake_series = parse_pidstat_wake(profile_dir / "soak_pidstat_wake.txt")
+pid = timing_doc.get("profile", {}).get("child_pid")
+cpu_series = [values[0] for _, values in read_samples(profile_dir / "soak_pidstat_process.txt", pid, ("%CPU",))]
+wake_series = [sum(values) for _, values in read_samples(profile_dir / "soak_pidstat_wake.txt", pid, ("cswch/s", "nvcswch/s"))]
 
 cpu_start = mean(cpu_series[: max(1, len(cpu_series) // 3)])
 cpu_end = mean(cpu_series[-max(1, len(cpu_series) // 3):]) if cpu_series else 0.0
@@ -2570,12 +2538,15 @@ if [ "${CAPTURE_BASELINE_PROFILE}" = "1" ]; then
     STRACE_LOG="${PROFILE_DIR}/baseline_forward_strace.log"
     PROFILE_SUMMARY="${E2E_ARTIFACT_DIR}/baseline_profile_summary.json"
 
+    PYTHONPATH="${SCRIPT_DIR}/../tests/e2e/lib${PYTHONPATH:+:${PYTHONPATH}}" \
     python3 - "${TIMING4}" "${PROFILE_META}" "${PIDSTAT_PROCESS}" "${PIDSTAT_THREADS}" "${PIDSTAT_WAKE}" "${STRACE_LOG}" "${PROFILE_SUMMARY}" "${E2E_ARTIFACT_DIR}" <<'PYEOF'
 import datetime
 import json
 import os
 import re
 import sys
+
+from tui_pidstat import read_samples
 
 timing_path, profile_meta_path, pidstat_proc_path, pidstat_threads_path, pidstat_wake_path, strace_path, out_path, artifact_dir = sys.argv[1:9]
 
@@ -2603,25 +2574,16 @@ def load_json(path):
     except Exception:
         return {}
 
-def parse_pidstat_process(path):
+def parse_pidstat_process(path, pid):
     cpu, usr, sysc, wait = [], [], [], []
     if not os.path.exists(path):
         return {"available": False, "samples": 0}
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not re.match(r"^\d{2}:\d{2}:\d{2}\s+(AM|PM)\s+", line):
-                continue
-            parts = line.split()
-            if len(parts) < 11:
-                continue
-            try:
-                usr.append(float(parts[4]))
-                sysc.append(float(parts[5]))
-                wait.append(float(parts[7]))
-                cpu.append(float(parts[8]))
-            except ValueError:
-                continue
+    for _, sample in read_samples(path, pid, ("%usr", "%system", "%wait", "%CPU")):
+        user, system, waiting, total = sample
+        usr.append(user)
+        sysc.append(system)
+        wait.append(waiting)
+        cpu.append(total)
     return {
         "available": True,
         "cpu_percent": q(cpu),
@@ -2631,34 +2593,17 @@ def parse_pidstat_process(path):
         "samples": len(cpu),
     }
 
-def parse_pidstat_threads(path):
+def parse_pidstat_threads(path, pid):
     if not os.path.exists(path):
         return {"available": False, "samples": 0, "threads_observed": 0}
     by_tid = {}
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not re.match(r"^\d{2}:\d{2}:\d{2}\s+(AM|PM)\s+", line):
-                continue
-            parts = line.split()
-            if len(parts) < 12:
-                continue
-            tgid = parts[3]
-            tid = parts[4]
-            if tid == "-":
-                continue
-            try:
-                usr = float(parts[5])
-                sysc = float(parts[6])
-                wait = float(parts[8])
-                cpu = float(parts[9])
-            except ValueError:
-                continue
-            slot = by_tid.setdefault(tid, {"tgid": tgid, "cpu": [], "usr": [], "sys": [], "wait": []})
-            slot["cpu"].append(cpu)
-            slot["usr"].append(usr)
-            slot["sys"].append(sysc)
-            slot["wait"].append(wait)
+    for tid, sample in read_samples(path, pid, ("%usr", "%system", "%wait", "%CPU"), threads=True):
+        usr, sysc, wait, cpu = sample
+        slot = by_tid.setdefault(tid, {"tgid": str(pid), "cpu": [], "usr": [], "sys": [], "wait": []})
+        slot["cpu"].append(cpu)
+        slot["usr"].append(usr)
+        slot["sys"].append(sysc)
+        slot["wait"].append(wait)
 
     all_cpu = []
     for item in by_tid.values():
@@ -2686,31 +2631,16 @@ def parse_pidstat_threads(path):
         "top_threads": top_threads[:12],
     }
 
-def parse_pidstat_wake(path):
+def parse_pidstat_wake(path, pid):
     cswch = []
     nvcswch = []
     by_tid = {}
     if not os.path.exists(path):
         return {"available": False, "samples": 0}
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not re.match(r"^\d{2}:\d{2}:\d{2}\s+(AM|PM)\s+", line):
-                continue
-            parts = line.split()
-            if len(parts) < 8:
-                continue
-            tid = parts[4]
-            if tid == "-":
-                continue
-            try:
-                cs = float(parts[5])
-                ncs = float(parts[6])
-            except ValueError:
-                continue
-            cswch.append(cs)
-            nvcswch.append(ncs)
-            by_tid.setdefault(tid, []).append(cs + ncs)
+    for tid, (cs, ncs) in read_samples(path, pid, ("cswch/s", "nvcswch/s"), threads=True):
+        cswch.append(cs)
+        nvcswch.append(ncs)
+        by_tid.setdefault(tid, []).append(cs + ncs)
 
     top_tid = sorted(
         ({"tid": tid, "mean_switches_per_s": round(sum(v)/len(v), 4), "max_switches_per_s": round(max(v), 4), "samples": len(v)} for tid, v in by_tid.items()),
@@ -2802,9 +2732,9 @@ summary = {
         "quiesce_ms": q(quiesce),
         "render_ms": q(render),
     },
-    "process_cpu": parse_pidstat_process(pidstat_proc_path),
-    "thread_cpu": parse_pidstat_threads(pidstat_threads_path),
-    "wake_behavior": parse_pidstat_wake(pidstat_wake_path),
+    "process_cpu": parse_pidstat_process(pidstat_proc_path, profile_doc.get("child_pid")),
+    "thread_cpu": parse_pidstat_threads(pidstat_threads_path, profile_doc.get("child_pid")),
+    "wake_behavior": parse_pidstat_wake(pidstat_wake_path, profile_doc.get("child_pid")),
     "syscall_profile": parse_strace(strace_path),
     "redraw_write_churn": {
         "ansi_metrics": timing_doc.get("ansi_metrics", {}),

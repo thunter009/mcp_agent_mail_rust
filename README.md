@@ -12,7 +12,7 @@
 
 > "It's like Gmail for your coding agents!"
 
-A mail-like coordination layer for AI coding agents, exposed as an MCP server with 49 tools and 25 resources, Git-backed archive, SQLite indexing, an interactive 16-screen TUI, a server-rendered web UI, and an agent-first robot CLI. The Rust rewrite of the [original Python project](https://github.com/Dicklesworthstone/mcp_agent_mail) (1,700+ stars).
+A mail-like coordination layer for AI coding agents, exposed as an MCP server with 51 tools and 25 resources, Git-backed archive, SQLite indexing, an interactive 16-screen TUI, a server-rendered web UI, and an agent-first robot CLI. The Rust rewrite of the [original Python project](https://github.com/Dicklesworthstone/mcp_agent_mail) (1,700+ stars).
 
 **Supported agents:** [Claude Code](https://claude.ai/code), [Codex CLI](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Oh My Pi (OMP)](https://omp.sh), [GitHub Copilot CLI](https://docs.github.com/en/copilot), and any MCP-compatible client.
 
@@ -43,7 +43,7 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 - [Agent Configuration](#agent-configuration)
 - [Server Modes](#server-modes)
 - [Operator CLI Surface](#operator-cli-surface)
-- [The 49 MCP Tools](#the-49-mcp-tools)
+- [The 51 MCP Tools](#the-51-mcp-tools)
 - [TUI Operations Console](#tui-operations-console)
 - [Robot Mode (`am robot`)](#robot-mode-am-robot)
 - [File Reservations](#file-reservations-for-multi-agent-editing)
@@ -87,12 +87,12 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 | **Asynchronous Messaging** | Threaded inbox/outbox with subjects, CC/BCC, acknowledgments, and importance levels |
 | **Token-Efficient** | Messages stored in a per-project archive, not in agent context windows |
 | **25 MCP Resources** | Read-only inbox, thread, reservation, tooling, identity, and attention views for cheap lookups |
-| **49 MCP Tools** | Infrastructure, identity, messaging, contacts, reservations, search, macros, product bus, and build slots |
+| **51 MCP Tools** | Infrastructure, identity, messaging, contacts, reservations, search, macros, product bus, and build slots |
 | **16-Screen TUI** | Live operator cockpit for messages, threads, agents, search, reservations, metrics, health, analytics, attachments, archive browsing, and ATC |
 | **Web UI** | Server-rendered `/mail/` routes for human oversight, unified inbox review, search, attachments, and overseer messaging |
 | **Robot Mode** | 19 agent-optimized CLI subcommands with `toon`/`json` output (`md` for thread and message views) for non-interactive workflows |
 | **Git-Backed Archive** | Every message, reservation, and agent profile stored as files in per-project Git repos |
-| **Hybrid Search** | Portable lexical Search V3 uses the local Tantivy bridge. Optional FrankenSearch integration supplies semantic and hybrid routing in builds with the `hybrid` feature and the runtime opt-in `AM_SEARCH_SEMANTIC_ENABLED=true`. Without both, every query runs lexical. |
+| **Hybrid Search** | Portable releases default to lexical Search V3 through the local Tantivy bridge. Builds with `hybrid` and `AM_SEARCH_SEMANTIC_ENABLED=true` can add semantic candidates through FrankenSearch. |
 | **Pre-Commit Guard** | Git hook that blocks commits touching files reserved by other agents |
 | **Dual-Mode Interface** | MCP server (`mcp-agent-mail`) and operator CLI (`am`) share tools but enforce strict surface separation |
 
@@ -179,7 +179,7 @@ Agent Mail has been available since October 2025 and was designed around real mu
 
 **No "broadcast to all" mode.** Given the option, many agents will overuse broadcast-style messaging. That is the equivalent of default reply-all in email: lots of irrelevant noise and wasted context.
 
-**Carefully refined API ergonomics.** Bad MCP documentation and poor agent ergonomics quietly wreck reliability. Agent Mail's 49 tool definitions have gone through repeated real-world iteration so they work predictably without wasting tokens.
+**Carefully refined API ergonomics.** Bad MCP documentation and poor agent ergonomics quietly wreck reliability. Agent Mail's tool definitions have gone through repeated real-world iteration so they work predictably without wasting tokens.
 
 **No git worktrees.** Worktrees can slow development velocity and create reconciliation debt when agents diverge. Agent Mail takes the opposite approach: keep agents in one shared space, surface conflicts quickly, and give them tools to coordinate through them.
 
@@ -306,9 +306,11 @@ Downloads the right binary for your platform, installs to `~/.local/bin`, option
 
 In both models, a missing checksum, SHA-256 implementation, signature witness, or required verifier executable—and any malformed or mismatched signature evidence—aborts the install.
 
-Options: `--version vX.Y.Z`, `--dest DIR`, `--system` (installs to `/usr/local/bin`), `--from-source`, `--verify` (run an additional post-install self-test), `--no-verify` (**unsafe** explicit escape that skips the checksum and signature checks), `--easy-mode` (auto-update PATH), `--force`, `--no-service` (never install/modify/restart the background service; also implied automatically by a non-default `--dest`), `--uninstall`, `--yes`, `--purge`. **`--no-verify` allows unauthenticated downloaded binaries to execute during mandatory version probes before installation; malicious archive bytes can therefore run arbitrary code as the installer user.** Archive verification applies to downloaded release archives, not source builds. Every downloaded archive must still contain exactly the two expected flat, non-empty regular-file members, and both staged binaries and both installed binaries must report the exact requested version. Those member/version checks are mandatory even with `--no-verify`; the flag also does not disable the optional broader `--verify` post-install self-test. A failed archive download never silently changes into a source build. Explicit `--from-source` checks out the exact requested tag, obtains immutable sibling revisions from that tag's release workflow, builds with `cargo --locked`, and subjects the staged and installed pair to the same exact-version and byte-preserving transactional replacement gates.
+Options: `--version vX.Y.Z`, `--dest DIR`, `--system` (installs to `/usr/local/bin`), `--from-source`, `--verify` (run an additional post-install self-test), `--no-verify` (**unsafe** explicit escape that skips the checksum and signature checks), `--easy-mode` (auto-update PATH), `--force`, `--no-service` (never install/modify/restart the background service; also implied automatically by a non-default `--dest`), `--uninstall`, `--yes`, `--purge`. **`--no-verify` allows unauthenticated downloaded binaries to execute during mandatory version probes before installation; malicious archive bytes can therefore run arbitrary code as the installer user.** Archive verification applies to downloaded release archives, not source builds. Every downloaded archive must contain the two expected flat, non-empty regular-file binaries and may also contain flat regular-file `README.md` and `LICENSE` entries; duplicate or other members are rejected. Both staged binaries and both installed binaries must report the exact requested version. Those member/version checks are mandatory even with `--no-verify`; the flag also does not disable the optional broader `--verify` post-install self-test. A failed archive download never silently changes into a source build. Explicit `--from-source` checks out the exact requested tag, uses its Cargo.lock for `cargo build --locked`, and subjects the staged and installed pair to the same exact-version and byte-preserving transactional replacement gates.
 
-A successful source install prints the path of a mode-private `source-receipt` retained inside its committed transaction-history directory. The hash-witnessed receipt binds the normalized release tag, the exact Agent Mail/frankensearch/fast_cmaes/beads_rust commits, and both installed binary SHA-256 digests. On current source, the Beads commit records an additional installer checkout; the compiled `beads_rust` package comes from the registry version and checksum in `Cargo.lock`. Release tags that predate the immutable dependency-pin record fail closed rather than building mutable sibling branches. Interrupted or rolled-back transactions retain their evidence under an explicitly non-committed history name and are never reported as installed source provenance.
+A successful source install prints the path of a mode-private `source-receipt` retained inside its committed transaction-history directory. The hash-witnessed receipt binds the normalized release tag, exact Agent Mail commit, Cargo.lock SHA-256, and both installed binary SHA-256 digests. Cargo resolves external dependencies from the tagged lockfile; the installer verifies that its digest stays unchanged through the locked build. Source installation does not fetch unused sibling repositories. Tags with external path dependencies are refused before compilation. Interrupted or rolled-back transactions retain their evidence under an explicitly non-committed history name and are never reported as installed source provenance.
+
+Source builds also require working Python 3 or Perl with `JSON::PP` to verify dependency metadata. Every local path dependency must resolve inside the tagged checkout; an external path or symlink escape is refused before compilation. Registry and Git dependencies remain governed by Cargo.lock.
 
 ### Windows One-Liner (PowerShell)
 
@@ -316,7 +318,23 @@ A successful source install prints the path of a mode-private `source-receipt` r
 iwr -useb "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.ps1?$(Get-Random)" | iex
 ```
 
-PowerShell enforces the same per-release trust contract before `Expand-Archive`: for releases v0.3.31 and later it verifies the minisign-signed `SHA256SUMS` manifest with the same pinned maintainer key (a `minisign` executable on `PATH` is required; `cosign` is not consulted), and for older releases it requires the same stable `cosign` v3.1.3-or-newer-in-v3 verifier, forces modern-bundle parsing, and isolates verification from the three custom Sigstore trust environment variables named above. The ZIP must contain exactly flat `am.exe` and `mcp-agent-mail.exe`, and their staged and post-install version lines must exactly match the requested release. Both executables are replaced under one per-destination installer mutex and rollback domain; backups remain until byte-for-byte installed-digest and version checks pass. Options: `-Version vX.Y.Z`, `-Dest PATH`, `-Force`, `-Verify` (explicitly request the already-default cryptographic checks), and `-NoVerify` (the **unsafe** escape that skips only those checksum and signature checks). Archive-member and exact-version checks still run with `-NoVerify`, which means unauthenticated downloaded executables run during version probes and may execute arbitrary code as the installer user.
+PowerShell enforces the same per-release trust contract before `Expand-Archive`: for releases v0.3.31 and later it verifies the minisign-signed `SHA256SUMS` manifest with the same pinned maintainer key (a `minisign` executable on `PATH` is required; `cosign` is not consulted), and for older releases it requires the same stable `cosign` v3.1.3-or-newer-in-v3 verifier, forces modern-bundle parsing, and isolates verification from the three custom Sigstore trust environment variables named above. The ZIP must contain `am.exe` and `mcp-agent-mail.exe`, with optional `README.md` and `LICENSE` entries. Every member must be a flat, non-empty regular file; duplicate or other members are rejected. The binaries' staged and post-install version lines must exactly match the requested release. Both executables are replaced under one per-destination installer mutex and rollback domain; backups remain until byte-for-byte installed-digest and version checks pass. Options: `-Version vX.Y.Z`, `-Dest PATH`, `-Force`, `-Verify` (explicitly request the already-default cryptographic checks), and `-NoVerify` (the **unsafe** escape that skips only those checksum and signature checks). Archive-member and exact-version checks still run with `-NoVerify`, which means unauthenticated downloaded executables run during version probes and may execute arbitrary code as the installer user.
+
+For a side-by-side installation, pass `-Portable` to the downloaded script to opt out of PATH registration and Python launcher migration.
+
+```powershell
+.\install.ps1 -Version v0.3.40 -Dest "C:\Tools\Agent Mail" -Portable
+& "C:\Tools\Agent Mail\am.exe" --version
+```
+
+For automation that checks the installer's exit code, launch the downloaded
+script with `pwsh -Command`. During binary replacement, Ctrl+C triggers
+recovery. PowerShell reports that interruption as exit 1 with `-Command`
+and exit 0 with `-File`. [PowerShell exit codes](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_pwsh?view=powershell-7.6#-file--f)
+
+```powershell
+pwsh -NoProfile -Command "& '.\install.ps1' -Version v0.3.40 -Dest 'C:\Tools\Agent Mail' -Portable"
+```
 
 ### Container (Docker or Podman)
 
@@ -330,6 +348,29 @@ docker run -d --name agent-mail -p 127.0.0.1:8765:8765 \
 ```
 
 The image runs `mcp-agent-mail serve --no-tui` as the non-root `appuser`, serving MCP on port 8765 at `/mcp/`, with the whole mailbox (Git archive and SQLite) under `/data/mailbox`. Mount a volume there so mail survives replacing the container. Every request needs the token (`Authorization: Bearer <token>`); clients connect to `http://127.0.0.1:8765/mcp/` with it. Keep the published port on loopback unless remote agents should reach it. Docker's healthcheck polls `/health/liveness`. The image packages the release's Linux glibc binaries unchanged ([`Dockerfile.release`](Dockerfile.release)).
+
+For a local source image, resolve the revision before building and tag the
+result by both the source commit and its image ID. A rebuild that produces
+different bytes receives a different tag. Run these commands from the checkout
+with Docker Buildx installed. The selected commit must be fetchable from the
+project's GitHub repository.
+
+```bash
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+build_dir=$(mktemp -d)
+BUILDX_METADATA_PROVENANCE=max docker buildx build \
+  --file Dockerfile --build-arg "AM_REF=$revision" \
+  --load --iidfile "$build_dir/image-id" \
+  --metadata-file "$build_dir/build-metadata.json" "$build_dir" &&
+image_id=$(cat "$build_dir/image-id") &&
+docker image tag "$image_id" "mcp-agent-mail-rust:source-$revision-${image_id#sha256:}"
+```
+
+The resulting image exposes its commit in `org.opencontainers.image.revision`.
+It also records the Cargo lockfile and Rust toolchain file digests in
+`/usr/share/mcp-agent-mail/source-provenance`.
+`build-metadata.json` records the Dockerfile bytes and image config digest.
+[BuildKit metadata reference](https://docs.docker.com/reference/cli/docker/buildx/build/#metadata-file)
 
 ### From Source
 
@@ -347,9 +388,15 @@ installed binary always matches the freshly-built artifact regardless of
 
 Requires Rust nightly (see `rust-toolchain.toml`). Current `main` records [FrankenSearch](https://github.com/Dicklesworthstone/frankensearch) 0.6.1 at revision `616c9a7a6bdada97d81f760808996911ba3be294` in `Cargo.toml` and `Cargo.lock`, aligned with `FRANKENSEARCH_COMMIT` in `.github/workflows/dist.yml`. This optional `hybrid` integration shares FastMCP's rustix 1.1.5 requirement and enables local Model2Vec and native reranking without FastEmbed or Tokio. Portable builds use the local Tantivy bridge for lexical Search V3 without enabling FrankenSearch integration.
 
-A manual build needs no FrankenSearch, fast_cmaes, or Beads sibling checkout. Use `cargo build --locked` to retain the checked-in dependency graph. Earlier release tags may still require the gated `../frankensearch-rel-0332` and `../fast_cmaes` checkouts; `install.sh --from-source` provisions their recorded revisions. The installer and container recipes retain those additional checkouts for provenance compatibility, while current Cargo builds consume the pinned git source.
+A manual build, source installation, and the release build recipes need no FrankenSearch, fast_cmaes, or Beads sibling checkout. Use `cargo build --locked` to retain the checked-in dependency graph. Source-install receipts record that lockfile's digest alongside the exact source commit and binary pair.
 
-The mailbox uses registry FrankenSQLite `=0.4.10` through SQLModel 0.5.0 on Asupersync 0.5.0. `Cargo.lock` selects the FastMCP 0.13.0 family from crates.io, with `fastmcp-rust` imported as `fastmcp`. Registry `beads_rust =0.6.0` retains its separate FrankenSQLite 0.3.18 engine, patched to an immutable Git revision, with default features disabled. See [`UPGRADE_LOG.md`](UPGRADE_LOG.md) for engine qualification results.
+The mailbox uses FrankenSQLite `=0.4.13` through SQLModel 0.5.1 on Asupersync 0.5.0. Only `fsqlite-core` is patched to [revision `e7ffeff4`](https://github.com/Dicklesworthstone/frankensqlite/commit/e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f) to keep archive headers and rows on one transaction and recover bounded zero-filled WAL certificate tails, including false EOF boundaries; its package version is 0.4.14, while the other 19 engine packages remain registry 0.4.13.
+
+SQLModel's pool, core and FrankenSQLite driver are pinned to [revision `ca959f89`](https://github.com/Dicklesworthstone/sqlmodel_rust/commit/ca959f899b98fbea7af19e942e687dae9b71f258) for cancellation-safe waiter cleanup, cooperative acquisition deadlines and synchronous SQLite connection retirement; published 0.5.1 lacks these fixes. Synchronous driver work must still yield for a deadline to interrupt it.
+
+Asupersync is pinned to [revision `2946438a`](https://github.com/Dicklesworthstone/asupersync/commit/2946438a5d2bd164c9aee73a5ea079afe0c13907) so malformed HTTP request heads receive an error response before the connection closes; registry 0.5.0 silently drops those connections. This revision also includes the upstream resume-factory Send fix and keeps all consumers on one 0.5 runtime type graph. No sibling checkout is needed for these patches.
+
+`Cargo.lock` selects the FastMCP 0.13.0 family from crates.io, with `fastmcp-rust` imported as `fastmcp`. Beads discovery and queries use the installed `br` CLI; discovery runs its database-free config-path command, and Agent Mail no longer embeds a second storage engine. See [`UPGRADE_LOG.md`](UPGRADE_LOG.md) for engine qualification results. If persisted tool metrics have already bloated your mailbox, stop the server and follow the [offline recovery procedure](docs/RECOVERY_RUNBOOK.md) before running `am doctor vacuum --yes`; upgrading does not compact existing pages.
 
 ### Platforms
 
@@ -514,11 +561,18 @@ project entry can run. They check the active canonical `mcp.json`
 (`mcp-agent-mail`, `mcp_agent_mail`, and `agent-mail`). OMP also discovers the
 read-only `.mcp.json` sibling after `mcp.json` in both project and active-user
 scopes. An exact repeated server name is shadowed by the earlier source, while a
-different Agent Mail alias remains a separate MCP key; setup status reports and
-fingerprints that conflict without mirror-writing the secondary file. Status
-also evaluates
-`mcp.enableProjectConfig` with OMP's persistent settings precedence: the active
-profile's `config.yml` (falling back to `config.yaml` only when it is absent).
+different Agent Mail alias can survive as a separate MCP connection. Setup
+status checks the sources that can contribute those aliases, including root
+`mcp.json` and `.mcp.json`, imported harness configurations, and configured
+or installed extension packages. It treats the imported sources as read-only.
+`disabledProviders` removes a provider before discovery, and OMP uses
+`enabledProviders` to opt into foreign user configuration. An active marketplace
+registration with an empty plugin name can expose an unqualified alias. Setup
+status reports the registry path as unsupported in that case.
+
+Status evaluates `mcp.enableProjectConfig` and provider switches using OMP's
+persistent settings precedence. It starts with the active profile's
+`config.yml`, falling back to `config.yaml` only when the former is absent.
 When both main YAML names are absent, an existing legacy `settings.json` or
 `agent.db` remains a migration authority and setup fails closed until OMP has
 migrated it or an operator has inspected it. Project settings providers then
@@ -603,12 +657,45 @@ project and user-level URLs. Use `am setup run` to configure clients separately,
 or `am serve-http --setup` to update detected clients to that launch's endpoint.
 The setup flag can rewrite existing entries; omit it for temporary test servers.
 
+`am agents register` and `am agents create` save the registration token privately
+for subsequent `am mail send` calls. Their table, JSON, and TOON output omits the
+token by default; structured output includes `registration_token_returned: false`.
+Use `--show-token` only when intentionally exporting the credential, for example
+`am agents register --project /abs/path --name BlueLake --program codex-cli --model gpt-5 --json --show-token`.
+Re-registering the same identity rotates its token and updates the CLI's saved
+credential without printing either token. The previous token stops authorizing
+sends. This CLI output policy does not change MCP tool responses or the
+`am macros start-session` response.
+
+Use the explicit lifecycle commands to replace or revoke only an existing
+agent's sender credential, preserving its profile, activity timestamps, and mail:
+
+```bash
+am agents rotate-token --project /abs/path --agent BlueLake --json
+am agents revoke-token --project /abs/path --agent BlueLake --json
+```
+
+Both commands require the current token. They reuse private identity state,
+or accept `--sender-token-file /private/path` or `AGENT_MAIL_SENDER_TOKEN`.
+Rotation saves the replacement privately before reporting success; add
+`--show-token` only for intentional export in table, JSON, or TOON output.
+Revocation clears the saved token without deleting the identity record. A
+private-state write failure reports that the server-side change already happened
+and prints no credential. Repair the private-state path and re-register under
+the existing registration policy when a replacement is needed.
+
+The commands delegate to the running server; offline execution retains mailbox
+ownership checks. Existing MCP session bindings and trusted-local tokenless
+access retain their configured behavior. Supplied stale or revoked credentials
+are rejected even when tokenless sending is permitted.
+
 For CLI deployments that require an explicitly supplied sending credential, set
 `AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN=1`. `am mail send` then requires
 `--sender-token`, `--sender-token-file`, or `AGENT_MAIL_SENDER_TOKEN`; it refuses
 to borrow a token from persisted agent identity state. The same resolver applies
-to queued-send replay and contact handshakes (use the environment variable where
-the command has no token flag). The default retains automatic token reuse.
+to queued-send replay, token rotation/revocation, and contact handshakes (use the
+environment variable where the command has no token flag). The default retains
+automatic token reuse.
 This controls CLI token selection; it does not establish MCP session ownership
 or isolate hostile processes sharing the same OS account. Server-side verified
 send enforcement remains `MESSAGING_FAIL_CLOSED_SEND_PROFILE=true`.
@@ -703,6 +790,30 @@ Running CLI-only commands via the MCP binary produces a deterministic denial on 
 | Migration and lifecycle | `legacy detect|import|status`, `upgrade`, `migrate`, `self-update`, `am-run`, `guard ...` | Migrate Python installs, perform DB-format upgrades, run slot-aware build commands, and manage guard hooks |
 | Break-glass admin | `clear-and-reset-everything` | Fully reset local state after optional archival. A running server holding the mailbox is stopped for the wipe: a systemd user service or LaunchAgent through its manager (and started again afterwards), any other Agent Mail process with SIGTERM, then SIGKILL after a grace period. Use sparingly. |
 
+### Managed service credentials
+
+`am service install` stores the selected bearer token in
+`$XDG_CONFIG_HOME/mcp-agent-mail/service-token` (default:
+`~/.config/mcp-agent-mail/service-token`). It writes that file and the systemd
+unit or launchd plist atomically with owner-only permissions (`0600`). Service
+definitions contain only `HTTP_BEARER_TOKEN_FILE`, so inspecting the unit, plist,
+or service-manager environment does not disclose the credential. The server
+reads the file directly without copying its contents into the process environment.
+
+Re-run `am service install` after upgrading to replace an older definition that
+embeds the token. Reinstallation preserves the configured credential, migrates
+an existing service's inline token when no newer token is configured, and repairs
+file permissions. Installations using `--no-auth` do not create or reference a
+credential file. Service installation does not rewrite your `config.env`.
+
+`HTTP_BEARER_TOKEN_FILE` can also be set in the process environment or user-global
+`config.env`. It takes precedence over `HTTP_BEARER_TOKEN` and must name an absolute
+path to a regular, readable file without symlink traversal. The contents are the
+literal UTF-8 token, without shell or dotenv quoting; one final LF or CRLF is
+allowed. An explicitly selected missing, empty, malformed, or unsafe file blocks
+startup instead of disabling authentication. Keep manually supplied files private
+with `chmod 600`.
+
 ### Setup Drift Reports
 
 `am setup status` is read-only. It inventories supported MCP clients, reports the
@@ -718,9 +829,10 @@ am setup run --dry-run --project-dir "$PWD" --format toon
 am setup run --yes --project-dir "$PWD" --format toon
 ```
 
-For bearer-header checks, pass `--token` to `am setup status` or expose the
-expected token through `HTTP_BEARER_TOKEN` / `config.env`; status output redacts
-token values.
+For bearer-header checks, pass `--token` to `am setup status` or configure the
+expected token through `HTTP_BEARER_TOKEN_FILE` or `HTTP_BEARER_TOKEN` /
+`config.env`; status output redacts token values. Setup uses the same selected
+token-file credential as the server.
 
 ### Family Detail
 
@@ -786,14 +898,14 @@ which recipients lost events before durable retention markers were introduced.
 
 ---
 
-## The 49 MCP Tools
+## The 51 MCP Tools
 
 ### 9 Clusters
 
 | Cluster | Count | Tools |
 |---------|-------|-------|
 | Infrastructure | 4 | `health_check`, `ensure_project`, `install_precommit_guard`, `uninstall_precommit_guard` |
-| Identity | 11 | `register_agent`, `create_agent_identity`, `list_window_identities`, `sweep_stale_agents`, `retire_agent`, `unretire_agent`, `deregister_agent`, `whois`, `resolve_pane_identity`, `cleanup_pane_identities`, `list_agents` |
+| Identity | 13 | `register_agent`, `create_agent_identity`, `list_window_identities`, `sweep_stale_agents`, `rotate_agent_token`, `revoke_agent_token`, `retire_agent`, `unretire_agent`, `deregister_agent`, `whois`, `resolve_pane_identity`, `cleanup_pane_identities`, `list_agents` |
 | Messaging | 9 | `send_message`, `reply_message`, `fetch_inbox`, `fetch_topic`, `fetch_inbox_events`, `get_message_delivery_receipt`, `acknowledge_message`, `mark_message_read`, `mark_all_read` |
 | Contacts | 4 | `request_contact`, `respond_contact`, `list_contacts`, `set_contact_policy` |
 | File Reservations | 5 | `check_file_reservation_conflicts`, `file_reservation_paths`, `renew_file_reservations`, `release_file_reservations`, `force_release_file_reservation` |
@@ -823,6 +935,49 @@ and applies the requested exclusive/shared mode and reason after checking peers.
 Keys recorded before the normalized path-set fingerprint update can return
 `IDEMPOTENCY_KEY_CONFLICT` after an upgrade, even within their retention window.
 The original grants remain unchanged; inspect them before making a new attempt.
+
+### Agent identities
+
+Omit `name` from `register_agent` (or `name_hint` from `create_agent_identity`)
+to get an automatically generated adjective+noun name such as `GreenLake`.
+For a stable task identity, supply a name such as `app-x-refactor`, `worker_42`,
+or `api.review`.
+
+Explicit task identifiers start with an ASCII letter or digit, contain at
+least one `.`, `_`, or `-`, and use only ASCII letters, digits, and those
+separators, up to 128 characters. They preserve their spelling. Vocabulary
+names still normalize to PascalCase. Both forms are unique within a project
+without regard to case: registering `APP-X-REFACTOR` after `app-x-refactor`
+updates the same identity and returns its original canonical spelling.
+`create_agent_identity` instead rejects a name that is already in use.
+
+Both `register_agent` and `create_agent_identity` accept
+`return_registration_token: false` to omit the credential from the MCP result
+and return `registration_token_returned: false`. The default remains `true`.
+The token is still issued and stored; session-bound identities can send without
+echoing it when `MESSAGING_SESSION_IDENTITY=true`.
+
+`rotate_agent_token` and `revoke_agent_token` operate on an existing identity
+without changing its profile or activity timestamps. Both require `project_key`,
+`agent_name`, and the current `registration_token` on every transport. Rotation
+atomically replaces the credential; revocation clears it without issuing a new
+one. Stale or concurrent requests cannot overwrite a newer token. Rotation
+omits the replacement from its MCP result unless
+`return_registration_token: true` is explicitly requested. Revocation never
+returns a token. A lost or revoked credential can be replaced by re-registering
+under the existing registration policy.
+
+These operations govern the registration token, not the agent's lifetime:
+message history, existing MCP session bindings, and trusted-local tokenless
+access remain unchanged. Explicitly supplied old tokens are rejected even when
+tokenless sends are permitted. Use retirement/deregistration or end the MCP
+session when the identity or session itself must stop acting.
+
+Path separators, address delimiters, consecutive or trailing dots, template
+placeholders, Windows device names, and reserved program/model/operator
+identities are rejected. Broadcast tokens remain unsupported. A dot inside
+an identity is part of its name; cross-project recipients still use
+`Name@project` or `project:project#Name` and require the usual contact approval.
 
 ### 25 MCP Resources
 
@@ -875,6 +1030,21 @@ The interactive TUI has 16 screens. Jump directly with `1`-`9`, `0` (screen 10),
 **ATC keys:** `d` decision detail, `r` retention report, `i` toggle detail pane, `Tab` switch agents/decisions.
 
 **Screen-specific highlights:** Messages uses `g` for Local/Global inbox; Threads uses `e/c` for expand/collapse-all in conversation view; Timeline uses `V` for Events/Commits/Combined/Log and `v` for visual selection; Search uses `f` + facet rail navigation for scope/sort/field controls; Contacts uses `n` to cycle Table/Graph/Matrix (sender × recipient heatmap); batch-capable screens share `Space`/`v`/`A`/`C`; preset-enabled screens use `Ctrl+S`/`Ctrl+L`.
+
+**Compose from any screen:** Press `Ctrl+N`, choose the project with the arrow
+keys, then use `Tab` to reach recipients and the remaining fields. Existing
+active agents are loaded from that project's live mailbox. A mailbox with more
+than one project requires an explicit choice. Select recipients with `Space`
+and cycle their To/Cc/Bcc role with `Ctrl+T`; the Acknowledgement field can
+request a receipt. `Ctrl+R` refreshes projects and recipients, and
+`Ctrl+Enter` sends.
+
+Loading and delivery run in the background. A failed send keeps the draft;
+retrying it unchanged reuses its delivery key to avoid duplicate mail. While
+sending, the form prevents edits and duplicate submissions. `Esc` dismisses a
+pending form while delivery continues. Changing project clears its recipients
+and thread, preserving the message text; refreshing the same project keeps
+selected unavailable recipients visible until you explicitly remove them.
 
 **Command palette:** Press `Ctrl+P` (or `:` outside text-entry) to open a searchable action launcher that includes screen navigation, transport/layout controls, and dynamic entities (agents/projects/threads/tools/reservations).
 
@@ -1011,6 +1181,30 @@ another agent holds an active lease, the hook fails closed (exit 2) naming what
 was skipped and which variable to raise, the same way every other unfinished
 inspection does. `AGENT_MAIL_GUARD_MODE=warn` turns that into a warning.
 
+Installing with `am guard install <project> <repo> --prepush` also installs a
+composed post-commit hook. It independently checks the exact committed snapshot
+against active reservations, including both rename endpoints and every merge
+parent. A complete check in block mode records a private, signed admission in
+the repository's Git metadata. A later editing lease can then protect the next
+editor's work without vetoing publication of that already admitted commit.
+The pre-commit guard still checks staged changes; publishing never modifies
+the index or working tree.
+
+Pre-push skips only individually admitted commit objects. It still checks
+unadmitted ancestors and commits created without a successful admission, using
+the same scan bounds. Commit timestamps, branch names, replacement refs and
+grafts do not establish admission. Receipts are bound to the canonical
+repository, project and archive authority and the generated guard policy;
+copying receipts to another repository or changing that authority cannot reuse
+them. A failed or incomplete post-commit check leaves the commit unadmitted
+and prints a warning, since Git cannot veto a commit from that hook.
+Explicit bypass, disabled enforcement and warn mode never record admission.
+Ambiguous or malformed reservation evidence cannot record it either. Existing
+user hooks remain composed and are restored when the guard is uninstalled.
+Reinstall with `--prepush` to enable admission in repositories with older hooks.
+Shallow repositories, and platforms without directory-relative no-follow file
+operations, retain the ordinary pre-push reservation check without admission.
+
 | Area | Reserve glob |
 |------|-------------|
 | Core types/config | `crates/mcp-agent-mail-core/src/**` |
@@ -1053,6 +1247,20 @@ bounds. Resources without `context=true` keep their existing response formats.
 
 ### Complete Reservation Reads Through the Server
 
+Ordinary `resource://file_reservations/<slug>` pages include optional activity
+hints. Filesystem and Git enrichment share a 100 ms cooperative time budget;
+Git history is also capped at 1,000 commits per page and diffs are restricted
+to the reserved paths. `last_git_activity_ts` reports a recent touch found
+within `FILE_RESERVATION_ACTIVITY_GRACE_SECONDS`, not an exhaustive historical
+last-touch lookup. It is null if no recent touch was established. When the
+scan is incomplete, `stale_reasons` includes `git_activity_unknown`
+and `stale` remains false. Cancelling or abandoning a read stops its worker
+at the next checkpoint; a single filesystem or libgit2 call cannot be
+interrupted. Bounded reads always use libgit2, independently of the legacy
+`AM_GIT_LS_FILES_SHELL` and `AM_GIT_RESERVATION_ACTIVITY_SHELL` escape hatches
+for the single-pattern force-release probe. Snapshot modes omit activity
+enrichment entirely.
+
 Use `--server` to read reservations through the configured authenticated MCP
 endpoint while the server owns the mailbox:
 
@@ -1074,9 +1282,52 @@ It includes `schema_version`, `complete`, `project`, `agents`, `captured_ts`,
 `active_only`, `count`, and `reservations`. Set `active_only=false` to include
 released and expired leases. Snapshot mode accepts no `limit` or `offset` and
 refuses results exceeding 10,000 reservations, 10,000 holder identities, or
-4 MiB of JSON. The CLI rejects incomplete snapshots and older servers that only
-return pages; it does not display a truncated set as complete. Explicit resource
-reads without `snapshot=true` retain their existing pagination behavior.
+4 MiB of JSON. For history reads (`active_only=false`), a CLI receiving this
+specific capacity refusal negotiates `snapshot_pages=true` with the same
+authenticated server. The server captures a larger bounded set once, then
+returns immutable pages of at most 250 rows and 4 MiB each. This supports
+`am file_reservations list <project> --all` beyond the single-response limits
+without opening another database connection in the CLI.
+
+Paged snapshots allow at most 100,000 reservations and holder identities and
+64 MiB of serialized pages, including repeated identity metadata. All rows,
+holder names, release states, and ordering (`created_ts`, then `id`) come from
+one database read snapshot. Changes after capture appear only in a new read.
+Each page includes `consistency: "materialized_snapshot"`, `snapshot_token`,
+`captured_ts`, `total_count`, `offset`, `count`, and an explicit `next_offset`
+(null on the terminal page), alongside `project`, `agents`, `active_only`, and
+`reservations`. `captured_ts` marks capture start, not an exact historical query
+timestamp. Continue with the same URI plus `snapshot_token=<token>` and
+`offset=<next_offset>`; do not supply `snapshot` or `limit` in paged mode.
+
+Tokens expire 300 seconds after publication, do not survive server restart,
+and remain bound to the mailbox engine generation, project identity, and
+active/history scope. Every continuation requires normal server authentication.
+New pages advertise `supports_release: true`. Once a client finishes or abandons
+the read, it can free the snapshot using the same URI with its `snapshot_token`
+and `snapshot_release=true`, omitting `offset`. Release is authenticated, scoped,
+and idempotent; page retries remain valid until release or expiry. The CLI makes
+this best-effort cleanup request after success or a pagination failure, with a
+two-second request timeout. Cleanup failure does not replace the listing or its
+original error; expiry handles crashes, lost connectivity, and older paged servers
+that do not advertise release.
+The server retains at most four snapshots within a 128 MiB serialized cache
+budget; in-progress captures reserve capacity too. A full cache, expired token,
+oversized individual row/identity metadata, or exceeded aggregate bound is an
+explicit error. The CLI validates every page, permits at most 1,024 requests
+within a 300-second history-read budget, and displays nothing until the entire
+set and final project identity checks succeed. Retry a failed read from the
+beginning; partial results are never reported as complete.
+
+This path requires both the updated CLI and server. Older servers that return
+only ordinary arrays cannot provide the paged snapshot guarantee; the CLI
+retains the original size refusal and gives an upgrade/restart hint. Existing
+small legacy reads still require a short explicit page to prove completeness.
+Active-only safety reads retain the original single-snapshot limits. Ordinary
+resource reads without either snapshot mode keep independent `limit`/`offset`
+pagination and are not a consistent snapshot. Server rejection diagnostics
+retain the numeric error code and sanitized reason; only actual HTTP
+authentication failures receive authentication guidance.
 
 ---
 
@@ -1231,10 +1482,12 @@ for the shipped replay boundary and the still-deferred live parity contract.
 |-------|-------------|
 | `/mail/` and `/mail/unified-inbox` | Unified inbox across all projects with importance filtering and related-project context |
 | `/mail/projects` | Project inventory page for browsing into one mailbox at a time |
-| `/mail/{project}` | Project overview with search entry point, agent roster, and quick links |
+| `/mail/{project}` | Project overview with the six most recently active conversations, search, agent roster, and quick links |
+| `/mail/{project}/threads` | All project conversations, with subjects, canonical IDs, message counts, timestamps, and older/newer navigation |
 | `/mail/{project}/inbox/{agent}` | Reverse-chronological inbox for one agent with pagination and mark-read actions |
 | `/mail/{project}/message/{id}` | Full message detail with metadata, recipients, thread preview, and attachments |
 | `/mail/{project}/thread/{thread_id}` | Full thread rendering with chronological conversation context |
+| `/mail/{project}/thread?thread_id=...` | Query-form conversation link, including dot-only identifiers that browsers normalize in URL paths |
 | `/mail/{project}/search?q=...` | Search V3-powered query route with field filters (`subject:foo`, `body:"multi word"`) |
 | `/mail/{project}/file_reservations` | Active and historical file reservations |
 | `/mail/{project}/attachments` | Messages with attachments and provenance |
@@ -1243,13 +1496,33 @@ for the shipped replay boundary and the still-deferred live parity contract.
 | `/mail/api/projects/{project}/agents` | JSON roster for one project |
 | `/mail/archive/*` | Archive browser and time-travel routes |
 
-Auth: HTTP authentication is off when neither `HTTP_BEARER_TOKEN` nor JWT auth
+Auth: HTTP authentication is off when neither `HTTP_BEARER_TOKEN` (including a
+credential loaded through `HTTP_BEARER_TOKEN_FILE`) nor JWT auth
 is configured; this supports the trusted-local deployment described in
 [`SECURITY.md`](SECURITY.md). Configure a bearer token or JWT before exposing the
 server beyond loopback. With auth configured,
 `HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true` explicitly permits the guarded local
 bypass; it is not needed for no-token operation. These transport controls do not
 isolate hostile clients sharing the same OS account or bearer credential.
+
+### Browsing conversations
+
+Open **Threads** or **Browse all threads** from a project to browse its conversations
+without searching first. The browser defaults to 50 conversations per page;
+`?limit=...` accepts up to 200. Conversations are ordered by their latest message's
+timestamp and message ID. Older/newer links retain a message watermark, so new
+messages do not move conversations between pages during a browsing session. Use
+**Latest conversations** to refresh that view.
+
+Each nonblank explicit thread ID is preserved exactly. A message with no thread
+ID uses its decimal message ID as its conversation key, joining replies with that
+same key. Numeric keys never expand into an unrelated named conversation; `42`
+and `0042` stay distinct. Thread links in search, message details, and inboxes use
+the same identity rules and remain scoped to the message's project.
+
+The conversation list reads indexed message metadata and hydrates only the selected
+subjects. It does not load message bodies or change read/acknowledgement receipts.
+The dynamic browser is omitted from static-export project pages.
 
 ### Human Overseer
 
@@ -1296,6 +1569,7 @@ All configuration via environment variables. The server reads them at startup vi
 | `HTTP_PORT` | `8765` | Bind port |
 | `HTTP_PATH` | `/mcp/` | MCP base path |
 | `HTTP_BEARER_TOKEN` | (unset unless configured, including via `.env`) | HTTP bearer credential; with JWT auth also disabled, an unset token leaves HTTP authentication off for trusted-local operation |
+| `HTTP_BEARER_TOKEN_FILE` | (unset) | Absolute path to a literal bearer-token file; process/user-global configuration only. Takes precedence over the inline token and blocks startup if the selected file cannot be read safely. Managed services use a private `service-token` file. |
 | `HTTP_ALLOWED_HOSTS` | (none) | Comma-separated extra `Host:` header values the HTTP listener accepts, in addition to the bind host, its loopback variant, and `localhost`. Set this (or pass repeatable `serve-http --allowed-host <HOST>`) to reach the `/mail` web UI via a hostname or reverse proxy instead of getting an HTTP 421. Empty by default (loopback-only). |
 | `DATABASE_URL` | `<STORAGE_ROOT>/storage.sqlite3` | SQLite connection URL. Unset, the database lives inside `STORAGE_ROOT`; an explicit relative path is resolved against the working directory |
 | `AM_CACHE_PROFILE` | `balanced` | Cache budget preset: `conservative`, `balanced`, or `high-memory` |
@@ -1329,7 +1603,7 @@ All configuration via environment variables. The server reads them at startup vi
 | `DB_MAINTENANCE_ENABLED` | `true` | Enable checkpoint/ANALYZE/VACUUM/journal-size maintenance within the integrity guard; `false` leaves checks and backups enabled |
 | `DB_CHECKPOINT_INTERVAL_SECS` | `300` | Passive WAL checkpoint cadence (`0` disables that op) |
 | `DB_ANALYZE_INTERVAL_SECS` | `21600` | `ANALYZE` planner-stats refresh cadence (`0` disables) |
-| `DB_VACUUM_INTERVAL_SECS` | `86400` | `VACUUM` reclaim/defragment cadence (`0` disables) |
+| `DB_VACUUM_INTERVAL_SECS` | `86400` | Isolated ATC telemetry sidecar `VACUUM` cadence (`0` disables). Main-mailbox compaction requires a stopped server and explicit `am doctor vacuum --yes`. |
 | `DB_JOURNAL_SIZE_LIMIT_BYTES` | `16777216` | `journal_size_limit` WAL truncation cap (16 MiB); an automatic checkpoint over the cap truncates the WAL |
 | `AM_GIT_BINARY` | (resolver) | Override the `git` binary for all in-process shell-outs (mitigates the git 2.51.0 index race) |
 | `AM_GIT_FLOCK_TIMEOUT_SECS` | `60` | Bounded wait for the per-repo `am.git-serialize.lock` before a git shell-out fails `EX_TEMPFAIL` (75) |
@@ -1448,7 +1722,7 @@ MCP Client / Operator / Browser
                      │
         ┌────────────┼────────────┬─────────────┐
         ▼            ▼            ▼             ▼
-   49 MCP Tools  25 Resources   TUI         Web UI
+   51 MCP Tools  25 Resources   TUI         Web UI
         │            │            │             │
         └────────────┴──────┬─────┴─────────────┘
                             ▼
@@ -1475,7 +1749,7 @@ mcp_agent_mail_rust/
 │   ├── mcp-agent-mail-search-core/         # Pluggable search traits
 │   ├── mcp-agent-mail-guard/               # Pre-commit guard, reservation enforcement
 │   ├── mcp-agent-mail-share/               # Snapshot, scrub, bundle, crypto, export
-│   ├── mcp-agent-mail-tools/               # 49 MCP tool implementations (9 clusters)
+│   ├── mcp-agent-mail-tools/               # 51 MCP tool implementations (9 clusters)
 │   ├── mcp-agent-mail-server/              # HTTP/MCP runtime, dispatch, TUI (16 screens)
 │   ├── mcp-agent-mail/                     # Server binary (mcp-agent-mail)
 │   ├── mcp-agent-mail-cli/                 # CLI binary (am) with robot mode
@@ -1649,6 +1923,7 @@ Search V3 is not an afterthought bolted onto mailbox rows. It is a dedicated que
 - Candidate budgeting and fusion keep broad natural-language queries from exploding while preserving exact-match strength for identifiers and short phrases.
 - The same search path serves MCP tools, `am mail search`, `am robot search`, TUI search, and web UI search routes.
 - Empty or non-searchable queries route through a deterministic SQL plan before Search V3 candidate retrieval. Legacy SQLite FTS artifacts still exist for migration hygiene and cleanup, but the current search architecture is Search V3 plus that deterministic SQL plan, not a hidden FTS fallback.
+- In shadow mode (`AM_SEARCH_ENGINE=shadow`), the SQL keyword scan for messages considers the first five distinct positive terms and accepts up to five distinct exclusions. For example, `deployment NOT checklist` finds messages containing “deployment” and excludes any with “checklist” in the subject or body. Exceeding the exclusion limit returns an error.
 
 The dedicated `mcp-agent-mail-search-core` crate exists specifically so search planning and backends can evolve without entangling the rest of the mailbox stack.
 
@@ -1797,7 +2072,7 @@ The canonical realism and closure policy lives in [docs/VERIFICATION_COVERAGE_LE
 | `sqlmodel_rust` / `sqlmodel` | SQLite ORM (schema, queries, migrations, pool) |
 | `frankentui` | TUI rendering (widgets, themes, accessibility, markdown, syntax highlighting) |
 | `frankensearch` | Hybrid search engine (lexical + semantic, two-tier fusion, reranking) |
-| `beads_rust` | Issue tracking integration |
+| `br` (external CLI) | Issue tracking integration |
 | `toon` | Token-efficient compact encoding for robot mode output |
 
 ---
@@ -2016,7 +2291,7 @@ need to do anything.
 ## Limitations
 
 - **Rust nightly required.** Uses Rust 2024 edition features that require the nightly compiler.
-- **Pinned Git dependencies.** Current `main` records optional FrankenSearch and patched FrankenSQLite at immutable Git revisions; the FastMCP 0.13.0 family comes from crates.io. Source builds require access to the selected Git sources as well as crates.io; use `cargo build --locked`. Earlier release tags may require sibling checkouts; `install.sh --from-source` provisions their recorded revisions.
+- **Pinned Git dependencies.** Current `main` records optional FrankenSearch and patched FrankenSQLite at immutable Git revisions; the FastMCP 0.13.0 family comes from crates.io. Source builds require access to the selected Git sources as well as crates.io; use `cargo build --locked`. Source installation supports tags whose dependencies are complete in Cargo.toml and Cargo.lock.
 - **Single-machine coordination.** Designed for agents running on the same machine or accessing the same filesystem. Not a distributed system.
 - **Advisory, not enforced.** File reservations are advisory. Agents can bypass the pre-commit guard with `--no-verify`.
 - **No built-in authentication federation.** JWT support exists, but there's no centralized auth service. Each server manages its own tokens.
@@ -2259,7 +2534,8 @@ Common pitfalls
 | [ROLLOUT_PLAYBOOK.md](docs/ROLLOUT_PLAYBOOK.md) | Staged rollout strategy |
 | [SPEC-browser-parity-contract-deferred.md](docs/SPEC-browser-parity-contract-deferred.md) | Shipped public WASM replay boundary and deferred live browser-parity contract |
 | [SPEC-threat-model.md](docs/SPEC-threat-model.md) | Consolidated threat model covering assets, adversaries, attack surfaces, and mitigations |
-| [SPEC-search-v3-query-contract.md](docs/SPEC-search-v3-query-contract.md) | Query grammar, filters, and Search V3 contract |
+| [Search queries and pages](docs/OPERATOR_COOKBOOK.md#search-messages-and-continue-a-result-page) | Current query grammar, filters, routing, and pagination |
+| [SPEC-search-v3-query-contract.md](docs/SPEC-search-v3-query-contract.md) | Historical Search V3 design proposal |
 | [SPEC-web-ui-parity-contract.md](docs/SPEC-web-ui-parity-contract.md) | Web UI parity and route contract |
 | [SPEC-verify-live-contract.md](docs/SPEC-verify-live-contract.md) | Static bundle live-verification rules |
 | [TUI_V2_CONTRACT.md](docs/TUI_V2_CONTRACT.md) | TUI surface contract and parity expectations |

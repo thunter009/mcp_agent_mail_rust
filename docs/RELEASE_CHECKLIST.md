@@ -4,7 +4,7 @@ Gating criteria for releasing the dual-mode Agent Mail (MCP server + CLI).
 
 **Primary Beads:** br-3vwi.12.1, br-3vwi.12.2
 **Track:** br-3vwi.12 (Rollout governance, release gates, feedback loop)
-**Last Updated:** 2026-09-15
+**Last Updated:** 2026-11-16
 
 ## Current Release Procedure
 
@@ -14,12 +14,83 @@ rollout checkboxes below are historical implementation notes, not evidence that
 the current candidate passes. Start a fresh candidate record with its source
 commit, dependency revisions, exact commands, binary hashes, and terminal results.
 
+The dispatcher's `repos.d/mcp_agent_mail_rust.yaml` must opt into DSR's
+`release_contract`, cover all six archives below (GNU and musl are separate
+`linux/amd64` target-triple variants), and pin `minisign_public_key_file` to
+the tracked `minisign.pub`. That key must match the installer trust root;
+verify it against a published `SHA256SUMS.minisig` before changing the profile.
+DSR quality reads `required_checks` from `repos.yaml`, so checks stored only
+in the build profile do not enforce a gate. Keep both registry and profile
+identities consistent. Configuration validation alone does not prove a release:
+the installed native backend currently refuses `RCH_REQUIRE_REMOTE=1` with
+`RCH_REQUIRED_NATIVE_UNAVAILABLE`; retain that refusal until real admission
+and all native/publication evidence exist.
+
+The active profile also requires `release_contract.raw_installer_checksum`
+with `checker: acfs`, downstream repository `Dicklesworthstone/agentic_coding_flywheel_setup`,
+`checksum_path: checksums.yaml`, `installer_key: mcp_agent_mail` and
+`installer_path: install.sh`. The strict DSR publisher and retained-draft
+finalizer verify the release-source installer blob against the canonical raw
+`refs/heads/main` URL and the downstream committed public main entry before
+promotion and before reporting completion. This is separate from archive
+`SHA256SUMS`; a local refresh or successful push response alone is insufficient.
+DSR executes ACFS's existing single-URL checker from the immutable downstream
+revision, in a clean child environment with private retained downloads/output.
+The checker and its logging dependency have verified Git blob identities;
+failure or a different digest blocks publication without a fallback.
+Use ACFS's existing refresh mechanism, review only the intended pin,
+commit/push it, and let DSR re-observe public state. The gate does not perform
+that downstream refresh/push automatically. Its Git/Minisign transition tests
+use isolated HTTP delivery and do not replace native or public release proof;
+`br-quq4r` remains open for its complete original acceptance.
+
+The active container profile sets `container_release_from_published_assets: true`
+and `container_binaries: [mcp-agent-mail, am]`. Prepare a qualified public release
+as an OCI archive with:
+
+```bash
+dsr docker build mcp_agent_mail_rust "$RELEASE_TAG" --published-release \
+  --repo-path /data/projects/mcp_agent_mail_rust --output /private/results/am.oci.tar
+```
+
+This requires the complete signed public inventory and source-bound build
+manifest, then uses strict RCH for both GNU Linux architectures. A refused
+admission, incomplete collection or local-success response is non-green.
+Source builds use `source-*` tags; the retired Docker Actions path is disabled
+in code. The build command exports OCI. Publish that path through:
+
+```bash
+dsr docker release mcp_agent_mail_rust "$RELEASE_TAG" --published-release \
+  --certificate-identity "$IMAGE_SIGNER_IDENTITY" \
+  --certificate-oidc-issuer "$IMAGE_SIGNER_ISSUER"
+```
+
+The release command requires Skopeo, Cosign and Syft. It validates all OCI
+blobs, platform configs, source/version labels, layer hashes and packaged
+binary bytes, uploads by digest, verifies image signatures and both platform
+SBOMs, then promotes the selected tags. Public Git/release identity is checked
+before upload and each tag transition. It retains each attempt and partial
+tag effects; failures remain failures. `--skip-sign` is refused in this mode.
+Native packaged execution, the actual production canonical transition and
+public image digest/platform proof remain open on `br-p9zor`.
+
+DSR always publishes the exact version tag on success. For a stable release
+that should also advance the published aliases, pass them explicitly. With
+`RELEASE_TAG=v0.3.40`, the additional arguments are `--tag 0.3.40 --tag 0.3
+--tag latest`. For prereleases, omit those stable aliases.
+
 - [ ] Resolve release-blocking bugs and run workspace check, strict Clippy,
   formatting, full nextest, and the real transport/recovery/installer gates.
   A build refusal, skipped dependency, or interrupted run is not a pass. The
   default-feature `cargo nextest run --locked --workspace` fits one 64-core host
   (one integration-test binary per crate, br-kp1in.28: ~26 GB of target, ~35 min),
   so an unavailable build fleet is not a reason to substitute selected suites.
+- [ ] On the nextest execution host, verify real `age`, `age-keygen`, `python3`,
+  and `sqlite3` (or the prepared `test_db` substitute). Build both candidate
+  executables and put their target directory first on that host's `PATH`.
+  Set `AM_E2E_HTTP_REQUIRE_PASS=1` and `AM_E2E_TUI_REQUIRE_PASS=1` on the
+  execution host. The native share test always checks the shell suite's exit
+  status and requires passing assertions in its own run directory.
 - [ ] Build both `am` and `mcp-agent-mail` for Linux x86_64 GNU, Linux aarch64
   GNU, Linux x86_64 musl, macOS aarch64, macOS x86_64, and Windows x86_64 MSVC.
   Retain native execution receipts; cross-compilation alone is not native proof.
