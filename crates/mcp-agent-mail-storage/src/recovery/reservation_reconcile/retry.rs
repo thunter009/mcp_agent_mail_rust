@@ -363,9 +363,11 @@ fn record_result(
             } else {
                 queue.forget(id);
             }
-            tracing::warn!(target: "maintenance", event = "reservation_release_reconcile_deferred",
-                reservation_id = id, reason = %error, transient = retryable,
-                "reservation source and conflicting archive evidence retained");
+            if super::super::first_refusal("reservation", id, &error.detail) {
+                tracing::warn!(target: "maintenance", event = "reservation_release_reconcile_deferred",
+                    reservation_id = id, reason = %error, transient = retryable,
+                    "reservation source and conflicting archive evidence retained");
+            }
         }
     }
     true

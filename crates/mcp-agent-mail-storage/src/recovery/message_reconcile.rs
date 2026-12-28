@@ -1574,6 +1574,91 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_project_repair_restores_copies_with_the_real_path() {
+        if cancellable_tests::isolated() {
+            return;
+        }
+        mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
+            let temp = tempfile::tempdir().unwrap();
+            let config = Config {
+                database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                    &temp.path().join("mail.sqlite3"),
+                ),
+                storage_root: temp.path().join("archive"),
+                ..Config::default()
+            };
+            std::fs::create_dir_all(&config.storage_root).unwrap();
+            let pool = mcp_agent_mail_db::create_pool(&mcp_agent_mail_db::DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            let cx = asupersync::Cx::for_testing();
+            let execute = |sql: &str| {
+                fastmcp_core::block_on(pool.acquire(&cx))
+                    .into_result()
+                    .unwrap()
+                    .execute_raw(sql)
+                    .unwrap();
+            };
+            execute(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'test-reconcile', '/Test/Reconcile', 1)",
+            );
+            execute(
+                "INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(101, 101, 'BlueLake', 'test', 'test', 1, 1), (102, 101, 'GreenStone', 'test', 'test', 1, 1)",
+            );
+            execute(
+                "INSERT INTO messages(id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, recipients_json, attachments, archive_metadata_json) VALUES(901, 101, 101, 'moved', 'body', 'normal', 0, 1000000, '{\"to\":[\"GreenStone\"],\"cc\":[],\"bcc\":[]}', '[]', '{}')",
+            );
+            execute(
+                "INSERT INTO message_recipients(message_id, agent_id, kind) VALUES(901, 102, 'to')",
+            );
+            let run = || {
+                database::reconcile_message_batch(
+                    &cx,
+                    &pool,
+                    &config,
+                    &mut database::ReconcileCursor::default(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+            };
+            assert_eq!(run().repaired, 1);
+            let archive = crate::open_archive(&config, "test-reconcile")
+                .unwrap()
+                .unwrap();
+            let shape = json!({
+                "id": 901, "subject": "moved", "thread_id": null,
+                "created": mcp_agent_mail_db::micros_to_iso(1_000_000),
+            });
+            let paths = crate::message_paths_for_bundle(
+                &archive,
+                &shape,
+                "BlueLake",
+                &["GreenStone".to_string()],
+            )
+            .unwrap()
+            .0;
+            let canonical = std::fs::read(&paths.canonical).unwrap();
+            assert!(String::from_utf8_lossy(&canonical).contains("/Test/Reconcile"));
+
+            // The database is rebuilt with the placeholder and a copy is lost.
+            execute("UPDATE projects SET human_key = '/test-reconcile' WHERE id = 101");
+            std::fs::rename(&paths.outbox, temp.path().join("lost")).unwrap();
+            let report = run();
+            assert_eq!(
+                (report.repaired, report.files_created, report.deferred),
+                (1, 1, 0)
+            );
+            assert_eq!(std::fs::read(&paths.canonical).unwrap(), canonical);
+            assert_eq!(std::fs::read(&paths.outbox).unwrap(), canonical);
+        });
+    }
+
+    #[test]
     fn live_shared_source_reconciles_without_touching_delivery_or_receipt_state() {
         if cancellable_tests::isolated() {
             return;

@@ -340,11 +340,13 @@ fn record_failure(
         report.deferred_conflict += 1;
         cursor.defer_conflict(id, now);
     }
-    tracing::warn!(
-        target: "maintenance", event = "message_archive_reconcile_deferred",
-        message_id = id, reason = %error.detail, transient = error.transient,
-        "message archive repair deferred; source and conflicting evidence retained"
-    );
+    if super::super::first_refusal("message", id, &error.detail) {
+        tracing::warn!(
+            target: "maintenance", event = "message_archive_reconcile_deferred",
+            message_id = id, reason = %error.detail, transient = error.transient,
+            "message archive repair deferred; source and conflicting evidence retained"
+        );
+    }
 }
 
 /// A finite retention round revisits unavailable archive evidence without
@@ -715,6 +717,26 @@ struct PreparedMessage {
     // NULL legacy metadata cannot distinguish a reply from a threaded send.
     // Fresh writes persist either the exact parent or authoritative absence.
     archive_metadata_known: bool,
+    // Repair may match a real archived project path against the database's
+    // `/<slug>` placeholder. Retention, which deletes rows, never does.
+    placeholder_paths_match: bool,
+}
+
+impl PreparedMessage {
+    /// Whether the archived `key` names the same project as the live `/<slug>`
+    /// placeholder stored under `slug_key`.
+    fn placeholder_matches(&self, observed: &Value, key: &str, slug_key: &str) -> bool {
+        self.placeholder_paths_match
+            && matches!(
+                (
+                    self.message[slug_key].as_str(),
+                    self.message[key].as_str(),
+                    observed[key].as_str(),
+                ),
+                (Some(slug), Some(live), Some(archived))
+                    if super::super::placeholder_covers(slug, live, archived)
+            )
+    }
 }
 
 fn validate_surviving_message(
@@ -737,7 +759,10 @@ fn validate_surviving_message(
         "ack_required",
         "attachments",
     ] {
-        if observed.get(key) != expected.message.get(key) {
+        if observed.get(key) != expected.message.get(key)
+            && !(key == "project"
+                && expected.placeholder_matches(observed, "project", "project_slug"))
+        {
             return Err(format!(
                 "surviving archive {key} conflicts with live message; preserved"
             ));
@@ -747,8 +772,10 @@ fn validate_surviving_message(
     // does carry it, it must identify the DB sender rather than the delivery
     // project or another same-named agent.
     for key in ["sender_project", "sender_project_slug"] {
-        if let Some(observed) = observed.get(key)
-            && expected.message.get(key) != Some(observed)
+        if let Some(value) = observed.get(key)
+            && expected.message.get(key) != Some(value)
+            && !(key == "sender_project"
+                && expected.placeholder_matches(observed, key, "sender_project_slug"))
         {
             return Err(format!(
                 "surviving archive {key} conflicts with live sender identity; preserved"
@@ -1923,7 +1950,66 @@ mod tests {
             recipients: vec!["GreenStone".into(), "RedFox".into()],
             payload_bytes: 512,
             archive_metadata_known: false,
+            placeholder_paths_match: false,
         }
+    }
+
+    #[test]
+    fn repeated_message_refusal_is_warned_once_but_always_counted() {
+        let mut cursor = ReconcileCursor::default();
+        let mut report = ReconcileReport::default();
+        let logs = super::super::super::captured_logs(|| {
+            for (id, reason) in [(71_001, "first"), (71_001, "first"), (71_001, "second")] {
+                record_failure(
+                    id,
+                    reason.to_string().into(),
+                    &mut cursor,
+                    &mut report,
+                    Instant::now(),
+                );
+            }
+            record_failure(
+                71_002,
+                "first".to_string().into(),
+                &mut cursor,
+                &mut report,
+                Instant::now(),
+            );
+        });
+        assert_eq!(
+            logs.matches("message_archive_reconcile_deferred").count(),
+            3,
+            "{logs}"
+        );
+        assert_eq!(report.deferred, 4);
+    }
+
+    #[test]
+    fn placeholder_project_matches_only_its_own_real_path_and_never_for_retention() {
+        let mut live = prepared();
+        live.message["project"] = json!("/users-x-repo");
+        live.message["project_slug"] = json!("users-x-repo");
+        live.message["sender_project"] = json!("/users-x-repo");
+        live.message["sender_project_slug"] = json!("users-x-repo");
+        let mut archived = live.message.clone();
+        archived["project"] = json!("/Users/x/repo");
+        archived["sender_project"] = json!("/Users/x/repo");
+        // Retention builds its projection without the repair permission.
+        assert!(validate_surviving_message(&live, &archived, &live.body).is_err());
+        live.placeholder_paths_match = true;
+        validate_surviving_message(&live, &archived, &live.body).unwrap();
+        for other in ["/Users/x/other", "users-x-repo", "Users/x/repo"] {
+            for key in ["project", "sender_project"] {
+                let mut changed = archived.clone();
+                changed[key] = json!(other);
+                assert!(validate_surviving_message(&live, &changed, &live.body).is_err());
+            }
+        }
+        // A real live path is never loosened to another spelling of its slug.
+        live.message["project"] = json!("/Users/x/repo");
+        live.message["sender_project"] = json!("/Users/x/repo");
+        archived["project"] = json!("/users/x/repo");
+        assert!(validate_surviving_message(&live, &archived, &live.body).is_err());
     }
 
     #[test]

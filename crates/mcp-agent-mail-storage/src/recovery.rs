@@ -30,7 +30,10 @@ pub mod message_reconcile;
 pub mod ref_backup;
 pub mod reservation_reconcile;
 
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use git2::{ErrorCode, ObjectType, Oid, Repository};
 
@@ -86,6 +89,62 @@ fn reservation_artifact_state(value: Option<&serde_json::Value>) -> &'static str
         }
         Some(_) => "invalid_release",
     }
+}
+
+/// Upper bound on remembered refusals. Overflow forgets them all, which only
+/// costs one more warning each.
+const MAX_REPORTED_REFUSALS: usize = 100_000;
+
+/// Lane, row ID and the hash of the refusal reason.
+type RefusalKey = (&'static str, i64, u64);
+
+/// True the first time this process sees `id` refused for `reason` in `lane`.
+/// History rounds revisit every refused row forever; the refusal stays in the
+/// pass counts, but only its first sighting is worth a warning.
+fn first_refusal(lane: &'static str, id: i64, reason: &str) -> bool {
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    static REPORTED: LazyLock<Mutex<HashSet<RefusalKey>>> = LazyLock::new(Default::default);
+    let key = (lane, id, HASHER.hash_one(reason));
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if reported.len() >= MAX_REPORTED_REFUSALS {
+        reported.clear();
+    }
+    reported.insert(key)
+}
+
+/// Everything the calling thread logs while `act` runs.
+#[cfg(test)]
+fn captured_logs(act: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, act);
+    let bytes = buffer.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// Archive reconstruction stores `/<slug>` as a project's path when no real one
+/// survived, while older artifacts still carry the real path. The two name the
+/// same project only when the database holds exactly that placeholder and the
+/// archived path is absolute and slugifies back to the same slug.
+fn placeholder_covers(slug: &str, db_key: &str, archived: &str) -> bool {
+    db_key.strip_prefix('/') == Some(slug)
+        && Path::new(archived).is_absolute()
+        && mcp_agent_mail_core::slugify(archived) == slug
 }
 
 /// A rejected or ineligible source cannot supply project/generation authority.

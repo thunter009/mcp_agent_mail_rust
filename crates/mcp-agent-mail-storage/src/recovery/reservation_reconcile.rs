@@ -490,7 +490,9 @@ fn validate_artifact(source: &ReleaseSource, value: &Value) -> crate::Result<()>
         ));
     }
     for field in ["id", "project", "agent", "path_pattern"] {
-        if value.get(field) != source.artifact.get(field) {
+        if value.get(field) != source.artifact.get(field)
+            && !(field == "project" && archived_project(source, value).is_some())
+        {
             return Err(invalid(format!(
                 "reservation {field} conflicts with live identity; preserved"
             )));
@@ -540,6 +542,58 @@ fn validate_artifact(source: &ReleaseSource, value: &Value) -> crate::Result<()>
     Ok(())
 }
 
+/// The artifact's real project path, when the live row only has its placeholder.
+fn archived_project<'a>(source: &ReleaseSource, value: &'a Value) -> Option<&'a str> {
+    let archived = value["project"].as_str()?;
+    let live = source.artifact["project"].as_str()?;
+    super::placeholder_covers(&source.project_slug, live, archived).then_some(archived)
+}
+
+/// Whether an artifact describes this source's reservation and generation.
+fn belongs(source: &ReleaseSource, artifact: &Artifact) -> bool {
+    artifact.value["id"] == source.artifact["id"]
+        && artifact
+            .value
+            .get("db_generation")
+            .and_then(Value::as_str)
+            .is_none_or(|generation| Some(generation) == source.generation.as_deref())
+}
+
+/// The one real project path recorded by any surviving copy of this release.
+/// Every file the repair writes takes it, so a newly created file cannot carry
+/// `/<slug>` beside a sibling that names the real project.
+fn surviving_project_path(
+    archive: &ProjectArchive,
+    repo: &Repository,
+    tree: Option<&git2::Tree<'_>>,
+    source: &ReleaseSource,
+    paths: &[(PathBuf, bool)],
+) -> crate::Result<Option<String>> {
+    let mut found: Option<String> = None;
+    for (path, _) in paths {
+        let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)?;
+        let copies = [
+            read_artifact(path)?,
+            committed_artifact(repo, tree, &relative)?,
+        ];
+        for artifact in copies.iter().flatten() {
+            let Some(project) = archived_project(source, &artifact.value) else {
+                continue;
+            };
+            if !belongs(source, artifact) {
+                continue;
+            }
+            if found.as_deref().is_some_and(|other| other != project) {
+                return Err(invalid(
+                    "reservation artifacts disagree on the project path; preserved",
+                ));
+            }
+            found = Some(project.to_owned());
+        }
+    }
+    Ok(found)
+}
+
 struct Target {
     path: PathBuf,
     relative: String,
@@ -548,6 +602,7 @@ struct Target {
     committed_matches: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_target(
     archive: &ProjectArchive,
     repo: &Repository,
@@ -555,6 +610,7 @@ fn prepare_target(
     source: &ReleaseSource,
     path: PathBuf,
     optional: bool,
+    project: Option<&str>,
     archive_state: &mut ReservationArchiveState,
 ) -> crate::Result<Option<Target>> {
     let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
@@ -569,26 +625,18 @@ fn prepare_target(
     if optional && working.is_none() && committed.is_none() {
         return Ok(None);
     }
-    let belongs = |artifact: &Artifact| {
-        artifact.value["id"] == source.artifact["id"]
-            && artifact
-                .value
-                .get("db_generation")
-                .and_then(Value::as_str)
-                .is_none_or(|generation| Some(generation) == source.generation.as_deref())
-    };
     if optional
         && working
             .as_ref()
             .or(committed.as_ref())
-            .is_some_and(|artifact| !belongs(artifact))
+            .is_some_and(|artifact| !belongs(source, artifact))
     {
         return Ok(None);
     }
     // The digest is reused by later leases. Its working copy, when present,
     // decides current ownership; a previous lease's committed digest remains
     // history and is not merged into this lease's release record.
-    let committed = committed.filter(|artifact| !optional || belongs(artifact));
+    let committed = committed.filter(|artifact| !optional || belongs(source, artifact));
     for artifact in [working.as_ref(), committed.as_ref()].into_iter().flatten() {
         validate_artifact(source, &artifact.value)?;
     }
@@ -635,6 +683,10 @@ fn prepare_target(
     }
     // Preserve unknown fields while restoring the DB-authored release record.
     object.extend(source.artifact.as_object().expect("source object").clone());
+    // Restoring the row must not replace a real archived path with `/<slug>`.
+    if let Some(project) = project {
+        object.insert("project".to_owned(), project.into());
+    }
     if latest_revision > crate::reservation_publication_revision(source.id, &source.artifact)? {
         for field in ["revision", "exclusive", "reason", "expires_ts"] {
             object.insert(field.to_owned(), latest[field].clone());
@@ -741,6 +793,7 @@ fn publish_release(
                 paths.push((dir.join(format!("id-{}.json", original.id)), true));
             }
         }
+        let project = surviving_project_path(&archive, &repo, tree.as_ref(), original, &paths)?;
         let mut targets = Vec::new();
         for (path, optional) in paths {
             if let Some(target) = prepare_target(
@@ -750,6 +803,7 @@ fn publish_release(
                 original,
                 path,
                 optional,
+                project.as_deref(),
                 archive_state,
             )? {
                 targets.push(target);
@@ -1736,6 +1790,84 @@ mod tests {
                 rows[0].get_as::<Option<i64>>(0).unwrap(),
                 None,
                 "repair does not rewrite mailbox rows"
+            );
+        });
+    }
+
+    #[test]
+    fn placeholder_project_release_keeps_the_real_archived_path() {
+        fixture(|cx, pool, config| {
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            assert_eq!(source.artifact["project"], "/project");
+            let (path, _) = seed_artifact(config, &source, "aabb", false);
+            let mut value = read_artifact(&path).unwrap().unwrap().value;
+            let run = || {
+                reconcile_reservation_releases(
+                    cx,
+                    pool,
+                    config,
+                    &mut ReservationReconcileCursor::default(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+            };
+
+            value["project"] = json!("/elsewhere/other");
+            let conflicting = serde_json::to_vec_pretty(&value).unwrap();
+            fs::write(&path, &conflicting).unwrap();
+            let report = run();
+            assert_eq!((report.repaired, report.deferred), (0, 1));
+            assert_eq!(fs::read(&path).unwrap(), conflicting);
+
+            // "/Project" slugifies to the placeholder's slug.
+            value["project"] = json!("/Project");
+            fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            let report = run();
+            assert_eq!((report.repaired, report.deferred), (1, 0));
+            let written = read_artifact(&path).unwrap().unwrap().value;
+            assert_eq!(written["project"], "/Project");
+            assert_eq!(written["released_ts"], source.artifact["released_ts"]);
+            assert_eq!(written["operator_note"], "preserve this note");
+            let report = run();
+            assert_eq!((report.repaired, report.deferred), (0, 0));
+
+            let digest = path.with_file_name(format!(
+                "{}.json",
+                hex::encode(Sha1::digest(
+                    source.artifact["path_pattern"].as_str().unwrap().as_bytes()
+                ))
+            ));
+            fs::rename(&path, &digest).unwrap();
+            // Drop the committed stable copy too, leaving the digest as the
+            // only evidence of the real path.
+            let repo_root = crate::ensure_archive(config, "project").unwrap().repo_root;
+            let repo = Repository::open(&repo_root).unwrap();
+            let relative = path
+                .canonicalize()
+                .unwrap_or_else(|_| path.clone())
+                .strip_prefix(repo_root.canonicalize().unwrap())
+                .unwrap()
+                .to_path_buf();
+            let mut index = repo.index().unwrap();
+            index.remove_path(&relative).unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            index.write().unwrap();
+            let parent = repo.head().unwrap().peel_to_commit().unwrap();
+            let signature = git2::Signature::now("test", "test@example.invalid").unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "lose stable copy",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+            let report = run();
+            assert_eq!((report.repaired, report.deferred), (1, 0));
+            assert_eq!(
+                read_artifact(&path).unwrap().unwrap().value["project"],
+                "/Project"
             );
         });
     }
