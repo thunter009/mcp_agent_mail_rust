@@ -81,6 +81,10 @@ pub(super) fn prepare_message_classified(
                 .map_err(ReconcileFailure::source_unavailable)
         })
     })
+    .map(|mut prepared| {
+        prepared.placeholder_paths_match = true;
+        prepared
+    })
 }
 
 /// A retry must not reacquire the reader whose SQL operation just failed.
@@ -224,6 +228,7 @@ pub(super) fn prepare_source_rows(id: i64, rows: &[Row]) -> Result<PreparedMessa
         recipients,
         payload_bytes,
         archive_metadata_known: archive_metadata.is_some(),
+        placeholder_paths_match: false,
     })
 }
 
