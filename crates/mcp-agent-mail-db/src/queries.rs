@@ -9859,7 +9859,6 @@ pub async fn create_message_with_recipients_idempotent_topic(
     .await
 }
 
-
 /// A caller-supplied bearer credential bound to one canonical agent identity.
 ///
 /// Keep this proof transient: it is neither archived nor included in an
@@ -10974,9 +10973,10 @@ pub async fn lookup_idempotency_result<T: DeserializeOwned>(
     lookup_idempotency_result_with_credential(cx, pool, claim, None).await
 }
 
-/// Look up a committed result and, when supplied, authorize its bearer in the
-/// same read snapshot. A credential revoked while a request waited after
-/// preflight cannot disclose an old result or a conflicting claim.
+/// Look up a committed result and authorize the supplied bearer.
+///
+/// A credential revoked while a request waited after preflight cannot disclose
+/// an old result or a conflicting claim.
 pub async fn lookup_idempotency_result_with_credential<T: DeserializeOwned>(
     cx: &Cx,
     pool: &DbPool,

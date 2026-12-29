@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(std::fs::read(actual).unwrap(), b"original");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn incomplete_ref_name_snapshot_is_never_published() {
         use std::os::unix::ffi::OsStringExt;

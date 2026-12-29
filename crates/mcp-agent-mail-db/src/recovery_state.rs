@@ -738,7 +738,7 @@ fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
         let mut last = [0u8];
         file.read_exact(&mut last)
             .map_err(|error| state_error("Git pending tail", error))?;
-        if last != [b'\n'] {
+        if last != *b"\n" {
             return Err(state_error(
                 "Git pending tail",
                 "incomplete publication record",

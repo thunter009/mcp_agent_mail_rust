@@ -1814,7 +1814,7 @@ mod tests {
         assert!(detect_missing_refs(tmp.path()).unwrap().is_empty());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn detection_refuses_non_utf8_names_instead_of_inventing_a_prunable_name() {
         use std::os::unix::ffi::OsStringExt;

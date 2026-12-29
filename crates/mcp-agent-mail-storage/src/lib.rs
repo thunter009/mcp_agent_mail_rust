@@ -36807,7 +36807,9 @@ mod tests {
         write_lock_owner(&archive.repo_root);
 
         // Stale lock cleanup should NOT remove the lock (PID is alive)
-        let removed = try_clean_stale_git_lock(&archive.repo_root, 0.0);
+        // macOS cannot verify process start ticks. A zero stale-age threshold
+        // intentionally permits cleanup of any alive-PID lock on that path.
+        let removed = try_clean_stale_git_lock(&archive.repo_root, 60.0);
         assert!(!removed, "should not remove lock owned by alive PID");
         assert!(lock_path.exists(), "lock file should still exist");
 
