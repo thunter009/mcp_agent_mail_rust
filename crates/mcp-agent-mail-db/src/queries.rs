@@ -12701,7 +12701,9 @@ async fn get_messages_details_by_ids_in_tx(
             ""
         };
         let sql = format!(
-            "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, m.body_md, \
+            "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, \
+                    CAST(json_extract(m.archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, \
+                    m.subject, m.body_md, \
                     m.importance, m.ack_required, m.created_ts, m.recipients_json, \
                     m.attachments \
              FROM messages m \
@@ -12749,31 +12751,35 @@ async fn get_messages_details_by_ids_in_tx(
                         Ok(v) => v,
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
-                    let subject: String = match row.get_as(5) {
+                    let reply_to: Option<i64> = match row.get_as(5) {
                         Ok(v) => v,
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
-                    let body_md: String = match row.get_as(6) {
+                    let subject: String = match row.get_as(6) {
                         Ok(v) => v,
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
-                    let importance: String = match row.get_as(7) {
+                    let body_md: String = match row.get_as(7) {
                         Ok(v) => v,
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
-                    let ack_required: i64 = match get_i64(8) {
+                    let importance: String = match row.get_as(8) {
+                        Ok(v) => v,
+                        Err(e) => return Outcome::Err(map_sql_error(&e)),
+                    };
+                    let ack_required: i64 = match get_i64(9) {
                         Ok(v) => v,
                         Err(e) => return Outcome::Err(e),
                     };
-                    let created_ts: i64 = match get_i64(9) {
+                    let created_ts: i64 = match get_i64(10) {
                         Ok(v) => v,
                         Err(e) => return Outcome::Err(e),
                     };
-                    let recipients: String = match row.get_as::<Option<String>>(10) {
+                    let recipients: String = match row.get_as::<Option<String>>(11) {
                         Ok(v) => v.unwrap_or_else(|| "{}".to_string()),
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
-                    let attachments: String = match row.get_as::<Option<String>>(11) {
+                    let attachments: String = match row.get_as::<Option<String>>(12) {
                         Ok(v) => v.unwrap_or_else(|| "[]".to_string()),
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
@@ -12782,7 +12788,7 @@ async fn get_messages_details_by_ids_in_tx(
                         project_id,
                         sender_id,
                         thread_id,
-                        reply_to: None,
+                        reply_to,
                         topic,
                         subject,
                         body_md,
@@ -13419,7 +13425,9 @@ async fn list_thread_messages_in_snapshot(
     for (condition, mut params) in parts {
         let mut sql = format!(
             "SELECT m.id AS id, m.project_id AS project_id, m.sender_id AS sender_id, \
-                    m.thread_id AS thread_id, m.topic AS topic, m.subject AS subject, m.body_md AS body_md, \
+                    m.thread_id AS thread_id, m.topic AS topic, \
+                    CAST(json_extract(m.archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, \
+                    m.subject AS subject, m.body_md AS body_md, \
                     m.importance AS importance, m.ack_required AS ack_required, \
                     m.created_ts AS created_ts, m.recipients_json AS recipients_json, \
                     m.attachments AS attachments, \
@@ -13459,16 +13467,16 @@ fn decode_thread_message(row: &SqlRow) -> std::result::Result<ThreadMessageRow, 
         project_id: row.get_as(1)?,
         sender_id: row.get_as(2)?,
         thread_id: row.get_as(3)?,
-        reply_to: None,
         topic: row.get_as(4)?,
-        subject: row.get_as(5)?,
-        body_md: row.get_as(6)?,
-        importance: row.get_as(7)?,
-        ack_required: row.get_as(8)?,
-        created_ts: row.get_as(9)?,
-        recipients: row.get_as(10)?,
-        attachments: row.get_as(11)?,
-        from: row.get_as(12)?,
+        reply_to: row.get_as(5)?,
+        subject: row.get_as(6)?,
+        body_md: row.get_as(7)?,
+        importance: row.get_as(8)?,
+        ack_required: row.get_as(9)?,
+        created_ts: row.get_as(10)?,
+        recipients: row.get_as(11)?,
+        attachments: row.get_as(12)?,
+        from: row.get_as(13)?,
     })
 }
 
@@ -14110,7 +14118,9 @@ pub async fn get_message(cx: &Cx, pool: &DbPool, message_id: i64) -> Outcome<Mes
 
     let tracked = tracked(&*conn);
 
-    let sql = "SELECT id, project_id, sender_id, thread_id, topic, subject, body_md, importance, \
+    let sql = "SELECT id, project_id, sender_id, thread_id, topic, \
+                       CAST(json_extract(archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, \
+                       subject, body_md, importance, \
                        ack_required, created_ts, recipients_json, attachments \
                 FROM messages \
                 WHERE id = ? \
@@ -14140,6 +14150,10 @@ pub async fn get_message(cx: &Cx, pool: &DbPool, message_id: i64) -> Outcome<Mes
                 Err(e) => return Outcome::Err(map_sql_error(&e)),
             };
             let topic: Option<String> = match row.get_named("topic") {
+                Ok(v) => v,
+                Err(e) => return Outcome::Err(map_sql_error(&e)),
+            };
+            let reply_to: Option<i64> = match row.get_named("reply_to") {
                 Ok(v) => v,
                 Err(e) => return Outcome::Err(map_sql_error(&e)),
             };
@@ -14178,7 +14192,7 @@ pub async fn get_message(cx: &Cx, pool: &DbPool, message_id: i64) -> Outcome<Mes
                 sender_id,
                 thread_id,
                 topic,
-                reply_to: None,
+                reply_to,
                 subject,
                 body_md,
                 importance,
@@ -15991,7 +16005,9 @@ pub async fn fetch_inbox_global(
     let tracked = tracked(&*conn);
 
     let mut sql = format!(
-        "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, m.body_md, \
+        "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, \
+                CAST(json_extract(m.archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, \
+                m.subject, m.body_md, \
                 m.importance, m.ack_required, m.created_ts, m.recipients_json, \
                 m.attachments, \
                 r.kind, COALESCE(s.name, '{UNKNOWN_SENDER_DISPLAY}') as sender_name, r.ack_ts, \
@@ -16029,17 +16045,18 @@ pub async fn fetch_inbox_global(
                 let sender_id: i64 = row.get_as(2).unwrap_or(0);
                 let thread_id: Option<String> = row.get_as(3).unwrap_or(None);
                 let topic: Option<String> = row.get_as(4).unwrap_or(None);
-                let subject: String = row.get_as(5).unwrap_or_default();
-                let body_md: String = row.get_as(6).unwrap_or_default();
-                let importance: String = row.get_as(7).unwrap_or_default();
-                let ack_required: i64 = row.get_as(8).unwrap_or(0);
-                let created_ts: i64 = row.get_as(9).unwrap_or(0);
-                let recipients_json: String = row.get_as(10).unwrap_or_default();
-                let attachments: String = row.get_as(11).unwrap_or_default();
-                let kind: String = row.get_as(12).unwrap_or_default();
-                let sender_name: String = row.get_as(13).unwrap_or_default();
-                let ack_ts: Option<i64> = row.get_as(14).unwrap_or(None);
-                let project_slug: String = row.get_as(15).unwrap_or_default();
+                let reply_to: Option<i64> = row.get_as(5).unwrap_or(None);
+                let subject: String = row.get_as(6).unwrap_or_default();
+                let body_md: String = row.get_as(7).unwrap_or_default();
+                let importance: String = row.get_as(8).unwrap_or_default();
+                let ack_required: i64 = row.get_as(9).unwrap_or(0);
+                let created_ts: i64 = row.get_as(10).unwrap_or(0);
+                let recipients_json: String = row.get_as(11).unwrap_or_default();
+                let attachments: String = row.get_as(12).unwrap_or_default();
+                let kind: String = row.get_as(13).unwrap_or_default();
+                let sender_name: String = row.get_as(14).unwrap_or_default();
+                let ack_ts: Option<i64> = row.get_as(15).unwrap_or(None);
+                let project_slug: String = row.get_as(16).unwrap_or_default();
 
                 out.push(GlobalInboxRow {
                     message: MessageRow {
@@ -16048,7 +16065,7 @@ pub async fn fetch_inbox_global(
                         sender_id,
                         thread_id,
                         topic: topic.clone(),
-                        reply_to: None,
+                        reply_to,
                         subject,
                         body_md,
                         importance,
@@ -24768,7 +24785,9 @@ async fn fetch_unacked_for_agent_impl(
         InboxBodyPolicy::MetadataOnly => "'' AS body_md",
     };
     let mut direct = format!(
-        "SELECT m.id AS id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, {body_select}, \
+        "SELECT m.id AS id, m.project_id, m.sender_id, m.thread_id, m.topic, \
+                  CAST(json_extract(m.archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, \
+                  m.subject, {body_select}, \
                   m.importance, m.ack_required, m.created_ts, m.recipients_json, \
                   m.attachments, \
                   r.kind, COALESCE(s.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name, r.read_ts, r.ack_ts \
@@ -24780,7 +24799,9 @@ async fn fetch_unacked_for_agent_impl(
     );
     let visibility = crate::project_mailbox::visible_to_viewer_sql!();
     let mut shared = format!(
-        "SELECT m.id AS id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, {body_select}, \
+        "SELECT m.id AS id, m.project_id, m.sender_id, m.thread_id, m.topic, \
+                CAST(json_extract(m.archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, \
+                m.subject, {body_select}, \
                 m.importance, m.ack_required, m.created_ts, m.recipients_json, m.attachments, \
                 'project' AS kind, COALESCE(s.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name, \
                 pr.read_ts, pr.ack_ts \
