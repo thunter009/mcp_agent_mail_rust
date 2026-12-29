@@ -38,18 +38,16 @@ state is unavailable; native invariant tests are authoritative for those fields.
 - Focused regression checks for tool filtering, error envelopes, and outage behavior
 - Automation entrypoints in `../../scripts/regen_python_parity_fixtures.sh` and `.github/workflows/conformance-fixture-regen.yml`
 
-## Current coverage (as of 2026-08-27)
+## Current coverage (as of 2026-12-15)
 
-- The live Rust router exposes 51 tools.
+- The live Rust router exposes 47 tools.
 - 37 tools have Python behavior fixtures in `tests/conformance/fixtures/python_reference.json`.
-- 5 additional Python-compatible tools retain inventory/input-schema compatibility, Rust-owned non-empty descriptions, and focused coverage: `fetch_topic`, `list_window_identities`, `sweep_stale_agents`, `summarize_recent`, and `fetch_summary`.
-- 7 tools are Rust-native extensions: `resolve_pane_identity`, `cleanup_pane_identities`, `list_agents`, `check_file_reservation_conflicts`, `fetch_inbox_events`, `get_message_delivery_receipt`, and `mark_all_read`.
-- The 7 Rust-native tools are covered by dedicated golden fixtures under `tests/conformance/fixtures/rust_native/`.
+- `fetch_topic` is the 38th supported compatibility tool. It retains the shared description/schema contract and has focused topic-bearing database and router coverage; mounted-transport proof remains a release gate. It is intentionally absent from the legacy sequential behavior fixture.
+- All 9 Rust-native tools have dedicated golden fixtures under `tests/conformance/fixtures/rust_native/`.
 - The former tool fixture gap tracked by `br-a2k3h.3` is closed by the dedicated Rust-native fixture lane.
 - The live Rust router exposes 25 logical resource templates after collapsing `?{query}` variants.
 - 23 resource templates have Python behavior fixtures.
-- 2 Rust-only resources, `resource://tooling/metrics_core` and `resource://tooling/diagnostics`, are unit-tested in `mcp-agent-mail-tools` but still lack conformance fixtures. They are tracked by `br-a2k3h.4` and `br-a2k3h.6`.
-- Resource parity coverage remains tracked by `br-a2k3h.4` and `br-a2k3h.6`.
+- The 2 Rust-only resources, `resource://tooling/metrics_core` and `resource://tooling/diagnostics`, have live router checks in `tests/tool_description_parity.rs`. The resource audit and drift guard track these separately from the captured fixtures (`br-a2k3h.4`, `br-a2k3h.6`).
 - Python-parity fixture refresh now has a dedicated weekly automation lane via `scripts/regen_python_parity_fixtures.sh` and `.github/workflows/conformance-fixture-regen.yml`.
 
 ## Tool Classification
@@ -58,7 +56,7 @@ These classifications come from the live tool surface in `mcp_agent_mail_tools::
 the Python behavior fixture inventory in `tests/conformance/fixtures/python_reference.json`, and
 the audit record in [docs/CONFORMANCE_AUDIT_2026-04-18.md](../../docs/CONFORMANCE_AUDIT_2026-04-18.md).
 
-### Supported Python compatibility tools (42)
+### Supported compatibility tools (38)
 
 - `health_check` - Return the server readiness snapshot and infrastructure status.
 - `ensure_project` - Create or resolve the canonical project identity for a workspace path.
@@ -99,20 +97,18 @@ the audit record in [docs/CONFORMANCE_AUDIT_2026-04-18.md](../../docs/CONFORMANC
 - `renew_build_slot` - Extend an existing build slot lease.
 - `release_build_slot` - Release an existing build slot lease.
 
-- `fetch_topic` - Fetch project messages carrying one exact case-insensitive topic tag. Matching Python, `agent_name` may be omitted only when the current request carries FastMCP-verified transport authentication; otherwise callers authenticate an agent, and unread filtering always does. Focused router/persistence tests cover these boundaries.
-- `list_window_identities` - List active persistent window identities with focused active/expired filtering coverage.
-- `sweep_stale_agents` - Retire stale agents while protecting the caller and active reservation holders.
-- `summarize_recent` - Persist a bounded recent-project summary for later retrieval.
-- `fetch_summary` - Fetch persisted project summaries newest first.
+### Rust-native extensions (9)
 
-### Rust-native extensions (7)
+- `rotate_agent_token` replaces the agent's bearer credential.
+- `revoke_agent_token` invalidates the agent's bearer credential.
+- `mark_all_read` marks the recipient's unread messages as read in bulk.
+
 - `resolve_pane_identity` - Resolve the canonical agent name for a tmux pane from Rust-side identity files; there is no Python pane-identity analogue.
 - `cleanup_pane_identities` - Remove stale per-pane identity files for dead tmux panes; this is Rust-only operational cleanup tied to the pane identity model.
 - `list_agents` - List all registered agents in a project; this Rust-native identity surface is now covered by the dedicated `rust_native/` golden fixtures.
 - `check_file_reservation_conflicts` - Read-only authoritative conflict check for pre-edit/pre-commit guards (added in `08b05c76`, GH#196); covered by the dedicated `rust_native/` golden fixtures.
 - `fetch_inbox_events` - Read durable, body-free recipient delivery events with a restart-safe cursor; covered by the dedicated `rust_native/` golden fixtures.
 - `get_message_delivery_receipt` - Read durable per-recipient delivery state for a message; covered by the dedicated `rust_native/` golden fixtures.
-- `mark_all_read` - Mark every unread inbox message for an agent as read in one call; covered by the dedicated `rust_native/` golden fixtures.
 
 Full inventory and the current blocker record live in [docs/CONFORMANCE_AUDIT_2026-04-18.md](../../docs/CONFORMANCE_AUDIT_2026-04-18.md).
 

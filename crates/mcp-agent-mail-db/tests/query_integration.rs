@@ -365,6 +365,400 @@ fn agent_discovery_roster_preserves_canonical_lifecycle_with_legacy_aliases() {
     });
 }
 
+fn bounded_roster_fixture() -> mcp_agent_mail_db::DbConnGuard {
+    let conn = mcp_agent_mail_db::guard_db_conn(
+        mcp_agent_mail_db::DbConn::open_memory().expect("open roster fixture"),
+        "bounded roster fixture",
+    );
+    // Leave imported numeric metadata without affinity or NOT NULL guards so
+    // tests can exercise legacy coercions and malformed values verbatim.
+    conn.execute_raw(
+        "CREATE TABLE agents (
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL DEFAULT 1,
+            name TEXT NOT NULL, program TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '', task_description TEXT NOT NULL DEFAULT '',
+            inception_ts DEFAULT 0, last_active_ts DEFAULT 0,
+            attachments_policy TEXT NOT NULL DEFAULT 'auto',
+            contact_policy TEXT NOT NULL DEFAULT 'auto', reaper_exempt DEFAULT 0,
+            registration_token TEXT, retired_at);
+         CREATE INDEX idx_agents_project_name ON agents(project_id, name);
+         CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY, deregistered_at INTEGER);",
+    )
+    .expect("initialize roster fixture");
+    conn
+}
+
+struct ObservedRosterRead<'a> {
+    conn: &'a mcp_agent_mail_db::DbConn,
+    queries: std::cell::RefCell<Vec<String>>,
+}
+
+impl mcp_agent_mail_db::pool::SyncQuery for ObservedRosterRead<'_> {
+    fn query_sync(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+        self.queries.borrow_mut().push(sql.to_string());
+        assert!(!sql.contains(" JOIN "), "roster reads cannot expand a join");
+        assert!(
+            !sql.contains(" ORDER BY "),
+            "roster hydration must not materialize a project sort"
+        );
+        let rows = self.conn.query_sync(sql, params)?;
+        if sql.contains(" AS profile_bytes") {
+            assert!(rows.len() <= queries::AGENT_ROSTER_MAX_ROWS + 1);
+            for row in &rows {
+                assert_eq!(row.len(), 7);
+                for index in 0..row.len() {
+                    if let Some(Value::Text(value)) = row.get(index) {
+                        assert!(value.len() <= 64, "numeric metadata is bounded in SQL");
+                    }
+                }
+            }
+        } else {
+            assert!(params.len() <= 256);
+            assert!(rows.len() <= 256);
+        }
+        Ok(rows)
+    }
+
+    fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+        self.conn.execute_raw(sql)
+    }
+}
+
+#[test]
+fn agent_roster_empty_project_requires_readable_lifecycle_authority() {
+    for mutation in [
+        "ALTER TABLE agent_deregistrations RENAME TO retained_deregistrations",
+        "ALTER TABLE agent_deregistrations RENAME TO retained_deregistrations;
+         CREATE VIEW agent_deregistrations AS SELECT * FROM missing_lifecycle_source",
+        "ALTER TABLE agent_deregistrations RENAME TO retained_deregistrations;
+         CREATE TABLE agent_deregistrations (unrelated_id INTEGER PRIMARY KEY)",
+    ] {
+        let conn = bounded_roster_fixture();
+        assert!(
+            queries::list_agent_roster_from_conn(&*conn, 1)
+                .unwrap()
+                .is_empty(),
+            "an intact ledger allows a genuinely empty roster"
+        );
+        conn.execute_raw(mutation).unwrap();
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        let observed = ObservedRosterRead {
+            conn: &conn,
+            queries: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(
+            queries::list_agent_roster_from_conn(&observed, 1).is_err(),
+            "an unreadable lifecycle ledger must not become an empty roster: {mutation}"
+        );
+        assert_eq!(observed.queries.borrow().len(), 2);
+    }
+}
+
+#[test]
+fn agent_roster_keeps_canonical_lifecycle_across_hydration_pages() {
+    let conn = bounded_roster_fixture();
+    let values = (1..=258)
+        .map(|id| format!("({id}, 'Agent{id:05}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute_raw(&format!("INSERT INTO agents (id, name) VALUES {values}"))
+        .unwrap();
+    conn.execute_raw(
+        "UPDATE agents SET name = 'blueLake', retired_at = 1 WHERE id = 1;
+         UPDATE agents SET name = 'greenCastle' WHERE id = 2;
+         UPDATE agents SET name = 'BlueLake' WHERE id = 257;
+         UPDATE agents SET name = 'GreenCastle' WHERE id = 258;
+         INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (2, 1);
+         PRAGMA query_only = ON;",
+    )
+    .unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster.len(), 255);
+    assert!(roster.iter().any(|agent| {
+        agent.id == Some(1) && agent.name == "blueLake" && agent.retired_at == Some(1)
+    }));
+    assert!(roster.iter().all(|agent| {
+        !agent.name.eq_ignore_ascii_case("greenCastle") && !matches!(agent.id, Some(257 | 258))
+    }));
+}
+
+#[test]
+fn agent_roster_bounds_candidates_before_lifecycle_filtering() {
+    let conn = bounded_roster_fixture();
+    conn.execute_raw("BEGIN").unwrap();
+    for first in (1..=queries::AGENT_ROSTER_MAX_ROWS).step_by(256) {
+        let last = (first + 255).min(queries::AGENT_ROSTER_MAX_ROWS);
+        let values = (first..=last)
+            .map(|id| format!("({id}, 'Agent{id:05}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute_raw(&format!("INSERT INTO agents (id, name) VALUES {values}"))
+            .unwrap();
+    }
+    conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster.len(), queries::AGENT_ROSTER_MAX_ROWS);
+    assert_eq!(
+        roster.first().unwrap().id,
+        Some(i64::try_from(queries::AGENT_ROSTER_MAX_ROWS).unwrap())
+    );
+    assert_eq!(roster.last().unwrap().id, Some(1));
+
+    conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+    let overflow = queries::AGENT_ROSTER_MAX_ROWS + 1;
+    conn.execute_raw(&format!(
+        "INSERT INTO agents (id, name) VALUES ({overflow}, 'OverLimit');
+         INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES ({overflow}, 1);
+         PRAGMA query_only = ON;"
+    ))
+    .unwrap();
+    observed.queries.borrow_mut().clear();
+    let error = queries::list_agent_roster_from_conn(&observed, 1).unwrap_err();
+    assert!(error.to_string().contains("complete agent roster exceeds"));
+    assert_eq!(
+        observed.queries.borrow().len(),
+        1,
+        "over-limit candidates are refused before profiles or lifecycle hydration"
+    );
+    assert!(
+        queries::list_agent_roster_from_conn(&*conn, 2)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn agent_roster_bounds_utf8_and_nul_profile_bytes_before_hydration() {
+    let conn = bounded_roster_fixture();
+    // Name plus the two default policies uses nine bytes. A leading NUL must
+    // not hide the UTF-8 suffix from the SQL preflight.
+    let payload = format!(
+        "\0{}",
+        "é".repeat((queries::AGENT_ROSTER_MAX_PROFILE_BYTES - 10) / 2)
+    );
+    assert_eq!(payload.len() + 9, queries::AGENT_ROSTER_MAX_PROFILE_BYTES);
+    conn.execute_sync(
+        "INSERT INTO agents (id, name, task_description) VALUES (1, 'A', ?)",
+        &[Value::Text(payload.clone())],
+    )
+    .unwrap();
+    conn.execute_raw("PRAGMA query_only = ON").unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster[0].task_description, payload);
+    conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+    conn.execute_sync(
+        "UPDATE agents SET task_description = ? WHERE id = 1",
+        &[Value::Text(format!("{payload}x"))],
+    )
+    .unwrap();
+    conn.execute_raw("PRAGMA query_only = ON").unwrap();
+    observed.queries.borrow_mut().clear();
+    assert!(queries::list_agent_roster_from_conn(&observed, 1).is_err());
+    assert_eq!(observed.queries.borrow().len(), 1);
+}
+
+#[test]
+fn agent_roster_refuses_non_text_profiles_before_hydration() {
+    for field in ["program", "registration_token"] {
+        let conn = bounded_roster_fixture();
+        conn.execute_raw("INSERT INTO agents (id, name) VALUES (1, 'BlueLake')")
+            .unwrap();
+        conn.execute_raw(&format!(
+            "UPDATE agents SET {field} = zeroblob(1); PRAGMA query_only = ON"
+        ))
+        .unwrap();
+        let observed = ObservedRosterRead {
+            conn: &conn,
+            queries: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(queries::list_agent_roster_from_conn(&observed, 1).is_err());
+        assert_eq!(observed.queries.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn agent_roster_refuses_malformed_numeric_metadata_before_hydration() {
+    for field in [
+        "inception_ts",
+        "last_active_ts",
+        "reaper_exempt",
+        "retired_at",
+    ] {
+        for value in [
+            "NULL",
+            "''",
+            "'not an integer'",
+            "CAST(zeroblob(65) AS TEXT)",
+            "zeroblob(65537)",
+        ] {
+            let conn = bounded_roster_fixture();
+            conn.execute_raw("INSERT INTO agents (id, name) VALUES (1, 'BlueLake')")
+                .unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE agents SET {field} = {value}; PRAGMA query_only = ON"
+            ))
+            .unwrap();
+            let observed = ObservedRosterRead {
+                conn: &conn,
+                queries: std::cell::RefCell::new(Vec::new()),
+            };
+            let result = queries::list_agent_roster_from_conn(&observed, 1);
+            if field == "retired_at" && value == "NULL" {
+                let roster = result.expect("NULL retirement metadata means active");
+                assert_eq!(roster.len(), 1);
+                assert_eq!(roster[0].retired_at, None);
+            } else {
+                assert!(result.is_err(), "{field} = {value} must refuse the roster");
+                assert_eq!(
+                    observed.queries.borrow().len(),
+                    1,
+                    "invalid numeric metadata cannot reach profile hydration"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn agent_roster_preserves_bounded_legacy_numeric_coercions() {
+    let conn = bounded_roster_fixture();
+    conn.execute_raw(
+        "INSERT INTO agents (id, name, inception_ts, last_active_ts, reaper_exempt, retired_at)
+         VALUES (1, 'BlueLake', '+123', '00456', '1', '789'),
+                (2, 'GreenCastle', 123.75, 456.25, 1.5, NULL);
+         PRAGMA query_only = ON;",
+    )
+    .unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster.len(), 2);
+    for agent in &roster {
+        assert_eq!(agent.inception_ts, 123);
+        assert_eq!(agent.last_active_ts, 456);
+        assert_eq!(agent.reaper_exempt, 1);
+    }
+    assert_eq!(roster[0].id, Some(2));
+    assert_eq!(roster[0].retired_at, None);
+    assert_eq!(roster[1].id, Some(1));
+    assert_eq!(roster[1].retired_at, Some(789));
+}
+
+#[test]
+fn agent_roster_bounds_total_profile_bytes_without_partial_results() {
+    let conn = bounded_roster_fixture();
+    conn.execute_raw("BEGIN").unwrap();
+    let count = queries::AGENT_ROSTER_MAX_BYTES / queries::AGENT_ROSTER_MAX_PROFILE_BYTES;
+    for id in 1..=count {
+        let name = format!("Agent{id:05}");
+        let payload = "x".repeat(queries::AGENT_ROSTER_MAX_PROFILE_BYTES - name.len() - 8);
+        conn.execute_sync(
+            "INSERT INTO agents (id, name, task_description) VALUES (?, ?, ?)",
+            &[
+                Value::BigInt(i64::try_from(id).unwrap()),
+                Value::Text(name),
+                Value::Text(payload),
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
+    assert_eq!(
+        queries::list_agent_roster_from_conn(&*conn, 1)
+            .unwrap()
+            .len(),
+        count
+    );
+    conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+    conn.execute_raw("INSERT INTO agents (name) VALUES ('OverBudget'); PRAGMA query_only = ON")
+        .unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    assert!(queries::list_agent_roster_from_conn(&observed, 1).is_err());
+    assert_eq!(observed.queries.borrow().len(), 1);
+}
+
+#[test]
+fn agent_roster_cancellation_stops_after_preflight_and_releases_snapshot() {
+    let (pool, _dir) = make_pool();
+    let project = setup_project(&pool);
+    let agent = setup_agent(&pool, project, "BlueLake");
+    block_on(|cx| async move {
+        let checkpoints = AtomicU64::new(0);
+        let request_live = || checkpoints.fetch_add(1, Ordering::Relaxed) < 2;
+        let outcome =
+            queries::list_agent_roster_with_request_liveness(&cx, &pool, project, &request_live)
+                .await;
+        assert!(matches!(outcome, Outcome::Cancelled(_)));
+        assert_eq!(checkpoints.load(Ordering::Relaxed), 3);
+        let roster = queries::list_agent_roster(&cx, &pool, project)
+            .await
+            .into_result()
+            .expect("cancelled snapshot must not poison another roster read");
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].id, Some(agent));
+    });
+}
+
+#[test]
+fn roster_unread_counts_retire_cancelled_leases_without_losing_mail() {
+    let (pool, _dir) = make_pool();
+    let project = setup_project(&pool);
+    let sender = setup_agent(&pool, project, "BlueLake");
+    let reader = setup_agent(&pool, project, "GreenCastle");
+    send_msg(
+        &pool,
+        project,
+        sender,
+        reader,
+        "retained unread",
+        "body",
+        None,
+    );
+    block_on(|cx| async move {
+        let checkpoints = AtomicU64::new(0);
+        let request_live = || checkpoints.fetch_add(1, Ordering::Relaxed) < 2;
+        let cancelled = queries::project_inbox_unread_counts_with_request_liveness(
+            &cx,
+            &pool,
+            project,
+            &request_live,
+        )
+        .await;
+        assert!(matches!(cancelled, Outcome::Cancelled(_)));
+        let counts = queries::project_inbox_unread_counts_with_request_liveness(
+            &cx,
+            &pool,
+            project,
+            &|| true,
+        )
+        .await
+        .into_result()
+        .expect("another reader can acquire a clean lease after cancellation");
+        assert_eq!(counts, std::collections::HashMap::from([(reader, 1)]));
+    });
+}
+
 #[test]
 fn agent_lifecycle_preserves_history_and_gates_routing_atomically() {
     let (pool, _dir) = make_pool();
@@ -2145,6 +2539,243 @@ fn set_contact_policy_contacts_only() {
     );
 }
 
+/// GH#417: one-use live read scopes must not fill any process-global row index.
+/// Run this measurement in its own process so unrelated tests cannot change
+/// the global entry counts or clear entries and hide an admission regression.
+#[test]
+fn live_read_lane_does_not_retain_request_scopes() {
+    const CHILD: &str = "MCP_AGENT_MAIL_READ_CACHE_RETENTION_CHILD";
+    const CHILD_OK: &str = "GH417_READ_CACHE_RETENTION_CHILD_OK";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "query_integration::live_read_lane_does_not_retain_request_scopes",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated cache retention regression");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            stdout.contains(CHILD_OK),
+            "child test did not execute:\n{stdout}"
+        );
+        return;
+    }
+
+    let (pool, dir) = make_pool();
+    let project_id = setup_project(&pool);
+    let agent_id = setup_agent(&pool, project_id, "GoldFox");
+    send_msg(
+        &pool,
+        project_id,
+        agent_id,
+        agent_id,
+        "cache witness",
+        "body",
+        None,
+    );
+    let live_config = live_read_lane_config(&pool, &dir);
+
+    block_on(|cx| async move {
+        let project = queries::get_project_by_id(&cx, &pool, project_id)
+            .await
+            .into_result()
+            .expect("fixture project");
+        let cache = mcp_agent_mail_db::read_cache();
+        let before = serde_json::to_value(cache.entry_counts()).unwrap();
+        let engine_identity = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+            .expect("initial live wrapper")
+            .engine_identity_key();
+        let mut previous_scope = None;
+
+        for _ in 0..32 {
+            let live = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+                .expect("fresh live wrapper");
+            assert_eq!(live.engine_identity_key(), engine_identity);
+            let scope = live.sqlite_identity_key();
+            assert_ne!(previous_scope.as_ref(), Some(&scope));
+            previous_scope = Some(scope.clone());
+
+            let by_slug = queries::get_project_by_slug(&cx, &live, &project.slug)
+                .await
+                .into_result()
+                .expect("live project by slug");
+            let by_path = queries::get_project_by_human_key(&cx, &live, &project.human_key)
+                .await
+                .into_result()
+                .expect("live project by path");
+            let by_name = queries::get_agent(&cx, &live, project_id, "GoldFox")
+                .await
+                .into_result()
+                .expect("live agent by name");
+            let by_id = queries::get_agent_by_id(&cx, &live, agent_id)
+                .await
+                .into_result()
+                .expect("live agent by id");
+            let batch = queries::get_agents_by_ids(&cx, &live, &[agent_id])
+                .await
+                .into_result()
+                .expect("live agents by ids");
+            let stats = queries::get_inbox_stats(&cx, &live, agent_id)
+                .await
+                .into_result()
+                .expect("live inbox stats")
+                .expect("fixture has received mail");
+            assert_eq!(by_slug.id, Some(project_id));
+            assert_eq!(by_path.id, Some(project_id));
+            assert_eq!(by_name.id, Some(agent_id));
+            assert_eq!(by_id.id, Some(agent_id));
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].id, Some(agent_id));
+            assert_eq!(stats.total_count, 1);
+
+            // Inspect the raw identity namespace as well: bypassed getters
+            // alone would not reveal an accidental cache insertion.
+            assert!(cache.get_project_scoped(&scope, &project.slug).is_none());
+            assert!(
+                cache
+                    .get_project_by_human_key_scoped(&scope, &project.human_key)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .get_agent_scoped(&scope, project_id, "GoldFox")
+                    .is_none()
+            );
+            assert!(cache.get_agent_by_id_scoped(&scope, agent_id).is_none());
+            assert!(cache.get_inbox_stats_scoped(&scope, agent_id).is_none());
+            assert_eq!(serde_json::to_value(cache.entry_counts()).unwrap(), before);
+        }
+    });
+    println!("{CHILD_OK}");
+}
+
+/// A retained live wrapper and its clones must also see later writes. Fresh
+/// wrapper identities alone avoid cross-request hits but cannot prevent a
+/// single wrapper from retaining an earlier profile, policy or inbox count.
+#[test]
+fn live_read_lane_observes_profile_policy_inbox_and_retirement_writes() {
+    let (pool, dir) = make_pool();
+    let project_id = setup_project(&pool);
+    let agent_id = setup_agent(&pool, project_id, "GoldFox");
+    let message_id = send_msg(
+        &pool,
+        project_id,
+        agent_id,
+        agent_id,
+        "freshness witness",
+        "body",
+        None,
+    );
+    let live_config = live_read_lane_config(&pool, &dir);
+
+    block_on(|cx| async move {
+        let live = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+            .expect("live read wrapper");
+        let clone = live.clone();
+        let before = queries::get_agent(&cx, &live, project_id, "GoldFox")
+            .await
+            .into_result()
+            .expect("read original profile");
+        assert_eq!(before.program, "test");
+        let before_stats = queries::get_inbox_stats(&cx, &live, agent_id)
+            .await
+            .into_result()
+            .expect("initial inbox stats")
+            .expect("fixture inbox stats");
+        assert_eq!(before_stats.unread_count, 1);
+
+        let updated = queries::register_agent(
+            &cx,
+            &pool,
+            project_id,
+            "GoldFox",
+            "updated-program",
+            "updated-model",
+            Some("updated task"),
+            None,
+            None,
+        )
+        .await
+        .into_result()
+        .expect("update agent profile");
+        assert_eq!(updated.id, Some(agent_id));
+        queries::set_agent_contact_policy(&cx, &pool, agent_id, "block_all")
+            .await
+            .into_result()
+            .expect("update contact policy");
+        queries::mark_message_read(&cx, &pool, agent_id, message_id)
+            .await
+            .into_result()
+            .expect("mark fixture message read");
+
+        for reader in [&live, &clone] {
+            let fresh = queries::get_agent(&cx, reader, project_id, "GoldFox")
+                .await
+                .into_result()
+                .expect("read changed profile through retained wrapper");
+            assert_eq!(fresh.program, "updated-program");
+            assert_eq!(fresh.model, "updated-model");
+            assert_eq!(fresh.task_description, "updated task");
+            assert_eq!(fresh.contact_policy, "block_all");
+            let stats = queries::get_inbox_stats(&cx, reader, agent_id)
+                .await
+                .into_result()
+                .expect("read changed inbox count")
+                .expect("fixture inbox stats");
+            assert_eq!(stats.total_count, 1);
+            assert_eq!(stats.unread_count, 0);
+        }
+
+        let retired_at = mcp_agent_mail_db::now_micros();
+        queries::set_agent_retired_at(&cx, &pool, agent_id, Some(retired_at))
+            .await
+            .into_result()
+            .expect("retire agent");
+        let fresh_wrapper = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+            .expect("fresh wrapper after retirement");
+        assert_eq!(
+            fresh_wrapper.engine_identity_key(),
+            live.engine_identity_key()
+        );
+        for reader in [&live, &clone, &fresh_wrapper] {
+            let by_name = queries::get_agent(&cx, reader, project_id, "GoldFox")
+                .await
+                .into_result()
+                .expect("read retirement by name");
+            let by_id = queries::get_agent_by_id(&cx, reader, agent_id)
+                .await
+                .into_result()
+                .expect("read retirement by id");
+            let batch = queries::get_agents_by_ids(&cx, reader, &[agent_id])
+                .await
+                .into_result()
+                .expect("read retirement in batch");
+            assert_eq!(by_name.retired_at, Some(retired_at));
+            assert_eq!(by_id.retired_at, Some(retired_at));
+            assert_eq!(batch[0].retired_at, Some(retired_at));
+            assert_eq!(by_id.contact_policy, "block_all");
+        }
+
+        // Strict query-only pools used for stable snapshots still cache.
+        let stable = mcp_agent_mail_db::create_query_only_pool(&live_config)
+            .expect("stable query-only pool");
+        queries::get_agent(&cx, &stable, project_id, "GoldFox")
+            .await
+            .into_result()
+            .expect("read through stable query-only pool");
+        let cached = mcp_agent_mail_db::read_cache()
+            .get_agent_by_id_scoped(&stable.sqlite_identity_key(), agent_id)
+            .expect("stable query-only scope retains its row");
+        assert_eq!(cached.retired_at, Some(retired_at));
+    });
+}
+
 /// GH#333 follow-up: request-path reads share one live query-only pool, but a
 /// write refreshes cached agent rows only in the writing pool's cache scope.
 /// An agent read through the live lane, then updated, must read back updated
@@ -2219,13 +2850,30 @@ fn live_read_lane_wrappers_share_engine_identity_not_cache_scope() {
         "live read-lane wrappers share one engine pool identity"
     );
     assert_eq!(pool.engine_identity_key(), pool.sqlite_identity_key());
+    assert_eq!(
+        first.read_cache_scope(),
+        mcp_agent_mail_db::cache::ReadCacheScope::BYPASS
+    );
+    assert_eq!(
+        second.read_cache_scope(),
+        mcp_agent_mail_db::cache::ReadCacheScope::BYPASS
+    );
+    assert_ne!(
+        pool.read_cache_scope(),
+        mcp_agent_mail_db::cache::ReadCacheScope::BYPASS
+    );
 }
 
 /// Live read-lane configuration for the mailbox behind a `make_pool` pool.
 fn live_read_lane_config(pool: &DbPool, dir: &tempfile::TempDir) -> DbPoolConfig {
+    // A running server has its storage root before the first read. The shared
+    // pool is keyed by the directories that exist, so a root that only the
+    // first read receipt creates would look like another mailbox.
+    let storage_root = dir.path().join("storage");
+    std::fs::create_dir_all(&storage_root).expect("create storage root");
     DbPoolConfig {
         database_url: format!("sqlite:///{}", pool.sqlite_path()),
-        storage_root: Some(dir.path().join("storage")),
+        storage_root: Some(storage_root),
         min_connections: 0,
         max_connections: 2,
         run_migrations: false,
@@ -2874,4 +3522,144 @@ fn diag_pool_acquire_sync_only() {
         .query_sync("SELECT COUNT(*) FROM projects", &[])
         .expect("query");
     assert_eq!(rows.len(), 1);
+}
+
+/// Hold the recovery-state lock from another thread the way the background
+/// archive flush does, for `hold`, once the caller has been told it is held.
+fn hold_recovery_lock_like_an_archive_flush(
+    storage_root: std::path::PathBuf,
+    hold: std::time::Duration,
+) -> std::thread::JoinHandle<mcp_agent_mail_db::DbResult<()>> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        mcp_agent_mail_db::recovery_state::with_archive_publication(&storage_root, &[], |_| {
+            held_tx.send(()).expect("signal that the lock is held");
+            std::thread::sleep(hold);
+            Ok(())
+        })
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the archive flush must be holding the recovery-state lock");
+    holder
+}
+
+/// A product write that finds an archive flush holding the recovery-state lock
+/// at commit waits for it outside the SQL transaction and then succeeds, as
+/// receipts do, instead of failing with `RESOURCE_BUSY`.
+#[test]
+fn product_writes_wait_out_an_archive_flush_holding_the_recovery_lock() {
+    let (pool, dir) = make_pool();
+    let storage_root = dir.path().join("storage");
+    let project_id = setup_project(&pool);
+    let first = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::ensure_product(&cx, &pool, Some("prod-flush-a"), Some("Flush A")).await
+        })
+    };
+    let first = match first {
+        Outcome::Ok(row) => row,
+        other => panic!("ensure_product without contention failed: {other:?}"),
+    };
+    let product_id = first.id.expect("product id");
+    // Well inside the 2 s bound the retry waits for, and long enough that the
+    // write reaches its commit while the lock is still held.
+    let hold = std::time::Duration::from_millis(1_000);
+
+    let holder = hold_recovery_lock_like_an_archive_flush(storage_root.clone(), hold);
+    let linked = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::link_product_to_projects(&cx, &pool, product_id, &[project_id]).await
+        })
+    };
+    holder
+        .join()
+        .expect("lock holder thread")
+        .expect("archive flush");
+    match linked {
+        Outcome::Ok(count) => assert_eq!(count, 1),
+        other => panic!("linking during an archive flush must wait, not fail: {other:?}"),
+    }
+
+    let holder = hold_recovery_lock_like_an_archive_flush(storage_root, hold);
+    let created = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::ensure_product(&cx, &pool, Some("prod-flush-b"), Some("Flush B")).await
+        })
+    };
+    holder
+        .join()
+        .expect("lock holder thread")
+        .expect("archive flush");
+    match created {
+        Outcome::Ok(row) => assert_eq!(row.product_uid, "prod-flush-b"),
+        other => {
+            panic!("creating a product during an archive flush must wait, not fail: {other:?}")
+        }
+    }
+}
+
+/// Relinking a project that is already linked to a deleted product is a no-op,
+/// as aec13e25 says: the link triggers allow it and nothing is written. It used
+/// to fail after the commit, because publishing needs the product row.
+#[test]
+fn relinking_an_existing_link_of_a_deleted_product_is_a_noop() {
+    let (pool, _dir) = make_pool();
+    let project_id = setup_project(&pool);
+    let created = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::ensure_product(
+                &cx,
+                &pool,
+                Some("prod-deleted-relink"),
+                Some("Deleted Relink"),
+            )
+            .await
+        })
+    };
+    let product_id = match created {
+        Outcome::Ok(row) => row.id.expect("product id"),
+        other => panic!("ensure_product failed: {other:?}"),
+    };
+    let link = |pool: &DbPool| {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::link_product_to_projects(&cx, &pool, product_id, &[project_id]).await
+        })
+    };
+    match link(&pool) {
+        Outcome::Ok(1) => {}
+        other => panic!("seed link failed: {other:?}"),
+    }
+
+    // The product row goes away; its link stays behind as the
+    // [unknown-product-N] placeholder.
+    let conn = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).expect("open fixture");
+    conn.execute_sync(
+        "DELETE FROM products WHERE id = ?",
+        &[Value::BigInt(product_id)],
+    )
+    .expect("delete the product row");
+    mcp_agent_mail_db::close_db_conn(conn, "deleted product relink fixture");
+
+    match link(&pool) {
+        Outcome::Ok(0) => {}
+        other => {
+            panic!("relinking an existing link of a deleted product must be a no-op: {other:?}")
+        }
+    }
+    let conn = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).expect("open check");
+    let rows = conn
+        .query_sync(
+            "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ? AND project_id = ?",
+            &[Value::BigInt(product_id), Value::BigInt(project_id)],
+        )
+        .expect("count links");
+    let links: i64 = rows[0].get_named("n").expect("link count");
+    mcp_agent_mail_db::close_db_conn(conn, "deleted product relink check");
+    assert_eq!(links, 1, "the existing link must stay, exactly once");
 }

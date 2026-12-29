@@ -15,7 +15,7 @@ use mcp_agent_mail_db::sqlmodel::Value;
 use mcp_agent_mail_db::timestamps::micros_to_iso;
 
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
-use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
+use crate::tui_screens::{BackgroundRead, DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::{MetricTile, MetricTrend};
 
@@ -37,6 +37,8 @@ const RELOAD_INTERVAL_TICKS: u64 = 50;
 
 /// Maximum attachments to fetch from DB.
 const FETCH_LIMIT: usize = 500;
+
+const NO_DATABASE: &str = "database connection unavailable";
 
 fn sanitize_diagnostic_value(value: &str) -> String {
     value
@@ -215,6 +217,7 @@ impl MediaFilter {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct AttachmentExplorerScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     /// All loaded attachment entries.
     entries: Vec<AttachmentEntry>,
@@ -246,13 +249,97 @@ pub struct AttachmentExplorerScreen {
     /// Previous attachment counts for `MetricTrend` computation.
     prev_attachment_counts: (u64, u64, u64, u64),
     /// Holds the temp snapshot directory alive when this screen binds to an archive snapshot.
-    _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
+    _db_snapshot_dir: Option<std::sync::Arc<crate::SnapshotDirGuard>>,
+    /// Where the attachments were last read, or tried to be.
+    tried_source: crate::TerminalMailbox,
+    load: BackgroundRead<crate::TerminalMailbox, Result<Vec<AttachmentEntry>, String>>,
+}
+
+/// The newest attachments, with the names of their senders and projects read by
+/// key: joined, both tables would be read whole.
+fn read_attachments(conn: &DbConn) -> Result<Vec<AttachmentEntry>, String> {
+    let sql = "SELECT id, subject, attachments, created_ts, thread_id, sender_id, project_id \
+               FROM messages \
+               WHERE attachments != '[]' AND length(attachments) > 2 \
+               ORDER BY created_ts DESC \
+               LIMIT ?1";
+    #[allow(clippy::cast_possible_wrap)]
+    let params = [Value::BigInt(FETCH_LIMIT as i64)];
+    let rows = conn
+        .query_sync(sql, &params)
+        .map_err(|error| error.to_string())?;
+    let keys = |column: &str| -> Vec<i64> {
+        rows.iter()
+            .filter_map(|row| row.get_named(column).ok())
+            .collect()
+    };
+    let senders = super::messages::agent_names_by_id(conn, &keys("sender_id"));
+    let projects = super::messages::project_slugs_by_id(conn, &keys("project_id"));
+
+    let mut entries = Vec::new();
+    for row in &rows {
+        let message_id: i64 = row.get_named("id").unwrap_or(0);
+        let subject: String = row.get_named("subject").unwrap_or_default();
+        let attachments_json: String = row.get_named("attachments").unwrap_or_default();
+        let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
+        let thread_id: Option<String> = row.get_named("thread_id").ok();
+        let sender_id: i64 = row.get_named("sender_id").unwrap_or(0);
+        let project_id: i64 = row.get_named("project_id").unwrap_or(0);
+        let sender_name = senders
+            .get(&sender_id)
+            .cloned()
+            .unwrap_or_else(|| format!("[unknown-agent-{sender_id}]"));
+        let project_slug = projects
+            .get(&project_id)
+            .cloned()
+            .unwrap_or_else(|| format!("[unknown-project-{project_id}]"));
+
+        for att in parse_attachment_metadata_values(&attachments_json) {
+            let sha1 = att
+                .get("sha1")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            #[allow(clippy::cast_possible_truncation)]
+            let width = att
+                .get("width")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            #[allow(clippy::cast_possible_truncation)]
+            let height = att
+                .get("height")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let mode = att
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            entries.push(AttachmentEntry {
+                media_type: attachment_media_type(&att),
+                bytes: attachment_bytes(&att),
+                sha1,
+                width,
+                height,
+                mode,
+                path: attachment_path(&att),
+                message_id,
+                sender_name: sender_name.clone(),
+                subject: subject.clone(),
+                thread_id: thread_id.clone(),
+                created_ts,
+                project_slug: project_slug.clone(),
+            });
+        }
+    }
+    Ok(entries)
 }
 
 impl AttachmentExplorerScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             entries: Vec::new(),
             display_indices: Vec::new(),
@@ -273,20 +360,17 @@ impl AttachmentExplorerScreen {
             focused_synthetic: None,
             prev_attachment_counts: (0, 0, 0, 0),
             _db_snapshot_dir: None,
+            tried_source: crate::TerminalMailbox::Unreadable,
+            load: BackgroundRead::default(),
         }
     }
 
-    fn ensure_db_conn(&mut self, state: &TuiSharedState) {
+    fn ensure_db_conn(&mut self, source: &crate::TerminalMailbox) {
         if self.db_conn.is_some() || self.db_conn_attempted {
             return;
         }
         self.db_conn_attempted = true;
-        let cfg = state.config_snapshot();
-        match crate::open_observability_sync_db_connection(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "attachments screen",
-        ) {
+        match source.open("attachments screen") {
             Ok(Some(db)) => {
                 let (conn, _, snapshot_dir) = db.into_parts();
                 self.db_conn = Some(conn);
@@ -300,114 +384,62 @@ impl AttachmentExplorerScreen {
         self.db_context_unavailable = self.db_conn.is_none();
     }
 
+    /// Read the attachments anew. That goes over all mail, so it happens
+    /// beside the drawing thread; without a poller, here and now.
     fn load_attachments(&mut self, state: &TuiSharedState) {
-        self.ensure_db_conn(state);
-        let Some(conn) = self.db_conn.take() else {
-            // Connection open can fail transiently (startup race, WAL recovery in
-            // progress, temporary FS hiccup). Allow future retries.
-            let preserved_stale = !self.entries.is_empty() || !self.display_indices.is_empty();
-            self.db_conn_attempted = false;
-            self.db_context_unavailable = true;
-            self.data_dirty = false;
-            self.emit_db_unavailable_diagnostic(
-                state,
-                "database connection unavailable",
-                preserved_stale,
-            );
+        let source = state.terminal_mailbox();
+        self.tried_source = source.clone();
+        if !source.is_unwatched() {
+            let started = self.load.start("attachments", source, |source| {
+                let db = source
+                    .open("attachments screen")?
+                    .ok_or_else(|| NO_DATABASE.to_string())?;
+                Ok(read_attachments(db.conn()))
+            });
+            if started {
+                self.data_dirty = false;
+            }
             return;
-        };
-        self.db_context_unavailable = false;
+        }
+        self.ensure_db_conn(&source);
+        let entries = self
+            .db_conn
+            .as_ref()
+            .map(read_attachments)
+            .ok_or_else(|| NO_DATABASE.to_string());
+        self.apply_attachments(state, entries);
+    }
 
-        let sql = "SELECT m.id AS message_id, m.subject, m.attachments, m.created_ts, \
-                   m.thread_id, m.sender_id AS raw_sender_id, m.project_id AS raw_project_id, \
-                   a.name AS sender_name, p.slug AS project_slug \
-                   FROM messages m \
-                   LEFT JOIN agents a ON a.id = m.sender_id \
-                   LEFT JOIN projects p ON p.id = m.project_id \
-                   WHERE m.attachments != '[]' AND length(m.attachments) > 2 \
-                   ORDER BY m.created_ts DESC \
-                   LIMIT ?1";
-
-        #[allow(clippy::cast_possible_wrap)]
-        let params = [Value::BigInt(FETCH_LIMIT as i64)];
-
-        match conn.query_sync(sql, &params) {
-            Ok(rows) => {
-                self.entries.clear();
-                for row in &rows {
-                    let message_id: i64 = row.get_named("message_id").unwrap_or(0);
-                    let subject: String = row.get_named("subject").unwrap_or_default();
-                    let attachments_json: String = row.get_named("attachments").unwrap_or_default();
-                    let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
-                    let thread_id: Option<String> = row.get_named("thread_id").ok();
-                    let sender_id: i64 = row.get_named("raw_sender_id").unwrap_or(0);
-                    let project_id: i64 = row.get_named("raw_project_id").unwrap_or(0);
-                    let sender_name = row
-                        .get_named::<String>("sender_name")
-                        .ok()
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| format!("[unknown-agent-{sender_id}]"));
-                    let project_slug = row
-                        .get_named::<String>("project_slug")
-                        .ok()
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| format!("[unknown-project-{project_id}]"));
-
-                    for att in parse_attachment_metadata_values(&attachments_json) {
-                        let media_type = attachment_media_type(&att);
-                        let bytes = attachment_bytes(&att);
-                        let sha1 = att
-                            .get("sha1")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        #[allow(clippy::cast_possible_truncation)]
-                        let width = att
-                            .get("width")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as u32;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let height = att
-                            .get("height")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as u32;
-                        let mode = att
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string();
-                        let path = attachment_path(&att);
-
-                        self.entries.push(AttachmentEntry {
-                            media_type,
-                            bytes,
-                            sha1,
-                            width,
-                            height,
-                            mode,
-                            path,
-                            message_id,
-                            sender_name: sender_name.clone(),
-                            subject: subject.clone(),
-                            thread_id: thread_id.clone(),
-                            created_ts,
-                            project_slug: project_slug.clone(),
-                        });
-                    }
-                }
+    /// `entries`: outer error, no database; inner error, a failed query.
+    fn apply_attachments(
+        &mut self,
+        state: &TuiSharedState,
+        entries: Result<Result<Vec<AttachmentEntry>, String>, String>,
+    ) {
+        self.data_dirty = false;
+        match entries {
+            Err(reason) => {
+                // Connection open can fail transiently (startup race, WAL recovery in
+                // progress, temporary FS hiccup). Allow future retries.
+                let preserved_stale = !self.entries.is_empty() || !self.display_indices.is_empty();
+                self.db_conn_attempted = false;
+                self.db_context_unavailable = true;
+                self.emit_db_unavailable_diagnostic(state, &reason, preserved_stale);
+            }
+            Ok(Err(error)) => {
+                self.db_context_unavailable = false;
+                self.last_error = Some(format!("Query failed: {error}"));
+            }
+            Ok(Ok(entries)) => {
+                self.db_context_unavailable = false;
                 self.last_error = None;
+                // Previous counts, for the trend.
+                self.prev_attachment_counts = self.type_counts();
+                self.entries = entries;
                 self.rebuild_display();
                 self.emit_load_diagnostic(state);
             }
-            Err(e) => {
-                self.last_error = Some(format!("Query failed: {e}"));
-            }
         }
-
-        self.db_conn = Some(conn);
-        self.data_dirty = false;
     }
 
     fn emit_load_diagnostic(&self, state: &TuiSharedState) {
@@ -600,7 +632,12 @@ impl AttachmentExplorerScreen {
     }
 
     /// Build table rows with responsive column selection.
-    fn build_table_rows_responsive(&self, wide: bool, narrow: bool) -> Vec<Row> {
+    fn build_table_rows_responsive(
+        &self,
+        wide: bool,
+        narrow: bool,
+        project_width: usize,
+    ) -> Vec<Row> {
         self.display_indices
             .iter()
             .enumerate()
@@ -637,7 +674,7 @@ impl AttachmentExplorerScreen {
                         e.sender_name.clone(),
                         subject_trunc,
                         date_short.to_string(),
-                        e.project_slug.clone(),
+                        super::end_of_name(&e.project_slug, project_width),
                     ])
                     .style(style)
                 } else {
@@ -691,7 +728,13 @@ impl AttachmentExplorerScreen {
 
     /// Render the full table content column: summary + header + table + optional bottom detail + footer.
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-    fn render_table_content(&self, frame: &mut Frame<'_>, area: Rect, show_bottom_detail: bool) {
+    fn render_table_content(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        show_bottom_detail: bool,
+        state: &TuiSharedState,
+    ) {
         let wide = area.width >= 120;
         let narrow = area.width < 80;
 
@@ -730,6 +773,15 @@ impl AttachmentExplorerScreen {
         let table_area = Rect::new(area.x, y, area.width, table_h);
         y += table_h;
 
+        if self.entries.is_empty()
+            && (self.load.is_running() || super::mailbox_is_being_examined(state))
+        {
+            let tp = crate::tui_theme::TuiThemePalette::current();
+            Paragraph::new(" Reading attachments...")
+                .style(crate::tui_theme::text_hint(&tp))
+                .render(table_area, frame);
+            return;
+        }
         if self.db_context_unavailable {
             let tp = crate::tui_theme::TuiThemePalette::current();
             let err_p = Paragraph::new(
@@ -783,14 +835,14 @@ impl AttachmentExplorerScreen {
         };
 
         let header_row = Row::new(header_cells).style(Style::default().bold());
-        let rows = self.build_table_rows_responsive(wide, narrow);
-
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
-            .title("Attachments")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
+        let inner = block.inner(table_area);
+        let project_width = super::table_column_width(&col_widths, inner, 5);
+        let rows = self.build_table_rows_responsive(wide, narrow, project_width);
         let table = Table::new(rows, col_widths)
             .header(header_row)
             .block(block)
@@ -798,6 +850,7 @@ impl AttachmentExplorerScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, table_area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
 
         if section_gap > 0 {
             let gap_area = Rect::new(area.x, y, area.width, section_gap);
@@ -831,6 +884,7 @@ impl AttachmentExplorerScreen {
         let block = crate::tui_panel_helpers::panel_block(" Attachment Detail ");
         let inner = block.inner(area);
         block.render(area, frame);
+        self.hits.detail(inner);
 
         let Some(entry) = self.selected_entry() else {
             crate::tui_panel_helpers::render_empty_state(
@@ -882,6 +936,7 @@ impl AttachmentExplorerScreen {
         if area.height < 2 || area.width < 20 {
             return;
         }
+        self.hits.detail(area);
 
         let mut lines = Vec::new();
         lines.push(format!("Type: {}", entry.media_type));
@@ -923,6 +978,7 @@ impl AttachmentExplorerScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Attachment Detail")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let p = Paragraph::new(text).block(block);
@@ -1041,6 +1097,17 @@ impl Default for AttachmentExplorerScreen {
 
 impl MailScreen for AttachmentExplorerScreen {
     fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event
+            && self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.display_indices.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            )
+        {
+            self.sync_focused_event();
+        }
         if let Event::Key(key) = event {
             if key.kind != KeyEventKind::Press {
                 return Cmd::None;
@@ -1118,9 +1185,9 @@ impl MailScreen for AttachmentExplorerScreen {
                     if let Some(entry) = self.selected_entry()
                         && let Some(tid) = &entry.thread_id
                     {
-                        return Cmd::msg(MailScreenMsg::DeepLink(DeepLinkTarget::ThreadById(
-                            tid.clone(),
-                        )));
+                        return Cmd::msg(MailScreenMsg::DeepLink(
+                            DeepLinkTarget::ThreadById(tid.clone()).in_project(&entry.project_slug),
+                        ));
                     }
                 }
                 KeyCode::Escape if !self.text_filter.is_empty() => {
@@ -1134,8 +1201,21 @@ impl MailScreen for AttachmentExplorerScreen {
     }
 
     fn tick(&mut self, tick_count: u64, state: &TuiSharedState) {
-        let interval_elapsed =
-            tick_count.saturating_sub(self.last_reload_tick) >= RELOAD_INTERVAL_TICKS;
+        if let Some((source, entries)) = self.load.finish() {
+            if state.terminal_mailbox().supersedes(&source) {
+                self.data_dirty = true;
+            } else {
+                self.apply_attachments(state, entries);
+            }
+        }
+        // The poller found the mailbox, or opened it anew.
+        if state.terminal_mailbox().is_new_since(&self.tried_source) {
+            self.data_dirty = true;
+        }
+        let interval_elapsed = tick_count.saturating_sub(self.last_reload_tick)
+            >= RELOAD_INTERVAL_TICKS
+            && !self.load.is_running()
+            && !self.load.is_resting();
 
         // User-driven dirty flag always triggers a reload immediately.
         // Interval-based reload only fires when data actually changed.
@@ -1154,12 +1234,14 @@ impl MailScreen for AttachmentExplorerScreen {
         };
 
         if should_reload {
-            // Save previous counts for trend computation before reload
-            self.prev_attachment_counts = self.type_counts();
             self.load_attachments(state);
             self.last_reload_tick = tick_count;
         }
         self.sync_focused_event();
+    }
+
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.load.is_running()
     }
 
     fn focused_event(&self) -> Option<&crate::tui_events::MailEvent> {
@@ -1167,7 +1249,8 @@ impl MailScreen for AttachmentExplorerScreen {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+    fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 40 {
             return;
         }
@@ -1194,7 +1277,7 @@ impl MailScreen for AttachmentExplorerScreen {
         let side_detail = split.rects.len() >= 2;
 
         // Render table content into main area (with bottom detail fallback on narrow)
-        self.render_table_content(frame, main_area, !side_detail);
+        self.render_table_content(frame, main_area, !side_detail, state);
 
         // Render right-side detail panel on wide screens
         if side_detail {
@@ -1382,6 +1465,61 @@ mod tests {
 
     fn test_state() -> std::sync::Arc<TuiSharedState> {
         TuiSharedState::new(&Config::default())
+    }
+
+    #[test]
+    fn a_watched_mailbox_is_read_beside_the_drawing_thread() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut direct = AttachmentExplorerScreen::new();
+        direct.tick(0, &mailbox.unwatched());
+        assert_eq!(direct.entries.len(), 1);
+        let entry = &direct.entries[0];
+        assert_eq!(
+            (
+                entry.message_id,
+                entry.sender_name.as_str(),
+                entry.project_slug.as_str(),
+                entry.media_type.as_str(),
+                entry.bytes,
+            ),
+            (2, "BlueLake", "harbour", "image/webp", 7)
+        );
+
+        let mut screen = AttachmentExplorerScreen::new();
+        screen.tick(0, &mailbox.state);
+        assert!(screen.load.is_running());
+        assert!(screen.entries.is_empty());
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = Frame::new(100, 20, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 100, 20), &mailbox.state);
+        let drawn = ftui_harness::buffer_to_text(&frame.buffer);
+        assert!(drawn.contains("Reading attachments..."), "{drawn}");
+        mailbox.tick_until(&mut screen, "the attachments", |screen| {
+            !screen.entries.is_empty()
+        });
+        assert_eq!(
+            format!("{:?}", screen.entries),
+            format!("{:?}", direct.entries)
+        );
+    }
+
+    #[test]
+    fn attachments_of_a_mailbox_that_was_replaced_meanwhile_are_not_shown() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut direct = AttachmentExplorerScreen::new();
+        direct.tick(0, &mailbox.unwatched());
+        let mut stale = direct.entries.clone();
+        stale[0].message_id = 99;
+
+        let mut screen = AttachmentExplorerScreen::new();
+        screen.tried_source = mailbox.state.terminal_mailbox();
+        let earlier = screen.tried_source.clone();
+        assert!(screen.load.start("stale", earlier, move |_| Ok(Ok(stale))));
+        mailbox.publish();
+        mailbox.tick_until(&mut screen, "the attachments", |screen| {
+            !screen.entries.is_empty()
+        });
+        assert_eq!(screen.entries[0].message_id, 2);
     }
 
     #[test]
@@ -1801,6 +1939,35 @@ mod tests {
 
         let not_handled = screen.receive_deep_link(&DeepLinkTarget::MessageById(99));
         assert!(!not_handled);
+    }
+
+    #[test]
+    fn mouse_selects_attachment_in_display_order() {
+        let mut screen = AttachmentExplorerScreen::new();
+        screen.entries = ["BlueFox", "RedLake"]
+            .into_iter()
+            .map(|sender| AttachmentEntry {
+                media_type: "image/webp".into(),
+                bytes: 500,
+                sha1: String::new(),
+                width: 0,
+                height: 0,
+                mode: "inline".into(),
+                path: None,
+                message_id: 1,
+                sender_name: sender.into(),
+                subject: "Photo".into(),
+                thread_id: None,
+                created_ts: 0,
+                project_slug: "p".into(),
+            })
+            .collect();
+        screen.display_indices = vec![1, 0];
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &test_state(), "BlueFox", |s| {
+            s.table_state.selected
+        });
+        assert_eq!(screen.selected_entry().unwrap().sender_name, "BlueFox");
+        assert!(screen.focused_event().is_some());
     }
 
     #[test]

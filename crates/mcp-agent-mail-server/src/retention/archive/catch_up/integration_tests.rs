@@ -131,6 +131,21 @@ fn assert_source_untouched(fixture: &Fixture) {
     assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 9);
 }
 
+fn committed_blob(file: &std::path::Path) -> std::process::Output {
+    // cat-file reads HEAD's raw blob, not the index or working tree. Using
+    // the file's directory also covers either supported archive Git layout.
+    Command::new("git")
+        .arg("-C")
+        .arg(file.parent().unwrap())
+        .args(["cat-file", "blob"])
+        .arg(format!(
+            "HEAD:./{}",
+            file.file_name().unwrap().to_string_lossy()
+        ))
+        .output()
+        .expect("Git is required for archive integration tests")
+}
+
 fn assert_committed_bundles(fixture: &Fixture, expected_messages: usize) {
     assert_committed_bundles_in_range(fixture, 9001..=9009, expected_messages);
 }
@@ -171,15 +186,7 @@ fn assert_committed_bundles_in_range(
         assert_eq!(message["bcc"], json!([]));
         assert_eq!(message["ack_required"], json!(true));
         assert!(message.get("reply_to").is_none());
-        // cat-file reads HEAD's raw blob, not the index or working tree. Using
-        // the file's directory also covers either supported archive Git layout.
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(entry.path().parent().unwrap())
-            .args(["cat-file", "blob"])
-            .arg(format!("HEAD:./{}", entry.file_name().to_string_lossy()))
-            .output()
-            .expect("Git is required for archive integration tests");
+        let output = committed_blob(entry.path());
         assert!(
             output.status.success(),
             "{}",
@@ -506,9 +513,12 @@ fn shutdown_between_real_batches_leaves_remaining_source_mail_untouched() {
     )
     .unwrap();
     assert!(!backlog, "shutdown must not request catch-up polling");
-    assert_eq!(observed, [(4, false), (0, true)]);
+    // A pass ends after a second, so a slow disk gets fewer than four in.
+    let repaired = observed[0].0;
+    assert!((1..=4).contains(&repaired));
+    assert_eq!(observed, [(repaired, false), (0, true)]);
     assert_source_untouched(&fixture);
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, repaired);
 }
 
 #[test]
@@ -525,9 +535,11 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
         &stop,
     )
     .unwrap();
-    assert_eq!(first.repaired, 4);
+    // As above, the second a pass has may end before its fourth repair.
+    let completed = first.repaired;
+    assert!((1..=4).contains(&completed));
     assert_eq!(first.checkpoint_saved, Some(true));
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, completed);
 
     // Use the checkpoint actually created by the production storage pass,
     // rather than duplicating its source/root binding or filename algorithm.
@@ -572,7 +584,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
     assert_eq!(reports, 0);
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), before_checkpoint);
     assert_source_untouched(&fixture);
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, completed);
 
     // GH#354: repeated REAL checkpoint refusals must wake only the message
     // lane, not multiply healthy agent/reservation scans by sixty. Invoke
@@ -581,7 +593,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
     let mut agent_cursor = AgentReconcileCursor::default();
     let mut reservation_cursor = ReservationReconcileCursor::default();
     let start = Instant::now();
-    let mut schedule = RepairSchedule::new(Duration::from_mins(1), true, true, true);
+    let mut schedule = RepairSchedule::new(Duration::from_mins(1), [true, true, true, false]);
     let mut peer_turns = [0usize; 2];
     let mut peer_settled_at = [None; 2];
     let mut message_turns = 0usize;
@@ -622,7 +634,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
                     &MaintenanceTurn::new(Instant::now()),
                     |report| {
                         assert!(!report.interrupted);
-                        assert_eq!(report.deferred, 0);
+                        assert_eq!(report.deferred, 0, "{report:?}");
                     },
                 ))
             },
@@ -641,7 +653,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
                     &MaintenanceTurn::new(Instant::now()),
                     |report| {
                         assert!(!report.interrupted);
-                        assert_eq!(report.deferred, 0);
+                        assert_eq!(report.deferred, 0, "{report:?}");
                     },
                 ))
             },
@@ -681,7 +693,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
     assert_eq!(reports, 0, "a refused source produced a fake report");
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), before_checkpoint);
     assert_source_untouched(&fixture);
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, completed);
     drop(owner);
 
     // Use the production entry point again, retaining this pool and cursor.
@@ -722,7 +734,11 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
         finished,
         "released checkpoint ownership must not pin catch-up"
     );
-    assert_eq!(repaired, 5, "do not replay the four completed repairs");
+    assert_eq!(
+        repaired,
+        9 - completed,
+        "do not replay the completed repairs"
+    );
     assert_source_untouched(&fixture);
     assert_committed_bundles(&fixture, 9);
 }
@@ -1133,12 +1149,15 @@ fn gh383_populated_maintenance_paces_cpu_and_reaches_old_orphan() {
                     "populated retention thread exceeded 35% of one core: {cpu_ms} / {wall_ms} ms"
                 );
                 loop {
+                    // A stop between writing and committing leaves the commit
+                    // to the next start, so wait for the commit as well.
                     let copies = walkdir::WalkDir::new(&fixture.config.storage_root)
                         .follow_links(false)
                         .into_iter()
                         .map(Result::unwrap)
                         .filter(|entry| entry.file_type().is_file())
                         .filter(|entry| entry.file_name().to_string_lossy().ends_with("__9128.md"))
+                        .filter(|entry| committed_blob(entry.path()).status.success())
                         .count();
                     if copies == 3 {
                         break;

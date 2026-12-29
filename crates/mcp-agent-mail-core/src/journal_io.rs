@@ -11,10 +11,18 @@
 //! authority. Callers must serialize appenders, sync the file, sync the directory,
 //! and recheck bindings before issuing a durable receipt. Nothing is deleted.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
+
+/// Part of every refusal of a journal that has a second hard link. Only a
+/// person can end that state, so no caller should advise to try again.
+pub const LINKED_JOURNAL: &str = "is also linked under another name";
 
 /// Access to one journal entry. No mode truncates existing contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +41,40 @@ pub struct JournalDirectory {
     directory_name: String,
     root: File,
     directory: File,
+}
+
+/// Files that [`sync_together`] syncs at a time. Eight end in about a quarter
+/// of the time they take one after another, and 16 or 32 are hardly faster.
+const SYNCED_TOGETHER: usize = 8;
+
+/// Sync every staged file, several at a time. `Ok` means all of them.
+fn sync_together(staged: &[(&str, String, File)]) -> io::Result<()> {
+    let next = AtomicUsize::new(0);
+    let sync_rest = || -> io::Result<()> {
+        while let Some((_, _, file)) = staged.get(next.fetch_add(1, Ordering::Relaxed)) {
+            file.sync_all()?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        // This thread syncs too, so a helper that cannot start costs only time.
+        let helpers: Vec<_> = (1..staged.len().min(SYNCED_TOGETHER))
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .name("journal-sync".to_string())
+                    .spawn_scoped(scope, sync_rest)
+                    .ok()
+            })
+            .collect();
+        let mut synced = sync_rest();
+        for helper in helpers {
+            let helped = helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            synced = synced.and(helped);
+        }
+        synced
+    })
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -104,7 +146,7 @@ impl JournalDirectory {
                 return Err(error);
             }
         };
-        check_regular_single_link(&file)?;
+        self.check_own_file(name, &file)?;
         self.validate_file(name, &file)?;
         if mode != JournalFileMode::Read {
             crate::disk::set_private_writable_file_permissions(&file)?;
@@ -117,11 +159,32 @@ impl JournalDirectory {
     pub fn validate_file(&self, name: &str, file: &File) -> io::Result<()> {
         validate_entry_name(name)?;
         self.validate_binding()?;
-        check_regular_single_link(file)?;
+        self.check_own_file(name, file)?;
         let named = open_file_at(&self.directory, name, JournalFileMode::Read)
             .map_err(|error| binding_error(&error))?;
-        check_regular_single_link(&named)?;
+        self.check_own_file(name, &named)?;
         require_same_file(file, &named)
+    }
+
+    /// A journal must be a regular file with no second name: a write or a
+    /// changed permission would reach whatever the other name belongs to.
+    fn check_own_file(&self, name: &str, file: &File) -> io::Result<()> {
+        match links_of_regular_file(file)? {
+            1 => Ok(()),
+            0 => Err(invalid(
+                "journal entry does not have exactly one filesystem link",
+            )),
+            _ => {
+                let folder = self.root_path.join(&self.directory_name);
+                Err(invalid(&format!(
+                    "{} {LINKED_JOURNAL}, so writing it would change that file as well. \
+                     Stop the server, copy the folder {} so that every file in it is one of \
+                     its own (`cp -a` does that), and put the copy in its place",
+                    folder.join(name).display(),
+                    folder.display()
+                )))
+            }
+        }
     }
 
     /// Sync the retained Unix directory handles, not a freshly resolved path.
@@ -131,9 +194,91 @@ impl JournalDirectory {
         #[cfg(unix)]
         {
             self.directory.sync_all()?;
-            self.root.sync_all()?;
+            self.sync_name()?;
         }
         self.validate_binding()
+    }
+
+    /// Flush this directory's own name in its parent, once per process.
+    ///
+    /// Until then a crash can lose a new directory with everything in it. No
+    /// write inside the directory undoes that flush, and callers hold a lock
+    /// that every receipt of the mailbox waits for (br-kp1in.13).
+    #[cfg(unix)]
+    fn sync_name(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        static SYNCED: Mutex<BTreeSet<([u64; 4], std::time::SystemTime)>> =
+            Mutex::new(BTreeSet::new());
+        let synced = || SYNCED.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let (root, directory) = (self.root.metadata()?, self.directory.metadata()?);
+        // A recreated directory can get the inode of the one before it, but
+        // not its creation time. Without one, flush every time.
+        let name = directory.created().ok().map(|created| {
+            let inodes = [root.dev(), root.ino(), directory.dev(), directory.ino()];
+            (inodes, created)
+        });
+        if name.as_ref().is_some_and(|name| synced().contains(name)) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        NAME_SYNCS.with(|count| count.set(count.get() + 1));
+        self.root.sync_all()?;
+        if let Some(name) = name {
+            synced().insert(name);
+        }
+        Ok(())
+    }
+
+    /// Durably publish immutable bytes for a caller-owned record ID. The caller
+    /// serializes publications for each name and reserves its ".pending" sibling.
+    /// Reuse the verified prefix of an interrupted write so repeated storage
+    /// failures leave at most one staging file for this record. A conflicting
+    /// stage or final record is preserved for inspection.
+    pub fn publish_immutable(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        validate_entry_name(name)?;
+        let verify_final = || -> io::Result<bool> {
+            let file = match self.open_file(name, JournalFileMode::Read) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let mut prior = Vec::new();
+            (&file)
+                .take(bytes.len() as u64 + 1)
+                .read_to_end(&mut prior)?;
+            if prior != bytes {
+                return Err(invalid("conflicting immutable journal record"));
+            }
+            self.sync()?;
+            self.validate_file(name, &file)?;
+            Ok(true)
+        };
+        if verify_final()? {
+            return Ok(());
+        }
+
+        let stage = format!(".{name}.pending");
+        let mut file = self.open_file(&stage, JournalFileMode::Lock)?;
+        let mut prefix = Vec::new();
+        (&mut file)
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut prefix)?;
+        if !bytes.starts_with(&prefix) {
+            return Err(invalid("conflicting immutable journal staging file"));
+        }
+        // The read cursor is at EOF. Append only the missing bytes.
+        file.write_all(&bytes[prefix.len()..])?;
+        file.sync_all()?;
+        self.validate_file(&stage, &file)?;
+        if !verify_final()? {
+            rename_file_at(&self.directory, &stage, name)?;
+            self.sync()?;
+            self.validate_file(name, &file)?;
+        }
+        Ok(())
     }
 
     /// Publish a complete replacement through retained directory handles.
@@ -147,47 +292,75 @@ impl JournalDirectory {
         name: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
+        let (temporary_name, mut file) = self.create_temporary(name)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        self.replace_with(name, &temporary_name, &file)?;
+        self.sync()?;
+        self.validate_file(name, &file)
+    }
+
+    /// [`Self::atomic_write`] for several complete entries with one directory
+    /// sync. Every file is synced before the first rename. A failure or crash
+    /// leaves each entry either old or new, so the caller must already have
+    /// recorded which contents are allowed.
+    pub fn atomic_write_all(&self, entries: &[(&str, &[u8])]) -> io::Result<()> {
+        use std::io::Write as _;
+
+        let mut staged = Vec::with_capacity(entries.len());
+        for (name, bytes) in entries {
+            let (temporary_name, mut file) = self.create_temporary(name)?;
+            file.write_all(bytes)?;
+            staged.push((*name, temporary_name, file));
+        }
+        sync_together(&staged)?;
+        for (name, temporary_name, file) in &staged {
+            self.replace_with(name, temporary_name, file)?;
+        }
+        self.sync()?;
+        for (name, _, file) in &staged {
+            self.validate_file(name, file)?;
+        }
+        Ok(())
+    }
+
+    /// Claim a new private temporary file for a replacement of `name`.
+    fn create_temporary(&self, name: &str) -> io::Result<(String, File)> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         validate_entry_name(name)?;
         self.validate_binding()?;
-        match self.open_file(name, JournalFileMode::Read) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut temporary = None;
+        self.check_replaceable(name)?;
         for _ in 0..128 {
             let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let temporary_name = format!(".{name}.{}.{nonce}.pending", std::process::id());
             match self.open_file(&temporary_name, JournalFileMode::CreateNew) {
-                Ok(file) => {
-                    temporary = Some((temporary_name, file));
-                    break;
-                }
+                Ok(file) => return Ok((temporary_name, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
-        let (temporary_name, mut file) = temporary.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "could not claim a new recovery checkpoint temporary file",
-            )
-        })?;
-        write(&mut file)?;
-        file.sync_all()?;
-        self.validate_file(&temporary_name, &file)?;
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not claim a new recovery checkpoint temporary file",
+        ))
+    }
+
+    /// Rename a synced temporary file over `name`. The caller syncs the directory.
+    fn replace_with(&self, name: &str, temporary_name: &str, file: &File) -> io::Result<()> {
+        self.validate_file(temporary_name, file)?;
         // Recheck a previously absent destination too. A rename replaces a
         // symlink rather than following it, but authority loss is still an
         // error, not permission to discard another actor's replacement.
+        self.check_replaceable(name)?;
+        rename_file_at(&self.directory, temporary_name, name)
+    }
+
+    fn check_replaceable(&self, name: &str) -> io::Result<()> {
         match self.open_file(name, JournalFileMode::Read) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
-        rename_file_at(&self.directory, &temporary_name, name)?;
-        self.sync()?;
-        self.validate_file(name, &file)
     }
 
     /// The absolute spelling frozen when this directory was opened.
@@ -203,6 +376,11 @@ impl JournalDirectory {
             .map_err(|error| binding_error(&error))?;
         require_same_file(&self.directory, &directory)
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static NAME_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn binding_error(error: &io::Error) -> io::Error {
@@ -224,7 +402,50 @@ fn require_same_file(left: &File, right: &File) -> io::Result<()> {
     }
 }
 
-fn check_regular_single_link(file: &File) -> io::Result<()> {
+/// Create missing mailbox directories relative to retained parent handles.
+/// Existing entries are never chmodded. The caller checks each component's
+/// ownership policy before the walk can create anything beneath it.
+pub(crate) fn prepare_mailbox_tree(
+    path: &Path,
+    validate: impl Fn(&Path, &std::fs::Metadata) -> io::Result<()>,
+) -> io::Result<()> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid(
+            "mailbox path must be absolute without parent traversal",
+        ));
+    }
+    let mut current = PathBuf::new();
+    let mut parent = None;
+    for part in path.components() {
+        current.push(part);
+        let Component::Normal(name) = part else {
+            continue;
+        };
+        let next = if crate::disk::is_trusted_system_directory_alias(&current) {
+            open_root(&current)?
+        } else {
+            let directory = match parent {
+                Some(handle) => handle,
+                None => open_root(
+                    current
+                        .parent()
+                        .ok_or_else(|| invalid("missing volume root"))?,
+                )?,
+            };
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 mailbox path"))?;
+            open_directory_at(&directory, name, true)?
+        };
+        validate(&current, &next.metadata()?)?;
+        parent = Some(next);
+    }
+    let leaf = parent.ok_or_else(|| invalid("mailbox cannot be a volume root"))?;
+    require_same_file(&leaf, &open_root(path)?)
+}
+
+/// How many names `file` has. It must be a regular one.
+fn links_of_regular_file(file: &File) -> io::Result<u64> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(invalid("journal entry is not a regular file"));
@@ -243,13 +464,8 @@ fn check_regular_single_link(file: &File) -> io::Result<()> {
         crate::disk::windows_file_link_count(file)?
     };
     #[cfg(not(any(unix, windows)))]
-    let links = 0;
-    if links != 1 {
-        return Err(invalid(
-            "journal entry does not have exactly one filesystem link",
-        ));
-    }
-    Ok(())
+    let links: u64 = 0;
+    Ok(links)
 }
 
 #[cfg(unix)]
@@ -402,6 +618,34 @@ mod tests {
     const DIRECTORY: &str = "degraded_intents";
 
     #[test]
+    fn immutable_publication_resumes_one_stage_and_preserves_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        let dir = journal.directory_path();
+        let stage = dir.join(".record.json.pending");
+        let destination = dir.join("record.json");
+        std::fs::write(&stage, b"partial ").unwrap();
+        for _ in 0..3 {
+            assert!(journal.publish_immutable("record.json", b"other").is_err());
+            assert_eq!(std::fs::read(&stage).unwrap(), b"partial ");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert!(!destination.exists());
+        }
+        let bytes = b"partial record\n";
+        journal.publish_immutable("record.json", bytes).unwrap();
+        journal.publish_immutable("record.json", bytes).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(
+            journal
+                .publish_immutable("record.json", b"changed")
+                .is_err()
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
     fn read_only_open_does_not_create_missing_authority() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -411,6 +655,27 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_name_is_flushed_once_until_the_directory_is_recreated() {
+        let root = tempfile::tempdir().unwrap();
+        let flushes_for_a_write = |create: bool| {
+            NAME_SYNCS.with(|count| count.set(0));
+            JournalDirectory::open(root.path(), DIRECTORY, create)
+                .unwrap()
+                .atomic_write("entry", |file| file.write_all(b"x"))
+                .unwrap();
+            NAME_SYNCS.with(std::cell::Cell::get)
+        };
+        assert_eq!(flushes_for_a_write(true), 1);
+        assert_eq!(flushes_for_a_write(true), 0);
+        assert_eq!(flushes_for_a_write(false), 0);
+
+        std::fs::rename(root.path().join(DIRECTORY), root.path().join("moved")).unwrap();
+        assert_eq!(flushes_for_a_write(true), 1);
+        assert_eq!(flushes_for_a_write(true), 0);
     }
 
     #[test]
@@ -460,6 +725,58 @@ mod tests {
     }
 
     #[test]
+    fn entries_written_together_are_all_replaced_or_all_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        let read = |name: &str| std::fs::read(journal.directory_path().join(name)).unwrap();
+        journal
+            .atomic_write("a.json", |file| file.write_all(b"old a"))
+            .unwrap();
+        journal
+            .atomic_write_all(&[("a.json", b"new a"), ("b.json", b"new b")])
+            .unwrap();
+        assert_eq!(
+            (read("a.json"), read("b.json")),
+            (b"new a".to_vec(), b"new b".to_vec())
+        );
+
+        // A second link makes b.json somebody else's file too.
+        std::fs::hard_link(
+            journal.directory_path().join("b.json"),
+            root.path().join("other-link"),
+        )
+        .unwrap();
+        journal
+            .atomic_write_all(&[("a.json", b"newer a"), ("b.json", b"newer b")])
+            .unwrap_err();
+        assert_eq!(
+            (read("a.json"), read("b.json")),
+            (b"new a".to_vec(), b"new b".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_batch_larger_than_one_round_of_syncs_is_written_completely() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        let names: Vec<_> = (0..2 * SYNCED_TOGETHER + 3)
+            .map(|entry| format!("{entry}.json"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (&**name, name.as_bytes()))
+            .collect();
+        journal.atomic_write_all(&entries).unwrap();
+        for (name, bytes) in entries {
+            assert_eq!(
+                std::fs::read(journal.directory_path().join(name)).unwrap(),
+                bytes
+            );
+        }
+        journal.atomic_write_all(&[]).unwrap();
+    }
+
+    #[test]
     fn names_cannot_escape_or_select_alternate_streams_or_devices() {
         for name in [
             "",
@@ -502,7 +819,13 @@ mod tests {
             JournalFileMode::Lock,
             JournalFileMode::Append,
         ] {
-            assert!(journal.open_file("alias", mode).is_err());
+            let refusal = journal.open_file("alias", mode).unwrap_err().to_string();
+            let alias = root.path().join(DIRECTORY).join("alias");
+            assert!(refusal.contains(LINKED_JOURNAL), "{refusal}");
+            assert!(
+                refusal.starts_with(&alias.display().to_string()),
+                "{refusal}"
+            );
         }
         assert_eq!(std::fs::read(&outside).unwrap(), b"must remain unchanged");
     }

@@ -3389,6 +3389,71 @@ fn macros_start_session_json_smoke() {
         value["inbox"].is_array(),
         "expected inbox array in start-session response"
     );
+    assert!(value["agent"].get("registration_token").is_none());
+    assert_eq!(value["agent"]["registration_token_returned"], false);
+}
+
+#[test]
+fn macros_save_tokens_privately_before_rendering_all_formats() {
+    let env = TestEnv::new();
+    let project = env.hostile_repo().to_str().unwrap();
+    let vars = env.isolated_env();
+    let run = |args: &[&str]| run_am_hermetic(&vars, Some(env.hostile_repo()), args);
+    for verb in ["start-session", "prepare-thread"] {
+        for format in ["json", "toon", "table"] {
+            for show in [false, true] {
+                let name = format!("{verb}-{format}-{show}");
+                let mut args = vec![
+                    "macros",
+                    verb,
+                    "--project",
+                    project,
+                    "--program",
+                    "codex-cli",
+                    "--model",
+                    "test",
+                    "--agent-name",
+                    &name,
+                    "--format",
+                    format,
+                ];
+                if verb == "prepare-thread" {
+                    args.extend(["--thread-id", "test-thread"]);
+                }
+                if show {
+                    args.push("--show-token");
+                }
+                let out = run(&args);
+                assert!(out.status.success(), "{verb} failed in {format}");
+                let token = stored_registration_token(&env, &name);
+                assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).contains(&token),
+                    show,
+                    "{verb} in {format}"
+                );
+                if format == "json" && !show {
+                    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert!(value["agent"].get("registration_token").is_none());
+                    assert_eq!(value["agent"]["registration_token_returned"], false);
+                }
+                // A second process must be able to use the privately saved
+                // credential even when it was omitted from the macro output.
+                let revoked = run(&[
+                    "agents",
+                    "revoke-token",
+                    "--project",
+                    project,
+                    "--agent",
+                    &name,
+                    "--json",
+                ]);
+                assert!(revoked.status.success(), "missing saved token for {name}");
+                assert!(!String::from_utf8_lossy(&revoked.stdout).contains(&token));
+                assert!(!String::from_utf8_lossy(&revoked.stderr).contains(&token));
+            }
+        }
+    }
 }
 
 #[test]
@@ -4553,12 +4618,17 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
         &format!("sqlite:///{}", forbidden_local_db.display()),
     );
 
-    for command in ["register", "create"] {
+    for (family, command) in [
+        ("agents", "register"),
+        ("agents", "create"),
+        ("macros", "start-session"),
+        ("macros", "prepare-thread"),
+    ] {
         for format in ["table", "json", "toon"] {
             for show_token in [false, true] {
                 let name = format!("output-{command}-{format}-{show_token}");
                 let mut args = vec![
-                    "agents",
+                    family,
                     command,
                     "--project",
                     project,
@@ -4571,6 +4641,9 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                     "--format",
                     format,
                 ];
+                if command == "prepare-thread" {
+                    args.extend(["--thread-id", "test-thread"]);
+                }
                 if show_token {
                     args.push("--show-token");
                 }
@@ -4591,8 +4664,10 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                     .collect();
                 assert_eq!(records.len(), 1, "the CLI persisted this exact identity");
                 let (path, state) = &records[0];
-                let token = state["sender_token"].as_str().expect("saved sender token");
-                assert!(!token.is_empty());
+                let token = state["sender_token"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .expect("saved nonempty sender token");
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -4608,8 +4683,17 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                 assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
                 if format == "json" {
                     let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    let payload = if family == "macros" {
+                        &payload["agent"]
+                    } else {
+                        &payload
+                    };
                     if show_token {
-                        assert_eq!(payload["registration_token"], token);
+                        assert!(
+                            payload["registration_token"]
+                                .as_str()
+                                .is_some_and(|echo| echo == token)
+                        );
                     } else {
                         assert!(payload.get("registration_token").is_none());
                         assert_eq!(payload["registration_token_returned"], false);
@@ -6533,8 +6617,9 @@ fn doctor_check_on_migrated_db_passes() {
     let env = TestEnv::new();
     init_cli_schema(&env.db_path);
 
+    // The check reads the client configs in the home folder, so it gets its own.
     let out = run_am(
-        &env.base_env(),
+        &env.isolated_env(),
         Some(env.tmp.path()),
         &["doctor", "check"],
         None,
@@ -6644,7 +6729,7 @@ fn doctor_check_json_mode() {
     init_cli_schema(&env.db_path);
 
     let out = run_am(
-        &env.base_env(),
+        &env.isolated_env(),
         Some(env.tmp.path()),
         &["doctor", "check", "--json"],
         None,
@@ -6726,12 +6811,17 @@ fn doctor_check_verbose_shows_details() {
     init_cli_schema(&env.db_path);
 
     let out = run_am(
-        &env.base_env(),
+        &env.isolated_env(),
         Some(env.tmp.path()),
         &["doctor", "check", "--verbose"],
         None,
     );
-    assert!(out.status.success(), "expected success");
+    assert!(
+        out.status.success(),
+        "expected success\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("Primary issue:") || stdout.contains("Summary:"),
@@ -7520,13 +7610,18 @@ fn reservation_history_real_server_reads_over_snapshot_row_limit_without_local_a
 fn reservation_history_real_server_byte_pages_remain_immutable_between_requests() {
     let reason = "x".repeat(20_000);
     let (env, project, slug) = reservation_history_fixture(301, &reason);
-    let writer = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
+    let open_writer =
+        || mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
     // Put the two leases that will change after page zero near the end of the
     // captured order, beyond both the byte boundary and the usual row boundary.
-    writer.execute_raw(
+    // Closed again before the server starts: its first start empties the
+    // write-ahead file, and the pinned engine then waits for everybody else.
+    let preparer = open_writer();
+    preparer.execute_raw(
         "BEGIN; UPDATE file_reservations SET agent_id=1, released_ts=NULL WHERE id IN (300,301); \
          DELETE FROM file_reservation_releases WHERE reservation_id IN (300,301); COMMIT",
     ).unwrap();
+    preparer.close_sync().unwrap();
     let port = unused_loopback_port();
     let _server = reservation_read_start_server(&env, port);
     reservation_read_assert_snapshot_limit(port, &slug);
@@ -7563,6 +7658,7 @@ fn reservation_history_real_server_byte_pages_remain_immutable_between_requests(
 
     // Same total count, different membership and lease state: a count check or
     // independent offset reads would silently mix these two database versions.
+    let writer = open_writer();
     writer.execute_raw(
         "BEGIN IMMEDIATE; \
          INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (300,1800000000000000); \
@@ -9080,7 +9176,8 @@ fn reservation_server_reads_escape_project_paths_and_use_explicit_client_token()
                     "project component lost {encoded}: {uri}"
                 );
             }
-            assert!(uri.ends_with("?format=json"));
+            // AGENT_NAME selects the agent, so only that identity is asked for.
+            assert!(uri.ends_with("?format=json&agent=RusticGlen"), "{uri}");
             assert_eq!(
                 uri.matches('?').count(),
                 1,
@@ -10349,20 +10446,12 @@ fn check_explicit_sender_token_mode(direct_registration: bool) {
     } else {
         &identity["agent"]
     };
-    let registration_token = if direct_registration {
-        assert!(agent.get("registration_token").is_none());
-        assert_eq!(agent["registration_token_returned"], false);
-        let token = stored_registration_token(&env, "BlueLake");
-        assert!(!String::from_utf8_lossy(&registration.stdout).contains(&token));
-        assert!(!String::from_utf8_lossy(&registration.stderr).contains(&token));
-        token
-    } else {
-        agent["registration_token"]
-            .as_str()
-            .expect("real registration token")
-            .to_string()
-    };
+    assert!(agent.get("registration_token").is_none());
+    assert_eq!(agent["registration_token_returned"], false);
+    let registration_token = stored_registration_token(&env, "BlueLake");
     let token = registration_token.as_str();
+    assert!(!String::from_utf8_lossy(&registration.stdout).contains(token));
+    assert!(!String::from_utf8_lossy(&registration.stderr).contains(token));
     let send = [
         "mail",
         "send",
@@ -11853,6 +11942,159 @@ fn doctor_repair_dry_run_exits_zero() {
         "expected success for doctor repair --dry-run\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn doctor_repair_project_scoped_cli_e2e_and_fail_closed_limits() {
+    let env = TestEnv::new();
+    init_cli_schema(&env.db_path);
+
+    let alpha_dir = env.tmp.path().join("alpha");
+    let beta_dir = env.tmp.path().join("beta");
+    std::fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+    std::fs::create_dir_all(&beta_dir).expect("mkdir beta");
+
+    let beta_archive_file = env
+        .storage_root
+        .join("projects/beta-proj/messages/2026/12/msg.md");
+    std::fs::create_dir_all(beta_archive_file.parent().unwrap()).expect("mkdir beta archive");
+    std::fs::write(&beta_archive_file, b"beta archive immutable bytes\n")
+        .expect("write beta archive");
+
+    {
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(env.db_path.display().to_string())
+            .expect("open seeded db");
+        conn.execute_raw("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        conn.execute_raw(
+            "INSERT OR REPLACE INTO db_identity (singleton, generation_id) VALUES (0, 'e2e-gh432-gen');",
+        )
+        .expect("seed db_identity");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'alpha-proj', ?, 100)",
+            &[mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                alpha_dir.display().to_string(),
+            )],
+        )
+        .expect("insert alpha");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (2, 'beta-proj', ?, 200)",
+            &[mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                beta_dir.display().to_string(),
+            )],
+        )
+        .expect("insert beta");
+        conn.execute_raw(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES \
+             (1, 1, 'AlphaOne', 'codex', 'gpt-5', 'alpha', 100, 100), \
+             (2, 2, 'BetaOne', 'codex', 'gpt-5', 'beta', 200, 200);",
+        )
+        .expect("insert agents");
+        conn.execute_raw(
+            "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES \
+             (90001, 1, 'to'), \
+             (90002, 2, 'to');",
+        )
+        .expect("insert dangling recipients in both projects");
+    }
+
+    // 1. Empty selector must fail closed (exit 2) without widening.
+    let empty_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "", "--yes", "--json"],
+        None,
+    );
+    assert_eq!(empty_out.status.code(), Some(2));
+    let empty_json: serde_json::Value =
+        serde_json::from_slice(&empty_out.stdout).expect("empty selector json");
+    assert_eq!(empty_json["status"], "refused");
+    assert_eq!(empty_json["widened_scope"], false);
+    assert_eq!(empty_json["implicit_unscoped_retry"], false);
+    assert_eq!(empty_json["limits"][0]["kind"], "empty_project_selector");
+
+    // 2. Unknown selector fails closed (exit 2) without widening.
+    let unknown_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "missing-proj", "--yes", "--json"],
+        None,
+    );
+    assert_eq!(unknown_out.status.code(), Some(2));
+    let unknown_json: serde_json::Value =
+        serde_json::from_slice(&unknown_out.stdout).expect("unknown selector json");
+    assert_eq!(
+        unknown_json["limits"][0]["kind"],
+        "unknown_project_selector"
+    );
+    assert_eq!(unknown_json["widened_scope"], false);
+    assert_eq!(unknown_json["implicit_unscoped_retry"], false);
+
+    // 3. Dry-run and apply on alpha-proj repairs ONLY alpha-proj, leaving beta-proj untouched.
+    let dry_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "alpha-proj", "--dry-run", "--json"],
+        None,
+    );
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry_out.stdout).expect("dry-run json");
+    assert_eq!(dry_json["status"], "ok");
+    assert_eq!(dry_json["summary"]["deleted_dangling_recipients"], 1);
+    assert_eq!(
+        dry_json["out_of_scope_untouched"]["other_project_dangling_recipients"],
+        1
+    );
+
+    let apply_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "alpha-proj", "--yes", "--json"],
+        None,
+    );
+    assert!(
+        apply_out.status.success(),
+        "apply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&apply_out.stdout),
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: serde_json::Value =
+        serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(apply_json["status"], "ok");
+    assert_eq!(apply_json["summary"]["deleted_dangling_recipients"], 1);
+    assert_eq!(apply_json["widened_scope"], false);
+    assert_eq!(apply_json["implicit_unscoped_retry"], false);
+
+    let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(env.db_path.display().to_string())
+        .expect("reopen db");
+    let alpha_rem: i64 = conn
+        .query_sync(
+            "SELECT COUNT(*) FROM message_recipients WHERE message_id = 90001",
+            &[],
+        )
+        .unwrap()[0]
+        .get_as(0)
+        .unwrap();
+    let beta_rem: i64 = conn
+        .query_sync(
+            "SELECT COUNT(*) FROM message_recipients WHERE message_id = 90002",
+            &[],
+        )
+        .unwrap()[0]
+        .get_as(0)
+        .unwrap();
+    assert_eq!(alpha_rem, 0, "alpha dangling recipient should be repaired");
+    assert_eq!(beta_rem, 1, "beta dangling recipient must remain untouched");
+    assert_eq!(
+        std::fs::read(&beta_archive_file).expect("read beta archive"),
+        b"beta archive immutable bytes\n"
     );
 }
 

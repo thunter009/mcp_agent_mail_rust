@@ -23,7 +23,7 @@ pub const ECOSYSTEM_CLIENT_DEADLINE_MS: u64 = 30_000;
 /// Ordering invariant (br-ovy6e):
 ///
 /// ```text
-/// DB_RUNTIME_BUSY_TIMEOUT_MS (20s)
+/// DB_RUNTIME_BUSY_TIMEOUT_MS (15s)
 ///     < ECOSYSTEM_CLIENT_DEADLINE_MS (30s)
 ///     < dispatch deadline + busy-work hard grace
 ///       (server AM_DISPATCH_HARD_GRACE_SECS, default +30s)
@@ -32,13 +32,14 @@ pub const ECOSYSTEM_CLIENT_DEADLINE_MS: u64 = 30_000;
 /// A lock-contended query must give up while its dispatch is still attached,
 /// so the blocking thread surfaces an attributed error and exits instead of
 /// sleeping inside SQLite past the point where the dispatch layer zombifies
-/// it. The 10s gap below the client deadline leaves headroom for the DB
-/// layer's own MVCC retry backoff before the caller times out.
+/// it. The gap below the client deadline has to hold everything else a write
+/// waits for in the same request: its place in this process's writer line and
+/// the activity update before it (checked in the DB crate, br-x6ufn).
 ///
 /// Maintenance paths (WAL checkpoint, vacuum, one-shot archive
 /// reconstruction) run off the request path and deliberately keep their own,
 /// longer timeouts.
-pub const DB_RUNTIME_BUSY_TIMEOUT_MS: u64 = 20_000;
+pub const DB_RUNTIME_BUSY_TIMEOUT_MS: u64 = 15_000;
 
 // Compile-time guard for the ordering invariant documented above.
 const _: () = assert!(
@@ -734,8 +735,8 @@ pub struct Config {
     /// that wedged startup; ts2: 859K rows / 3.36 GB corrupted `SQLite`). `0`
     /// disables the ceiling.
     pub atc_experience_max_rows: i64,
-    /// Cadence (seconds) for the background ATC experience-ceiling sweep. `0`
-    /// disables the periodic sweep (the ceiling is then never enforced).
+    /// Seconds between background ATC age and row-ceiling sweeps. Zero
+    /// disables periodic sweeps. The append-time row ceiling is independent.
     pub atc_retention_sweep_interval_secs: u64,
 
     // Write-behind queue (WBQ) tuning
@@ -1469,6 +1470,100 @@ fn matches_default_storage_root(storage_root: &Path) -> bool {
 /// Used when `ephemeral_root` is not explicitly configured.
 const DEFAULT_EPHEMERAL_BASE: &str = "/tmp/.am-ephemeral";
 
+// MCP workers, the tool cache and fresh DB pool configurations all load
+// configuration independently. Pin the isolated mailbox before starting any
+// of them. A request must never redirect another session's workers.
+static SERVER_EPHEMERAL_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+// Create one component at a time, before startup can create a lock, a DB
+// sidecar or a Git directory. A predictable name in a shared temp directory
+// is safe to reuse only under a trusted owner and a private final directory.
+fn prepare_ephemeral_directory(root: &Path) -> io::Result<()> {
+    crate::journal_io::prepare_mailbox_tree(root, |current, meta| {
+        #[cfg(not(unix))]
+        let _ = (current, meta);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // AM_EPHEMERAL_ROOT comes from the operator. Mounts above the
+            // selected base may be administered by a different account.
+            // The handle walk still refuses symlinks along the entire path.
+            let base = root.parent();
+            let system_temp =
+                base == Some(Path::new(DEFAULT_EPHEMERAL_BASE)) && current == Path::new("/tmp");
+            if !system_temp && Some(current) != base && current != root {
+                return Ok(());
+            }
+            let owned = meta.uid() == nix::unistd::geteuid().as_raw();
+            let private = owned && meta.mode() & 0o777 == 0o700;
+            let trusted_parent = (owned || meta.uid() == 0)
+                && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0);
+            if (current == root && !private) || !trusted_parent {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unsafe ephemeral storage at {}. Set AM_EPHEMERAL_ROOT to a private directory",
+                        current.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| {
+        // The system's own refusal names neither the folder nor the way out.
+        if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_some() {
+            unwritable_ephemeral_storage(root)
+        } else {
+            error
+        }
+    })
+}
+
+fn ephemeral_base(config: &Config) -> &Path {
+    config
+        .ephemeral_root
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_EPHEMERAL_BASE))
+}
+
+fn nearest_existing(path: &Path) -> &Path {
+    path.ancestors().find(|part| part.exists()).unwrap_or(path)
+}
+
+fn unwritable_ephemeral_storage(root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "this account cannot write the temporary mailbox folder {}. Set AM_EPHEMERAL_ROOT to a private directory",
+            nearest_existing(root).display()
+        ),
+    )
+}
+
+/// Refuse a temporary mailbox that this account cannot write.
+///
+/// The folder for them belongs to whoever used it first, so every other account
+/// on the machine needs to hear which folder it is and how to choose another
+/// (br-w3fz3).
+///
+/// Any other storage root passes unchecked. Nothing is created.
+pub fn check_ephemeral_storage_access(root: &Path, config: &Config) -> io::Result<()> {
+    if root.parent() != Some(ephemeral_base(config)) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use nix::unistd::{AccessFlags, access};
+
+        let needed = AccessFlags::W_OK | AccessFlags::X_OK;
+        if access(nearest_existing(root), needed).is_err() {
+            return Err(unwritable_ephemeral_storage(root));
+        }
+    }
+    Ok(())
+}
+
 /// Compute an isolated storage root for an ephemeral project.
 ///
 /// When a project's path is detected as ephemeral (under `/tmp`, `/dev/shm`,
@@ -1505,7 +1600,10 @@ pub fn compute_ephemeral_storage_root_with_env(
     use crate::ephemeral::{classify_ephemeral, resolve_ephemeral_class};
 
     // 1. Skip if the operator explicitly set a non-default storage root.
-    if !is_default_storage_root(&config.storage_root) {
+    if config.ephemeral_mode == crate::ephemeral::EphemeralMode::Deny
+        || config.server_mailbox_is_isolated()
+        || !matches_default_storage_root(&config.storage_root)
+    {
         return None;
     }
 
@@ -1518,15 +1616,15 @@ pub fn compute_ephemeral_storage_root_with_env(
     }
 
     // 3. Compute a deterministic hash of the project path.
-    let path_str = project_root.to_string_lossy();
+    let resolved = fs::canonicalize(project_root).ok();
+    let path_str = resolved
+        .as_deref()
+        .unwrap_or(project_root)
+        .to_string_lossy();
     let hash_hex = ephemeral_path_hash(&path_str);
 
     // 4. Build the isolated root.
-    let base = config
-        .ephemeral_root
-        .as_deref()
-        .unwrap_or_else(|| Path::new(DEFAULT_EPHEMERAL_BASE));
-    Some(base.join(&hash_hex))
+    Some(ephemeral_base(config).join(&hash_hex))
 }
 
 /// Compute a 12-character hex hash of a path string for ephemeral isolation.
@@ -2286,13 +2384,14 @@ impl Config {
             "ALLOW_ABSOLUTE_ATTACHMENT_PATHS",
             config.allow_absolute_attachment_paths,
         );
-        config.allow_ephemeral_projects_in_default_storage = env_bool(
-            "ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE",
-            config.allow_ephemeral_projects_in_default_storage,
-        );
+        // These settings select the mailbox just like STORAGE_ROOT. A checkout's
+        // .env must not be able to opt into sharing or choose the destination.
+        config.allow_ephemeral_projects_in_default_storage =
+            infra_env_value("ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE")
+                .is_some_and(|value| parse_bool(&value, false));
 
         // Ephemeral isolation
-        if let Some(v) = env_value("AM_EPHEMERAL_MODE") {
+        if let Some(v) = infra_env_value("AM_EPHEMERAL_MODE") {
             config.ephemeral_mode = crate::ephemeral::EphemeralMode::from_str_lossy(&v);
         }
         // Legacy compat: ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE=true → Deny mode
@@ -2301,7 +2400,7 @@ impl Config {
         {
             config.ephemeral_mode = crate::ephemeral::EphemeralMode::Deny;
         }
-        if let Some(v) = env_value("AM_EPHEMERAL_ROOT") {
+        if let Some(v) = infra_env_value("AM_EPHEMERAL_ROOT") {
             config.ephemeral_root = Some(std::path::PathBuf::from(
                 shellexpand::tilde(&v).into_owned(),
             ));
@@ -3157,6 +3256,9 @@ impl Config {
             config.database_url =
                 crate::disk::sqlite_url_from_path(&config.storage_root.join("storage.sqlite3"));
         }
+        if let Some(root) = SERVER_EPHEMERAL_ROOT.get() {
+            config.use_ephemeral_root(root);
+        }
 
         // ────────────────────────────────────────────────────────────
         // Test-mode guard (C2, br-99aih): if this process looks like it's
@@ -3173,6 +3275,115 @@ impl Config {
         guard_against_default_storage_root_in_test_mode(&config.storage_root);
 
         config
+    }
+
+    fn use_ephemeral_root(&mut self, root: &Path) {
+        self.storage_root = root.to_path_buf();
+        self.database_url = crate::disk::sqlite_url_from_path(&root.join("storage.sqlite3"));
+        self.notifications_signals_dir = root.join("signals");
+    }
+
+    /// A private server must never attach to or take over a different listener.
+    #[must_use]
+    pub fn server_mailbox_is_isolated(&self) -> bool {
+        SERVER_EPHEMERAL_ROOT.get() == Some(&self.storage_root)
+    }
+
+    /// Disabling automatic routing does not authorize a temporary project
+    /// to write to the operator's default mailbox. Sharing is a separate opt-in.
+    #[must_use]
+    pub fn project_requires_isolation(&self, project: &Path) -> bool {
+        use crate::ephemeral::{EphemeralMode, classify_ephemeral, std_env_lookup};
+        if self.allow_ephemeral_projects_in_default_storage
+            || self.server_mailbox_is_isolated()
+            || !matches_default_storage_root(&self.storage_root)
+        {
+            return false;
+        }
+        self.ephemeral_mode == EphemeralMode::Force
+            || classify_ephemeral(project, &std_env_lookup)
+                .0
+                .is_ephemeral()
+    }
+
+    /// Select the server mailbox and restrict new server files to their owner.
+    /// Call once in the executable before owner checks, setup or worker startup.
+    /// On Unix this tightens the process umask for the lifetime of the server.
+    /// Embedders retain their caller-supplied mailbox and creation policy.
+    pub fn isolate_server_mailbox(&mut self) -> io::Result<()> {
+        self.validate_user_env_authority()?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, umask};
+
+            // SQLite and Git create their own files. Restrict the initial inode
+            // mode, including sidecars, without chmod or a placeholder database
+            // that could mask a missing primary during recovery.
+            let private = Mode::S_IRWXG | Mode::S_IRWXO;
+            let inherited = umask(Mode::S_IRWXU | private);
+            umask(inherited | private);
+        }
+        if let Some(pinned) = SERVER_EPHEMERAL_ROOT.get() {
+            if pinned != &self.storage_root
+                || self.database_url
+                    != crate::disk::sqlite_url_from_path(&pinned.join("storage.sqlite3"))
+            {
+                return Err(io::Error::other("server already owns a different mailbox"));
+            }
+            return Ok(());
+        }
+        let Some(root) = compute_ephemeral_storage_root(&env::current_dir()?, self) else {
+            // A fresh XDG home needs its private directory before restart
+            // coordination or any SQL probe. Never infer permission to create
+            // the parent of a separately configured database.
+            if matches_default_storage_root(&self.storage_root)
+                && self.database_url
+                    == crate::disk::sqlite_url_from_path(&self.storage_root.join("storage.sqlite3"))
+                && !self.storage_root.try_exists()?
+                && !default_storage_root_refused_under_test_harness(&self.storage_root)
+            {
+                crate::journal_io::prepare_mailbox_tree(&self.storage_root, |_, _| Ok(()))?;
+            }
+            return Ok(());
+        };
+        self.validate_ephemeral_root(&root)?;
+        prepare_ephemeral_directory(&root)?;
+        let pinned = SERVER_EPHEMERAL_ROOT.get_or_init(|| root.clone());
+        if *pinned != root {
+            return Err(io::Error::other("server already owns a different mailbox"));
+        }
+        self.use_ephemeral_root(pinned);
+        Self::reset_cached();
+        Ok(())
+    }
+
+    fn validate_ephemeral_root(&self, root: &Path) -> io::Result<()> {
+        let default_url =
+            crate::disk::sqlite_url_from_path(&self.storage_root.join("storage.sqlite3"));
+        if self.database_url != default_url {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ephemeral launch with an explicit DATABASE_URL requires its own STORAGE_ROOT",
+            ));
+        }
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AM_EPHEMERAL_ROOT must be an absolute directory without parent traversal",
+            ));
+        }
+        let canonical = canonicalize_storage_root(root)?;
+        if canonical.starts_with(&self.storage_root) || self.storage_root.starts_with(&canonical) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ephemeral storage must be separate from the default mailbox",
+            ));
+        }
+        Ok(())
     }
 
     /// Return a clone of the globally cached configuration.
@@ -6184,16 +6395,10 @@ mod tests {
 
     /// Config fields whose only job is to feed another field during
     /// `from_env`; the knob works, the stored copy is informational.
-    const PARSE_TIME_ONLY_FIELDS: &[(&str, &str)] = &[
-        (
-            "cache_profile",
-            "AM_CACHE_PROFILE selects database_cache_budget_kb and the read-cache sizes in from_env",
-        ),
-        (
-            "allow_ephemeral_projects_in_default_storage",
-            "legacy alias folded into ephemeral_mode = Deny in from_env",
-        ),
-    ];
+    const PARSE_TIME_ONLY_FIELDS: &[(&str, &str)] = &[(
+        "cache_profile",
+        "AM_CACHE_PROFILE selects database_cache_budget_kb and the read-cache sizes in from_env",
+    )];
 
     #[test]
     fn dead_field_detector_flags_a_field_nothing_reads() {
@@ -8719,6 +8924,206 @@ fn after() { var("KEEP_AFTER"); }
     }
 
     // ── Ephemeral auto-reroute ───────────────────────────────────────
+
+    #[test]
+    fn ephemeral_server_pins_one_mailbox_for_every_worker() {
+        // Each server has its own process. Do not pin the test runner's cache.
+        const CHILD: &str = "AM_TEST_MAILBOX_CHILD";
+        if let Ok(case) = env::var(CHILD) {
+            check_server_mailbox_case(&case);
+            println!("verified mailbox {case}");
+            return;
+        }
+        for case in [
+            "auto", "force", "deny", "share", "explicit", "storage", "conflict",
+        ] {
+            let temp = tempfile::Builder::new()
+                .prefix("am-session-")
+                .tempdir()
+                .unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let mut child = std::process::Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::ephemeral_server_pins_one_mailbox_for_every_worker",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .current_dir(&home)
+                .env(CHILD, case)
+                .env("HOME", &home)
+                .env("TMPDIR", &home)
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("AM_EPHEMERAL_ROOT", home.join("private"));
+            if case == "share" {
+                // This child is still a Cargo test binary. Its entire HOME
+                // and XDG tree above belong to this private fixture.
+                child.env("AM_ALLOW_HOME_STORAGE_ROOT", "1");
+                child.env("ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE", "1");
+            } else if matches!(case, "deny" | "force") {
+                child.env("AM_EPHEMERAL_MODE", case);
+            }
+            if matches!(case, "explicit" | "storage") {
+                child.env("STORAGE_ROOT", home.join("archive"));
+            }
+            if matches!(case, "explicit" | "conflict") {
+                child.env(
+                    "DATABASE_URL",
+                    crate::disk::sqlite_url_from_path(&home.join("other.sqlite3")),
+                );
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains(&format!("verified mailbox {case}")),
+                "isolated server case {case} failed: {output:?}"
+            );
+        }
+    }
+
+    fn check_server_mailbox_case(case: &str) {
+        let mut config = Config::get();
+        let mut original = config.clone();
+        let base = env::current_dir().unwrap().join("private");
+        if case == "conflict" {
+            let err = config.isolate_server_mailbox().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(!base.exists());
+            assert!(!original.storage_root.exists());
+            return;
+        }
+        // Only this fixture's subprocess changes its creation mask.
+        #[cfg(unix)]
+        nix::sys::stat::umask(nix::sys::stat::Mode::empty());
+        config.isolate_server_mailbox().unwrap();
+        config.isolate_server_mailbox().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let file = std::fs::File::create_new("new-mailbox-file").unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        if matches!(case, "deny" | "share" | "explicit" | "storage") {
+            assert_eq!(config.storage_root, original.storage_root);
+            assert_eq!(config.database_url, original.database_url);
+            assert!(!config.server_mailbox_is_isolated());
+            assert_eq!(config.project_requires_isolation(&base), case == "deny");
+            assert!(!base.exists());
+            if case == "share" {
+                assert!(config.storage_root.is_dir());
+                assert!(!config.storage_root.join("storage.sqlite3").exists());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let mode = config.storage_root.metadata().unwrap().mode();
+                    assert_eq!(mode & 0o777, 0o700);
+                }
+            }
+            return;
+        }
+        assert!(config.server_mailbox_is_isolated());
+        assert_eq!(config.storage_root.parent(), Some(base.as_path()));
+        assert!(!original.storage_root.exists());
+        assert_eq!(
+            config.notifications_signals_dir,
+            config.storage_root.join("signals")
+        );
+        assert_eq!(
+            config.database_url,
+            crate::disk::sqlite_url_from_path(&config.storage_root.join("storage.sqlite3"))
+        );
+        assert_eq!(Config::get().storage_root, config.storage_root);
+        Config::reset_cached();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(Config::get().storage_root, config.storage_root);
+                    assert_eq!(Config::from_env().database_url, config.database_url);
+                });
+            }
+        });
+        assert!(original.isolate_server_mailbox().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_server_rejects_unsafe_storage_and_resolves_aliases() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let root = home.join("default");
+        let config = Config {
+            storage_root: root.clone(),
+            database_url: crate::disk::sqlite_url_from_path(&root.join("storage.sqlite3")),
+            ..Config::default()
+        };
+        for unsafe_path in [
+            root.join("sub"),
+            home.clone(),
+            home.join("../other"),
+            PathBuf::from("relative"),
+        ] {
+            assert!(config.validate_ephemeral_root(&unsafe_path).is_err());
+        }
+        let alias = home.join("alias");
+        symlink(&home, &alias).unwrap();
+        assert!(prepare_ephemeral_directory(&alias.join("new")).is_err());
+        assert!(!home.join("new").exists());
+        let safe = home.join("new/private");
+        prepare_ephemeral_directory(&safe).unwrap();
+        assert_eq!(safe.metadata().unwrap().mode() & 0o777, 0o700);
+        let untrusted_base = home.join("untrusted");
+        fs::create_dir(&untrusted_base).unwrap();
+        fs::set_permissions(&untrusted_base, fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = untrusted_base.join("mailbox");
+        let err = prepare_ephemeral_directory(&refused).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!refused.exists());
+        // Root may write into any folder, but not use a plain file as one.
+        let closed_base = home.join("closed");
+        fs::write(&closed_base, b"").unwrap();
+        fs::set_permissions(&closed_base, fs::Permissions::from_mode(0o600)).unwrap();
+        let below = |base: &Path| Config {
+            ephemeral_root: Some(base.to_path_buf()),
+            ..Config::default()
+        };
+        let err =
+            check_ephemeral_storage_access(&closed_base.join("mailbox"), &below(&closed_base))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let text = err.to_string();
+        assert!(text.contains(closed_base.to_str().unwrap()), "{text}");
+        assert!(text.contains("AM_EPHEMERAL_ROOT"), "{text}");
+        // A mailbox somewhere else is not this check's business.
+        check_ephemeral_storage_access(&closed_base.join("mailbox"), &below(&home)).unwrap();
+        let open_base = home.join("not-yet-there");
+        check_ephemeral_storage_access(&open_base.join("mailbox"), &below(&open_base)).unwrap();
+        assert!(!open_base.exists());
+        let left = home.join("collision-a");
+        let right = home.join("collision_a");
+        assert_eq!(
+            crate::slugify(&left.to_string_lossy()),
+            crate::slugify(&right.to_string_lossy())
+        );
+        let automatic = Config {
+            storage_root: default_storage_root_path(),
+            ephemeral_mode: crate::ephemeral::EphemeralMode::Force,
+            ..Config::default()
+        };
+        let real = compute_ephemeral_storage_root(&home, &automatic).unwrap();
+        assert_ne!(
+            compute_ephemeral_storage_root(&left, &automatic).unwrap(),
+            compute_ephemeral_storage_root(&right, &automatic).unwrap()
+        );
+        assert_eq!(
+            compute_ephemeral_storage_root(&alias, &automatic),
+            Some(real)
+        );
+    }
 
     #[test]
     fn ephemeral_path_hash_deterministic() {

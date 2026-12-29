@@ -2270,9 +2270,22 @@ impl ReleaseRunEvidence {
             .ok_or_else(|| std::io::Error::other("invalid release run directory"))?
             .to_string();
         let mut source_inputs = BTreeMap::new();
-        for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
-            source_inputs.insert(file.to_string(), sha256_file(&project.join(file))?);
+        let manifest = fs::read_to_string(project.join("Cargo.toml"))?;
+        let lock = fs::read_to_string(project.join("Cargo.lock"))?;
+        for (file, contents) in [("Cargo.toml", &manifest), ("Cargo.lock", &lock)] {
+            source_inputs.insert(
+                file.to_string(),
+                hex::encode(Sha256::digest(contents.as_bytes())),
+            );
         }
+        source_inputs.insert(
+            "rust-toolchain.toml".to_string(),
+            sha256_file(&project.join("rust-toolchain.toml"))?,
+        );
+        source_inputs.insert(
+            "frankensearch_revision".to_string(),
+            locked_frankensearch_revision(&manifest, &lock)?,
+        );
         let mut required_incident_cases = BTreeMap::new();
         if suites.iter().any(|suite| suite == INCIDENT_CORPUS_SUITE) {
             let manifest_path = project.join("tests/fixtures/corruption_corpus/manifest.json");
@@ -2343,23 +2356,6 @@ impl ReleaseRunEvidence {
             "overlay_sha256".to_string(),
             hex::encode(Sha256::digest(&output.stdout)),
         );
-        let sibling = project.join("../frankensearch-rel-0332");
-        let output = mcp_agent_mail_core::git_cmd::GitCmd::new(&sibling)
-            .args(["rev-parse", "HEAD"])
-            .run()?;
-        if !output.status.success() {
-            return Err(std::io::Error::other(
-                "cannot identify gated frankensearch revision",
-            ));
-        }
-        source_inputs.insert(
-            "frankensearch_revision".to_string(),
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        );
-        source_inputs.insert(
-            "frankensearch_lock_sha256".to_string(),
-            sha256_file(&sibling.join("Cargo.lock"))?,
-        );
         Ok(Self {
             run_id,
             directory,
@@ -2378,6 +2374,54 @@ impl ReleaseRunEvidence {
             .collect(),
         })
     }
+}
+
+/// Check the exact bytes hashed into the scorecard. Cargo resolves this family
+/// from the workspace lockfile, independently of any neighboring checkout.
+fn locked_frankensearch_revision(manifest: &str, lock: &str) -> std::io::Result<String> {
+    use std::io::Error;
+    use toml_edit::{DocumentMut, Item};
+
+    let manifest = manifest.parse::<DocumentMut>().map_err(Error::other)?;
+    let dep = manifest
+        .get("workspace")
+        .and_then(|item| item.get("dependencies"))
+        .and_then(|item| item.get("frankensearch"))
+        .ok_or_else(|| Error::other("missing workspace frankensearch dependency"))?;
+    let git = dep
+        .get("git")
+        .and_then(Item::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| Error::other("missing frankensearch git URL"))?;
+    let rev = dep
+        .get("rev")
+        .and_then(Item::as_str)
+        .filter(|rev| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::other("expected a full frankensearch revision"))?;
+    let source = format!("git+{git}?rev={rev}#{rev}");
+    let lock = lock.parse::<DocumentMut>().map_err(Error::other)?;
+    let packages = lock
+        .get("package")
+        .and_then(Item::as_array_of_tables)
+        .ok_or_else(|| Error::other("Cargo.lock lacks a package list"))?;
+    let mut found = false;
+    for package in packages {
+        let Some(name) = package.get("name").and_then(Item::as_str) else {
+            return Err(Error::other("unnamed package in Cargo.lock"));
+        };
+        if name == "frankensearch" || name.starts_with("frankensearch-") {
+            if package.get("source").and_then(Item::as_str) != Some(source.as_str()) {
+                return Err(Error::other(format!(
+                    "Cargo.lock source for {name} differs from the workspace frankensearch pin"
+                )));
+            }
+            found |= name == "frankensearch";
+        }
+    }
+    if !found {
+        return Err(Error::other("Cargo.lock lacks frankensearch"));
+    }
+    Ok(rev.to_owned())
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -3062,63 +3106,53 @@ echo 'Pass: 1  Fail: 0  Skip: 0'
         use std::os::unix::fs::PermissionsExt as _;
         let root = TempDir::new().unwrap().keep();
         let source = include_str!("../../../scripts/e2e_lib.sh");
-        let ensure = source
-            .split_once("e2e_ensure_binary() {\n")
-            .unwrap()
-            .1
-            .split_once("\n}\n")
-            .unwrap()
-            .0;
-        let compat = source
-            .split_once("e2e_sqlite3_compat_bin() {\n")
-            .unwrap()
-            .1
-            .split_once("\n}\n")
-            .unwrap()
-            .0;
+        let harness = root.join("e2e_lib.sh");
+        fs::write(&harness, source).unwrap();
         let stale = root.join("target/debug");
         fs::create_dir_all(&stale).unwrap();
         fs::write(stale.join("am"), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(stale.join("am"), fs::Permissions::from_mode(0o700)).unwrap();
         for required in ["E2E_CARGO_REQUIRE_RCH", "RCH_REQUIRE_REMOTE"] {
-            let script = format!(
-                r#"set -eu
-e2e_log() {{ echo "$*" >&2; }}
-_e2e_build_binary() {{ printf '%s\n' "$E2E_CARGO_FORCE_LOCAL" >> build_modes; }}
-cargo() {{ printf unexpected-local-build >> forbidden; return 99; }}
-type() {{ return 1; }}
-e2e_ensure_binary() {{
-{ensure}
-}}
-e2e_sqlite3_compat_bin() {{
-{compat}
-}}
+            for (index, value) in ["1", "true", "YES", "On", " enabled "]
+                .into_iter()
+                .enumerate()
+            {
+                let script = r#"set -eu
+source "$1"
+E2E_PROJECT_ROOT="$2"
+_e2e_build_binary() { printf '%s\n' "$E2E_CARGO_FORCE_LOCAL" >> build_modes; }
+cargo() { printf unexpected-local-build >> forbidden; return 99; }
+type() { return 1; }
 if e2e_ensure_binary am; then exit 10; fi
 if e2e_sqlite3_compat_bin; then exit 11; fi
 test ! -e forbidden
 test "$(tail -n 1 build_modes)" = 0
-"#,
-            );
-            let script_path = root.join(format!("{required}.sh"));
-            fs::write(&script_path, script).unwrap();
-            let output = Command::new("bash")
-                .arg(script_path)
-                .current_dir(&root)
-                .env("E2E_PROJECT_ROOT", &root)
-                .env("CARGO_TARGET_DIR", root.join("expected-target"))
-                .env("E2E_CARGO_REQUIRE_RCH", "0")
-                .env("RCH_REQUIRE_REMOTE", "0")
-                .env("E2E_CARGO_FORCE_LOCAL", "0")
-                .env("E2E_FORCE_BUILD", "0")
-                .env(required, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stderr).contains("remote-required"));
+"#;
+                let script_path = root.join(format!("{required}-{index}.sh"));
+                fs::write(&script_path, script).unwrap();
+                let output = Command::new("bash")
+                    .arg(script_path)
+                    .arg(&harness)
+                    .arg(&root)
+                    .current_dir(&root)
+                    .env("E2E_PROJECT_ROOT", &root)
+                    .env("CARGO_TARGET_DIR", root.join("expected-target"))
+                    .env("TMPDIR", &root)
+                    .env("AM_E2E_KEEP_TMP", "1")
+                    .env("E2E_CARGO_REQUIRE_RCH", "0")
+                    .env("RCH_REQUIRE_REMOTE", "0")
+                    .env("E2E_CARGO_FORCE_LOCAL", "0")
+                    .env("E2E_FORCE_BUILD", "0")
+                    .env(required, value)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{required}={value:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(String::from_utf8_lossy(&output.stderr).contains("remote-required"));
+            }
         }
     }
 
@@ -3169,7 +3203,8 @@ test "$(tail -n 1 build_modes)" = 0
             &root,
             RunConfig {
                 project_root: root.clone(),
-                timeout: Some(Duration::from_millis(100)),
+                // The script needs its trap and its child in place before the signal comes.
+                timeout: Some(Duration::from_secs(1)),
                 ..Default::default()
             },
         )
@@ -4188,6 +4223,29 @@ exit 1
     }
 
     // ── release scorecard (br-bvq1x.14.13) ───────────────────────────────
+
+    #[test]
+    fn release_scorecard_rejects_missing_or_divergent_search_sources() {
+        let rev = "a".repeat(40);
+        let git = "https://example.invalid/search";
+        let manifest =
+            format!("[workspace.dependencies]\nfrankensearch = {{ git = '{git}', rev = '{rev}' }}");
+        let lock =
+            format!("[[package]]\nname = 'frankensearch'\nsource = 'git+{git}?rev={rev}#{rev}'\n");
+        assert_eq!(
+            locked_frankensearch_revision(&manifest, &lock).unwrap(),
+            rev
+        );
+        let child = lock.replace("'frankensearch'", "'frankensearch-core'");
+        let divergent = child.replace(&format!("#{rev}"), &format!("#{}", "b".repeat(40)));
+        for invalid in [
+            child,
+            lock.replace(git, "https://example.invalid/other"),
+            format!("{lock}{divergent}"),
+        ] {
+            assert!(locked_frankensearch_revision(&manifest, &invalid).is_err());
+        }
+    }
 
     fn scorecard_suite_result(name: &str, passed: bool) -> SuiteResult {
         SuiteResult {

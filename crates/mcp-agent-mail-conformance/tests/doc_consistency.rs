@@ -8,6 +8,7 @@ const AGENTS_RELATIVE: &str = "AGENTS.md";
 const LIVE_DOCS: &[&str] = &[
     "README.md",
     "AGENTS.md",
+    "VISION.md",
     "docs/VISION.md",
     "docs/OPERATOR_RUNBOOK.md",
     "docs/OPERATOR_COOKBOOK.md",
@@ -386,6 +387,167 @@ fn readme_counts_match_live_inventory() {
 }
 
 #[test]
+fn vision_inventories_match_live_counts_and_reject_drift() {
+    let counts = live_counts();
+    let claims = [
+        ClaimPattern {
+            label: "unfiltered tool count",
+            regex: compile(r"unfiltered server exposes (?P<count>\d+) MCP tools"),
+            expected: counts.tools,
+            source_of_truth: "mcp_agent_mail_tools::TOOL_CLUSTER_MAP",
+        },
+        ClaimPattern {
+            label: "logical resource count",
+            regex: compile(r"MCP tools and (?P<count>\d+) logical resources"),
+            expected: counts.resources,
+            source_of_truth: "server router inventory",
+        },
+    ];
+    for path in ["VISION.md", "docs/VISION.md"] {
+        let doc = read_file(workspace_root().join(path));
+        validate_claims(path, &doc, &claims).unwrap();
+        let drifted = doc.replacen(
+            &format!("exposes {} MCP tools", counts.tools),
+            "exposes 0 MCP tools",
+            1,
+        );
+        let error = validate_claims(path, &drifted, &claims).unwrap_err();
+        assert!(error.contains("unfiltered tool count drifted"), "{error}");
+    }
+}
+
+fn collect_cli_leaves(cmd: &clap::Command, path: &str, leaves: &mut BTreeSet<String>) {
+    for child in cmd.get_subcommands() {
+        if child.is_hide_set() || child.get_name() == "help" {
+            continue;
+        }
+        let name = format!("{path} {}", child.get_name());
+        if child.has_subcommands() {
+            collect_cli_leaves(child, &name, leaves);
+        } else {
+            leaves.insert(name);
+        }
+    }
+}
+
+fn live_cli_families() -> BTreeSet<String> {
+    use clap::CommandFactory;
+    let root = mcp_agent_mail_cli::Cli::command();
+    let mut leaves = BTreeSet::new();
+    for family in root.get_subcommands().filter(|cmd| !cmd.is_hide_set()) {
+        collect_cli_leaves(family, family.get_name(), &mut leaves);
+        // The verify row documents its required lane values, not subcommands.
+        if family.get_name() == "verify" {
+            let lane = family
+                .get_arguments()
+                .find(|arg| arg.get_id() == "lane")
+                .expect("am verify lane");
+            for value in lane.get_possible_values() {
+                if !value.is_hide_set() {
+                    leaves.insert(format!("verify {}", value.get_name()));
+                }
+            }
+        }
+    }
+    leaves
+}
+
+fn validate_family_table(doc: &str, expected: &BTreeSet<String>) -> Result<(), String> {
+    let (_, section) = doc
+        .split_once("### Family Detail")
+        .ok_or("missing Family Detail")?;
+    let names = compile(r"`([^`]+)`");
+    let mut listed = BTreeSet::new();
+    for row in section
+        .lines()
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .filter(|line| line.starts_with("| `"))
+    {
+        let mut cells = names.captures_iter(row);
+        let family = cells.next().ok_or_else(|| format!("bad row {row}"))?;
+        for cell in cells {
+            let name = format!("{} {}", &family[1], &cell[1]);
+            if !listed.insert(name) {
+                return Err(format!("duplicate command in {row}"));
+            }
+        }
+    }
+    if &listed != expected {
+        return Err(format!(
+            "README Family Detail missing {:?}, unexpected {:?}",
+            expected - &listed,
+            &listed - expected
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn family_detail_matches_public_cli_and_rejects_omissions() {
+    let readme = read_file(workspace_root().join(README_RELATIVE));
+    let expected = live_cli_families();
+    validate_family_table(&readme, &expected).unwrap();
+    let incomplete = readme.replace("`rotate-token`", "");
+    let error = validate_family_table(&incomplete, &expected).unwrap_err();
+    assert!(error.contains("agents rotate-token"), "{error}");
+}
+
+#[test]
+fn operator_docs_protect_credentials_and_shared_history() {
+    let readme = read_file(workspace_root().join(README_RELATIVE));
+    let cookbook = read_file(workspace_root().join("docs/OPERATOR_COOKBOOK.md"));
+    let layout_is_shared = |text: &str| {
+        let Some((_, layout)) = text.split_once("### Storage Layout (inside STORAGE_ROOT)") else {
+            return false;
+        };
+        let tree = layout.split("```").nth(1).unwrap_or_default();
+        let git_lines: Vec<_> = tree.lines().filter(|line| line.contains(".git/")).collect();
+        git_lines.len() == 1 && git_lines[0].starts_with("├── .git/")
+    };
+    assert!(layout_is_shared(&readme));
+    let nested = readme.replace("├── .git/", "│       ├── .git/");
+    assert!(!layout_is_shared(&nested));
+
+    // Check the instructions before the first copyable registration, so
+    // unrelated historical notes about older versions remain valid.
+    let gated = |text: &str| {
+        let Some((before, call)) = text.split_once("register_agent(project_key=") else {
+            return false;
+        };
+        before.contains("tools/list")
+            && before.contains("return_registration_token")
+            && call
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("return_registration_token=false"))
+    };
+    assert!(gated(&readme));
+    let version_only = readme.replace("tools/list", "--version");
+    assert!(!gated(&version_only));
+    for doc in [&readme, &cookbook] {
+        for keyword in [
+            "tools/list",
+            "inputSchema.properties",
+            "register_agent",
+            "create_agent_identity",
+            "return_registration_token",
+            "rotate_agent_token",
+            "revoke_agent_token",
+            "unread=false",
+            "--timeout-seconds",
+            "DATABASE_URL",
+            "archive-only",
+        ] {
+            assert!(
+                doc.contains(keyword),
+                "missing operator guidance for {keyword}"
+            );
+        }
+    }
+}
+
+#[test]
 fn agents_md_counts_match_live_inventory() {
     let counts = live_counts();
     let agents = read_file(workspace_root().join(AGENTS_RELATIVE));
@@ -498,6 +660,20 @@ fn shell_words(command: &str) -> Vec<(String, bool)> {
 /// as `1` so it satisfies a string, path, or numeric value alike. An example
 /// that elides arguments with `...` cannot be checked and is skipped.
 fn validate_cli_recipes(doc: &str, prefixes: &[&str]) -> Result<usize, String> {
+    // Building the full clap tree in an unoptimized build can overflow the
+    // default libtest stack before clap gets to the first argument.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cli-recipe-parser".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || parse_cli_recipes(doc, prefixes))
+            .expect("start CLI recipe parser")
+            .join()
+            .expect("CLI recipe parser panicked")
+    })
+}
+
+fn parse_cli_recipes(doc: &str, prefixes: &[&str]) -> Result<usize, String> {
     use clap::CommandFactory;
 
     let lines: Vec<&str> = doc.lines().collect();

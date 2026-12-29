@@ -40,7 +40,8 @@ use ftui_runtime::tick_strategy::{
     ActiveOnly, ActivePlusAdjacent, Predictive, PredictiveStrategyConfig, ScreenTickDispatch,
     TickDecision, TickStrategy, Uniform,
 };
-use mcp_agent_mail_db::DbPoolConfig;
+use mcp_agent_mail_db::sqlmodel::Value;
+use mcp_agent_mail_db::{DbConn, DbPoolConfig};
 
 use crate::tui_action_menu::{ActionKind, ActionMenuManager, ActionMenuResult};
 use crate::tui_bridge::{
@@ -50,7 +51,7 @@ use crate::tui_compose::{
     ComposeAction, ComposeEnvelope, ComposePanel, ComposeProject, ComposeState,
 };
 use crate::tui_decision::{BayesianDiffStrategy, DiffAction, FrameState as TuiDiffFrameState};
-use crate::tui_events::{EventSeverity, MailEvent};
+use crate::tui_events::{EventSeverity, MailEvent, SLOW_TOOL_CALL_MS, ToolCallOutcome};
 use crate::tui_focus::{FocusManager, FocusTarget, focus_graph_for_screen, focus_ring_for_screen};
 use crate::tui_macro::{MacroEngine, PlaybackMode, PlaybackState, action_ids as macro_ids};
 use crate::tui_screens::{
@@ -67,8 +68,9 @@ use crate::tui_screens::{
     messages::MessageBrowserScreen,
     projects::ProjectsScreen,
     reservations::ReservationsScreen,
-    screen_from_jump_key, screen_meta,
+    scoped_name, screen_from_jump_key, screen_meta,
     search::SearchCockpitScreen,
+    split_scoped_name,
     system_health::{
         GitSegfaultRetryToastSeverity, GitSegfaultRetryToastState, SystemHealthScreen,
         git_segfault_retry_toast_handler,
@@ -101,6 +103,8 @@ const PALETTE_DYNAMIC_CONTACT_CAP: usize = 30;
 const PALETTE_DYNAMIC_RESERVATION_CAP: usize = 30;
 const PALETTE_DYNAMIC_EVENT_SCAN: usize = 1500;
 const PALETTE_DB_CACHE_TTL_MICROS: i64 = 5 * 1_000_000;
+/// Keys looked up in one statement.
+const PALETTE_LOOKUP_BATCH: usize = 256;
 const PALETTE_USAGE_HALF_LIFE_MICROS: i64 = 60 * 60 * 1_000_000;
 const SCREEN_TRANSITION_TICKS: u8 = 2;
 const TOAST_ENTRANCE_TICKS: u8 = 3;
@@ -754,8 +758,6 @@ fn toast_reduced_motion_enabled(accessibility: &crate::tui_persist::Accessibilit
         || env_flag_enabled("AM_TUI_A11Y_REDUCED_MOTION")
 }
 
-/// Duration threshold (ms) for slow tool call toasts.
-const SLOW_TOOL_THRESHOLD_MS: u64 = 5000;
 /// Keep top-row KPI/header bands free from transient toast borders.
 const TOAST_OVERLAY_CONTENT_TOP_INSET_ROWS: u16 = 2;
 
@@ -1485,12 +1487,13 @@ impl ScreenManager {
         self.get_mut(self.active_screen)
     }
 
-    fn apply_deep_link(&mut self, target: &DeepLinkTarget) {
+    /// Open the screen `target` belongs to. Returns whether that screen has
+    /// selected what the link names.
+    fn apply_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
         let target_screen = target.target_screen();
         self.set_active_screen(target_screen);
-        if let Some(screen) = self.get_mut(target_screen) {
-            screen.receive_deep_link(target);
-        }
+        self.get_mut(target_screen)
+            .is_some_and(|screen| screen.receive_deep_link(target))
     }
 
     #[cfg(test)]
@@ -1672,8 +1675,18 @@ pub struct MailAppModel {
     action_rx: std::sync::mpsc::Receiver<(String, String)>,
 }
 
+/// What went wrong, without the number of the error class in front
+/// ("[-32000] ..."), which means nothing to the person at the terminal.
+fn reason_for_operator(error: &str) -> &str {
+    error
+        .strip_prefix("[-")
+        .and_then(|rest| rest.split_once("] "))
+        .filter(|(code, _)| !code.is_empty() && code.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(error, |(_, reason)| reason)
+}
+
 impl MailAppModel {
-    /// Create a new application model with placeholder screens (no persistence).
+    /// Create a new application model without persistence.
     #[must_use]
     pub fn new(state: Arc<TuiSharedState>) -> Self {
         let screen_manager = ScreenManager::new(&state);
@@ -1958,7 +1971,7 @@ impl MailAppModel {
 
     fn forward_event_to_active_screen(&mut self, event: &Event) -> Cmd<MailMsg> {
         let current = self.screen_manager.active_screen();
-        if self.screen_panics.borrow().contains_key(&current) {
+        let cmd = if self.screen_panics.borrow().contains_key(&current) {
             // Screen is in error state — 'r' resets it
             if matches!(
                 event,
@@ -1983,6 +1996,15 @@ impl MailAppModel {
             }
         } else {
             Cmd::none()
+        };
+        // Input can create or clear a pending search while the shell is on
+        // its slow idle cadence. Reschedule now, before the next idle tick,
+        // and preserve any command the screen returned.
+        let schedule = self.update_tick_schedule();
+        if matches!(schedule, Cmd::None) {
+            cmd
+        } else {
+            Cmd::batch(vec![cmd, schedule])
         }
     }
 
@@ -2100,19 +2122,22 @@ impl MailAppModel {
             self.tick_strategy
                 .on_screen_transition(screen_tick_key(from), screen_tick_key(to));
             self.request_contrast_guard_pass();
-            let tick_count = self.tick_count;
-            let tick_state = &self.state;
-            if let Some(screen) = self.screen_manager.get_mut(to) {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    screen.tick(tick_count, tick_state);
-                }));
-                if let Err(payload) = result {
-                    self.screen_panics
-                        .get_mut()
-                        .insert(to, panic_payload_to_string(&payload));
-                } else {
-                    self.state.record_screen_tick(to);
-                }
+            self.tick_screen_now(to, self.tick_count);
+        }
+    }
+
+    fn tick_screen_now(&mut self, id: MailScreenId, tick_count: u64) {
+        let tick_state = &self.state;
+        if let Some(screen) = self.screen_manager.get_mut(id) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                screen.tick(tick_count, tick_state);
+            }));
+            if let Err(payload) = result {
+                self.screen_panics
+                    .get_mut()
+                    .insert(id, panic_payload_to_string(&payload));
+            } else {
+                self.state.record_screen_tick(id);
             }
         }
     }
@@ -2122,7 +2147,7 @@ impl MailAppModel {
         if let Some(msg) = self.coach_hints.on_screen_visit(screen) {
             let tp = crate::tui_theme::TuiThemePalette::current();
             self.notifications.notify(
-                Toast::new(msg)
+                self.notice(msg)
                     .icon(ToastIcon::Info)
                     .style(Style::default().fg(tp.panel_border))
                     .duration(Duration::from_secs(8)),
@@ -2132,9 +2157,22 @@ impl MailAppModel {
     }
 
     fn apply_deep_link_with_transition(&mut self, target: &DeepLinkTarget) {
+        let target = &target.clone().by_slug();
         let from = self.screen_manager.active_screen();
         self.remember_focus_for_screen(from);
-        self.screen_manager.apply_deep_link(target);
+        if !self.screen_manager.apply_deep_link(target) {
+            // The screen has not read its rows yet, or not this one. Read them
+            // before the next key, which acts on whatever is selected. Screens
+            // that rebuild every tenth tick do so on tick 0.
+            self.tick_screen_now(target.target_screen(), 0);
+            if !self.screen_manager.apply_deep_link(target) {
+                self.notifications.notify(
+                    self.notice(format!("Not found: {}", target.label()))
+                        .icon(ToastIcon::Warning)
+                        .duration(Duration::from_secs(8)),
+                );
+            }
+        }
         let to = self.screen_manager.active_screen();
         if from != to {
             self.request_contrast_guard_pass();
@@ -2236,6 +2274,14 @@ impl MailAppModel {
         }
     }
 
+    /// A notice that may use the whole width. By default the widget cuts what
+    /// goes beyond 44 columns, and there stand the reason of a failure and the
+    /// name of an exported file.
+    fn notice(&self, text: impl Into<String>) -> Toast {
+        let width = self.last_content_area.borrow().width.saturating_sub(2);
+        Toast::new(text).max_width(width.max(50))
+    }
+
     fn notify_compose_result(&mut self, success: bool, context: &str) {
         let (message, icon, duration) = if success {
             let msg = if context.is_empty() {
@@ -2248,12 +2294,12 @@ impl MailAppModel {
             let msg = if context.is_empty() {
                 "Message send failed".to_string()
             } else {
-                format!("Message send failed: {context}")
+                format!("Message send failed: {}", reason_for_operator(context))
             };
             (msg, ToastIcon::Error, Duration::from_secs(5))
         };
         self.notifications
-            .notify(Toast::new(message).icon(icon).duration(duration));
+            .notify(self.notice(message).icon(icon).duration(duration));
     }
 
     fn notify_reservation_create_result(&mut self, status: &str, context: &str) {
@@ -2277,67 +2323,87 @@ impl MailAppModel {
         let message = if context.is_empty() {
             prefix.to_string()
         } else {
-            format!("{prefix}: {context}")
+            format!("{prefix}: {}", reason_for_operator(context))
         };
         self.notifications
-            .notify(Toast::new(message).icon(icon).duration(duration));
+            .notify(self.notice(message).icon(icon).duration(duration));
     }
 
-    fn execute_rethread_message(&mut self, message_id: i64, target_thread_id: &str) {
-        let target_thread_id = target_thread_id.trim();
-        if target_thread_id.is_empty() {
-            return;
-        }
-
-        // Hold the promotion lease from before the raw live fd is opened until
-        // the UPDATE has completed. Otherwise a recovery rename in between can
-        // redirect this operator mutation into the quarantined old generation.
-        let _write_activity = mcp_agent_mail_db::write_barrier::begin_write_activity();
+    fn execute_rethread_message(
+        &mut self,
+        request: mcp_agent_mail_db::sync::MessageThreadMove,
+    ) -> Cmd<MailMsg> {
         let snapshot = self.state.config_snapshot();
-        let cfg = DbPoolConfig {
-            database_url: snapshot.raw_database_url,
-            ..Default::default()
-        };
-        let Ok(path) = cfg.sqlite_path() else {
-            self.record_action_outcome(ActionOutcome::Failure {
-                operation: "rethread_message".to_string(),
-                error: "failed to resolve sqlite path".to_string(),
-            });
-            return;
-        };
-        let Ok(conn) = crate::open_interactive_sync_db_connection(&path) else {
-            self.record_action_outcome(ActionOutcome::Failure {
-                operation: "rethread_message".to_string(),
-                error: format!("failed to open database at {path}"),
-            });
-            return;
-        };
-
-        match mcp_agent_mail_db::sync::update_message_thread_id(&conn, message_id, target_thread_id)
-        {
-            Ok(true) => {
-                self.record_action_outcome(ActionOutcome::Success {
-                    operation: "rethread_message".to_string(),
-                    summary: format!("Moved #{message_id} to thread {target_thread_id}"),
-                });
-            }
-            Ok(false) => {
-                // No-op (already in thread)
-            }
-            Err(mcp_agent_mail_db::DbError::NotFound { .. }) => {
-                self.notifications.notify(
-                    Toast::new(format!("Message {message_id} not found"))
-                        .icon(ToastIcon::Warning)
-                        .duration(Duration::from_secs(3)),
-                );
-            }
-            Err(e) => {
-                self.record_action_outcome(ActionOutcome::Failure {
-                    operation: "rethread_message".to_string(),
-                    error: format!("update failed: {e}"),
-                });
-            }
-        }
+        let operation = format!("rethread_message:{}", request.message_id);
+        self.record_action_outcome(ActionOutcome::InFlight {
+            operation: operation.clone(),
+        });
+        map_screen_cmd(crate::tui_screens::operator_task(
+            self.active_screen(),
+            &operation,
+            move || {
+                // Open the live fd only after acquiring the promotion lease,
+                // and keep it through recovery publication. All admission, DB
+                // and filesystem waits happen on the operator task executor.
+                let _write_activity = mcp_agent_mail_db::write_barrier::begin_write_activity();
+                let cfg = DbPoolConfig {
+                    database_url: snapshot.raw_database_url,
+                    ..Default::default()
+                };
+                let path = cfg.sqlite_path().map_err(|error| error.to_string())?;
+                let conn = crate::open_interactive_sync_db_connection(&path)
+                    .map_err(|error| format!("Failed to open message database: {error}"))?;
+                let changed = mcp_agent_mail_db::sync::update_message_thread_id(&conn, &request)
+                    .map_err(|error| error.to_string())?;
+                if changed {
+                    mcp_agent_mail_db::search_service::note_message_ingested();
+                }
+                let root = Path::new(&snapshot.storage_root);
+                let paths = mcp_agent_mail_db::recovery_state::persist_thread_assignment(
+                    &conn,
+                    root,
+                    request.message_id,
+                )
+                .map_err(|error| {
+                    format!(
+                        "Message #{} is in thread {}; recovery publication is pending: {error}. \
+                         Retry the same move to finish publication",
+                        request.message_id, request.target_thread_id,
+                    )
+                })?;
+                let recovery_saved = !paths.is_empty();
+                if changed && !recovery_saved {
+                    return Err(format!(
+                        "Message #{} moved, but its recovery assignment is missing; refresh and check archive health",
+                        request.message_id,
+                    ));
+                }
+                mcp_agent_mail_db::recovery_state::note_pending_archive_paths(root, paths);
+                Ok(OperatorTaskResult {
+                    summary: if changed {
+                        format!(
+                            "Moved #{} to thread {}",
+                            request.message_id, request.target_thread_id
+                        )
+                    } else if recovery_saved {
+                        format!(
+                            "Message #{}: thread unchanged; recovery saved",
+                            request.message_id
+                        )
+                    } else {
+                        format!(
+                            "Message #{} is already in the selected thread",
+                            request.message_id
+                        )
+                    },
+                    data: serde_json::json!({
+                        "message_id": request.message_id,
+                        "thread_id": request.target_thread_id,
+                        "changed": changed,
+                    }),
+                })
+            },
+        ))
     }
 
     /// Copy text to the terminal clipboard via OSC 52, with system and
@@ -2498,14 +2564,14 @@ impl MailAppModel {
         match self.export_snapshot_to_dir(format, &export_dir) {
             Ok(path) => {
                 self.notifications.notify(
-                    Toast::new(format!("Exported to {}", path.display()))
+                    self.notice(format!("Exported to {}", path.display()))
                         .icon(ToastIcon::Info)
                         .duration(Duration::from_secs(4)),
                 );
             }
             Err(error) => {
                 self.notifications.notify(
-                    Toast::new(format!("Export failed: {error}"))
+                    self.notice(format!("Export failed: {error}"))
                         .icon(ToastIcon::Error)
                         .duration(Duration::from_secs(4)),
                 );
@@ -2536,8 +2602,9 @@ impl MailAppModel {
             }
             "view_messages" => {
                 if !arg.is_empty() && arg != context {
-                    self.apply_deep_link_with_transition(&DeepLinkTarget::ThreadById(
-                        arg.to_string(),
+                    self.apply_deep_link_with_transition(&DeepLinkTarget::scoped(
+                        DeepLinkTarget::ThreadById,
+                        arg,
                     ));
                 }
                 Cmd::none()
@@ -2549,7 +2616,10 @@ impl MailAppModel {
                 Cmd::none()
             }
             "view_profile" => {
-                self.apply_deep_link_with_transition(&DeepLinkTarget::AgentByName(arg.to_string()));
+                self.apply_deep_link_with_transition(&DeepLinkTarget::scoped(
+                    DeepLinkTarget::AgentByName,
+                    arg,
+                ));
                 Cmd::none()
             }
 
@@ -2562,13 +2632,15 @@ impl MailAppModel {
                 Cmd::none()
             }
             "search_in" => {
-                let query = format!("thread:{arg}");
-                self.apply_deep_link_with_transition(&DeepLinkTarget::SearchFocused(query));
+                let (thread, project) = split_scoped_name(arg);
+                let search = DeepLinkTarget::SearchFocused(format!("thread:{thread} "));
+                self.apply_deep_link_with_transition(&search.in_project(project));
                 Cmd::none()
             }
             "compose_to" => {
-                self.apply_deep_link_with_transition(&DeepLinkTarget::ComposeToAgent(
-                    arg.to_string(),
+                self.apply_deep_link_with_transition(&DeepLinkTarget::scoped(
+                    DeepLinkTarget::ComposeToAgent,
+                    arg,
                 ));
                 Cmd::none()
             }
@@ -2605,15 +2677,13 @@ impl MailAppModel {
                 Cmd::none()
             }
             "rethread_message" => {
-                if let Some((message_id, target_thread_id)) = parse_rethread_operation_arg(arg) {
-                    self.execute_rethread_message(message_id, &target_thread_id);
-                } else {
-                    self.notifications.notify(
-                        Toast::new(format!("Invalid rethread operation: {operation}"))
-                            .icon(ToastIcon::Warning)
-                            .duration(Duration::from_secs(3)),
-                    );
-                }
+                // Legacy string actions omit project and source identity.
+                // Only the typed action emitted by a current view may mutate.
+                self.notifications.notify(
+                    Toast::new("Select the message and destination thread again before moving")
+                        .icon(ToastIcon::Warning)
+                        .duration(Duration::from_secs(3)),
+                );
                 Cmd::none()
             }
 
@@ -2697,10 +2767,11 @@ impl MailAppModel {
                 );
             }
             ActionOutcome::Failure { operation, error } => {
+                let reason = reason_for_operator(error);
                 self.notifications.notify(
-                    Toast::new(format!("{operation} failed: {error}"))
+                    self.notice(format!("{operation} failed: {reason}"))
                         .icon(ToastIcon::Error)
-                        .duration(Duration::from_secs(5)),
+                        .duration(Duration::from_secs(10)),
                 );
             }
             ActionOutcome::InFlight { .. } => {}
@@ -3399,9 +3470,14 @@ impl MailAppModel {
     }
 
     fn active_screen_prefers_fast_tick(&self) -> bool {
-        self.screen_manager
-            .active_screen_ref()
-            .is_some_and(|screen| screen.prefers_fast_tick(&self.state))
+        !self
+            .screen_panics
+            .borrow()
+            .contains_key(&self.screen_manager.active_screen())
+            && self
+                .screen_manager
+                .active_screen_ref()
+                .is_some_and(|screen| screen.prefers_fast_tick(&self.state))
     }
 
     fn desired_tick_interval(&self) -> Duration {
@@ -4328,12 +4404,12 @@ impl MailAppModel {
 
         // ── Dynamic sources ───────────────────────────────────────
         if let Some(name) = id.strip_prefix(palette_action_ids::AGENT_PREFIX) {
-            let target = DeepLinkTarget::AgentByName(name.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, name);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
         if let Some(thread_id) = id.strip_prefix(palette_action_ids::THREAD_PREFIX) {
-            let target = DeepLinkTarget::ThreadById(thread_id.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, thread_id);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
@@ -4365,7 +4441,7 @@ impl MailAppModel {
             return Cmd::none();
         }
         if let Some(agent) = id.strip_prefix(palette_action_ids::RESERVATION_PREFIX) {
-            let target = DeepLinkTarget::ReservationByAgent(agent.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, agent);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
@@ -4373,12 +4449,12 @@ impl MailAppModel {
         // ── Quick actions (context-aware from focused entity) ────
         if let Some(rest) = id.strip_prefix("quick:") {
             if let Some(name) = rest.strip_prefix("agent:") {
-                let target = DeepLinkTarget::AgentByName(name.to_string());
+                let target = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, name);
                 self.apply_deep_link_with_transition(&target);
                 return Cmd::none();
             }
             if let Some(id_str) = rest.strip_prefix("thread:") {
-                let target = DeepLinkTarget::ThreadById(id_str.to_string());
+                let target = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, id_str);
                 self.apply_deep_link_with_transition(&target);
                 return Cmd::none();
             }
@@ -4400,7 +4476,7 @@ impl MailAppModel {
                 return Cmd::none();
             }
             if let Some(agent) = rest.strip_prefix("reservation:") {
-                let target = DeepLinkTarget::ReservationByAgent(agent.to_string());
+                let target = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, agent);
                 self.apply_deep_link_with_transition(&target);
                 return Cmd::none();
             }
@@ -4431,19 +4507,19 @@ impl MailAppModel {
     fn dispatch_macro_action(&mut self, rest: &str) -> Cmd<MailMsg> {
         // Thread macros
         if let Some(thread_id) = rest.strip_prefix("view_thread:") {
-            let target = DeepLinkTarget::ThreadById(thread_id.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, thread_id);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
 
         // Agent macros
         if let Some(agent) = rest.strip_prefix("fetch_inbox:") {
-            let target = DeepLinkTarget::ExplorerForAgent(agent.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ExplorerForAgent, agent);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
         if let Some(agent) = rest.strip_prefix("view_reservations:") {
-            let target = DeepLinkTarget::ReservationByAgent(agent.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, agent);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
@@ -5424,6 +5500,9 @@ impl Model for MailAppModel {
                 self.apply_deep_link_with_transition(target);
                 Cmd::none()
             }
+            MailMsg::Screen(MailScreenMsg::RethreadMessage(request)) => {
+                self.execute_rethread_message(request)
+            }
             MailMsg::Screen(MailScreenMsg::OperatorCompleted {
                 screen,
                 operation,
@@ -5431,7 +5510,15 @@ impl Model for MailAppModel {
             }) => {
                 // Navigation must not send a late result to a different
                 // screen or bring the operator back to the old screen.
-                if let Some(origin) = self.screen_manager.existing_mut(screen) {
+                if operation.starts_with("rethread_message:") {
+                    // A move changes both browsers, including a destination
+                    // view opened while the worker was running.
+                    for browser in [MailScreenId::Messages, MailScreenId::Threads] {
+                        if let Some(view) = self.screen_manager.existing_mut(browser) {
+                            view.handle_operator_result(&operation, &result);
+                        }
+                    }
+                } else if let Some(origin) = self.screen_manager.existing_mut(screen) {
                     origin.handle_operator_result(&operation, &result);
                 }
                 // Forms retain their own pending request identity and their
@@ -6362,7 +6449,38 @@ fn build_palette_actions(state: &TuiSharedState) -> Vec<ActionItem> {
     let mut out = build_palette_actions_static();
     build_palette_actions_from_snapshot(state, &mut out);
     build_palette_actions_from_events(state, &mut out);
+    tell_equal_titles_apart(&mut out);
     out
+}
+
+/// Add the project to every title that stands more than once in the list:
+/// agents, threads, leases and contacts of two projects can share a name.
+fn tell_equal_titles_apart(actions: &mut [ActionItem]) {
+    let mut titles: HashMap<String, usize> = HashMap::new();
+    for action in actions.iter() {
+        *titles.entry(action.title.clone()).or_default() += 1;
+    }
+    for action in actions {
+        if titles.get(&action.title).is_none_or(|count| *count < 2) {
+            continue;
+        }
+        let name = [
+            palette_action_ids::AGENT_PREFIX,
+            palette_action_ids::THREAD_PREFIX,
+            palette_action_ids::RESERVATION_PREFIX,
+            palette_action_ids::CONTACT_PREFIX,
+        ]
+        .iter()
+        .find_map(|prefix| action.id.strip_prefix(prefix));
+        let Some(name) = name else { continue };
+        let (from, to) = name.split_once(':').unwrap_or((name, name));
+        let (from, to) = (split_scoped_name(from).1, split_scoped_name(to).1);
+        if from == to && !to.is_empty() {
+            action.title = format!("{} in {to}", action.title);
+        } else if from != to {
+            action.title = format!("{} from {from} to {to}", action.title);
+        }
+    }
 }
 
 fn palette_action_cost_columns(action: &ActionItem) -> f64 {
@@ -6416,7 +6534,6 @@ struct PaletteDbCache {
     database_url: String,
     fetched_at_micros: i64,
     source_db_stats_gen: u64,
-    agent_metadata: HashMap<String, (String, String)>,
     messages: Vec<PaletteMessageSummary>,
 }
 
@@ -6454,22 +6571,58 @@ struct AmbientEventSignalSummary {
     last_event_ts: i64,
 }
 
-type PaletteAgentDisplayMap = HashMap<String, (String, String)>;
-type PaletteDbData = (PaletteAgentDisplayMap, Vec<PaletteMessageSummary>);
+/// Recipients of each message, comma-separated.
+fn palette_recipients(conn: &DbConn, message_ids: &[i64]) -> Result<HashMap<i64, String>, String> {
+    let mut deliveries: Vec<(i64, i64)> = Vec::new();
+    for chunk in message_ids.chunks(PALETTE_LOOKUP_BATCH) {
+        let binds = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
+        let rows = conn
+            .query_sync(
+                &format!(
+                    "SELECT message_id, agent_id FROM message_recipients \
+                     WHERE message_id IN ({binds})"
+                ),
+                &params,
+            )
+            .map_err(|error| format!("command palette recipients: {error}"))?;
+        deliveries.extend(rows.iter().filter_map(|row| {
+            Some((
+                row.get_named("message_id").ok()?,
+                row.get_named("agent_id").ok()?,
+            ))
+        }));
+    }
+    deliveries.sort_unstable();
+    let names = crate::tui_screens::names_by_key(
+        conn,
+        "agents",
+        "name",
+        deliveries.iter().map(|(_, agent)| *agent),
+    )?;
+    let mut recipients: HashMap<i64, Vec<&str>> = HashMap::new();
+    for (message, agent) in &deliveries {
+        if let Some(name) = names.get(agent) {
+            let recipients = recipients.entry(*message).or_default();
+            if !recipients.contains(&name.as_str()) {
+                recipients.push(name);
+            }
+        }
+    }
+    Ok(recipients
+        .into_iter()
+        .map(|(message, names)| (message, names.join(",")))
+        .collect())
+}
 
-fn query_palette_db_data(
+/// The newest messages for the command palette. Names are looked up by key:
+/// joined, whole tables would be read while the terminal waits.
+fn query_palette_messages(
     state: &TuiSharedState,
-    agent_limit: usize,
     message_limit: usize,
-) -> Result<PaletteDbData, String> {
-    let snapshot = state.config_snapshot();
-    let Some(db) = crate::open_observability_sync_db_connection(
-        &snapshot.raw_database_url,
-        std::path::Path::new(&snapshot.storage_root),
-        "command palette db data",
-    )?
-    else {
-        return Ok((HashMap::new(), Vec::new()));
+) -> Result<Vec<PaletteMessageSummary>, String> {
+    let Some(db) = state.terminal_mailbox().open("command palette db data")? else {
+        return Ok(Vec::new());
     };
     let (conn, _, _snapshot_dir) = db.into_parts();
 
@@ -6480,88 +6633,44 @@ fn query_palette_db_data(
             "[unknown-agent]".to_string()
         }
     };
-    let unknown_project_label = |project_id: i64| {
-        if project_id > 0 {
-            format!("[unknown-project-{project_id}]")
-        } else {
-            "[unknown-project]".to_string()
-        }
-    };
-    let read_trimmed_text = |row: &mcp_agent_mail_db::sqlmodel_core::Row, name: &str| {
-        row.get_named::<String>(name)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
 
-    let agent_metadata = match conn.query_sync(
-        &format!(
-            "SELECT a.id AS raw_agent_id, a.project_id AS raw_project_id, \
-                        a.name, a.model, p.slug AS project_slug \
-                 FROM agents a \
-                 LEFT JOIN projects p ON p.id = a.project_id \
-                 ORDER BY a.last_active_ts DESC \
-                 LIMIT {agent_limit}"
-        ),
-        &[],
-    ) {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| {
-                let agent_id = row.get_named::<i64>("raw_agent_id").ok().unwrap_or(0);
-                let project_id = row.get_named::<i64>("raw_project_id").ok().unwrap_or(0);
-                (
-                    read_trimmed_text(&row, "name")
-                        .unwrap_or_else(|| unknown_agent_label(agent_id)),
-                    (
-                        read_trimmed_text(&row, "model")
-                            .unwrap_or_else(|| "[unknown-model]".to_string()),
-                        read_trimmed_text(&row, "project_slug")
-                            .unwrap_or_else(|| unknown_project_label(project_id)),
-                    ),
-                )
-            })
-            .collect(),
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "command palette agent metadata query failed; continuing with recent messages only"
-            );
-            HashMap::new()
-        }
-    };
-
-    let messages = conn
+    let rows = conn
         .query_sync(
             &format!(
-                "SELECT m.id, m.sender_id AS raw_sender_id, \
-                 m.subject, m.thread_id, m.created_ts, \
-                 COALESCE(SUBSTR(m.body_md, 1, 150), '') AS body_snippet, \
-                 a_sender.name AS from_agent, \
-                 COALESCE(GROUP_CONCAT(DISTINCT a_recip.name), '') AS to_agents \
-                 FROM messages m \
-                 LEFT JOIN agents a_sender ON a_sender.id = m.sender_id \
-                 LEFT JOIN message_recipients mr ON mr.message_id = m.id \
-                 LEFT JOIN agents a_recip ON a_recip.id = mr.agent_id \
-                 GROUP BY m.id \
-                 ORDER BY m.created_ts DESC \
+                "SELECT id, sender_id, subject, thread_id, created_ts, \
+                 COALESCE(SUBSTR(body_md, 1, 150), '') AS body_snippet \
+                 FROM messages \
+                 ORDER BY created_ts DESC \
                  LIMIT {message_limit}"
             ),
             &[],
         )
-        .map_err(|error| format!("failed to query command palette recent messages: {error}"))?
-        .into_iter()
+        .map_err(|error| format!("failed to query command palette recent messages: {error}"))?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|row| row.get_named("id").ok())
+        .collect();
+    let senders = crate::tui_screens::names_by_key(
+        &conn,
+        "agents",
+        "name",
+        rows.iter()
+            .filter_map(|row| row.get_named("sender_id").ok()),
+    )?;
+    let mut recipients = palette_recipients(&conn, &ids)?;
+    Ok(rows
+        .iter()
         .filter_map(|row| {
-            let sender_id = row.get_named::<i64>("raw_sender_id").ok().unwrap_or(0);
+            let id = row.get_named::<i64>("id").ok()?;
+            let sender_id = row.get_named::<i64>("sender_id").ok().unwrap_or(0);
             Some(PaletteMessageSummary {
-                id: row.get_named::<i64>("id").ok()?,
+                id,
                 subject: row.get_named::<String>("subject").ok().unwrap_or_default(),
-                from_agent: read_trimmed_text(&row, "from_agent")
+                from_agent: senders
+                    .get(&sender_id)
+                    .cloned()
                     .unwrap_or_else(|| unknown_agent_label(sender_id)),
-                to_agents: row
-                    .get_named::<String>("to_agents")
-                    .ok()
-                    .unwrap_or_default(),
+                to_agents: recipients.remove(&id).unwrap_or_default(),
                 thread_id: row
                     .get_named::<String>("thread_id")
                     .ok()
@@ -6573,19 +6682,13 @@ fn query_palette_db_data(
                     .unwrap_or_default(),
             })
         })
-        .collect();
-
-    Ok((agent_metadata, messages))
+        .collect())
 }
 
-fn fetch_palette_db_data(
+fn fetch_palette_messages(
     state: &TuiSharedState,
-    agent_limit: usize,
     message_limit: usize,
-) -> (
-    HashMap<String, (String, String)>,
-    Vec<PaletteMessageSummary>,
-) {
+) -> Vec<PaletteMessageSummary> {
     let database_url = state.config_snapshot().raw_database_url;
     let bridge_state = palette_cache_bridge_state(state);
     let now = now_micros();
@@ -6595,41 +6698,23 @@ fn fetch_palette_db_data(
             now.saturating_sub(guard.fetched_at_micros) <= PALETTE_DB_CACHE_TTL_MICROS;
         let bridge_matches = guard.source_db_stats_gen == bridge_state.db_stats_gen;
         if guard.database_url == database_url && fresh_enough && bridge_matches {
-            return (
-                guard
-                    .agent_metadata
-                    .iter()
-                    .take(agent_limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                guard.messages.iter().take(message_limit).cloned().collect(),
-            );
+            return guard.messages.iter().take(message_limit).cloned().collect();
         }
     }
     let stale_cache = cache.lock().ok().and_then(|guard| {
-        (guard.database_url == database_url).then(|| {
-            (
-                guard
-                    .agent_metadata
-                    .iter()
-                    .take(agent_limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                guard.messages.iter().take(message_limit).cloned().collect(),
-            )
-        })
+        (guard.database_url == database_url)
+            .then(|| guard.messages.iter().take(message_limit).cloned().collect())
     });
 
-    match query_palette_db_data(state, agent_limit, message_limit) {
-        Ok((agent_metadata, messages)) => {
+    match query_palette_messages(state, message_limit) {
+        Ok(messages) => {
             if let Ok(mut guard) = cache.lock() {
                 guard.database_url = database_url;
                 guard.fetched_at_micros = now;
                 guard.source_db_stats_gen = bridge_state.db_stats_gen;
-                guard.agent_metadata.clone_from(&agent_metadata);
                 guard.messages.clone_from(&messages);
             }
-            (agent_metadata, messages)
+            messages
         }
         Err(error) => {
             tracing::warn!(
@@ -6637,7 +6722,7 @@ fn fetch_palette_db_data(
                 database_url,
                 "command palette db refresh failed; reusing stale cached palette data when available"
             );
-            stale_cache.unwrap_or_else(|| (HashMap::new(), Vec::new()))
+            stale_cache.unwrap_or_default()
         }
     }
 }
@@ -6702,6 +6787,7 @@ fn append_palette_message_actions(messages: &[PaletteMessageSummary], out: &mut 
     }
 }
 
+/// What the recent events tell about each thread, by its [`scoped_name`].
 fn collect_thread_palette_stats(events: &[MailEvent]) -> HashMap<String, ThreadPaletteStats> {
     let mut stats: HashMap<String, ThreadPaletteStats> = HashMap::new();
     for event in events {
@@ -6711,6 +6797,7 @@ fn collect_thread_palette_stats(events: &[MailEvent]) -> HashMap<String, ThreadP
                 from,
                 to,
                 subject,
+                project,
                 ..
             }
             | MailEvent::MessageReceived {
@@ -6718,9 +6805,10 @@ fn collect_thread_palette_stats(events: &[MailEvent]) -> HashMap<String, ThreadP
                 from,
                 to,
                 subject,
+                project,
                 ..
             } => {
-                let entry = stats.entry(thread_id.clone()).or_default();
+                let entry = stats.entry(scoped_name(thread_id, project)).or_default();
                 entry.message_count = entry.message_count.saturating_add(1);
                 entry.latest_subject.clone_from(subject);
                 entry.participants.insert(from.clone());
@@ -6756,6 +6844,7 @@ fn collect_reservation_palette_stats(
         match event {
             MailEvent::ReservationGranted {
                 agent,
+                project,
                 exclusive,
                 ttl_s,
                 timestamp_micros,
@@ -6767,7 +6856,7 @@ fn collect_reservation_palette_stats(
                 let remaining_micros = expiry_micros.saturating_sub(now_micros_ts).max(0);
                 let ttl_remaining_secs = u64::try_from(remaining_micros / 1_000_000).ok();
                 stats.insert(
-                    agent.clone(),
+                    scoped_name(agent, project),
                     ReservationPaletteStats {
                         exclusive: *exclusive,
                         released: false,
@@ -6775,9 +6864,9 @@ fn collect_reservation_palette_stats(
                     },
                 );
             }
-            MailEvent::ReservationReleased { agent, .. } => {
+            MailEvent::ReservationReleased { agent, project, .. } => {
                 stats.insert(
-                    agent.clone(),
+                    scoped_name(agent, project),
                     ReservationPaletteStats {
                         exclusive: false,
                         released: true,
@@ -6806,30 +6895,34 @@ fn build_palette_actions_from_snapshot(state: &TuiSharedState, out: &mut Vec<Act
     let Some(snap) = state.db_stats_snapshot() else {
         return;
     };
-    let (agent_metadata, recent_messages) = fetch_palette_db_data(
-        state,
-        PALETTE_DYNAMIC_AGENT_CAP,
-        PALETTE_DYNAMIC_MESSAGE_CAP,
-    );
+    let recent_messages = fetch_palette_messages(state, PALETTE_DYNAMIC_MESSAGE_CAP);
 
     for agent in snap.agents_list.into_iter().take(PALETTE_DYNAMIC_AGENT_CAP) {
         let crate::tui_events::AgentSummary {
+            project,
             name,
             program,
+            model,
             last_active_ts,
             ..
         } = agent;
-        let desc = if let Some((model, project_slug)) = agent_metadata.get(&name) {
-            format!("{program}/{model}  project: {project_slug}  active: {last_active_ts}")
+        let model = if model.is_empty() {
+            "[unknown-model]"
         } else {
-            format!("{program} (last_active_ts: {last_active_ts})")
+            model.as_str()
         };
         out.push(
             ActionItem::new(
-                format!("{}{}", palette_action_ids::AGENT_PREFIX, name),
+                format!(
+                    "{}{}",
+                    palette_action_ids::AGENT_PREFIX,
+                    scoped_name(&name, &project)
+                ),
                 format!("Agent: {name}"),
             )
-            .with_description(desc)
+            .with_description(format!(
+                "{program}/{model}  project: {project}  active: {last_active_ts}"
+            ))
             .with_tags(&["agent"])
             .with_category("Agents"),
         );
@@ -6869,8 +6962,8 @@ fn build_palette_actions_from_snapshot(state: &TuiSharedState, out: &mut Vec<Act
                 format!(
                     "{}{}:{}",
                     palette_action_ids::CONTACT_PREFIX,
-                    contact.from_agent,
-                    contact.to_agent
+                    scoped_name(&contact.from_agent, &contact.from_project_slug),
+                    scoped_name(&contact.to_agent, &contact.to_project_slug)
                 ),
                 format!("Contact: {pair}"),
             )
@@ -6903,10 +6996,11 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
 
     for ev in events.iter().rev() {
         if threads_seen.len() < PALETTE_DYNAMIC_THREAD_CAP
-            && let Some((thread_id, subject)) = extract_thread(ev)
-            && threads_seen.insert(thread_id.to_string())
+            && let Some((thread_id, project, subject)) = extract_thread(ev)
+            && threads_seen.insert(scoped_name(thread_id, project))
         {
-            let thread_desc = thread_stats.get(thread_id).map_or_else(
+            let thread = scoped_name(thread_id, project);
+            let thread_desc = thread_stats.get(&thread).map_or_else(
                 || format!("Latest: {subject}"),
                 |stats| {
                     let participants = format_participant_list(&stats.participants, 3);
@@ -6920,7 +7014,7 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
             );
             out.push(
                 ActionItem::new(
-                    format!("{}{}", palette_action_ids::THREAD_PREFIX, thread_id),
+                    format!("{}{thread}", palette_action_ids::THREAD_PREFIX),
                     format!("Thread: {thread_id}"),
                 )
                 .with_description(thread_desc)
@@ -6961,10 +7055,11 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
         }
 
         if reservations_seen.len() < PALETTE_DYNAMIC_RESERVATION_CAP
-            && let Some(agent) = extract_reservation_agent(ev)
-            && reservations_seen.insert(agent.to_string())
+            && let Some((agent, project)) = extract_reservation_agent(ev)
+            && reservations_seen.insert(scoped_name(agent, project))
         {
-            let desc = reservation_stats.get(agent).map_or_else(
+            let holder = scoped_name(agent, project);
+            let desc = reservation_stats.get(&holder).map_or_else(
                 || "View file reservations for this agent".to_string(),
                 |stats| {
                     if stats.released {
@@ -6984,7 +7079,7 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
             );
             out.push(
                 ActionItem::new(
-                    format!("{}{}", palette_action_ids::RESERVATION_PREFIX, agent),
+                    format!("{}{holder}", palette_action_ids::RESERVATION_PREFIX),
                     format!("Reservation: {agent}"),
                 )
                 .with_description(desc)
@@ -7087,11 +7182,11 @@ fn toast_for_event(event: &MailEvent, severity: ToastSeverityThreshold) -> Optio
         // ── Tool calls: slow or errored ──────────────────────────
         MailEvent::ToolCallEnd {
             tool_name,
-            result_preview: Some(preview),
+            outcome: ToolCallOutcome::Failed,
             ..
-        } if preview.contains("error") || preview.contains("Error") => (
+        } => (
             ToastIcon::Error,
-            Toast::new(format!("{tool_name} error"))
+            Toast::new(format!("{tool_name} failed"))
                 .icon(ToastIcon::Error)
                 .style(Style::default().fg(toast_color_error()))
                 .duration(Duration::from_secs(15)),
@@ -7100,7 +7195,7 @@ fn toast_for_event(event: &MailEvent, severity: ToastSeverityThreshold) -> Optio
             tool_name,
             duration_ms,
             ..
-        } if *duration_ms > SLOW_TOOL_THRESHOLD_MS => (
+        } if *duration_ms > SLOW_TOOL_CALL_MS => (
             ToastIcon::Warning,
             Toast::new(format!("{tool_name}: {duration_ms}ms"))
                 .icon(ToastIcon::Warning)
@@ -7770,7 +7865,7 @@ const fn contrast_guard_surface(tp: &crate::tui_theme::TuiThemePalette) -> Packe
     } else if tp.bg_deep.a() != 0 {
         tp.bg_deep
     } else {
-        PackedRgba::rgb(0, 0, 0)
+        crate::tui_theme::TuiThemePalette::INK
     }
 }
 
@@ -7832,9 +7927,9 @@ fn best_readable_decorative_fg(
 ) -> PackedRgba {
     let target = if perceived_luma(bg) >= 150 { 3.0 } else { 2.5 };
     let fallback = if perceived_luma(bg) >= 128 {
-        PackedRgba::rgb(68, 68, 68)
+        crate::tui_theme::TuiThemePalette::DARK_RULE
     } else {
-        PackedRgba::rgb(190, 190, 190)
+        crate::tui_theme::TuiThemePalette::LIGHT_RULE
     };
     let candidates = [
         tp.panel_border_dim,
@@ -7872,8 +7967,8 @@ fn best_readable_fg(bg: PackedRgba, tp: &crate::tui_theme::TuiThemePalette) -> P
         tp.text_primary
     };
     let candidates = [
-        PackedRgba::rgb(10, 10, 10),
-        PackedRgba::rgb(245, 245, 245),
+        crate::tui_theme::TuiThemePalette::DARK_TEXT,
+        crate::tui_theme::TuiThemePalette::LIGHT_TEXT,
         tp.text_primary,
         tp.text_secondary,
         tp.text_muted,
@@ -7958,14 +8053,21 @@ fn extract_tool_name(event: &MailEvent) -> Option<&str> {
     }
 }
 
-fn extract_thread(event: &MailEvent) -> Option<(&str, &str)> {
+/// The thread of a message event, its project and the subject.
+fn extract_thread(event: &MailEvent) -> Option<(&str, &str, &str)> {
     match event {
         MailEvent::MessageSent {
-            thread_id, subject, ..
+            thread_id,
+            project,
+            subject,
+            ..
         }
         | MailEvent::MessageReceived {
-            thread_id, subject, ..
-        } => Some((thread_id, subject)),
+            thread_id,
+            project,
+            subject,
+            ..
+        } => Some((thread_id, project, subject)),
         _ => None,
     }
 }
@@ -8019,20 +8121,11 @@ fn extract_numeric_id(context: &str) -> Option<i64> {
     None
 }
 
-fn parse_rethread_operation_arg(arg: &str) -> Option<(i64, String)> {
-    let (id_part, target_thread_id) = arg.split_once(':')?;
-    let message_id = id_part.parse::<i64>().ok()?;
-    let target_thread_id = target_thread_id.trim();
-    if target_thread_id.is_empty() {
-        return None;
-    }
-    Some((message_id, target_thread_id.to_string()))
-}
-
-fn extract_reservation_agent(event: &MailEvent) -> Option<&str> {
+/// The agent of a reservation event and its project.
+fn extract_reservation_agent(event: &MailEvent) -> Option<(&str, &str)> {
     match event {
-        MailEvent::ReservationGranted { agent, .. }
-        | MailEvent::ReservationReleased { agent, .. } => Some(agent),
+        MailEvent::ReservationGranted { agent, project, .. }
+        | MailEvent::ReservationReleased { agent, project, .. } => Some((agent, project)),
         _ => None,
     }
 }
@@ -9962,6 +10055,70 @@ mod tests {
     }
 
     #[test]
+    fn search_input_reschedules_idle_timer_before_the_next_tick() {
+        fn contains_tick(cmd: &Cmd<MailMsg>, interval: Duration) -> bool {
+            match cmd {
+                Cmd::Tick(duration) => *duration == interval,
+                Cmd::Batch(commands) | Cmd::Sequence(commands) => commands
+                    .iter()
+                    .any(|command| contains_tick(command, interval)),
+                _ => false,
+            }
+        }
+
+        let mut model = test_model();
+        // Select the actual search screen without navigation's eager DB read.
+        model.screen_manager.set_active_screen(MailScreenId::Search);
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'X',
+        )))));
+        assert_eq!(model.desired_tick_interval(), IDLE_TICK_INTERVAL);
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            '/',
+        )))));
+        let before_tick = model.tick_count;
+
+        let cmd = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'a',
+        )))));
+        assert!(contains_tick(&cmd, FAST_TICK_INTERVAL));
+        assert_eq!(model.scheduled_tick_interval, FAST_TICK_INTERVAL);
+        assert!(model.scheduled_tick_interval <= Duration::from_millis(120));
+        assert_eq!(
+            model.tick_count, before_tick,
+            "input must not wait for an idle tick"
+        );
+
+        let cmd = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'b',
+        )))));
+        assert!(
+            !contains_tick(&cmd, FAST_TICK_INTERVAL),
+            "typing must not restart the timer"
+        );
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(
+            KeyCode::Escape,
+        ))));
+        let cleared = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'X',
+        )))));
+        assert!(contains_tick(&cleared, IDLE_TICK_INTERVAL));
+        assert_eq!(model.scheduled_tick_interval, IDLE_TICK_INTERVAL);
+    }
+
+    #[test]
+    fn panicked_search_does_not_keep_the_shell_on_fast_ticks() {
+        let mut model = test_model();
+        model.screen_manager.set_active_screen(MailScreenId::Search);
+        assert!(model.active_screen_prefers_fast_tick());
+        model
+            .screen_panics
+            .borrow_mut()
+            .insert(MailScreenId::Search, "failed search".to_string());
+        assert_eq!(model.desired_tick_interval(), IDLE_TICK_INTERVAL);
+    }
+
+    #[test]
     fn desired_tick_interval_keeps_idle_cadence_for_queued_toasts_without_visible_animation() {
         let mut model = test_model();
         model.notifications.notify(Toast::new("toast"));
@@ -11443,61 +11600,38 @@ mod tests {
     }
 
     #[test]
-    fn query_palette_db_data_preserves_unknown_agent_metadata_labels() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("palette-agent-metadata.sqlite3");
-        let conn =
-            mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).expect("open db");
-        conn.execute_raw(
-            "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, model TEXT, last_active_ts INTEGER)",
-        )
-        .expect("create agents");
-        conn.execute_raw("CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT)")
-            .expect("create projects");
-        // `query_palette_db_data` loads recent messages too, so the
-        // `messages` and `message_recipients` tables must exist even
-        // though this test only exercises the agent-metadata branch.
-        // Without them the query errors out with "no such table: messages"
-        // before we ever get to inspect the metadata.
-        conn.execute_raw(
-            "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender_id INTEGER, subject TEXT, thread_id TEXT, created_ts INTEGER, body_md TEXT)",
-        )
-        .expect("create messages");
-        conn.execute_raw(
-            "CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER, read_ts INTEGER)",
-        )
-        .expect("create message_recipients");
-        conn.execute_sync(
-            "INSERT INTO agents (id, project_id, name, model, last_active_ts) VALUES (?1, ?2, ?3, ?4, ?5)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(7),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(99),
-                mcp_agent_mail_db::sqlmodel_core::Value::Text(String::new()),
-                mcp_agent_mail_db::sqlmodel_core::Value::Text(String::new()),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(1),
-            ],
-        )
-        .expect("insert degraded agent");
-        drop(conn);
-
-        let config = Config {
-            database_url: format!("sqlite:///{}", db_path.display()),
-            storage_root: dir.path().join("storage"),
-            ..Config::default()
-        };
-        let state = TuiSharedState::new(&config);
-        let (agent_metadata, _) = query_palette_db_data(&state, 10, 10).expect("query palette");
-        assert_eq!(
-            agent_metadata.get("[unknown-agent-7]"),
-            Some(&(
-                "[unknown-model]".to_string(),
-                "[unknown-project-99]".to_string()
-            ))
-        );
+    fn the_palette_names_senders_and_recipients_of_the_newest_mail() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        for state in [mailbox.unwatched(), Arc::clone(&mailbox.state)] {
+            let messages = query_palette_messages(&state, 10).expect("palette data");
+            let shown: Vec<_> = messages
+                .iter()
+                .map(|message| {
+                    (
+                        message.id,
+                        message.from_agent.as_str(),
+                        message.to_agents.as_str(),
+                        message.thread_id.as_str(),
+                        message.body_snippet.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    (3, "RedStone", "RedStone", "alarm", "body three"),
+                    (2, "BlueLake", "GoldFox,BlueLake", "plan", "body two"),
+                    (1, "GoldFox", "BlueLake", "plan", "body one"),
+                ]
+            );
+            let messages = query_palette_messages(&state, 1).expect("palette data");
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].id, 3);
+        }
     }
 
     #[test]
-    fn query_palette_db_data_preserves_unknown_message_sender_labels() {
+    fn query_palette_messages_preserves_unknown_sender_labels() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("palette-message-sender.sqlite3");
         let conn =
@@ -11512,12 +11646,6 @@ mod tests {
         .expect("create message recipients");
         conn.execute_raw("CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT)")
             .expect("create agents");
-        // `query_palette_db_data` also loads agent metadata, which joins
-        // against the `projects` table; without it the query fails with
-        // "no such table: projects" before we ever reach the sender label
-        // path this test is actually exercising.
-        conn.execute_raw("CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT)")
-            .expect("create projects");
         conn.execute_sync(
             "INSERT INTO messages (id, sender_id, subject, thread_id, created_ts, body_md) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             &[
@@ -11538,7 +11666,7 @@ mod tests {
             ..Config::default()
         };
         let state = TuiSharedState::new(&config);
-        let (_, messages) = query_palette_db_data(&state, 10, 10).expect("query palette");
+        let messages = query_palette_messages(&state, 10).expect("query palette");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, 41);
         assert_eq!(messages[0].from_agent, "[unknown-agent-123]");
@@ -11570,7 +11698,7 @@ mod tests {
         build_palette_actions_from_events(&model.state, &mut out);
         let thread_action = out
             .iter()
-            .find(|action| action.id == "thread:thread-1")
+            .find(|action| action.id == "thread:thread-1@proj-a")
             .expect("thread action");
         let desc = thread_action.description.as_deref().unwrap_or_default();
         assert!(desc.contains("2 msgs"));
@@ -11593,7 +11721,7 @@ mod tests {
         build_palette_actions_from_events(&model.state, &mut out);
         let reservation_action = out
             .iter()
-            .find(|action| action.id == "reservation:BlueLake")
+            .find(|action| action.id == "reservation:BlueLake@proj-a")
             .expect("reservation action");
         let desc = reservation_action
             .description
@@ -11637,18 +11765,10 @@ mod tests {
             guard.database_url = db_url;
             guard.fetched_at_micros = now_micros();
             guard.source_db_stats_gen = bridge_state.db_stats_gen;
-            guard.agent_metadata.insert(
-                "BlueLake".to_string(),
-                ("gpt-5".to_string(), "proj-a".to_string()),
-            );
             guard.messages = vec![expected.clone()];
         }
 
-        let (agent_metadata, messages) = fetch_palette_db_data(&state, 10, 10);
-        assert_eq!(
-            agent_metadata.get("BlueLake"),
-            Some(&("gpt-5".to_string(), "proj-a".to_string()))
-        );
+        let messages = fetch_palette_messages(&state, 10);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, expected.id);
         assert_eq!(messages[0].subject, expected.subject);
@@ -11701,8 +11821,7 @@ mod tests {
             ..Default::default()
         });
 
-        let (agent_metadata, messages) = fetch_palette_db_data(&state, 10, 10);
-        assert!(agent_metadata.is_empty());
+        let messages = fetch_palette_messages(&state, 10);
         assert!(messages.is_empty());
 
         if let Ok(mut guard) = cache.lock() {
@@ -11785,10 +11904,6 @@ first body
             guard.database_url = db_url;
             guard.fetched_at_micros = now_micros() - PALETTE_DB_CACHE_TTL_MICROS - 1;
             guard.source_db_stats_gen = bridge_state.db_stats_gen;
-            guard.agent_metadata.insert(
-                "BlueLake".to_string(),
-                ("gpt-5".to_string(), "proj-a".to_string()),
-            );
             guard.messages = vec![expected.clone()];
         }
 
@@ -11799,16 +11914,11 @@ first body
             .expect("tmpdir override utf-8")
             .to_string();
 
-        let (agent_metadata, messages) =
-            mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-                &[("TMPDIR", tmpdir.as_str())],
-                || fetch_palette_db_data(&state, 10, 10),
-            );
-
-        assert_eq!(
-            agent_metadata.get("BlueLake"),
-            Some(&("gpt-5".to_string(), "proj-a".to_string()))
+        let messages = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("TMPDIR", tmpdir.as_str())],
+            || fetch_palette_messages(&state, 10),
         );
+
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, expected.id);
         assert_eq!(messages[0].subject, expected.subject);
@@ -11816,11 +11926,111 @@ first body
         let guard = cache.lock().expect("cache lock");
         assert_eq!(guard.messages.len(), 1);
         assert_eq!(guard.messages[0].id, expected.id);
-        assert!(guard.agent_metadata.contains_key("BlueLake"));
         drop(guard);
 
         if let Ok(mut guard) = cache.lock() {
             *guard = PaletteDbCache::default();
+        }
+    }
+
+    /// Two projects with an agent, a thread, a lease and a contact of the
+    /// same name each, and one agent whose name is its own.
+    #[test]
+    fn the_palette_tells_equal_names_of_two_projects_apart() {
+        use crate::tui_events::{AgentSummary, ContactSummary, DbStatSnapshot};
+
+        let agent = |name: &str, project: &str| AgentSummary {
+            project: project.to_string(),
+            name: name.to_string(),
+            program: "program".to_string(),
+            model: format!("{project}-model"),
+            ..AgentSummary::default()
+        };
+        let model = test_model();
+        let mut contacts = Vec::new();
+        for (id, project) in [(1, "harbour"), (2, "station")] {
+            assert!(model.state.push_event(MailEvent::message_sent(
+                id,
+                "BlueLake",
+                vec!["RedFox".to_string()],
+                format!("{project} subject"),
+                "plan",
+                project,
+                "",
+            )));
+            assert!(model.state.push_event(MailEvent::reservation_granted(
+                "BlueLake",
+                vec!["src/*.rs".to_string()],
+                project == "harbour",
+                600,
+                project,
+            )));
+            contacts.push(ContactSummary {
+                from_agent: "BlueLake".to_string(),
+                to_agent: "RedFox".to_string(),
+                from_project_slug: project.to_string(),
+                to_project_slug: project.to_string(),
+                status: "approved".to_string(),
+                ..ContactSummary::default()
+            });
+        }
+        // One request crosses the projects.
+        contacts.push(ContactSummary {
+            from_project_slug: "harbour".to_string(),
+            to_project_slug: "station".to_string(),
+            ..contacts[0].clone()
+        });
+        model.state.update_db_stats(DbStatSnapshot {
+            agents_list: vec![
+                agent("BlueLake", "harbour"),
+                agent("BlueLake", "station"),
+                AgentSummary {
+                    model: String::new(),
+                    ..agent("GoldFox", "station")
+                },
+            ],
+            contacts_list: contacts,
+            ..DbStatSnapshot::default()
+        });
+
+        let mut out = Vec::new();
+        build_palette_actions_from_snapshot(&model.state, &mut out);
+        build_palette_actions_from_events(&model.state, &mut out);
+        tell_equal_titles_apart(&mut out);
+        let entry = |id: &str| {
+            out.iter()
+                .find(|action| action.id == id)
+                .map(|action| {
+                    (
+                        action.title.clone(),
+                        action.description.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_else(|| panic!("no entry {id}"))
+        };
+        let (title, description) = entry("agent:GoldFox@station");
+        assert_eq!(title, "Agent: GoldFox");
+        assert!(description.contains("[unknown-model]"), "{description}");
+        assert_eq!(
+            entry("contact:BlueLake@harbour:RedFox@station").0,
+            "Contact: BlueLake → RedFox from harbour to station"
+        );
+        for (project, mode) in [("harbour", "exclusive"), ("station", "shared")] {
+            let (title, description) = entry(&format!("agent:BlueLake@{project}"));
+            assert_eq!(title, format!("Agent: BlueLake in {project}"));
+            assert!(description.contains(&format!("{project}-model")));
+            let (title, description) = entry(&format!("thread:plan@{project}"));
+            assert_eq!(title, format!("Thread: plan in {project}"));
+            assert!(description.starts_with("1 msgs"), "{description}");
+            assert!(description.contains(&format!("{project} subject")));
+            let (title, description) = entry(&format!("reservation:BlueLake@{project}"));
+            assert_eq!(title, format!("Reservation: BlueLake in {project}"));
+            assert!(description.contains(mode), "{description}");
+            let contact = format!("contact:BlueLake@{project}:RedFox@{project}");
+            assert_eq!(
+                entry(&contact).0,
+                format!("Contact: BlueLake → RedFox in {project}")
+            );
         }
     }
 
@@ -12109,8 +12319,11 @@ first body
         let ev2 = MailEvent::reservation_released("OtherAgent", vec![], "proj");
         let ev3 =
             MailEvent::tool_call_start("foo", serde_json::json!({}), Some("proj".into()), None);
-        assert_eq!(extract_reservation_agent(&ev1), Some("TestAgent"));
-        assert_eq!(extract_reservation_agent(&ev2), Some("OtherAgent"));
+        assert_eq!(extract_reservation_agent(&ev1), Some(("TestAgent", "proj")));
+        assert_eq!(
+            extract_reservation_agent(&ev2),
+            Some(("OtherAgent", "proj"))
+        );
         assert_eq!(extract_reservation_agent(&ev3), None);
     }
 
@@ -12869,17 +13082,27 @@ first body
     }
 
     #[test]
-    fn toast_tool_call_end_error_preview_generates_error() {
-        let event = MailEvent::tool_call_end(
-            "send_message",
-            200,
-            Some("error: agent not registered".to_string()),
-            0,
-            0.0,
-            vec![],
-            None,
-            None,
-        );
+    fn toast_tool_call_end_reports_a_failure_and_not_the_word_error() {
+        // The preview exists only for calls that succeeded: here a message that
+        // happens to talk about an error.
+        let ended = |outcome| {
+            MailEvent::tool_call_end(
+                "fetch_inbox",
+                200,
+                Some("Error in the build: agent not registered".to_string()),
+                0,
+                0.0,
+                vec![],
+                None,
+                None,
+            )
+            .with_outcome(outcome)
+        };
+        for quiet in [ToolCallOutcome::Ok, ToolCallOutcome::Refused] {
+            assert!(toast_for_event(&ended(quiet), ToastSeverityThreshold::Info).is_none());
+        }
+
+        let event = ended(ToolCallOutcome::Failed);
         let toast = toast_for_event(&event, ToastSeverityThreshold::Info);
         assert!(
             toast.is_some(),
@@ -12887,7 +13110,7 @@ first body
         );
         let t = toast.unwrap();
         assert_eq!(t.content.icon, Some(ToastIcon::Error));
-        assert!(t.content.message.contains("send_message"));
+        assert!(t.content.message.contains("fetch_inbox"));
     }
 
     #[test]
@@ -13957,6 +14180,62 @@ first body
     }
 
     #[test]
+    fn a_link_waits_for_the_rows_and_says_when_its_target_is_missing() {
+        /// Has its rows only after a tick, as a screen nobody opened before.
+        struct LateScreen {
+            ticks: Rc<std::cell::Cell<u64>>,
+            selected: Rc<RefCell<Option<DeepLinkTarget>>>,
+        }
+
+        impl MailScreen for LateScreen {
+            fn update(&mut self, _event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+                Cmd::none()
+            }
+
+            fn view(&self, _frame: &mut ftui::Frame<'_>, _area: Rect, _state: &TuiSharedState) {}
+
+            fn tick(&mut self, _tick_count: u64, _state: &TuiSharedState) {
+                self.ticks.set(self.ticks.get() + 1);
+            }
+
+            fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+                let found = self.ticks.get() > 0 && *target == DeepLinkTarget::MessageById(12);
+                if found {
+                    *self.selected.borrow_mut() = Some(target.clone());
+                }
+                found
+            }
+
+            fn title(&self) -> &'static str {
+                "Late"
+            }
+        }
+
+        let mut model = test_model();
+        let ticks = Rc::new(std::cell::Cell::new(0));
+        let selected = Rc::new(RefCell::new(None));
+        let screen = LateScreen {
+            ticks: Rc::clone(&ticks),
+            selected: Rc::clone(&selected),
+        };
+        model.set_screen(MailScreenId::Messages, Box::new(screen));
+        let follow = |model: &mut MailAppModel, id| {
+            let link = MailScreenMsg::DeepLink(DeepLinkTarget::MessageById(id));
+            let _ = model.update(MailMsg::Screen(link));
+        };
+
+        // The entry is selected before another key can arrive.
+        follow(&mut model, 12);
+        assert_eq!(*selected.borrow(), Some(DeepLinkTarget::MessageById(12)));
+        assert_eq!(model.notifications.visible_count(), 0);
+
+        follow(&mut model, 13);
+        assert_eq!(ticks.get(), 2);
+        model.notifications.tick(Duration::ZERO);
+        assert_eq!(model.notifications.visible_count(), 1);
+    }
+
+    #[test]
     fn error_boundary_view_catches_panic() {
         let mut model = test_model();
         let mut screen = PanickingScreen::new();
@@ -14001,8 +14280,16 @@ first body
         });
         let cmd = model.update(MailMsg::Terminal(key_event));
 
-        // Should not crash, returns Cmd::None.
-        assert!(matches!(cmd, Cmd::None));
+        // Should not crash. The shell may reschedule its own timer after any
+        // input, but nothing from the panicking screen may survive.
+        fn only_reschedules(cmd: &Cmd<MailMsg>) -> bool {
+            match cmd {
+                Cmd::None | Cmd::Tick(_) => true,
+                Cmd::Batch(commands) => commands.iter().all(only_reschedules),
+                _ => false,
+            }
+        }
+        assert!(only_reschedules(&cmd), "{cmd:?}");
         assert!(
             model
                 .screen_panics
@@ -15123,18 +15410,105 @@ first body
     }
 
     #[test]
-    fn parse_rethread_operation_arg_valid() {
-        assert_eq!(
-            parse_rethread_operation_arg("55:br-123"),
-            Some((55, "br-123".to_string()))
-        );
-    }
-
-    #[test]
-    fn parse_rethread_operation_arg_rejects_invalid_shapes() {
-        assert_eq!(parse_rethread_operation_arg("55"), None);
-        assert_eq!(parse_rethread_operation_arg("abc:br-1"), None);
-        assert_eq!(parse_rethread_operation_arg("55:   "), None);
+    fn rethread_task_defers_writes_and_publishes_recovery_without_changing_navigation() {
+        use crate::tui_screens::{
+            operator_tool_context, seed_operator_test_project, with_operator_test_conn,
+            with_operator_test_mailbox,
+        };
+        with_operator_test_mailbox(|project_key| {
+            let slug = seed_operator_test_project(project_key, &["GreenCastle", "BlueLake"]);
+            let send = |thread: &str| {
+                let sent: serde_json::Value = serde_json::from_str(
+                    &fastmcp_core::block_on(mcp_agent_mail_tools::messaging::send_message(
+                        &operator_tool_context(),
+                        project_key.to_string(),
+                        "GreenCastle".to_string(),
+                        vec!["BlueLake".to_string()],
+                        format!("Move test {thread}"),
+                        "Message body".to_string(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                        Some(thread.to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ))
+                    .expect("send message"),
+                )
+                .unwrap();
+                sent["deliveries"][0]["payload"]["id"].as_i64().unwrap()
+            };
+            let id = send("old-thread");
+            send("target-007");
+            let config = Config::get();
+            let mut model = MailAppModel::new(TuiSharedState::new(&config));
+            model.activate_screen(MailScreenId::Messages);
+            let request = mcp_agent_mail_db::sync::MessageThreadMove {
+                message_id: id,
+                source_project_slug: slug.clone(),
+                source_thread_id: "old-thread".to_string(),
+                target_project_slug: slug,
+                target_thread_id: "target-007".to_string(),
+            };
+            let command = model.update(MailMsg::Screen(MailScreenMsg::RethreadMessage(request)));
+            let read_thread = || {
+                with_operator_test_conn(|conn| {
+                    conn.query_sync(
+                        "SELECT thread_id FROM messages WHERE id = ?",
+                        &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(id)],
+                    )
+                    .unwrap()[0]
+                        .get_named::<String>("thread_id")
+                        .unwrap()
+                })
+            };
+            assert_eq!(
+                read_thread(),
+                "old-thread",
+                "dispatch must not write on the UI loop"
+            );
+            model.update(MailMsg::SwitchScreen(MailScreenId::Threads));
+            let Cmd::Task(_, run) = command else {
+                panic!("rethread must run as a deferred operator task");
+            };
+            let completion = run();
+            assert!(
+                matches!(
+                    &completion,
+                    MailMsg::Screen(MailScreenMsg::OperatorCompleted { result: Ok(_), .. })
+                ),
+                "{completion:?}"
+            );
+            model.update(completion);
+            assert_eq!(read_thread(), "target-007");
+            assert_eq!(model.active_screen(), MailScreenId::Threads);
+            assert!(matches!(
+                model.action_outcomes.back(),
+                Some(ActionOutcome::Success { .. })
+            ));
+            let mut recovered = false;
+            mcp_agent_mail_db::recovery_state::visit_records(&config.storage_root, |record| {
+                if let mcp_agent_mail_db::recovery_state::RecoveryRecord::ThreadAssignment(record) =
+                    record
+                {
+                    recovered |= record.message_id == id
+                        && record.original_thread_id.as_deref() == Some("old-thread")
+                        && record.thread_id == "target-007";
+                }
+                Ok(())
+            })
+            .expect("complete durable recovery record");
+            assert!(
+                recovered,
+                "success must include the durable thread assignment"
+            );
+        });
     }
 
     // ── dispatch_execute_operation tests ─────────────────────────
@@ -15531,6 +15905,44 @@ first body
         model.notifications.tick(Duration::from_millis(16));
         assert!(model.notifications.visible_count() > 0);
         assert_eq!(model.action_outcomes.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_action_shows_its_whole_reason() {
+        let reason = "Resource is temporarily busy. Wait a moment and try again.";
+        for error in [reason.to_string(), format!("[-32000] {reason}")] {
+            let mut model = test_model();
+            let mut pool = ftui::GraphemePool::new();
+            model.view(&mut Frame::new(100, 30, &mut pool));
+            model.record_action_outcome(ActionOutcome::Failure {
+                operation: "block_contact".into(),
+                error,
+            });
+            for _ in 0..=TOAST_ENTRANCE_TICKS {
+                model.notifications.tick(FAST_TICK_INTERVAL);
+                model.tick_toast_animation_state();
+            }
+            let mut frame = Frame::new(100, 30, &mut pool);
+            model.view(&mut frame);
+            let text = ftui_harness::buffer_to_text(&frame.buffer);
+            assert!(
+                text.contains(&format!("block_contact failed: {reason}")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_loses_only_the_number_of_its_class() {
+        for (error, shown) in [
+            ("[-32000] busy", "busy"),
+            ("[-32602] [x] y", "[x] y"),
+            ("[-] odd", "[-] odd"),
+            ("[draft] kept", "[draft] kept"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(reason_for_operator(error), shown);
+        }
     }
 
     #[test]
@@ -16045,8 +16457,23 @@ first body
 
     #[test]
     fn agents_screen_header_labels_render_without_focus_outline_corruption() {
+        use crate::tui_events::{AgentSummary, DbStatSnapshot};
+
         let mut model = test_model();
         model.update(MailMsg::SwitchScreen(MailScreenId::Agents));
+        model.state.mark_db_context_available();
+        model.state.update_db_stats(DbStatSnapshot {
+            agents: 1,
+            agents_list: vec![AgentSummary {
+                name: "BlueLake".to_string(),
+                program: "codex-cli".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for _ in 0..10 {
+            model.update(MailMsg::Terminal(Event::Tick));
+        }
         model.screen_transition = None;
 
         let mut pool = ftui::GraphemePool::new();

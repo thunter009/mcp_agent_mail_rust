@@ -11,6 +11,8 @@
 #   bash scripts/e2e_share.sh --crypto-only race-concurrent /absolute/path/to/am
 # Optional local dependency absence only: AM_SHARE_REQUIRE_AGE=0. A present
 # dependency failing is always a failure, never a skip (br-kp1in.48).
+# To exercise a split-volume export, set AM_SHARE_SPLIT_TMP_ROOT to a writable
+# directory on a different filesystem from the main share suite workspace.
 #
 # This suite verifies:
 # - Export creates a bundle with manifest.json, mailbox.sqlite3, viewer/
@@ -362,8 +364,14 @@ def encrypt_passphrase(age, source, destination, secret, armored=False):
     require(status == 0, "real age passphrase encryption failed; terminal output suppressed")
 
 
+def decrypt_stages(directory):
+    return sorted(entry.name for entry in directory.iterdir()
+                  if entry.name.startswith(".age-decrypt."))
+
+
 def perform_case(name, encrypted, destination, identity=None, secret=None,
                  expect_success=True, default_output=False, terminal_input=False):
+    stages_before = decrypt_stages(destination.parent)
     identity_before = identity.read_bytes() if identity is not None else None
     before = {"original": witness(original), "ciphertext": witness(encrypted),
               "destination": witness(destination)}
@@ -395,6 +403,8 @@ def perform_case(name, encrypted, destination, identity=None, secret=None,
                 name + ": plaintext bytes differ")
         require(after["destination"]["mode"] == 0o600,
                 name + ": plaintext is not private (0600)")
+        require(decrypt_stages(destination.parent) == stages_before,
+                name + ": a second copy of the plaintext was left behind")
     else:
         require(status == 1, name + ": expected decryption refusal (exit 1)")
         require(before["destination"] == after["destination"],
@@ -503,6 +513,8 @@ def perform_publication_case(name, wrapper_dir):
             require(second_status == 1, "second concurrent publisher did not refuse")
             require(witness(destination) == first_winner,
                     "losing concurrent publisher changed the winner's bytes or inode")
+            require(len(decrypt_stages(parent)) == 1,
+                    "only the losing publisher may keep its private stage")
         elif name == "race-parent":
             retained_output = witness(retained_destination)
             case["retained_parent_output"] = retained_output
@@ -1089,6 +1101,48 @@ e2e_assert_dir_exists "viewer/ directory exists" "${BUNDLE1}/viewer"
 
 e2e_save_artifact "bundle1_tree.txt" "$(e2e_tree "${BUNDLE1}" 2>&1 || true)"
 
+e2e_case_banner "share export with TMPDIR on a different filesystem"
+if [ -z "${AM_SHARE_SPLIT_TMP_ROOT:-}" ]; then
+    e2e_skip "split-volume share export requires AM_SHARE_SPLIT_TMP_ROOT"
+else
+    SPLIT_TMP="$(mktemp -d "${AM_SHARE_SPLIT_TMP_ROOT%/}/am-share.XXXXXXXX")"
+    python3 - "${WORK}" "${SPLIT_TMP}" <<'PY' | tee "${E2E_ARTIFACT_DIR}/split_volume_devices.txt"
+import os, sys
+
+devices = [os.stat(path).st_dev for path in sys.argv[1:]]
+for path, device in zip(sys.argv[1:], devices):
+    print(f"{path}: st_dev={device}")
+if devices[0] == devices[1]:
+    raise SystemExit("AM_SHARE_SPLIT_TMP_ROOT must use a different filesystem")
+PY
+
+    SPLIT_BUNDLE="${WORK}/bundle_split_volume"
+    SOURCE_SHA="$(e2e_sha256 "${DB_PATH}")"
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share export -o "${SPLIT_BUNDLE}" --no-zip \
+        >"${E2E_ARTIFACT_DIR}/split_volume_export.log" 2>&1 || e2e_fatal "split-volume export failed"
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share verify "${SPLIT_BUNDLE}" \
+        >"${E2E_ARTIFACT_DIR}/split_volume_verify.log" 2>&1 || e2e_fatal "split-volume verification failed"
+    e2e_pass "populated split-volume bundle verifies"
+    SPLIT_TREE="$(e2e_tree "${SPLIT_BUNDLE}")"
+    e2e_save_artifact "split_volume_bundle_tree.txt" "${SPLIT_TREE}"
+    case "${SPLIT_TREE}" in
+        *_snapshot.sqlite3*|*.snapshot-namespace.*|*.share-export-private.*)
+            e2e_fatal "private snapshot files appeared inside the bundle" ;;
+    esac
+
+    MANIFEST_SHA="$(e2e_sha256 "${SPLIT_BUNDLE}/manifest.json")"
+    SPLIT_DB_SHA="$(e2e_sha256 "${SPLIT_BUNDLE}/mailbox.sqlite3")"
+    if TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share export -o "${SPLIT_BUNDLE}" --no-zip \
+        >"${E2E_ARTIFACT_DIR}/split_volume_existing_bundle.log" 2>&1; then
+        e2e_fatal "share export accepted a populated destination"
+    fi
+    e2e_assert_contains "populated destination refused" "$(cat "${E2E_ARTIFACT_DIR}/split_volume_existing_bundle.log")" "is not empty"
+    e2e_assert_eq "prior bundle database preserved" "${SPLIT_DB_SHA}" "$(e2e_sha256 "${SPLIT_BUNDLE}/mailbox.sqlite3")"
+    e2e_assert_eq "prior bundle manifest preserved" "${MANIFEST_SHA}" "$(e2e_sha256 "${SPLIT_BUNDLE}/manifest.json")"
+    e2e_assert_eq "stopped source database preserved" "${SOURCE_SHA}" "$(e2e_sha256 "${DB_PATH}")"
+    e2e_save_artifact "split_volume_stopped_source_sha256.txt" "${SOURCE_SHA}"
+fi
+
 # ---------------------------------------------------------------------------
 # Case 3: DB integrity + FTS
 # ---------------------------------------------------------------------------
@@ -1458,6 +1512,15 @@ else
     e2e_fail "manifest is not valid JSON after update"
 fi
 
+if [ -n "${AM_SHARE_SPLIT_TMP_ROOT:-}" ]; then
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share update "${SPLIT_BUNDLE}" \
+        >"${E2E_ARTIFACT_DIR}/split_volume_update.log" 2>&1 || e2e_fatal "split-volume update failed"
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share verify "${SPLIT_BUNDLE}" \
+        >"${E2E_ARTIFACT_DIR}/split_volume_update_verify.log" 2>&1 || e2e_fatal "updated split-volume bundle failed verification"
+    SPLIT_NEW_MESSAGE="$(sqlite3 "${SPLIT_BUNDLE}/mailbox.sqlite3" "SELECT count(*) FROM messages WHERE id = ${NEW_MSG_ID} AND subject = 'Update test msg';")"
+    e2e_assert_eq "split-volume update publishes the new message exactly once" "1" "${SPLIT_NEW_MESSAGE}"
+fi
+
 # ---------------------------------------------------------------------------
 # Case 13: Ed25519 signing + verify roundtrip
 # ---------------------------------------------------------------------------
@@ -1498,6 +1561,57 @@ e2e_save_artifact "case_13_verify_signed.txt" "${VERIFY_SIGN_OUT}"
 
 e2e_assert_exit_code "verify signed bundle exits 0" "0" "${VERIFY_SIGN_RC}"
 e2e_assert_contains "signature valid true" "${VERIFY_SIGN_OUT}" "true"
+
+# Neither the signing stage nor the engine's snapshot files may stay (br-kp1in.120).
+share_leftovers() {
+    find "${WORK}" \( -name '.age-*' -o -name '.am-share*' -o -name '.share-*' \
+        -o -name '.snapshot-namespace.*' \) -print | sort
+}
+e2e_assert_eq "exports, updates and signing leave no hidden files" "" "$(share_leftovers)"
+
+# An update with the key keeps the signature it makes (br-csziu).
+set +e
+RESIGN_OUT="$(am_env "${AM_BIN}" share update "${BUNDLE_SIGNED}" --scrub-preset archive --signing-key "${SIGNING_KEY}" 2>&1)"
+RESIGN_RC=$?
+set -e
+e2e_save_artifact "case_13_signed_update.txt" "${RESIGN_OUT}"
+e2e_assert_exit_code "signed update exits 0" "0" "${RESIGN_RC}"
+e2e_assert_file_exists "signed update keeps its signature" "${BUNDLE_SIGNED}/manifest.sig.json"
+set +e
+VERIFY_RESIGN_OUT="$(am_env "${AM_BIN}" share verify "${BUNDLE_SIGNED}" --public-key "${PUB_KEY}" 2>&1)"
+VERIFY_RESIGN_RC=$?
+set -e
+e2e_save_artifact "case_13_verify_signed_update.txt" "${VERIFY_RESIGN_OUT}"
+e2e_assert_exit_code "updated bundle verifies with the pinned key" "0" "${VERIFY_RESIGN_RC}"
+
+# Another signing key must not take the place of the pinned public key.
+OTHER_KEY="${WORK}/ed25519_other_key.bin"
+python3 -c "import os; open('${OTHER_KEY}', 'wb').write(os.urandom(32))"
+SIGNATURE_SHA="$(e2e_sha256 "${BUNDLE_SIGNED}/manifest.sig.json")"
+set +e
+OTHER_OUT="$(am_env "${AM_BIN}" share update "${BUNDLE_SIGNED}" --scrub-preset archive --signing-key "${OTHER_KEY}" --signing-public-out "${PUBLIC_KEY_OUT}" 2>&1)"
+OTHER_RC=$?
+set -e
+e2e_save_artifact "case_13_other_key.txt" "${OTHER_OUT}"
+e2e_assert_exit_code "another key for the same public key file is refused" "1" "${OTHER_RC}"
+e2e_assert_eq "pinned public key unchanged" "${PUB_KEY}" "$(cat "${PUBLIC_KEY_OUT}")"
+e2e_assert_eq "bundle signature unchanged" "${SIGNATURE_SHA}" "$(e2e_sha256 "${BUNDLE_SIGNED}/manifest.sig.json")"
+
+# A link at the public key's or the archive's name is refused, not followed.
+printf 'keep me' > "${WORK}/link_sentinel"
+ln -s "${WORK}/link_sentinel" "${WORK}/linked_pub.txt"
+ln -s "${WORK}/link_sentinel" "${WORK}/bundle_linked.zip"
+set +e
+LINKED_KEY_OUT="$(am_env "${AM_BIN}" share update "${BUNDLE_SIGNED}" --scrub-preset archive --signing-key "${SIGNING_KEY}" --signing-public-out "${WORK}/linked_pub.txt" 2>&1)"
+LINKED_KEY_RC=$?
+LINKED_ZIP_OUT="$(am_env "${AM_BIN}" share export -o "${WORK}/bundle_linked" --zip 2>&1)"
+LINKED_ZIP_RC=$?
+set -e
+e2e_save_artifact "case_13_linked_outputs.txt" "${LINKED_KEY_OUT}"$'\n'"${LINKED_ZIP_OUT}"
+e2e_assert_exit_code "linked public key file is refused" "1" "${LINKED_KEY_RC}"
+e2e_assert_exit_code "linked ZIP name is refused" "1" "${LINKED_ZIP_RC}"
+e2e_assert_eq "link target unchanged" "keep me" "$(cat "${WORK}/link_sentinel")"
+e2e_assert_eq "refusals leave no hidden files" "" "$(share_leftovers)"
 
 # ---------------------------------------------------------------------------
 # Case 14: Verify fails on tampered manifest with valid signature

@@ -3057,8 +3057,8 @@ impl DbPoolConfig {
     /// as ephemeral (tmp, dev/shm, test harness, CI runner, etc.).
     ///
     /// When the project root is ephemeral and the current `storage_root` is
-    /// the default global mailbox, this method replaces it with an isolated
-    /// hash-derived directory under the configured ephemeral base. This
+    /// the default global mailbox, this method moves the default database
+    /// and archive together under the configured ephemeral base. This
     /// prevents transient test/CI/NTM runs from contaminating the operator's
     /// production mail archive.
     ///
@@ -3084,6 +3084,17 @@ impl DbPoolConfig {
                 isolated_root = %isolated.display(),
                 "DbPoolConfig: auto-rerouting ephemeral project to isolated storage root",
             );
+            let default_db = core_config.storage_root.join("storage.sqlite3");
+            if self.database_url == "sqlite:///./storage.sqlite3"
+                || self.database_url == "sqlite+aiosqlite:///./storage.sqlite3"
+                || self
+                    .sqlite_path()
+                    .is_ok_and(|path| Path::new(&path) == default_db)
+            {
+                self.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(
+                    &isolated.join("storage.sqlite3"),
+                );
+            }
             self.storage_root = Some(isolated);
         }
         self
@@ -3118,90 +3129,141 @@ impl DbPoolConfig {
     }
 }
 
-#[derive(Debug)]
-struct DbPoolStatsSampler {
-    last_sample_us: AtomicU64,
-    last_peak_reset_us: AtomicU64,
+#[derive(Debug, Default)]
+struct DbPoolStatsCensus {
+    pools: u64,
+    max_connections: u64,
+    total: u64,
+    idle: u64,
+    active: u64,
+    pending: u64,
+    utilization_pct: u64,
 }
 
-impl DbPoolStatsSampler {
-    const SAMPLE_INTERVAL_US: u64 = 250_000; // 250ms
-    const PEAK_WINDOW_US: u64 = 60_000_000; // 60s
-
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            last_sample_us: AtomicU64::new(0),
-            last_peak_reset_us: AtomicU64::new(0),
-        }
-    }
-
-    pub fn sample_now(&self, pool: &Pool<DbConn>) {
-        let now_us = u64::try_from(crate::now_micros()).unwrap_or(0);
-        self.sample_inner(pool, now_us, true);
-    }
-
-    pub fn maybe_sample(&self, pool: &Pool<DbConn>) {
-        let now_us = u64::try_from(crate::now_micros()).unwrap_or(0);
-        self.sample_inner(pool, now_us, false);
-    }
-
-    fn sample_inner(&self, pool: &Pool<DbConn>, now_us: u64, force: bool) {
-        if force {
-            self.last_sample_us.store(now_us, Ordering::Relaxed);
-        } else {
-            let last = self.last_sample_us.load(Ordering::Relaxed);
-            if now_us.saturating_sub(last) < Self::SAMPLE_INTERVAL_US {
-                return;
-            }
-            if self
-                .last_sample_us
-                .compare_exchange(last, now_us, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                return;
-            }
-        }
-
+/// Take one census of the engine pools, including the independent live read
+/// lane. The allocator registry already deduplicates wrappers by engine Arc.
+/// Copy only weak handles while holding its lock: neither pool inspection nor
+/// the possible final strong-owner drop may run under the registry lock.
+fn collect_registered_pool_stats() -> DbPoolStatsCensus {
+    let pools: Vec<_> = MESSAGE_ID_ALLOCATORS
+        .get()
+        .map_or_else(Vec::new, |registry| {
+            registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .map(|entry| entry.pool.clone())
+                .collect()
+        });
+    let mut census = DbPoolStatsCensus::default();
+    for weak in pools {
+        let Some(pool) = weak.upgrade() else {
+            continue;
+        };
         let stats = pool.stats();
-        let metrics = mcp_agent_mail_core::global_metrics();
-
-        let total = u64::try_from(stats.total_connections).unwrap_or(0);
-        let idle = u64::try_from(stats.idle_connections).unwrap_or(0);
-        let active = u64::try_from(stats.active_connections).unwrap_or(0);
-        let pending = u64::try_from(stats.pending_requests).unwrap_or(0);
-
-        metrics.db.pool_total_connections.set(total);
-        metrics.db.pool_idle_connections.set(idle);
-        metrics.db.pool_active_connections.set(active);
-        metrics.db.pool_pending_requests.set(pending);
-
-        // Peak is a rolling 60s high-water mark (best-effort; updated on sampling).
-        let reset_last = self.last_peak_reset_us.load(Ordering::Relaxed);
-        if (reset_last == 0 || now_us.saturating_sub(reset_last) >= Self::PEAK_WINDOW_US)
-            && self
-                .last_peak_reset_us
-                .compare_exchange(reset_last, now_us, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+        // Closed pools can still own active connections while retiring. Keep
+        // that real work visible until the underlying pool reports it drained.
+        if pool.is_closed()
+            && stats.total_connections == 0
+            && stats.active_connections == 0
+            && stats.idle_connections == 0
+            && stats.pending_requests == 0
         {
-            metrics.db.pool_peak_active_connections.set(active);
+            continue;
         }
-        metrics.db.pool_peak_active_connections.fetch_max(active);
-
-        // Track "pool has been >= 80% utilized" duration (in micros since epoch).
-        let util_pct = if total == 0 {
+        let capacity = u64::try_from(pool.config().max_connections).unwrap_or(u64::MAX);
+        let active = u64::try_from(stats.active_connections).unwrap_or(u64::MAX);
+        census.pools = census.pools.saturating_add(1);
+        census.max_connections = census.max_connections.saturating_add(capacity);
+        census.total = census
+            .total
+            .saturating_add(u64::try_from(stats.total_connections).unwrap_or(u64::MAX));
+        census.idle = census
+            .idle
+            .saturating_add(u64::try_from(stats.idle_connections).unwrap_or(u64::MAX));
+        census.active = census.active.saturating_add(active);
+        census.pending = census
+            .pending
+            .saturating_add(u64::try_from(stats.pending_requests).unwrap_or(u64::MAX));
+        // An unused slot in a different pool cannot serve this pool's waiters.
+        // Conversely, a lazily opened first connection is not 100% pressure
+        // when the same pool can still grow to its configured limit.
+        // A background worker's own pool has one connection, so any use fills
+        // it. That is pressure only once somebody waits for it, or every
+        // repair pass would turn a healthy server red (br-z6tn5).
+        let utilization = if capacity == 0 {
+            u64::from(active > 0) * 100
+        } else if capacity == 1 && stats.pending_requests == 0 {
             0
         } else {
-            active.saturating_mul(100).saturating_div(total)
+            u64::try_from((u128::from(active) * 100 / u128::from(capacity)).min(100)).unwrap_or(100)
         };
-        if util_pct >= 80 {
-            if metrics.db.pool_over_80_since_us.load() == 0 {
-                metrics.db.pool_over_80_since_us.set(now_us);
-            }
-        } else {
-            metrics.db.pool_over_80_since_us.set(0);
-        }
+        census.utilization_pct = census.utilization_pct.max(utilization);
     }
+    census
+}
+
+static POOL_STATS_SAMPLING: AtomicBool = AtomicBool::new(false);
+static POOL_STATS_LAST_PEAK_RESET_US: AtomicU64 = AtomicU64::new(0);
+
+struct PoolStatsSamplingGuard;
+
+impl Drop for PoolStatsSamplingGuard {
+    fn drop(&mut self) {
+        POOL_STATS_SAMPLING.store(false, Ordering::Release);
+    }
+}
+
+/// Refresh process-wide pool gauges from every registered engine pool.
+///
+/// Run on a background worker (the server resource monitor owns the cadence),
+/// never from a request or metrics snapshot. Upgrading a weak pool reference
+/// can make this sampler the final owner; its drop may retire connections.
+/// Concurrent refreshes are coalesced, and snapshots only read atomic gauges.
+pub fn sample_registered_pool_stats() {
+    if POOL_STATS_SAMPLING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let _sampling = PoolStatsSamplingGuard;
+    // Date the observation before collection so a slow inspection or final
+    // owner drop cannot publish old evidence with a deceptively fresh time.
+    let now_us = u64::try_from(crate::now_micros_raw()).unwrap_or(0);
+    let census = collect_registered_pool_stats();
+    let metrics = &mcp_agent_mail_core::global_metrics().db;
+    metrics.pool_count.set(census.pools);
+    metrics.pool_max_connections.set(census.max_connections);
+    metrics.pool_total_connections.set(census.total);
+    metrics.pool_idle_connections.set(census.idle);
+    metrics.pool_active_connections.set(census.active);
+    metrics.pool_pending_requests.set(census.pending);
+    metrics.pool_utilization_pct.set(census.utilization_pct);
+
+    // One process-wide 60s high-water window, not competing per-pool resets.
+    let reset_last = POOL_STATS_LAST_PEAK_RESET_US.load(Ordering::Relaxed);
+    if reset_last == 0 || now_us < reset_last || now_us.saturating_sub(reset_last) >= 60_000_000 {
+        POOL_STATS_LAST_PEAK_RESET_US.store(now_us, Ordering::Relaxed);
+        metrics.pool_peak_active_connections.set(census.active);
+    }
+    metrics
+        .pool_peak_active_connections
+        .fetch_max(census.active);
+    if census.utilization_pct >= 80 {
+        let previous_sample_us = metrics.pool_last_sample_us.load();
+        if metrics.pool_over_80_since_us.load() == 0
+            || previous_sample_us == 0
+            || now_us < previous_sample_us
+            || now_us.saturating_sub(previous_sample_us)
+                > mcp_agent_mail_core::metrics::POOL_STATS_STALE_AFTER_US
+        {
+            metrics.pool_over_80_since_us.set(now_us);
+        }
+    } else {
+        metrics.pool_over_80_since_us.set(0);
+    }
+    metrics.pool_last_sample_us.set(now_us);
 }
 
 /// A configured `SQLite` connection pool with schema initialization.
@@ -3211,6 +3273,7 @@ impl DbPoolStatsSampler {
 /// - per-connection PRAGMAs + schema init (idempotent)
 #[derive(Clone)]
 pub struct DbPool {
+    mailbox_clock: Option<crate::timestamps::MailboxClock>,
     pool: Arc<Pool<DbConn>>,
     /// Process-unique generation shared by every wrapper of `pool`.
     ///
@@ -3255,8 +3318,10 @@ pub struct DbPool {
     journal_size_limit_state: Arc<AtomicU64>,
     run_migrations: bool,
     skip_startup_init: bool,
+    /// The database is a private copy that its maker has already checked; see
+    /// [`DbPool::with_checked_private_copy`].
+    checked_private_copy: bool,
     open_mode: DbPoolOpenMode,
-    stats_sampler: Arc<DbPoolStatsSampler>,
     /// Shared, process-wide monotonic message-id allocator for this database
     /// (mcp_agent_mail#176). File-backed pools resolve by normalized SQLite
     /// identity; `:memory:` pools resolve by their underlying pool `Arc`. See
@@ -3323,6 +3388,44 @@ struct PoolMessageIdState {
     /// connection retuning, completed successfully for this engine pool.
     /// Opening a handle alone does not establish this readiness.
     successful_checkout: AtomicBool,
+}
+
+/// Milestones for a single new connection, relative to the start of checkout.
+/// A timeout can drop a pending factory, so only report completed stages.
+#[derive(Default)]
+struct CheckoutSetup {
+    started: Duration,
+    gate: OnceLock<Duration>,
+    file_init: OnceLock<Duration>,
+    opened: OnceLock<Duration>,
+    memory_schema: OnceLock<Duration>,
+    configured: OnceLock<Duration>,
+}
+
+impl CheckoutSetup {
+    fn describe(&self) -> String {
+        use std::fmt::Write as _;
+        let mut detail = format!(
+            "{} {}ms",
+            crate::error::SETUP_STARTED_MARKER,
+            self.started.as_millis()
+        );
+        let mut previous = self.started;
+        for (stage, milestone) in [
+            ("init gate", &self.gate),
+            ("file initialization", &self.file_init),
+            ("open", &self.opened),
+            ("memory schema", &self.memory_schema),
+            ("connection settings", &self.configured),
+        ] {
+            if let Some(&at) = milestone.get() {
+                let elapsed = at.saturating_sub(previous).as_millis();
+                let _ = write!(detail, ", {stage} {elapsed}ms");
+                previous = at;
+            }
+        }
+        detail
+    }
 }
 
 /// A capability held by the exact pool that claimed its first init gate.
@@ -3549,8 +3652,9 @@ fn apply_journal_size_limit(conn: &DbConn, bytes: u64) -> Result<(), SqlError> {
 /// slower. A commit that finds the WAL past `journal_size_limit` closes this
 /// gate. In-flight transactions then finish, and the commit truncates the WAL.
 ///
-/// The gate is process-wide rather than per database: a mailbox process
-/// serves one database, and the hold is bounded either way.
+/// The gate is owned by the shared allocator for one normalized SQLite
+/// identity and recovery generation. Independent pools for the same file
+/// coordinate; another mailbox's reset or cooldown cannot hold this one.
 pub struct WalResetGate {
     closed: AtomicBool,
     /// Microseconds after [`WalResetGate::epoch`] before which a new reset is
@@ -3559,8 +3663,6 @@ pub struct WalResetGate {
     retry_after_us: AtomicU64,
     epoch: OnceLock<Instant>,
 }
-
-pub static WAL_RESET_GATE: WalResetGate = WalResetGate::new();
 
 /// Longest a checkout waits on a closed gate. The holder reopens it well
 /// before this; the bound only guards against a holder that never returns.
@@ -3638,6 +3740,30 @@ impl WalResetGate {
 }
 
 impl DbPool {
+    /// Bind this pool handle and its future clones to an embedded host's
+    /// timeline. Existing handles and the service pool cache are unaffected.
+    #[must_use]
+    pub fn with_mailbox_clock(mut self, clock: crate::timestamps::MailboxClock) -> Self {
+        self.mailbox_clock = Some(clock);
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn mailbox_clock(&self) -> Option<&crate::timestamps::MailboxClock> {
+        self.mailbox_clock.as_ref()
+    }
+
+    /// Current mailbox wall time for lease decisions and reconciliation.
+    ///
+    /// # Errors
+    /// Fails closed if the configured host clock cannot provide a valid sample.
+    pub fn mailbox_now_micros(&self) -> DbResult<i64> {
+        match self.mailbox_clock() {
+            Some(clock) => clock.now_micros(),
+            None => Ok(crate::now_micros()),
+        }
+    }
+
     fn live_maintenance_connection(
         &self,
         context: &'static str,
@@ -3702,7 +3828,6 @@ impl DbPool {
             false,
             checked_journal_size_limit(journal_size_limit)?,
         );
-        let stats_sampler = Arc::new(DbPoolStatsSampler::new());
         let (message_id_state, cache_generation) = shared_message_id_allocator(
             &pool,
             authority.sqlite_identity.as_deref(),
@@ -3724,11 +3849,12 @@ impl DbPool {
             journal_size_limit_state,
             run_migrations: config.run_migrations,
             skip_startup_init,
+            checked_private_copy: false,
             open_mode: DbPoolOpenMode::Recovering,
-            stats_sampler,
             message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
+            mailbox_clock: None,
         })
     }
 
@@ -3748,10 +3874,19 @@ impl DbPool {
         authority: DbPoolAuthority,
     ) -> DbResult<Self> {
         let core_config = mcp_agent_mail_core::Config::from_env();
+        if !query_only && !skip_startup_init {
+            mcp_agent_mail_core::config::check_ephemeral_storage_access(
+                &authority.storage_root_alias,
+                &core_config,
+            )
+            .map_err(|error| DbError::InvalidArgument {
+                field: "storage_root",
+                message: error.to_string(),
+            })?;
+        }
         let atc_experience_max_rows = core_config.atc_experience_max_rows;
         let configured_journal_size_limit =
             checked_journal_size_limit(core_config.db_journal_size_limit_bytes)?;
-        let stats_sampler = Arc::new(DbPoolStatsSampler::new());
 
         let pool_config = PoolConfig::new(config.max_connections)
             .min_connections(config.min_connections)
@@ -3785,15 +3920,16 @@ impl DbPool {
             journal_size_limit_state,
             run_migrations: config.run_migrations,
             skip_startup_init,
+            checked_private_copy: false,
             open_mode: if query_only {
                 DbPoolOpenMode::QueryOnlyStrict
             } else {
                 DbPoolOpenMode::Recovering
             },
-            stats_sampler,
             message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
+            mailbox_clock: None,
         })
     }
 
@@ -3833,6 +3969,20 @@ impl DbPool {
     #[must_use]
     pub fn with_search_identity_path(mut self, path: &str) -> Self {
         self.search_identity_path = Some(path.to_string());
+        self
+    }
+
+    /// Say that this pool's database is a private copy which the caller made
+    /// and checked just now, with [`copy_sqlite_family_for_read_pool`] or an
+    /// engine `VACUUM INTO`.
+    ///
+    /// The first checkout normally copies the database once more and checks
+    /// that copy, so that a damaged live mailbox is recovered before anything
+    /// writes to it. For a private file that repeats the check just done, and
+    /// takes six seconds at 128 MiB (GH#435).
+    #[must_use]
+    pub const fn with_checked_private_copy(mut self) -> Self {
+        self.checked_private_copy = true;
         self
     }
 
@@ -4106,6 +4256,53 @@ impl DbPool {
             .await
     }
 
+    /// Row-cache policy for this wrapper.
+    ///
+    /// A live read wrapper has a one-use generation distinct from its shared
+    /// engine generation. Retaining rows for that scope would fill the global
+    /// cache with entries no later request can reuse (GH#417). Bypass both
+    /// lookup and admission while preserving the unique identity used by other
+    /// consumers. Stable pools, including immutable snapshot readers, retain
+    /// their normal cache namespace.
+    #[must_use]
+    pub fn read_cache_scope(&self) -> crate::cache::ReadCacheScope {
+        if self.cache_generation == self.engine_generation {
+            crate::cache::ReadCacheScope::from(&self.sqlite_identity_key())
+        } else {
+            crate::cache::ReadCacheScope::BYPASS
+        }
+    }
+
+    /// Invalidate retained inbox counters after a direct mailbox write.
+    ///
+    /// Query-only and ordinary pools have distinct cache generations, but
+    /// their allocator identifies the same live mailbox generation.
+    pub fn invalidate_mailbox_inbox_stats(&self, agent_id: i64) {
+        let allocator = self.message_id_allocator();
+        let Some(registry) = MESSAGE_ID_ALLOCATORS.get() else {
+            return;
+        };
+        let generations = {
+            let entries = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            entries
+                .values()
+                .filter_map(|entry| {
+                    let owner = entry
+                        .state
+                        .allocator
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    Arc::ptr_eq(&allocator, &owner).then_some(entry.cache_generation)
+                })
+                .collect::<Vec<_>>()
+        };
+        let namespace = self.cache_identity_namespace();
+        for generation in generations {
+            crate::cache::read_cache()
+                .invalidate_inbox_stats_scoped(&format!("{namespace}@{generation}"), agent_id);
+        }
+    }
+
     #[must_use]
     pub fn sqlite_identity_key(&self) -> String {
         // A recovery may replace the database file at this same path while
@@ -4149,6 +4346,16 @@ impl DbPool {
                 .load(Ordering::Acquire)
     }
 
+    /// Why this mailbox's last start failed, until one succeeds. Writes are
+    /// refused with this reason; each of them tries the start again.
+    #[must_use]
+    pub fn initialization_failure(&self) -> Option<String> {
+        if self.skip_startup_init {
+            return None;
+        }
+        sqlite_init_gate(self.sqlite_identity.as_deref(), &self.storage_root).failure()
+    }
+
     #[must_use]
     pub fn engine_identity_key(&self) -> String {
         let identity = self.cache_identity_namespace();
@@ -4162,8 +4369,18 @@ impl DbPool {
         )
     }
 
+    /// Inspect this engine pool without publishing process-wide gauges.
+    #[must_use]
+    pub fn pool_stats(&self) -> sqlmodel_pool::PoolStats {
+        self.pool.stats()
+    }
+
+    /// Explicit diagnostic/test refresh of process-wide pool gauges.
+    /// Publishes a census of all pools, not just this wrapper. Like
+    /// [`sample_registered_pool_stats`], this must stay off request paths.
+    #[allow(clippy::unused_self)]
     pub fn sample_pool_stats_now(&self) {
-        self.stats_sampler.sample_now(&self.pool);
+        sample_registered_pool_stats();
     }
 
     fn retire_runtime_state_after_recovery(&self, trigger_error: &str) {
@@ -4190,11 +4407,33 @@ impl DbPool {
     /// tool caller. Cancellation and all other errors propagate unchanged.
     pub async fn acquire(&self, cx: &Cx) -> Outcome<PooledConnection<DbConn>, SqlError> {
         const CHECKOUT_VALIDATION_RETRIES: u32 = 6;
-        WAL_RESET_GATE.wait_while_closed(cx);
+        self.message_id_allocator()
+            .wal_reset_gate()
+            .wait_while_closed(cx);
         let mut attempt = 0;
+        let mut retried_after_file_setup = false;
         loop {
-            let out = self.acquire_once(cx).await;
+            let mut set_up_file = false;
+            let out = self.acquire_once(cx, &mut set_up_file).await;
             match &out {
+                // The deadline is for a free slot. This checkout had its slot
+                // and spent the time on the file's one-time check, which takes
+                // seconds on a large mailbox (GH#435). That work stands; only
+                // the connection at its end was refused as late, and the next
+                // one opens at once.
+                Outcome::Err(SqlError::Pool(error))
+                    if set_up_file
+                        && !retried_after_file_setup
+                        && error.kind == sqlmodel_core::error::PoolErrorKind::Timeout =>
+                {
+                    retried_after_file_setup = true;
+                    tracing::info!(
+                        path = %self.sqlite_path,
+                        detail = %error.message,
+                        "the database's one-time setup outlasted the pool timeout; \
+                         opening the connection now"
+                    );
+                }
                 Outcome::Err(error)
                     if attempt < CHECKOUT_VALIDATION_RETRIES && {
                         let msg = error.to_string();
@@ -4230,8 +4469,14 @@ impl DbPool {
     }
 
     /// Single acquire attempt: creates and initializes a new connection if needed.
+    /// Sets `set_up_file` when this attempt completed the file's one-time
+    /// initialization, whatever became of its connection.
     #[allow(clippy::too_many_lines)]
-    async fn acquire_once(&self, cx: &Cx) -> Outcome<PooledConnection<DbConn>, SqlError> {
+    async fn acquire_once(
+        &self,
+        cx: &Cx,
+        set_up_file: &mut bool,
+    ) -> Outcome<PooledConnection<DbConn>, SqlError> {
         let start = Instant::now();
         if let Err(error) = verify_frozen_storage_root_with_descriptor(
             &self.storage_root,
@@ -4245,7 +4490,6 @@ impl DbPool {
             metrics.db.pool_acquires_total.inc();
             metrics.db.pool_acquire_latency_us.record(dur_us);
             metrics.db.pool_acquire_errors_total.inc();
-            self.stats_sampler.maybe_sample(&self.pool);
             return Outcome::Err(SqlError::Custom(error.to_string()));
         }
         let sqlite_path = self.sqlite_path.clone();
@@ -4257,15 +4501,28 @@ impl DbPool {
         let init_sql = self.init_sql.clone();
         let run_migrations = self.run_migrations;
         let skip_startup_init = self.skip_startup_init;
+        let checked_private_copy = self.checked_private_copy;
+        // The archive's recovery checkpoint names one database: the mailbox.
+        // A private copy of it, or one rebuilt for a single read, is not it.
+        let is_mailbox = !checked_private_copy && self.search_identity_path.is_none();
         let open_mode = self.open_mode;
         let cx2 = cx.clone();
         let initializing_pool = Arc::clone(&self.pool);
         let message_id_state = Arc::clone(&self.message_id_state);
         let engine_generation = self.engine_generation;
 
-        let out = self
+        // SQLModel uses the same timeout for waiting on a saturated pool and
+        // rejecting a new connection that finished after its deadline. Record
+        // when this checkout actually won a slot, without inspecting other
+        // requests' counters or changing the pool's deadline or error kind.
+        let setup = OnceLock::new();
+        let mut out = self
             .pool
             .acquire(cx, || {
+                let timing = setup.get_or_init(|| CheckoutSetup {
+                    started: start.elapsed(),
+                    ..Default::default()
+                });
                 let sqlite_path = sqlite_path.clone();
                 let sqlite_identity = sqlite_identity.clone();
                 let sqlite_authority = sqlite_authority.clone();
@@ -4320,15 +4577,21 @@ impl DbPool {
                         // thread forever. A cancelled waiter must also return
                         // its reserved pool slot while the initializer remains
                         // active, without resetting that owner's gate.
-                        match init_gate.claim_or_wait_with(SQLITE_INIT_GATE_WAIT_BUDGET, || {
-                            cx2.checkpoint().map_err(|_| {
-                                cx2.cancel_reason().unwrap_or_else(|| {
-                                    asupersync::CancelReason::user(
-                                        "pooled connection initialization wait cancelled",
-                                    )
+                        let claim = init_gate.claim_or_wait_with(
+                            run_migrations,
+                            SQLITE_INIT_GATE_WAIT_BUDGET,
+                            || {
+                                cx2.checkpoint().map_err(|_| {
+                                    cx2.cancel_reason().unwrap_or_else(|| {
+                                        asupersync::CancelReason::user(
+                                            "pooled connection initialization wait cancelled",
+                                        )
+                                    })
                                 })
-                            })
-                        }) {
+                            },
+                        );
+                        let _ = timing.gate.set(start.elapsed());
+                        match claim {
                             Err(reason) => return Outcome::Cancelled(reason),
                             Ok(SqliteInitGateClaim::Ready) => {}
                             Ok(SqliteInitGateClaim::TimedOut) => {
@@ -4366,14 +4629,22 @@ impl DbPool {
                                     sqlite_authority.as_deref(),
                                     Some(&storage_root_authority),
                                     initializing_owner.as_ref(),
+                                    checked_private_copy,
+                                    is_mailbox,
                                 )
                                 .await;
                                 match init_out {
                                     Outcome::Ok(()) => {
                                         completion.success = true;
                                         drop(completion);
+                                        let _ = timing.file_init.set(start.elapsed());
                                     }
-                                    Outcome::Err(e) => return Outcome::Err(e),
+                                    Outcome::Err(e) => {
+                                        if run_migrations {
+                                            init_gate.record_failure(e.to_string());
+                                        }
+                                        return Outcome::Err(e);
+                                    }
                                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                                 }
@@ -4426,10 +4697,13 @@ impl DbPool {
                         }
                     };
                     message_id_state.opened_connection.store(true, Ordering::Release);
+                    let _ = timing.opened.set(start.elapsed());
 
                     if sqlite_path == ":memory:" && !skip_startup_init {
                         match initialize_in_memory_connection(&cx2, &conn, run_migrations).await {
-                            Outcome::Ok(()) => {}
+                            Outcome::Ok(()) => {
+                                let _ = timing.memory_schema.set(start.elapsed());
+                            }
                             Outcome::Err(error) => {
                                 crate::close_db_conn(conn, "pool in-memory schema init failed");
                                 return Outcome::Err(error);
@@ -4535,10 +4809,31 @@ impl DbPool {
                     if let Some(owner) = &mut initializing_owner {
                         owner.completed = true;
                     }
+                    let _ = timing.configured.set(start.elapsed());
                     Outcome::Ok(conn)
                 }
             })
             .await;
+        *set_up_file = setup
+            .get()
+            .is_some_and(|timing| timing.file_init.get().is_some());
+
+        if let Outcome::Err(SqlError::Pool(error)) = &mut out
+            && error.kind == sqlmodel_core::error::PoolErrorKind::Timeout
+            && let Some(timing) = setup.get()
+        {
+            let database = if self.sqlite_path == ":memory:" {
+                "memory"
+            } else {
+                "file"
+            };
+            error.message = format!(
+                "{}; {database} {}, total checkout {}ms",
+                error.message,
+                timing.describe(),
+                start.elapsed().as_millis()
+            );
+        }
 
         let journal_size_limit_state = self.journal_size_limit_state.load(Ordering::Acquire);
         let out = match out {
@@ -4572,9 +4867,6 @@ impl DbPool {
         } else {
             metrics.db.pool_acquire_errors_total.inc();
         }
-
-        // Best-effort sampling for pool utilization gauges (bounded frequency).
-        self.stats_sampler.maybe_sample(&self.pool);
 
         out
     }
@@ -4731,9 +5023,16 @@ impl DbPool {
             require_source_neutral_preopen_proof,
             "startup integrity check",
         )?;
+        // The proof read all of these bytes in a private copy, with this
+        // check among others. The live family still has to open, but reading
+        // it all once more could only repeat the answer. The server checks the
+        // live database again after its migrations and repairs have run.
+        let proven_on_a_copy = require_source_neutral_preopen_proof && !requires_preopen_admission;
         let run_live_check = || -> DbResult<integrity::IntegrityCheckResult> {
             self.validated_sqlite_path("startup integrity live open")?;
             self.verify_sqlite_authority("startup integrity live open")?;
+            // A recovery replaces the bytes that the copy was made of.
+            let mut recovered = false;
             let conn = crate::guard_db_conn(
                 match open_sqlite_file_with_lock_retry(&self.sqlite_path) {
                     Ok(conn) => conn,
@@ -4755,6 +5054,7 @@ impl DbPool {
                             Some(&self.storage_root_authority),
                         )
                         .map_err(|re| DbError::Sqlite(format!("startup recovery failed: {re}")))?;
+                        recovered = true;
                         self.validated_sqlite_path("startup integrity post-recovery open")?;
                         self.verify_sqlite_authority("startup integrity post-recovery open")?;
                         open_sqlite_file_with_lock_retry(&self.sqlite_path).map_err(|reopen| {
@@ -4766,6 +5066,9 @@ impl DbPool {
                 },
                 "startup integrity check connection",
             );
+            if proven_on_a_copy && !recovered {
+                return integrity::quick_check_passed_on_a_private_copy();
+            }
 
             // GH#114: route through the canonical-fallback helper instead of
             // calling `integrity::quick_check` directly. If the bespoke probe
@@ -4874,6 +5177,55 @@ impl DbPool {
         }
     }
 
+    /// Compare the archive to a healthy primary and, unless reconciliation
+    /// takes precedence, repair its allocator. The startup caller holds the
+    /// exclusive mailbox activity lock throughout. Archive-ahead recovery
+    /// takes priority even when legacy files prevent proving an ID floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on changed authority or an unprovable allocator
+    /// floor. No partial scan can authorize an advance.
+    pub fn check_startup_archive(
+        &self,
+    ) -> DbResult<(crate::MailboxArchiveDriftVerdict, Option<i64>)> {
+        let path = self.validated_sqlite_path("message-id floor database authority")?;
+        if self.sqlite_path == ":memory:" {
+            return Ok((
+                crate::inspect_mailbox_archive_drift(path, self.storage_root_alias()),
+                None,
+            ));
+        }
+        let root = self.validated_storage_root("message-id floor archive scan")?;
+        self.verify_storage_root_authority("message-id floor archive scan")?;
+        self.verify_sqlite_authority("message-id floor database authority")?;
+
+        // Preserve the legacy inventory's wider grammar on a strict refusal.
+        // Its best-effort maximum is never an allocator input.
+        #[cfg(unix)]
+        let (inventory, floor) = match crate::id_floor::scan_startup_archive(root) {
+            Ok((inventory, floor)) => (inventory, Ok(floor)),
+            Err(error) => (
+                crate::reconstruct::scan_archive_message_inventory(root),
+                Err(error),
+            ),
+        };
+        #[cfg(not(unix))]
+        let inventory = crate::reconstruct::scan_archive_message_inventory(root);
+
+        self.verify_storage_root_authority("message-id floor archive scan")?;
+        self.verify_sqlite_authority("message-id floor database authority")?;
+        let drift = crate::mailbox_verdict::compare_mailbox_archive_inventory(path, &inventory);
+        if drift.state == crate::MailboxArchiveDriftState::ArchiveAhead || !path.exists() {
+            return Ok((drift, None));
+        }
+        #[cfg(unix)]
+        let advance = self.apply_archive_floor(floor?)?;
+        #[cfg(not(unix))]
+        let advance = self.advance_message_id_floor_from_archive()?;
+        Ok((drift, advance))
+    }
+
     /// Advance the `messages` table's autoincrement allocator if the
     /// archive at `self.storage_root` has a higher `id` than the live
     /// database. Belt-and-suspenders against the failure mode reported
@@ -4901,6 +5253,42 @@ impl DbPool {
         let storage_root = self.validated_storage_root("message-id floor archive scan")?;
         self.verify_storage_root_authority("message-id floor archive scan")?;
         let archive_max = crate::id_floor::max_message_id_in_archive(storage_root)?;
+        self.apply_archive_floor(archive_max)
+    }
+
+    /// Advance the `file_reservations` autoincrement allocator past every
+    /// reservation that the archive holds for this database's generation
+    /// (GH#441). Returns the new floor, or `None` when nothing had to change.
+    ///
+    /// Safe to call on every startup, and independent of message drift: a
+    /// rebuilt database gets a new generation, so its ids cannot collide.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on changed authority, an unlistable archive directory
+    /// or a failed allocator update.
+    pub fn advance_reservation_id_floor_from_archive(&self) -> DbResult<Option<i64>> {
+        if self.sqlite_path == ":memory:" {
+            return Ok(None);
+        }
+        let sqlite_path = self.validated_sqlite_path("reservation-id floor database authority")?;
+        if !sqlite_path.exists() {
+            return Ok(None);
+        }
+        let storage_root = self.validated_storage_root("reservation-id floor archive scan")?;
+        self.verify_storage_root_authority("reservation-id floor archive scan")?;
+        let conn = self.live_maintenance_connection("reservation-id floor advance", 20_000)?;
+        let Some(generation) = crate::queries::db_generation_id_conn(&conn) else {
+            return Ok(None);
+        };
+        let archive_max =
+            crate::id_floor::max_reservation_id_in_archive(storage_root, &generation)?;
+        self.verify_storage_root_authority("reservation-id floor archive scan")?;
+        self.verify_sqlite_authority("reservation-id floor database authority")?;
+        crate::id_floor::advance_reservations_id_floor_franken(&conn, archive_max)
+    }
+
+    fn apply_archive_floor(&self, archive_max: Option<i64>) -> DbResult<Option<i64>> {
         self.verify_storage_root_authority("message-id floor archive scan")?;
         self.verify_sqlite_authority("message-id floor database authority")?;
         if archive_max.is_none() {
@@ -6138,7 +6526,6 @@ fn live_query_only_file_id(sqlite_identity: &Path) -> Option<(u64, u64)> {
         .flatten()
         .map(|stamp| stamp.identity)
 }
-
 /// Upper bound on [`LIVE_QUERY_ONLY_POOL_CACHE`] entries. A server reads one
 /// mailbox, so this only binds processes that touch many mailboxes (a test
 /// binary creates one per test), where an unbounded strong registry would pin
@@ -7035,7 +7422,7 @@ impl FrozenDirectoryAuthority {
                         self.authority_name
                     ))
                 })?;
-                if stat_dir_identity(&next_stat) != stat_dir_identity(&entry_stat) {
+                if (next_stat.st_dev, next_stat.st_ino) != (entry_stat.st_dev, entry_stat.st_ino) {
                     return Err(SqlError::Custom(format!(
                         "{context}: frozen {} ancestor {} changed concurrently during verification; refusing to cross {} authority",
                         self.authority_name,
@@ -7080,7 +7467,8 @@ impl FrozenDirectoryAuthority {
                 self.authority_name
             ))
         })?;
-        if stat_dir_identity(&anchor_live_stat) != stat_dir_identity(&walk_final_stat)
+        if (anchor_live_stat.st_dev, anchor_live_stat.st_ino)
+            != (walk_final_stat.st_dev, walk_final_stat.st_ino)
             || anchor_live_stat.st_nlink == 0
         {
             return Err(SqlError::Custom(format!(
@@ -7149,7 +7537,8 @@ impl FrozenDirectoryAuthority {
                             self.authority_name
                         ))
                     })?;
-                    if stat_dir_identity(&next_stat) != stat_dir_identity(&entry_stat)
+                    if (next_stat.st_dev, next_stat.st_ino)
+                        != (entry_stat.st_dev, entry_stat.st_ino)
                         || FileType::from_raw_mode(next_stat.st_mode) != FileType::Directory
                     {
                         return Err(SqlError::Custom(format!(
@@ -7936,6 +8325,41 @@ fn drop_legacy_atc_tables_from_canonical(conn: &crate::CanonicalDbConn) -> Resul
     Ok(dropped_any)
 }
 
+/// Let go of the live read connections this process keeps for a mailbox that
+/// is about to be initialized.
+///
+/// Initialization opens the file with C SQLite, which cannot see the engine's
+/// connections in this process. Closing as the last connection it knows of, it
+/// removes the WAL and its `-shm` index. A reader kept from before holds on to
+/// both of the engine's shared records of them: the commit counter stays at
+/// the old, higher number, so schema changes made here are refused with a
+/// snapshot conflict, and the removed index stays in use, so later commits
+/// reach a new WAL that has no `-shm` on disk and the next process cannot open
+/// the mailbox read-only. `am mail send` without a server met this every time:
+/// it looks for an earlier delivery before it opens the mailbox for writing.
+///
+/// Only the registry's reference goes. A reader that is in use finishes its
+/// read; initialization is then refused as busy, and its retry lets go again.
+fn release_live_readers_before_init(sqlite_path: &Path) {
+    let Some(cache) = LIVE_QUERY_ONLY_POOL_CACHE.get() else {
+        return;
+    };
+    let identity = normalize_sqlite_identity_path_buf(sqlite_path);
+    let mut released = Vec::new();
+    let mut guard = cache.write();
+    guard.retain(|key, entry| {
+        let same_mailbox = key.sqlite_identity.as_deref() == Some(identity.as_path());
+        if same_mailbox {
+            released.push(entry.pool.clone());
+        }
+        !same_mailbox
+    });
+    // The last reference closes engine connections, which must not happen
+    // under the registry lock.
+    drop(guard);
+    drop(released);
+}
+
 #[allow(clippy::result_large_err)]
 async fn run_sqlite_init_once(
     cx: &Cx,
@@ -7947,6 +8371,7 @@ async fn run_sqlite_init_once(
         return Outcome::Err(fault);
     }
     if sqlite_path != ":memory:" {
+        release_live_readers_before_init(Path::new(sqlite_path));
         let version_conn = match open_sqlite_file_with_lock_retry_canonical(sqlite_path) {
             Ok(conn) => conn,
             Err(err) => {
@@ -8195,26 +8620,9 @@ async fn initialize_in_memory_connection(
         )));
     }
 
-    match schema::migrate_to_latest_base(cx, conn).await {
-        Outcome::Ok(_) => {}
-        Outcome::Err(err) => {
-            return Outcome::Err(SqlError::Custom(format!(
-                "sqlite memory init stage=migrate_to_latest_base failed: {err}"
-            )));
-        }
-        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-    }
-
-    match schema::migrate_runtime_canonical_followup(cx, conn).await {
-        Outcome::Ok(_) => {}
-        Outcome::Err(err) => {
-            return Outcome::Err(SqlError::Custom(format!(
-                "sqlite memory init stage=migrate_runtime_canonical_followup failed: {err}"
-            )));
-        }
-        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    match schema::migrate_private_memory(cx, conn).await {
+        Outcome::Ok(()) => {}
+        failure => return failure,
     }
 
     if let Err(err) = schema::enforce_runtime_fts_cleanup(conn) {
@@ -8332,6 +8740,10 @@ thread_local! {
     /// Errors returned at the inventory boundary to exercise pre-init wiring.
     static SQLITE_INVENTORY_FAULTS: std::cell::RefCell<std::collections::VecDeque<SqlError>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// A real writer can commit between inventory queries. Keep the seam on
+    /// this thread so parallel fixtures cannot consume one another's writer.
+    static SQLITE_INVENTORY_AFTER_PROJECT_COUNT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Errors the next `run_sqlite_init_once` calls on this thread return
     /// before touching the file, oldest first.
     static SQLITE_INIT_FAULTS: std::cell::RefCell<std::collections::VecDeque<SqlError>> =
@@ -8467,6 +8879,15 @@ pub struct MailboxDbInventory {
     pub project_identities: BTreeSet<crate::reconstruct::MailboxProjectIdentity>,
 }
 
+/// How many messages there are (`message_count`) and the newest id (`max_id`).
+///
+/// Every read tool asks this after a change to the mailbox. Two subselects:
+/// asked for both in one aggregate, the engine reads every message instead of
+/// counting index pages and taking the last key (br-nk0bk).
+pub const MESSAGE_COUNT_AND_NEWEST_SQL: &str = "SELECT \
+     (SELECT COUNT(*) FROM messages) AS message_count, \
+     COALESCE((SELECT MAX(id) FROM messages), 0) AS max_id";
+
 /// Treat archive-only metadata drift as decisive only when the live DB does not
 /// also have newer message evidence.
 #[must_use]
@@ -8517,6 +8938,12 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     // restored, or reconstructed family (no namespace pair) as readily as a
     // live Franken-admitted one.
     let conn = open_guarded_read_only_sqlite_file(primary_path, "mailbox database inventory")?;
+    // Counts and project identities jointly decide whether archive recovery
+    // is needed. Without one read snapshot, a writer can commit between these
+    // queries and produce an inventory that never existed. This dedicated
+    // read-only connection owns the transaction; early errors also release it
+    // when the connection is dropped.
+    conn.execute_raw("BEGIN DEFERRED;")?;
     let present = conn
         .query_sync(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -8548,16 +8975,19 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     } else {
         0
     };
+    #[cfg(test)]
+    if let Some(after_project_count) =
+        SQLITE_INVENTORY_AFTER_PROJECT_COUNT.with(|hook| hook.borrow_mut().take())
+    {
+        after_project_count();
+    }
     let agents = if present.contains("agents") {
         query_count("SELECT COUNT(*) AS agent_count FROM agents", "agent_count")?
     } else {
         0
     };
     let (messages, max_message_id) = if present.contains("messages") {
-        let rows = conn.query_sync(
-            "SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-            &[],
-        )?;
+        let rows = conn.query_sync(MESSAGE_COUNT_AND_NEWEST_SQL, &[])?;
         let Some(row) = rows.first() else {
             return Err(SqlError::Custom(
                 "no rows returned from sqlite message inventory query".to_string(),
@@ -8578,6 +9008,7 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     } else {
         BTreeSet::new()
     };
+    conn.execute_raw("ROLLBACK;")?;
 
     Ok(MailboxDbInventory {
         projects,
@@ -8870,14 +9301,24 @@ fn reconcile_archive_state_before_init_with_owner(
 
     // An incomplete walk cannot prove an empty archive, clear pending drift,
     // or authorize rebuilding a missing primary from a partial observation.
-    let archive = crate::reconstruct::scan_archive_message_inventory(storage_root);
-    if archive.parse_errors > 0 {
+    let scanned = crate::reconstruct::scan_archive_message_inventory(storage_root);
+    let refuse_incomplete = || {
         record_pending_archive_drift(primary_path);
-        return Err(SqlError::Custom(format!(
+        Err(SqlError::Custom(format!(
             "archive inventory is incomplete at {}: {} unreadable or unparseable entries; no reconciliation attempted",
             storage_root.display(),
-            archive.parse_errors
-        )));
+            scanned.parse_errors
+        )))
+    };
+    // A damaged message whose id is known does not stop a healthy database
+    // that holds it. Every other outcome below would rebuild from an archive
+    // that lost it, and refuses.
+    let damaged = scanned.parse_errors > 0;
+    let Some(archive) = scanned.counting_damaged_messages() else {
+        return refuse_incomplete();
+    };
+    if damaged && !primary_path.exists() {
+        return refuse_incomplete();
     }
 
     if !archive_has_real_projects(storage_root) {
@@ -8890,6 +9331,9 @@ fn reconcile_archive_state_before_init_with_owner(
     refuse_mutating_mailbox_when_owned(primary_path, storage_root)?;
 
     if !primary_path.exists() {
+        if damaged {
+            return refuse_incomplete();
+        }
         let stats = reconstruct_sqlite_file_with_archive_salvage_with_policy(
             primary_path,
             storage_root,
@@ -8907,6 +9351,9 @@ fn reconcile_archive_state_before_init_with_owner(
     }
 
     if !sqlite_file_is_healthy(primary_path)? {
+        if damaged {
+            return refuse_incomplete();
+        }
         return Ok(false);
     }
 
@@ -8948,6 +9395,9 @@ fn reconcile_archive_state_before_init_with_owner(
         // no-op path.
         clear_pending_archive_drift(primary_path);
         return Ok(false);
+    }
+    if damaged {
+        return refuse_incomplete();
     }
 
     // #219: an archive-drift reconcile of a *healthy* database is an
@@ -10049,6 +10499,7 @@ pub struct CanonicalSnapshotTempDir {
 /// [`CanonicalSnapshotTempDir`] instead.
 #[derive(Debug, Clone, Copy)]
 pub enum EphemeralSnapshotKind {
+    HealthProbe,
     LiveSalvage,
     Mailbox,
     FullMailbox,
@@ -10057,6 +10508,7 @@ pub enum EphemeralSnapshotKind {
 impl EphemeralSnapshotKind {
     const fn prefix(self) -> &'static str {
         match self {
+            Self::HealthProbe => HEALTH_PROBE_DIR_PREFIX,
             Self::LiveSalvage => "reconstruct-live-salvage-",
             Self::Mailbox => "canonical-mailbox-snapshot-",
             Self::FullMailbox => "canonical-mailbox-full-snapshot-",
@@ -10065,6 +10517,7 @@ impl EphemeralSnapshotKind {
 
     const fn database_name(self) -> &'static str {
         match self {
+            Self::HealthProbe => HEALTH_PROBE_STAGED_STEM,
             Self::LiveSalvage => "salvage.sqlite3",
             Self::Mailbox | Self::FullMailbox => "mailbox.sqlite3",
         }
@@ -10072,12 +10525,17 @@ impl EphemeralSnapshotKind {
 
     fn from_directory_name(name: &OsStr) -> Option<Self> {
         let name = name.to_str()?;
-        [Self::LiveSalvage, Self::Mailbox, Self::FullMailbox]
-            .into_iter()
-            .find(|kind| {
-                name.strip_prefix(kind.prefix())
-                    .is_some_and(|suffix| !suffix.is_empty())
-            })
+        [
+            Self::HealthProbe,
+            Self::LiveSalvage,
+            Self::Mailbox,
+            Self::FullMailbox,
+        ]
+        .into_iter()
+        .find(|kind| {
+            name.strip_prefix(kind.prefix())
+                .is_some_and(|suffix| !suffix.is_empty())
+        })
     }
 }
 
@@ -10105,15 +10563,28 @@ impl EphemeralSnapshotTempDir {
     }
 
     pub fn new_in(kind: EphemeralSnapshotKind, root: &Path) -> std::io::Result<Self> {
-        use std::io::Write as _;
-
         // Freeze the cleanup guard's spelling too, not only the database path:
         // neither a relative TMPDIR nor a changed symlink may strand the copy.
         let root = root.canonicalize()?;
         // Reclaim before allocating: abandoned copies may have filled TMPDIR.
         sweep_abandoned_ephemeral_snapshots_in(&root);
+        Self::allocate_in(&root, kind.prefix())
+    }
+
+    fn new_health_probe(root: &Path) -> std::io::Result<Self> {
+        // The health path sweeps on first use, before its free-space check.
+        // Keep recurring probes from scanning the entire temp root each time.
+        Self::allocate_in(
+            &root.canonicalize()?,
+            &health_probe_dir_prefix_for_this_process(),
+        )
+    }
+
+    fn allocate_in(root: &Path, prefix: &str) -> std::io::Result<Self> {
+        use std::io::Write as _;
+
         let mut builder = tempfile::Builder::new();
-        builder.prefix(kind.prefix());
+        builder.prefix(prefix);
         // tempfile creates directories with the process umask (usually 0755),
         // and the sweep only reclaims owner-private directories. Without an
         // explicit 0700 every abandoned copy was refused forever (GH#401), and
@@ -10123,7 +10594,7 @@ impl EphemeralSnapshotTempDir {
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let directory = builder.tempdir_in(&root)?;
+        let directory = builder.tempdir_in(root)?;
         let canonical_path = directory.path().to_path_buf();
         let mut lease = std::fs::OpenOptions::new()
             .read(true)
@@ -10185,7 +10656,9 @@ fn ephemeral_snapshot_payload_name(kind: EphemeralSnapshotKind, name: &OsStr) ->
             // ATC simulate snapshots its telemetry alongside the mailbox.
             match kind {
                 EphemeralSnapshotKind::FullMailbox => name.strip_prefix("atc.sqlite3"),
-                EphemeralSnapshotKind::LiveSalvage | EphemeralSnapshotKind::Mailbox => None,
+                EphemeralSnapshotKind::HealthProbe
+                | EphemeralSnapshotKind::LiveSalvage
+                | EphemeralSnapshotKind::Mailbox => None,
             }
         })
     }) else {
@@ -10817,7 +11290,7 @@ fn execute_sql_with_lock_retry(
 /// connection under test carries the same pragma bundle every runtime
 /// connection uses, so this must track
 /// [`mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS`] (br-ovy6e).
-const REQUIRED_STARTUP_BUSY_TIMEOUT_MS: i64 = 20_000;
+const REQUIRED_STARTUP_BUSY_TIMEOUT_MS: i64 = 15_000;
 
 // Compile-time guard: the startup invariant must verify the runtime value.
 const _: () = assert!(
@@ -11052,6 +11525,8 @@ async fn initialize_sqlite_file_once(
         None,
         None,
         None,
+        false,
+        true,
     )
     .await
 }
@@ -11065,7 +11540,22 @@ async fn initialize_sqlite_file_once_with_authorities(
     sqlite_authority: Option<&FrozenDirectoryAuthority>,
     storage_root_authority: Option<&FrozenDirectoryAuthority>,
     initializing_owner: Option<&InitializingPoolOwner>,
+    checked_private_copy: bool,
+    is_mailbox: bool,
 ) -> Outcome<(), SqlError> {
+    // Explicit nonmigrating/diagnostic pools can expose only a historical base
+    // schema. They do not authorize startup writes to migration-only tables.
+    let publish_checkpoint = run_migrations && is_mailbox;
+    // A linked journal would stop the start in the end anyway. Asked first, it
+    // does not cost every call a check of the whole database before that.
+    if publish_checkpoint
+        && sqlite_path != ":memory:"
+        && let Err(error) = crate::recovery_state::refuse_linked_journals(storage_root)
+    {
+        return Outcome::Err(SqlError::Custom(format!(
+            "sqlite init stage=archive_recovery_checkpoint failed: {error}"
+        )));
+    }
     let path = Path::new(sqlite_path);
     if sqlite_path != ":memory:" {
         if let Some(authority) = sqlite_authority
@@ -11139,7 +11629,7 @@ async fn initialize_sqlite_file_once_with_authorities(
     // is unhealthy, complete the admission-controlled recovery before either
     // migrations or pooled connections open the live path. Missing files are
     // normal fresh-start authority and remain the init path's responsibility.
-    if sqlite_path != ":memory:" && path.exists() {
+    if sqlite_path != ":memory:" && !checked_private_copy && path.exists() {
         match sqlite_file_is_healthy_without_family_cleanup(path) {
             Ok(true) => {}
             Ok(false) => {
@@ -11236,7 +11726,7 @@ async fn initialize_sqlite_file_once_with_authorities(
                 // (br-wp4am). Skip corruption probes; back off until it ends.
                 let retry =
                     retry_sqlite_init_while_busy(cx, sqlite_path, run_migrations, first_err).await;
-                if run_migrations
+                if publish_checkpoint
                     && matches!(retry, Outcome::Ok(()))
                     && let Err(error) = checkpoint_recovery_state_after_init(
                         sqlite_path,
@@ -11259,9 +11749,7 @@ async fn initialize_sqlite_file_once_with_authorities(
             run_sqlite_init_once(cx, sqlite_path, run_migrations).await
         }
     };
-    // Explicit nonmigrating/diagnostic pools can expose only a historical base
-    // schema. They do not authorize startup writes to migration-only tables.
-    if run_migrations
+    if publish_checkpoint
         && matches!(initialized, Outcome::Ok(()))
         && let Err(error) = checkpoint_recovery_state_after_init(
             sqlite_path,
@@ -11424,15 +11912,54 @@ fn sqlite_pragma_check_details_canonical(
     Ok(integrity::extract_check_details(&rows, kind))
 }
 
+/// What `quick_check` and `integrity_check(1)` each say about one file.
+struct BothChecks {
+    quick: Result<Vec<String>, SqlError>,
+    incremental: Result<Vec<String>, SqlError>,
+    /// `integrity_check` had nothing at all to report.
+    clean: bool,
+}
+
+impl BothChecks {
+    /// Ask `details` for the outcome of the checks, for as few as it takes.
+    ///
+    /// `integrity_check` makes every check that `quick_check` makes, in
+    /// canonical `SQLite` as in `FrankenSQLite`, so its plain "ok" answers for
+    /// both and a healthy file is read once instead of twice. After any other
+    /// answer both run. Callers judge the two separately, and the single row
+    /// of `integrity_check(1)` can hide what `quick_check` has to report.
+    fn run(mut details: impl FnMut(integrity::CheckKind) -> Result<Vec<String>, SqlError>) -> Self {
+        let incremental = details(integrity::CheckKind::Incremental);
+        let clean = incremental
+            .as_ref()
+            .is_ok_and(|rows| integrity::details_indicate_ok(rows));
+        let quick = if clean {
+            Ok(vec!["ok".to_string()])
+        } else {
+            details(integrity::CheckKind::Quick)
+        };
+        Self {
+            quick,
+            incremental,
+            clean,
+        }
+    }
+}
+
+/// Whether what canonical `SQLite` reported is "ok" or an accepted exception.
+fn canonical_check_details_are_ok(conn: &crate::CanonicalDbConn, details: &[String]) -> bool {
+    integrity::details_indicate_ok(details)
+        || integrity::integrity_details_are_suspect(details)
+        || canonical_details_are_collated_index_disagreement(conn, details)
+}
+
 #[allow(clippy::result_large_err)]
 fn sqlite_pragma_check_is_ok_canonical(
     conn: &crate::CanonicalDbConn,
     kind: integrity::CheckKind,
 ) -> Result<bool, SqlError> {
     let details = sqlite_pragma_check_details_canonical(conn, kind)?;
-    Ok(integrity::details_indicate_ok(&details)
-        || integrity::integrity_details_are_suspect(&details)
-        || canonical_details_are_collated_index_disagreement(conn, &details))
+    Ok(canonical_check_details_are_ok(conn, &details))
 }
 
 /// GH#293: whether a canonical verdict is only collated-index lookup misses.
@@ -12282,18 +12809,6 @@ fn sqlite_primary_check_is_ok_with_canonical_fallback(
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn sqlite_canonical_quick_check_is_ok(conn: &crate::CanonicalDbConn) -> Result<bool, SqlError> {
-    sqlite_pragma_check_is_ok_canonical(conn, integrity::CheckKind::Quick)
-}
-
-#[allow(clippy::result_large_err)]
-fn sqlite_canonical_incremental_check_is_ok(
-    conn: &crate::CanonicalDbConn,
-) -> Result<bool, SqlError> {
-    sqlite_pragma_check_is_ok_canonical(conn, integrity::CheckKind::Incremental)
-}
-
 /// Reconcile a primary (bespoke / frankensqlite) integrity verdict against a
 /// canonical SQLite second opinion — the Track-M "never assert malformed from
 /// a divergent engine" contract (GH#114 / br-bvq1x.13.4).
@@ -12726,22 +13241,6 @@ struct SqliteCleanupSidecarWitness {
     prefix_len: usize,
 }
 
-struct SqliteFamilyCleanupPlan {
-    wal: Option<SqliteCleanupSidecarWitness>,
-    shm: Option<SqliteCleanupSidecarWitness>,
-    wal_cert: Option<SqliteCleanupSidecarWitness>,
-    wal_cert_head: Option<SqliteCleanupSidecarWitness>,
-}
-
-impl SqliteFamilyCleanupPlan {
-    const fn is_empty(&self) -> bool {
-        self.wal.is_none()
-            && self.shm.is_none()
-            && self.wal_cert.is_none()
-            && self.wal_cert_head.is_none()
-    }
-}
-
 #[allow(clippy::result_large_err)]
 fn open_sqlite_cleanup_sidecar(
     path: &Path,
@@ -12895,7 +13394,9 @@ fn witnessed_wal_is_truncation_artifact(wal: &SqliteCleanupSidecarWitness) -> bo
 /// symlinked/directory SHM from becoming a partial cleanup: the whole family is
 /// accepted or refused before the durable admission boundary is entered.
 #[allow(clippy::result_large_err)]
-fn classify_sqlite_family_cleanup(sqlite_path: &Path) -> Result<SqliteFamilyCleanupPlan, SqlError> {
+fn damaged_wal_for_cleanup(
+    sqlite_path: &Path,
+) -> Result<Option<SqliteCleanupSidecarWitness>, SqlError> {
     if let Ok(metadata) = std::fs::symlink_metadata(sqlite_path)
         && !metadata.file_type().is_file()
     {
@@ -12905,89 +13406,40 @@ fn classify_sqlite_family_cleanup(sqlite_path: &Path) -> Result<SqliteFamilyClea
         )));
     }
 
-    let mut sidecars: HashMap<&'static str, SqliteCleanupSidecarOpen> = HashMap::new();
+    let mut wal = None;
     for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
         let path = sqlite_sidecar_path(sqlite_path, suffix);
-        if suffix == "-shm" {
-            // Linux FrankenSQLite uses classic process-associated fcntl locks
-            // on this inode. Opening and then closing an otherwise healthy SHM
-            // from this process can release locks held by live connections.
-            // Validate the pathname without acquiring a descriptor; if the WAL
-            // is later proved damaged we open/witness SHM under cleanup admission.
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_file() => {}
-                Ok(_) => {
-                    return Err(SqlError::Custom(format!(
-                        "refusing SQLite-family cleanup because {} sidecar {} is not a regular file",
-                        sqlite_recovery_sidecar_label(suffix),
-                        path.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(SqlError::Custom(format!(
-                        "failed to classify {} sidecar {} before SQLite-family cleanup: {error}",
-                        sqlite_recovery_sidecar_label(suffix),
-                        path.display()
-                    )));
-                }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => metadata,
+            Ok(_) => {
+                return Err(SqlError::Custom(format!(
+                    "refusing SQLite-family cleanup because {} sidecar {} is not a regular file",
+                    sqlite_recovery_sidecar_label(suffix),
+                    path.display()
+                )));
             }
-            continue;
-        }
-        if let Some(opened) =
-            open_sqlite_cleanup_sidecar(&path, sqlite_recovery_sidecar_label(suffix))?
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(SqlError::Custom(format!(
+                    "failed to classify {} sidecar {} before SQLite-family cleanup: {error}",
+                    sqlite_recovery_sidecar_label(suffix),
+                    path.display()
+                )));
+            }
+        };
+        // Preflight can run while the engine owns SHM locks. Even on a
+        // damaged WAL, inspect companions by metadata alone until admission.
+        if suffix == "-wal"
+            && (1..=SQLITE_WAL_HEADER_BYTES).contains(&metadata.len())
+            && let Some(opened) =
+                open_sqlite_cleanup_sidecar(&path, sqlite_recovery_sidecar_label(suffix))?
+            && (1..=SQLITE_WAL_HEADER_BYTES).contains(&opened.len)
         {
-            sidecars.insert(suffix, opened);
+            let witness = seal_sqlite_cleanup_sidecar(opened)?;
+            wal = witnessed_wal_is_truncation_artifact(&witness).then_some(witness);
         }
     }
-
-    let wal = match sidecars.remove("-wal") {
-        Some(opened) if opened.len > 0 && opened.len <= SQLITE_WAL_HEADER_BYTES => {
-            let witnessed = seal_sqlite_cleanup_sidecar(opened)?;
-            witnessed_wal_is_truncation_artifact(&witnessed).then_some(witnessed)
-        }
-        _ => None,
-    };
-    // FrankenSQLite does not use canonical SQLite's shared-memory index: a
-    // healthy live family may have no `-shm` pathname at all, or an empty
-    // compatibility placeholder. Rotate SHM only as a companion of a WAL
-    // that this classifier has independently proved damaged. Treating an
-    // empty SHM as standalone cleanup authority can rename a descriptor held
-    // by the live engine and leave a healthy framed WAL sidecarless.
-    let shm = if wal.is_some() {
-        let path = sqlite_sidecar_path(sqlite_path, "-shm");
-        open_sqlite_cleanup_sidecar(&path, sqlite_recovery_sidecar_label("-shm"))?
-            .map(seal_sqlite_cleanup_sidecar)
-            .transpose()?
-    } else {
-        None
-    };
-    // FrankenSQLite's WAL certificates describe the exact WAL/main generation.
-    // Keeping either certificate attached after its damaged WAL is detached can
-    // replay the old db_size against the next generation, so they rotate as one
-    // witnessed family even when their own bytes look well-formed.
-    let wal_cert = if wal.is_some() {
-        sidecars
-            .remove("-wal-cert")
-            .map(seal_sqlite_cleanup_sidecar)
-            .transpose()?
-    } else {
-        None
-    };
-    let wal_cert_head = if wal.is_some() {
-        sidecars
-            .remove("-wal-cert-head")
-            .map(seal_sqlite_cleanup_sidecar)
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(SqliteFamilyCleanupPlan {
-        wal,
-        shm,
-        wal_cert,
-        wal_cert_head,
-    })
+    Ok(wal)
 }
 
 /// Quarantine a damaged WAL/SHM family only after durable recovery admission.
@@ -13013,7 +13465,7 @@ fn cleanup_truncated_wal_sidecar_with_timeout(
     writer_drain_timeout: Duration,
 ) -> Result<SqliteFamilyCleanupOutcome, SqlError> {
     validate_sqlite_target_path(sqlite_path, "SQLite-family cleanup target")?;
-    if classify_sqlite_family_cleanup(sqlite_path)?.is_empty() {
+    if damaged_wal_for_cleanup(sqlite_path)?.is_none() {
         return Ok(SqliteFamilyCleanupOutcome::NotNeeded);
     }
 
@@ -13262,21 +13714,56 @@ where
     F: FnMut(&Path),
 {
     let parent_anchor = AnchoredRecoveryParent::capture(db_path, "SQLite-family cleanup")?;
-    let plan = classify_sqlite_family_cleanup(db_path)?;
-    if plan.is_empty() {
+    let Some(wal) = damaged_wal_for_cleanup(db_path)? else {
         return Ok(SqliteFamilyCleanupOutcome::NotNeeded);
-    }
-
-    let wal = plan.wal.is_some();
-    let shm = plan.shm.is_some();
-    let wal_cert = plan.wal_cert.is_some();
-    let wal_cert_head = plan.wal_cert_head.is_some();
+    };
+    refuse_sqlite_family_cleanup_while_owned(db_path)?;
+    // The process writer drain does not close idle Franken connections.
+    // Keep exclusive namespace admission through companion descriptor close
+    // and all moves, so another attachment cannot lose its SHM locks here.
+    #[cfg(all(not(target_arch = "wasm32"), any(unix, windows)))]
+    let _namespace = match inspect_namespace_sidecar_shape(db_path, "SQLite-family cleanup")? {
+        NamespaceSidecarShape::Absent => None,
+        NamespaceSidecarShape::Incomplete => {
+            return Err(SqlError::Custom(format!(
+                "SQLite-family cleanup refused for {}: incomplete FrankenSQLite namespace",
+                db_path.display()
+            )));
+        }
+        NamespaceSidecarShape::Complete => {
+            use fsqlite::fsqlite_vfs::namespace::{NamespaceOpenIntent, PendingNamespaceOpen};
+            let stable = std::fs::canonicalize(db_path).map_err(|error| {
+                SqlError::Custom(format!(
+                    "SQLite-family cleanup cannot resolve {}: {error}",
+                    db_path.display()
+                ))
+            })?;
+            Some(
+                PendingNamespaceOpen::begin(&stable, NamespaceOpenIntent::ReservedExclusive)
+                    .map_err(|error| {
+                        SqlError::Custom(format!(
+                            "SQLite-family cleanup cannot reserve {} exclusively: {error}",
+                            stable.display()
+                        ))
+                    })?,
+            )
+        }
+    };
+    let companion = |suffix| {
+        let path = sqlite_sidecar_path(db_path, suffix);
+        open_sqlite_cleanup_sidecar(&path, sqlite_recovery_sidecar_label(suffix))?
+            .map(seal_sqlite_cleanup_sidecar)
+            .transpose()
+    };
+    let shm = companion("-shm")?;
+    let wal_cert = companion("-wal-cert")?;
+    let wal_cert_head = companion("-wal-cert-head")?;
     let mut quarantine_nonce = None;
     let mut moved = Vec::new();
     // Move derived coordination state first and the WAL last. If the process
     // crashes between moves, the WAL evidence remains attached; moving the WAL
     // first would leave SHM/certification state that names a detached generation.
-    if let Some(witness) = plan.wal_cert_head.as_ref() {
+    if let Some(witness) = wal_cert_head.as_ref() {
         if let Err(error) = refuse_sqlite_family_cleanup_while_owned(db_path) {
             return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
         }
@@ -13291,7 +13778,7 @@ where
             &mut moved,
         )?;
     }
-    if let Some(witness) = plan.wal_cert.as_ref() {
+    if let Some(witness) = wal_cert.as_ref() {
         if let Err(error) = refuse_sqlite_family_cleanup_while_owned(db_path) {
             return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
         }
@@ -13306,27 +13793,7 @@ where
             &mut moved,
         )?;
     }
-    if let Some(witness) = plan.shm.as_ref() {
-        if let Err(error) = refuse_sqlite_family_cleanup_while_owned(db_path) {
-            return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
-        }
-        before_move(&witness.path);
-        if let Err(error) = parent_anchor.verify_parent_only("SQLite-family cleanup") {
-            return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
-        }
-        let reason = if wal {
-            "companion WAL is classified for quarantine"
-        } else {
-            "empty SHM sidecar"
-        };
-        quarantine_sqlite_cleanup_sidecar_or_rollback(
-            witness,
-            &mut quarantine_nonce,
-            reason,
-            &mut moved,
-        )?;
-    }
-    if let Some(witness) = plan.wal.as_ref() {
+    if let Some(witness) = shm.as_ref() {
         if let Err(error) = refuse_sqlite_family_cleanup_while_owned(db_path) {
             return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
         }
@@ -13337,18 +13804,31 @@ where
         quarantine_sqlite_cleanup_sidecar_or_rollback(
             witness,
             &mut quarantine_nonce,
-            "header-only/truncated WAL sidecar",
+            "companion WAL is classified for quarantine",
             &mut moved,
         )?;
     }
+    if let Err(error) = refuse_sqlite_family_cleanup_while_owned(db_path) {
+        return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
+    }
+    before_move(&wal.path);
+    if let Err(error) = parent_anchor.verify_parent_only("SQLite-family cleanup") {
+        return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
+    }
+    quarantine_sqlite_cleanup_sidecar_or_rollback(
+        &wal,
+        &mut quarantine_nonce,
+        "header-only/truncated WAL sidecar",
+        &mut moved,
+    )?;
     if let Err(error) = sync_recovery_parent(db_path) {
         return Err(rollback_prior_sqlite_cleanup_moves(&moved, error));
     }
     Ok(SqliteFamilyCleanupOutcome::Quarantined {
-        wal,
-        shm,
-        wal_cert,
-        wal_cert_head,
+        wal: true,
+        shm: shm.is_some(),
+        wal_cert: wal_cert.is_some(),
+        wal_cert_head: wal_cert_head.is_some(),
     })
 }
 
@@ -13421,7 +13901,7 @@ pub fn atc_sidecar_sqlite_path(primary: &str) -> String {
 /// connection. The connection is read/write — most callers only `SELECT`, but
 /// the reprocess path also writes — so the name deliberately drops the misleading
 /// `_read_` it carried before br-fv0s1. The standard per-connection PRAGMAs
-/// (notably `busy_timeout = 20000`) are applied best-effort so reads and the
+/// (notably `busy_timeout`) are applied best-effort so reads and the
 /// reprocess writer back off under lock contention instead of erroring
 /// immediately, matching the pool-backed `open_canonical_atc_conn`. The pragma is
 /// best-effort: a failure to apply it leaves the connection usable for plain
@@ -13723,7 +14203,7 @@ pub fn inspect_atc_sidecar_health(primary_sqlite_path: &str) -> AtcSidecarHealth
             "ATC sidecar health diagnostic",
         ) {
             Ok(conn) => {
-                let _ = conn.execute_raw("PRAGMA busy_timeout = 20000;");
+                let _ = conn.execute_raw("PRAGMA busy_timeout = 15000;");
                 match crate::integrity::probe_check_rows(
                     |sql| conn.query_sync(sql, &[]).map_err(|error| error.to_string()),
                     crate::integrity::CheckKind::Quick,
@@ -13807,7 +14287,7 @@ fn os_str_starts_with(value: &OsStr, prefix: &OsStr) -> bool {
 /// Dropping the value removes the staged copy; keep it alive for as long as a
 /// connection opened on [`Self::path`] is in use.
 pub struct SqliteHealthProbeSource {
-    _directory: CanonicalSnapshotTempDir,
+    _directory: EphemeralSnapshotTempDir,
     path: PathBuf,
 }
 
@@ -13862,10 +14342,8 @@ pub fn health_probe_staging_bytes(source: &Path) -> u64 {
         .saturating_add(HEALTH_PROBE_STAGING_HEADROOM_BYTES)
 }
 
-/// Fallback age bound for a staged probe directory whose owning PID cannot be
-/// read, or is currently held by some live process (PID reuse). Generous enough
-/// that a slow probe over a very large mailbox is never swept out from under
-/// itself; an orphan whose owner is provably gone does not wait for it.
+/// Fallback age bound for a legacy probe directory without a recorded PID.
+/// New health probes carry an OS-held snapshot lease.
 const STALE_HEALTH_PROBE_MAX_AGE: Duration = Duration::from_mins(60);
 
 /// The staging-directory name prefix for this process: the shared prefix plus
@@ -13894,23 +14372,65 @@ fn health_probe_dir_owner_pid(name: &str) -> Option<u32> {
 /// Anything else — a single unrecognized entry, or a directory that cannot be
 /// read — disqualifies it, so the sweep can only ever remove artifacts the
 /// probe itself wrote.
-fn is_health_probe_staging_dir(path: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
+fn legacy_health_probe_files(path: &Path) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !metadata.is_file()
+            || !ephemeral_snapshot_entry_is_owned(&metadata)
+            || !ephemeral_snapshot_payload_name(
+                EphemeralSnapshotKind::HealthProbe,
+                &entry.file_name(),
+            )
+        {
+            return None;
+        }
+        files.push(entry.path());
+    }
+    Some(files)
+}
+
+/// Unlink only the flat inventory observed above. Bind Unix unlinks to the
+/// inspected directory even if its public name is subsequently replaced.
+fn remove_legacy_health_probe_files(
+    path: &Path,
+    expected: &std::fs::Metadata,
+    files: &[PathBuf],
+) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
+
+        let Ok(dir) = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             return false;
         };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return false;
+        let dir = std::fs::File::from(dir);
+        let same_directory = |meta: &std::fs::Metadata| {
+            meta.is_dir() && meta.dev() == expected.dev() && meta.ino() == expected.ino()
         };
-        if !name.starts_with(HEALTH_PROBE_STAGED_STEM) {
+        if !dir.metadata().is_ok_and(|meta| same_directory(&meta))
+            || !files.iter().all(|file| {
+                file.file_name()
+                    .is_some_and(|name| unlinkat(&dir, name, AtFlags::empty()).is_ok())
+            })
+            || !std::fs::symlink_metadata(path).is_ok_and(|meta| same_directory(&meta))
+        {
             return false;
         }
     }
-    true
+    #[cfg(not(unix))]
+    {
+        let _ = expected;
+        if !files.iter().all(|file| std::fs::remove_file(file).is_ok()) {
+            return false;
+        }
+    }
+    std::fs::remove_dir(path).is_ok()
 }
 
 /// Reclaim staged health-probe directories left behind by killed invocations.
@@ -13927,8 +14447,9 @@ fn is_health_probe_staging_dir(path: &Path) -> bool {
 /// followed by a suffix; the entry is a real directory, not a symlink (so a
 /// link planted in a shared temp root cannot redirect the removal); it contains
 /// nothing but this probe's own staged files; it is not owned by this process;
-/// and its owning PID is provably gone — or, when that cannot be established,
-/// it has not been modified for `max_age`. Every error is ignored: reclaiming
+/// and its owning PID is provably gone, or a legacy name without a PID has
+/// not been modified for `max_age`. The lease marker in newer directories
+/// excludes them from this legacy scan. Every error is ignored: reclaiming
 /// disk is best effort and must never fail a health check.
 ///
 /// The PID gate is what keeps the leak bounded in the reported scenario. A
@@ -13961,19 +14482,20 @@ fn sweep_stale_health_probe_dirs_in(root: &Path, max_age: Duration, now: SystemT
             // Our own staging directory, in use right now.
             continue;
         }
-        // An owner that is gone proves the directory is an orphan whatever its
-        // age. Otherwise — no PID in the name, or a PID some live process
-        // currently holds — fall back to the age bound.
-        let owner_is_gone = owner.is_some_and(|pid| !pid_is_alive(pid));
+        // Old copies have no lease. A live (or uninspectable) recorded owner
+        // may still have the family open, regardless of directory mtime.
+        if owner.is_some_and(pid_is_alive) {
+            continue;
+        }
 
         let path = entry.path();
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !metadata.is_dir() {
+        if !metadata.is_dir() || !ephemeral_snapshot_entry_is_owned(&metadata) {
             continue;
         }
-        if !owner_is_gone {
+        if owner.is_none() {
             let Ok(modified) = metadata.modified() else {
                 continue;
             };
@@ -13985,11 +14507,13 @@ fn sweep_stale_health_probe_dirs_in(root: &Path, max_age: Duration, now: SystemT
                 continue;
             }
         }
-        if !is_health_probe_staging_dir(&path) {
+        let Some(files) = legacy_health_probe_files(&path) else {
             continue;
-        }
+        };
 
-        if std::fs::remove_dir_all(&path).is_ok() {
+        // Only unlink the files we recognized. A newly added entry makes
+        // remove_dir fail; a substituted subdirectory is never descended.
+        if remove_legacy_health_probe_files(&path, &metadata, &files) {
             reclaimed += 1;
             tracing::debug!(
                 path = %path.display(),
@@ -14006,11 +14530,9 @@ fn sweep_stale_health_probe_dirs_in(root: &Path, max_age: Duration, now: SystemT
 fn sweep_stale_health_probe_dirs_once() {
     static SWEPT: OnceLock<()> = OnceLock::new();
     SWEPT.get_or_init(|| {
-        sweep_stale_health_probe_dirs_in(
-            &snapshot_temp_root(),
-            STALE_HEALTH_PROBE_MAX_AGE,
-            SystemTime::now(),
-        );
+        let root = snapshot_temp_root();
+        sweep_abandoned_ephemeral_snapshots_in(&root);
+        sweep_stale_health_probe_dirs_in(&root, STALE_HEALTH_PROBE_MAX_AGE, SystemTime::now());
     });
 }
 
@@ -14029,6 +14551,23 @@ fn native_health_copy_error(error: impl std::fmt::Display) -> std::io::Error {
         std::io::ErrorKind::Other
     };
     std::io::Error::new(kind, detail)
+}
+
+/// A failure writing the private copy. Retrying via the raw source or a
+/// live connection cannot repair the staging filesystem.
+#[derive(Debug, thiserror::Error)]
+#[error("private health-probe destination: {0}")]
+struct NativeHealthDestinationError(#[source] std::io::Error);
+
+fn is_native_health_destination_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NativeHealthDestinationError>)
+}
+
+#[cfg(unix)]
+fn native_health_destination_error(error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), NativeHealthDestinationError(error))
 }
 
 /// Read physical bytes through the engine's shared descriptor domain. This
@@ -14074,7 +14613,9 @@ fn copy_native_health_file(
         }
         digest.update(&buffer[..read]);
         if let Some(output) = destination.as_deref_mut() {
-            output.write_all(&buffer[..read])?;
+            output
+                .write_all(&buffer[..read])
+                .map_err(native_health_destination_error)?;
         }
         offset += read as u64;
     }
@@ -14171,11 +14712,9 @@ fn stage_native_family_for_health_probe(
         SQLITE_SHM_LOCK | SQLITE_SHM_SHARED,
     )
     .map_err(native_health_copy_error)?;
-    let prefix = health_probe_dir_prefix_for_this_process();
-    let directory = match root {
-        Some(root) => CanonicalSnapshotTempDir::new_in(&prefix, root)?,
-        None => CanonicalSnapshotTempDir::new(&prefix)?,
-    };
+    let staging_root = root.map_or_else(snapshot_temp_root, Path::to_path_buf);
+    let directory = EphemeralSnapshotTempDir::new_health_probe(&staging_root)
+        .map_err(native_health_destination_error)?;
     let staged_path = directory.path().join(HEALTH_PROBE_STAGED_STEM);
     let mut sidecars = Vec::new();
     for suffix in ["-journal", "-wal", "-wal-cert", "-wal-cert-head"] {
@@ -14199,9 +14738,10 @@ fn stage_native_family_for_health_probe(
         } else {
             sqlite_sidecar_path(&staged_path, suffix)
         };
-        let mut output = mcp_agent_mail_core::disk::create_new_private_file_no_follow(&path)?;
+        let mut output = mcp_agent_mail_core::disk::create_new_private_file_no_follow(&path)
+            .map_err(native_health_destination_error)?;
         expected.push(copy_native_health_file(file, &cx, Some(&mut output))?);
-        output.sync_all()?;
+        output.sync_all().map_err(native_health_destination_error)?;
     }
     for ((_, file), digest) in std::iter::once(("", &main))
         .chain(sidecars.iter().map(|(suffix, file)| (*suffix, file)))
@@ -14226,36 +14766,10 @@ fn stage_native_family_for_health_probe(
     drop(sidecars);
     drop(shm_region);
     main.close(&cx).map_err(native_health_copy_error)?;
-    // Fork (05ca13b6): the FrankenSQLite migration ledger travels with the
-    // family on this path too; otherwise the private copy reruns
-    // compatibility repairs and stops representing the live read path.
-    let migration_state = sqlite_sidecar_path(source, FSQLITE_MIGRATION_STATE_SUFFIX);
-    if let Ok(metadata) = std::fs::symlink_metadata(&migration_state)
-        && metadata.file_type().is_file()
-    {
-        copy_file_without_overwrite(
-            &migration_state,
-            &sqlite_sidecar_path(&staged_path, FSQLITE_MIGRATION_STATE_SUFFIX),
-        )?;
-    }
     Ok(Some(SqliteHealthProbeSource {
         _directory: directory,
         path: staged_path,
     }))
-}
-
-/// Copy a regular file into a fresh destination, never replacing an existing one.
-///
-/// Fork helper (05ca13b6): upstream's witness copier covers the SQLite recovery
-/// sidecars only, not the FrankenSQLite migration ledger.
-fn copy_file_without_overwrite(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let mut input = std::fs::File::open(source)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.sync_all()
 }
 
 /// [`stage_sqlite_family_for_health_probe_once`], staging into an explicit
@@ -14433,6 +14947,7 @@ fn stage_sqlite_family_for_health_probe_with_copy_hook(
             // namespace raw-copy path below; never create SHM to admit it.
             let native_error = match stage_native_family_for_health_probe(source, root) {
                 Ok(staged) => return Ok(staged),
+                Err(error) if is_native_health_destination_error(&error) => return Err(error),
                 Err(error) => error,
             };
             let mut guards = Vec::with_capacity(2);
@@ -14474,11 +14989,7 @@ fn stage_sqlite_family_for_health_probe_with_copy_hook(
     let Some(before) = capture_idle_health_family(source)? else {
         return Ok(None);
     };
-    let prefix = health_probe_dir_prefix_for_this_process();
-    let directory = match root {
-        Some(root) => CanonicalSnapshotTempDir::new_in(&prefix, root)?,
-        None => CanonicalSnapshotTempDir::new(&prefix)?,
-    };
+    let directory = EphemeralSnapshotTempDir::new_health_probe(&staging_root)?;
     let staged_path = directory.path().join(HEALTH_PROBE_STAGED_STEM);
     let main = before
         .first()
@@ -14549,7 +15060,7 @@ pub fn stage_sqlite_family_for_health_probe(
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock
-                ) =>
+                ) && !is_native_health_destination_error(&error) =>
             {
                 // WAL/SHM files can legitimately appear or disappear between
                 // metadata classification and a no-follow open. Retry the
@@ -14580,9 +15091,12 @@ pub fn stage_sqlite_family_for_health_probe(
         // Preserve the existing guarded live-read fallback for contention.
         // Explicitly identify it as busy even if a source pathname happens
         // to contain a database-corruption signature.
-        return Err(SqlError::Custom(format!(
-            "database is busy: failed to stage source-byte-neutral SQLite health probe for {} because its family changed repeatedly: {error}",
-            source.display()
+        return Err(SqlError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            HealthProbeContention {
+                path: source.to_path_buf(),
+                cause: error,
+            },
         )));
     }
     Err(SqlError::Io(std::io::Error::new(
@@ -14595,22 +15109,130 @@ pub fn stage_sqlite_family_for_health_probe(
     )))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("database is busy: failed to stage source-byte-neutral SQLite health probe for {} because its family changed repeatedly: {cause}", .path.display())]
+struct HealthProbeContention {
+    path: PathBuf,
+    #[source]
+    cause: std::io::Error,
+}
+
+/// Whether `error` is the retryable staging-contention refusal.
+///
+/// [`stage_sqlite_family_for_health_probe`] returns it when the family kept
+/// changing while being staged: the mailbox is busy, not unavailable, so
+/// callers with a guarded fallback should take it.
+#[must_use]
+pub fn is_health_probe_contention(error: &SqlError) -> bool {
+    matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<HealthProbeContention>))
+}
+
+/// The engine's record that its one-time repair pass is done for a database.
+const FSQLITE_MIGRATION_RECORD_SUFFIX: &str = ".fsqlite-migration-state";
+const FSQLITE_MIGRATION_RECORD_MAX_BYTES: u64 = 4096;
+
+/// Give `staged`, a private copy of `source`, the engine's record that its
+/// one-time pass is done. Returns whether the source has such a record.
+///
+/// The copy has the source's pages, so the pass is as done as it is there.
+/// Without the record the engine repeats its full integrity check when it
+/// first opens the copy.
+fn carry_migration_record(source: &Path, staged: &Path) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let Ok(record) = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        &sqlite_sidecar_path(source, FSQLITE_MIGRATION_RECORD_SUFFIX),
+        FSQLITE_MIGRATION_RECORD_MAX_BYTES,
+    ) else {
+        return Ok(false);
+    };
+    mcp_agent_mail_core::disk::create_new_private_file_no_follow(&sqlite_sidecar_path(
+        staged,
+        FSQLITE_MIGRATION_RECORD_SUFFIX,
+    ))?
+    .write_all(&record)?;
+    Ok(true)
+}
+
+/// A private copy of the live family at `source` for a command-scoped read
+/// pool: one self-contained file that canonical SQLite has checked.
+///
+/// `VACUUM INTO` through FrankenSQLite rebuilds every row and index and then
+/// checks the result. That takes nine seconds on a 128 MiB mailbox, where a
+/// copy of the pages takes about one (GH#435). `None` means there is no such
+/// copy: the family is missing, writers kept changing it, or its pages are not
+/// clean. The caller then exports through the engine.
+#[must_use]
+pub fn copy_sqlite_family_for_read_pool(source: &Path) -> Option<SqliteHealthProbeSource> {
+    let copy = || -> Result<Option<SqliteHealthProbeSource>, SqlError> {
+        let Some(staged) = stage_sqlite_family_for_health_probe(source)? else {
+            return Ok(None);
+        };
+        crate::neutralize_private_salvage_artifact(
+            staged.path(),
+            sqlite_path_as_utf8(staged.path())?,
+        )
+        .map_err(|error| SqlError::Custom(error.to_string()))?;
+        if !sqlite_file_is_healthy_canonical(staged.path())? {
+            return Ok(None);
+        }
+        carry_migration_record(source, staged.path()).map_err(SqlError::Io)?;
+        Ok(Some(staged))
+    };
+    let copied = copy();
+    if !matches!(copied, Ok(Some(_))) {
+        tracing::debug!(
+            source = %source.display(),
+            reason = copied.as_ref().err().map_or_else(
+                || "the family is missing or its copy did not pass quick_check".to_string(),
+                ToString::to_string,
+            ),
+            "no page copy for this read; exporting through the engine"
+        );
+    }
+    copied.ok().flatten()
+}
+
+/// What the checks made of a closed private file.
+#[derive(Debug, Clone, Copy)]
+struct FileVerdict {
+    healthy: bool,
+    /// Canonical `integrity_check` had nothing at all to report. A healthy
+    /// verdict can also rest on an accepted exception.
+    clean: bool,
+}
+
+impl FileVerdict {
+    const UNHEALTHY: Self = Self {
+        healthy: false,
+        clean: false,
+    };
+}
+
 #[allow(clippy::result_large_err)]
 fn sqlite_file_is_healthy_canonical(path: &Path) -> Result<bool, SqlError> {
-    let conn = crate::CanonicalDbConn::open_file(sqlite_path_as_utf8(path)?)?;
+    canonical_file_verdict(path).map(|verdict| verdict.healthy)
+}
 
-    if !sqlite_canonical_quick_check_is_ok(&conn)? {
+#[allow(clippy::result_large_err)]
+fn canonical_file_verdict(path: &Path) -> Result<FileVerdict, SqlError> {
+    let conn = crate::CanonicalDbConn::open_file(sqlite_path_as_utf8(path)?)?;
+    let checks = BothChecks::run(|kind| sqlite_pragma_check_details_canonical(&conn, kind));
+
+    if !canonical_check_details_are_ok(&conn, &checks.quick?) {
         note_conclusive_unhealthy_reason(path, "canonical SQLite quick_check reported problems");
-        return Ok(false);
+        return Ok(FileVerdict::UNHEALTHY);
     }
-    let incremental_ok = sqlite_canonical_incremental_check_is_ok(&conn)?;
-    if !incremental_ok {
+    if !canonical_check_details_are_ok(&conn, &checks.incremental?) {
         note_conclusive_unhealthy_reason(
             path,
             "canonical SQLite incremental integrity check reported problems",
         );
+        return Ok(FileVerdict::UNHEALTHY);
     }
-    Ok(incremental_ok)
+    Ok(FileVerdict {
+        healthy: true,
+        clean: checks.clean,
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -14671,19 +15293,25 @@ fn sqlite_ack_pending_probe_is_ok(conn: &DbConn) -> Result<bool, SqlError> {
 
 #[allow(clippy::result_large_err)]
 fn sqlite_primary_read_path_is_healthy_direct(path: &Path) -> Result<bool, SqlError> {
-    sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, true, true)
+    sqlite_primary_read_path_is_healthy_direct_with_cleanup(
+        path,
+        Some(&std::cell::Cell::new(false)),
+    )
 }
 
+/// Read-surface health shares the staged primary path used by full recovery
+/// checks; keeping this name lets mailbox verdict callers use that policy.
 #[allow(clippy::result_large_err)]
-fn sqlite_primary_read_surface_is_healthy_direct(path: &Path) -> Result<bool, SqlError> {
-    sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, true, false)
+pub fn sqlite_primary_read_surface_is_healthy(path: &Path) -> Result<bool, SqlError> {
+    sqlite_primary_read_path_is_healthy(path)
 }
 
+/// `cleanup_applied` is `None` when family cleanup is forbidden. Otherwise
+/// cleanup is allowed, and the cell is set if the probe had to use it.
 #[allow(clippy::result_large_err)]
 fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
     path: &Path,
-    allow_family_cleanup: bool,
-    require_incremental_check: bool,
+    cleanup_applied: Option<&std::cell::Cell<bool>>,
 ) -> Result<bool, SqlError> {
     if !path.exists() {
         note_conclusive_unhealthy_reason(path, "the database file is missing");
@@ -14727,7 +15355,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
                 return Ok(false);
             }
             if is_sqlite_recovery_error_message(&msg) {
-                if !allow_family_cleanup {
+                let Some(cleanup_applied) = cleanup_applied else {
                     note_inconclusive_unhealthy_reason(
                         path,
                         format!(
@@ -14735,7 +15363,8 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
                         ),
                     );
                     return Ok(false);
-                }
+                };
+                cleanup_applied.set(true);
                 let _ = apply_classified_sqlite_family_cleanup(path)?;
                 match open_sqlite_file_with_lock_retry(path_str) {
                     Ok(conn) => conn,
@@ -14766,10 +15395,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
     // returns. Close the FrankenSQLite connection synchronously on every early
     // return so a delayed drop cannot recreate the just-quarantined live path.
     let conn = crate::guard_db_conn(conn, "sqlite primary health probe");
-    let quick_details = sqlite_pragma_check_details(&conn, integrity::CheckKind::Quick);
-    // The read-surface probe omits the secondary incremental diagnostic.
-    let incremental_details = require_incremental_check
-        .then(|| sqlite_pragma_check_details(&conn, integrity::CheckKind::Incremental));
+    let checks = BothChecks::run(|kind| sqlite_pragma_check_details(&conn, kind));
     let ack_pending_result = sqlite_ack_pending_probe_is_ok(&conn);
     // This path owns a private staged image. Finish its native reads before
     // asking canonical SQLite for a second opinion; otherwise our own idle
@@ -14778,7 +15404,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
 
     match sqlite_primary_check_is_ok_with_canonical_fallback(
         path,
-        quick_details,
+        checks.quick,
         integrity::CheckKind::Quick,
     ) {
         Ok(false) => return Ok(false),
@@ -14799,24 +15425,22 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
         }
     }
 
-    if let Some(incremental_details) = incremental_details {
-        match sqlite_primary_check_is_ok_with_canonical_fallback(
-            path,
-            incremental_details,
-            integrity::CheckKind::Incremental,
-        ) {
-            Ok(false) => return Ok(false),
-            Ok(true) => {}
-            Err(e) => {
-                let msg = e.to_string();
-                if is_corruption_error_message(&msg)
-                    || is_sqlite_snapshot_conflict_error_message(&msg)
-                    || is_sqlite_recovery_error_message(&msg)
-                {
-                    return Ok(false);
-                }
-                return Err(e);
+    match sqlite_primary_check_is_ok_with_canonical_fallback(
+        path,
+        checks.incremental,
+        integrity::CheckKind::Incremental,
+    ) {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(e) => {
+            let msg = e.to_string();
+            if is_corruption_error_message(&msg)
+                || is_sqlite_snapshot_conflict_error_message(&msg)
+                || is_sqlite_recovery_error_message(&msg)
+            {
+                return Ok(false);
             }
+            return Err(e);
         }
     }
 
@@ -14858,31 +15482,12 @@ pub fn sqlite_primary_read_path_is_healthy(path: &Path) -> Result<bool, SqlError
     let staged = match stage_sqlite_family_for_health_probe(path) {
         Ok(Some(staged)) => staged,
         Ok(None) => return Ok(false),
-        Err(error) if is_lock_error(&error.to_string()) => {
+        Err(error) if is_health_probe_contention(&error) => {
             return sqlite_live_read_path_is_healthy(path, error);
         }
         Err(error) => return Err(error),
     };
     sqlite_primary_read_path_is_healthy_direct(&staged.path)
-}
-
-/// Prove the production FrankenSQLite read surface.
-///
-/// The probe omits the secondary incremental diagnostic while remaining
-/// source-byte neutral on a private copy of the complete SQLite family.
-/// When a live namespace excludes physical copying, fall back to the same
-/// bound read-only live probe as [`sqlite_primary_read_path_is_healthy`].
-#[allow(clippy::result_large_err)]
-pub fn sqlite_primary_read_surface_is_healthy(path: &Path) -> Result<bool, SqlError> {
-    let staged = match stage_sqlite_family_for_health_probe(path) {
-        Ok(Some(staged)) => staged,
-        Ok(None) => return Ok(false),
-        Err(error) if is_lock_error(&error.to_string()) => {
-            return sqlite_live_read_path_is_healthy(path, error);
-        }
-        Err(error) => return Err(error),
-    };
-    sqlite_primary_read_surface_is_healthy_direct(&staged.path)
 }
 
 /// Obtain real primary-engine health without disturbing a live namespace.
@@ -14911,11 +15516,12 @@ fn sqlite_live_read_path_is_healthy(
             }
             Err(error) => return Err(error),
         };
-    for kind in [
-        integrity::CheckKind::Quick,
-        integrity::CheckKind::Incremental,
+    let checks = BothChecks::run(|kind| sqlite_pragma_check_details(&conn, kind));
+    for (kind, details) in [
+        (integrity::CheckKind::Quick, checks.quick),
+        (integrity::CheckKind::Incremental, checks.incremental),
     ] {
-        let details = sqlite_pragma_check_details(&conn, kind)?;
+        let details = details?;
         if !integrity::details_indicate_ok(&details)
             && !integrity::integrity_details_are_suspect(&details)
         {
@@ -14934,18 +15540,28 @@ fn sqlite_live_read_path_is_healthy(
     if !sqlite_ack_pending_probe_is_ok(&conn)? {
         return Ok(false);
     }
-    normalize_compatibility_probe_result(path, Err(canonical_unavailable))
+    tracing::warn!(
+        path = %path.display(),
+        error = %canonical_unavailable,
+        "live primary health checks passed while private staging was busy"
+    );
+    Ok(true)
 }
 
 #[allow(clippy::result_large_err)]
 fn sqlite_file_is_healthy_staged(
     path: &Path,
-    allow_family_cleanup: bool,
-) -> Result<bool, SqlError> {
-    if !sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, allow_family_cleanup, true)? {
-        return Ok(false);
+    cleanup_applied: Option<&std::cell::Cell<bool>>,
+) -> Result<FileVerdict, SqlError> {
+    if !sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, cleanup_applied)? {
+        return Ok(FileVerdict::UNHEALTHY);
     }
-    normalize_compatibility_probe_result(path, sqlite_file_is_healthy_canonical(path))
+    let canonical = canonical_file_verdict(path);
+    let clean = canonical.as_ref().is_ok_and(|verdict| verdict.clean);
+    Ok(FileVerdict {
+        healthy: normalize_compatibility_probe_result(path, canonical.map(|found| found.healthy))?,
+        clean,
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -15171,9 +15787,14 @@ pub fn take_last_unhealthy_reason(path: &Path) -> Option<UnhealthyProbeReason> {
 // staging and checking again. Only healthy verdicts are kept; an unhealthy
 // family is always re-probed.
 
-/// How long a healthy staged-probe verdict may be reused for an unchanged
-/// family. `AM_HEALTH_VERDICT_REUSE_SECS` overrides it; `0` disables reuse.
+/// How long a healthy staged-probe verdict may at least be reused for an
+/// unchanged family. `AM_HEALTH_VERDICT_REUSE_SECS` replaces this and the
+/// factor below; `0` disables reuse.
 const HEALTH_VERDICT_REUSE_WINDOW_SECS: u64 = 30;
+/// A verdict that took longer to reach also lasts longer. With 200,000
+/// messages the probe takes 25 s and the steps of a start that ask for it are
+/// about a minute apart, so a fixed window made each start probe twice.
+const HEALTH_VERDICT_REUSE_FACTOR: u32 = 10;
 const HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15212,6 +15833,9 @@ struct HealthProbeFileStamp {
 struct HealthVerdictEntry {
     fingerprint: HealthVerdictFingerprint,
     verified_at: Instant,
+    probe_took: Duration,
+    /// See [`FileVerdict::clean`].
+    clean: bool,
 }
 
 static HEALTHY_VERDICT_CACHE: OnceLock<
@@ -15223,11 +15847,18 @@ fn healthy_verdict_cache()
     HEALTHY_VERDICT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn health_verdict_reuse_window() -> Duration {
-    let secs = mcp_agent_mail_core::config::process_env_value("AM_HEALTH_VERDICT_REUSE_SECS")
+/// How long the healthy verdict of a probe that ran for `probe_took` counts.
+fn health_verdict_reuse_window(probe_took: Duration) -> Duration {
+    mcp_agent_mail_core::config::process_env_value("AM_HEALTH_VERDICT_REUSE_SECS")
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(HEALTH_VERDICT_REUSE_WINDOW_SECS);
-    Duration::from_secs(secs.min(HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS))
+        .map_or_else(
+            || {
+                Duration::from_secs(HEALTH_VERDICT_REUSE_WINDOW_SECS)
+                    .max(probe_took.saturating_mul(HEALTH_VERDICT_REUSE_FACTOR))
+            },
+            Duration::from_secs,
+        )
+        .min(Duration::from_secs(HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS))
 }
 
 /// Read metadata without opening a source descriptor or following a leaf link.
@@ -15328,28 +15959,59 @@ fn healthy_verdict_reusable(
     variant: HealthVerdictVariant,
     fingerprint: &HealthVerdictFingerprint,
 ) -> bool {
-    let window = health_verdict_reuse_window();
-    if window.is_zero() {
-        return false;
+    recent_healthy_verdict_is_clean(path, variant, fingerprint).is_some()
+}
+
+/// `None` without a healthy verdict that still counts for `fingerprint`.
+fn recent_healthy_verdict_is_clean(
+    path: &Path,
+    variant: HealthVerdictVariant,
+    fingerprint: &HealthVerdictFingerprint,
+) -> Option<bool> {
+    if health_verdict_reuse_window(Duration::ZERO).is_zero() {
+        return None;
     }
     let now = Instant::now();
     let mut cache = healthy_verdict_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cache.retain(|_, entry| now.saturating_duration_since(entry.verified_at) <= window);
+    cache.retain(|_, entry| {
+        now.saturating_duration_since(entry.verified_at)
+            <= health_verdict_reuse_window(entry.probe_took)
+    });
     let key = (normalize_sqlite_identity_path_buf(path), variant);
-    let reusable = cache
+    let clean = cache
         .get(&key)
-        .is_some_and(|entry| entry.fingerprint == *fingerprint);
+        .filter(|entry| entry.fingerprint == *fingerprint)
+        .map(|entry| entry.clean);
     drop(cache);
-    if reusable {
+    if clean.is_some() {
         tracing::debug!(
             path = %path.display(),
             variant = ?variant,
             "reusing the recent healthy staged-probe verdict for an unchanged sqlite family"
         );
     }
-    reusable
+    clean
+}
+
+/// Whether canonical `SQLite` has just run `integrity_check` over a private
+/// copy of the bytes that are at `path` now and had nothing to report.
+///
+/// Another `integrity_check` of the same bytes by the same engine could only
+/// say "ok" again. `false` proves nothing: the caller has to run the check.
+/// Copies that needed a cleanup first and accepted exceptions do not count.
+#[must_use]
+pub fn canonical_integrity_was_just_proven(path: &Path) -> bool {
+    health_verdict_fingerprint(path)
+        .and_then(|fingerprint| {
+            recent_healthy_verdict_is_clean(
+                path,
+                HealthVerdictVariant::WithoutFamilyCleanup,
+                &fingerprint,
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// Keep a healthy verdict, but only when the family is still exactly what was
@@ -15359,11 +16021,13 @@ fn remember_healthy_verdict(
     path: &Path,
     variant: HealthVerdictVariant,
     staged_fingerprint: Option<HealthVerdictFingerprint>,
+    probe_took: Duration,
+    clean: bool,
 ) {
     let Some(fingerprint) = staged_fingerprint else {
         return;
     };
-    if health_verdict_reuse_window().is_zero()
+    if health_verdict_reuse_window(probe_took).is_zero()
         || health_verdict_fingerprint(path).as_ref() != Some(&fingerprint)
     {
         return;
@@ -15376,6 +16040,8 @@ fn remember_healthy_verdict(
             HealthVerdictEntry {
                 fingerprint,
                 verified_at: Instant::now(),
+                probe_took,
+                clean,
             },
         );
 }
@@ -15415,6 +16081,69 @@ pub fn sqlite_compatibility_read_path_is_healthy(path: &Path) -> Result<bool, Sq
     )
 }
 
+/// What a health probe found in its private copy of a family.
+struct ProbedCopy {
+    staged: SqliteHealthProbeSource,
+    healthy: Result<bool, SqlError>,
+    /// See [`FileVerdict::clean`].
+    clean: bool,
+    /// The copy was opened as it was, with no recovery and no cleanup.
+    without_cleanup: bool,
+}
+
+/// Copy the family at `path` and check the copy. `None`: there is no family
+/// to copy.
+///
+/// The first copy carries the engine's record of its one-time pass, which
+/// otherwise takes over a third of the probe's time. That pass also repairs
+/// small faults, though, so a copy that carries the record only ever settles
+/// that a family is healthy. Any other answer comes from a second copy, which
+/// the engine opens as a file it has never seen.
+#[allow(clippy::result_large_err)]
+fn probe_private_copy(
+    path: &Path,
+    variant: HealthVerdictVariant,
+) -> Result<Option<ProbedCopy>, SqlError> {
+    let mut carry_record = true;
+    loop {
+        let Some(staged) = stage_sqlite_family_for_health_probe(path)? else {
+            return Ok(None);
+        };
+        // Classify before the probe opens the copy, which can rewrite its sidecars.
+        let classified = staged_family_needs_no_cleanup(&staged.path);
+        let needs_no_cleanup = matches!(classified, Ok(true));
+        let cleanup_applied = match variant {
+            HealthVerdictVariant::WithFamilyCleanup => Some(std::cell::Cell::new(false)),
+            HealthVerdictVariant::WithoutFamilyCleanup if needs_no_cleanup => None,
+            HealthVerdictVariant::WithoutFamilyCleanup => {
+                return Ok(Some(ProbedCopy {
+                    staged,
+                    healthy: classified,
+                    clean: false,
+                    without_cleanup: false,
+                }));
+            }
+        };
+        // A record that could not be written only costs the time it saves.
+        let carried =
+            carry_record && matches!(carry_migration_record(path, &staged.path), Ok(true));
+        let verdict = sqlite_file_is_healthy_staged(&staged.path, cleanup_applied.as_ref());
+        let clean = verdict.as_ref().is_ok_and(|verdict| verdict.clean);
+        let healthy = verdict.map(|verdict| verdict.healthy);
+        if carried && !matches!(healthy, Ok(true)) {
+            let _ = take_last_unhealthy_reason(&staged.path);
+            carry_record = false;
+            continue;
+        }
+        return Ok(Some(ProbedCopy {
+            staged,
+            healthy,
+            clean,
+            without_cleanup: needs_no_cleanup && !cleanup_applied.is_some_and(|used| used.get()),
+        }));
+    }
+}
+
 #[allow(clippy::result_large_err)]
 pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
     let _ = take_last_unhealthy_reason(path);
@@ -15427,8 +16156,9 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
     {
         return Ok(true);
     }
-    let staged = match stage_sqlite_family_for_health_probe(path) {
-        Ok(Some(staged)) => staged,
+    let started = Instant::now();
+    let probed = match probe_private_copy(path, HealthVerdictVariant::WithFamilyCleanup) {
+        Ok(Some(probed)) => probed,
         Ok(None) => {
             note_inconclusive_unhealthy_reason(
                 path,
@@ -15436,16 +16166,35 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
             );
             return Ok(false);
         }
-        Err(error) if is_lock_error(&error.to_string()) => {
+        Err(error) if is_health_probe_contention(&error) => {
             return sqlite_live_read_path_is_healthy(path, error);
         }
         Err(error) => return Err(error),
     };
-    let healthy = sqlite_file_is_healthy_staged(&staged.path, true)?;
+    let healthy = probed.healthy?;
+    let took = started.elapsed();
     if healthy {
-        remember_healthy_verdict(path, HealthVerdictVariant::WithFamilyCleanup, fingerprint);
+        // Without a cleanup, this probe did exactly what the stricter contract
+        // does. A server start asks for this one first and the stricter one
+        // next, so keeping both saves a second full copy and check.
+        if probed.without_cleanup {
+            remember_healthy_verdict(
+                path,
+                HealthVerdictVariant::WithoutFamilyCleanup,
+                fingerprint.clone(),
+                took,
+                probed.clean,
+            );
+        }
+        remember_healthy_verdict(
+            path,
+            HealthVerdictVariant::WithFamilyCleanup,
+            fingerprint,
+            took,
+            probed.clean,
+        );
     } else {
-        transfer_unhealthy_reason(&staged.path, path);
+        transfer_unhealthy_reason(&probed.staged.path, path);
     }
     Ok(healthy)
 }
@@ -15474,29 +16223,42 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
     {
         return Ok(true);
     }
-    let staged = match stage_sqlite_family_for_health_probe(path) {
-        Ok(Some(staged)) => staged,
+    let started = Instant::now();
+    let probed = match probe_private_copy(path, HealthVerdictVariant::WithoutFamilyCleanup) {
+        Ok(Some(probed)) => probed,
         Ok(None) => return Ok(false),
-        Err(error) if is_lock_error(&error.to_string()) => {
+        Err(error) if is_health_probe_contention(&error) => {
             return sqlite_live_read_path_is_healthy(path, error);
         }
         Err(error) => return Err(error),
     };
-    let healthy = sqlite_file_is_healthy_without_family_cleanup_staged(&staged.path)?;
+    let healthy = probed.healthy?;
+    let took = started.elapsed();
     if healthy {
+        // Healthy without cleanup is also healthy where cleanup is allowed.
+        remember_healthy_verdict(
+            path,
+            HealthVerdictVariant::WithFamilyCleanup,
+            fingerprint.clone(),
+            took,
+            probed.clean,
+        );
         remember_healthy_verdict(
             path,
             HealthVerdictVariant::WithoutFamilyCleanup,
             fingerprint,
+            took,
+            probed.clean,
         );
     } else {
-        transfer_unhealthy_reason(&staged.path, path);
+        transfer_unhealthy_reason(&probed.staged.path, path);
     }
     Ok(healthy)
 }
 
+/// Whether a staged family can be opened with no recovery and no cleanup.
 #[allow(clippy::result_large_err)]
-fn sqlite_file_is_healthy_without_family_cleanup_staged(path: &Path) -> Result<bool, SqlError> {
+fn staged_family_needs_no_cleanup(path: &Path) -> Result<bool, SqlError> {
     let staged_wal = crate::wal_classify::classify_wal_sidecar(path);
     let staged_sidecars = inspect_mailbox_sidecar_state(path);
     // A rollback journal may require recovery merely to observe the database.
@@ -15509,10 +16271,7 @@ fn sqlite_file_is_healthy_without_family_cleanup_staged(path: &Path) -> Result<b
     {
         return Ok(false);
     }
-    if !classify_sqlite_family_cleanup(path)?.is_empty() {
-        return Ok(false);
-    }
-    sqlite_file_is_healthy_staged(path, false)
+    Ok(damaged_wal_for_cleanup(path)?.is_none())
 }
 
 #[allow(clippy::result_large_err)]
@@ -15895,7 +16654,7 @@ pub fn wal_checkpoint_truncate_path(db_path: &Path) -> DbResult<u64> {
 
     // Maintenance path with no dispatch deadline: a generous 60s lock wait is
     // intentional here. Request-path connections use the bounded
-    // `DB_RUNTIME_BUSY_TIMEOUT_MS` (20s) instead (br-ovy6e).
+    // `DB_RUNTIME_BUSY_TIMEOUT_MS` instead (br-ovy6e).
     conn.execute_raw("PRAGMA busy_timeout = 60000;")
         .map_err(|e| DbError::Sqlite(format!("checkpoint: busy_timeout: {e}")))?;
 
@@ -17336,12 +18095,6 @@ fn quarantined_sidecar_path(
 // post-checkpoint quarantine, and promotion's corrupt-sidecar quarantine.
 const SQLITE_RECOVERY_SIDECAR_SUFFIXES: [&str; 5] =
     ["-journal", "-wal", "-shm", "-wal-cert", "-wal-cert-head"];
-
-/// FrankenSQLite migration ledger paired with the primary database file.
-/// Health probes must stage it with the SQLite family; otherwise the private
-/// copy reruns compatibility repairs and no longer represents the live primary
-/// read path.
-const FSQLITE_MIGRATION_STATE_SUFFIX: &str = ".fsqlite-migration-state";
 // Legacy builds could leave FrankenSQLite namespace coordination files beside
 // a disposable candidate. They must block reuse of that pathname, but must
 // never be unlinked here: namespace records are persistent by design and only
@@ -18061,14 +18814,26 @@ impl GuardedReadOnlyEngine {
 /// engine answered. Callers whose next step is engine-specific, such as a
 /// FrankenSQLite `VACUUM INTO` export of a live family, ask for the Franken
 /// connection explicitly through [`Self::as_franken`].
+///
+/// Dropping one closes its files before the drop returns, with either engine.
+/// A bare FrankenSQLite connection would close them later, on its own thread:
+/// the next step could then meet its namespace lock (and report a database
+/// that nobody uses as busy), or remove a private copy that is still open
+/// (br-tpcu5, br-ixu46).
 pub enum GuardedReadOnlyConn {
     /// Served by the bound FrankenSQLite read-only opener.
-    Franken(DbConn),
+    Franken(crate::DbConnGuard),
     /// Served by canonical SQLite's true read-only flags.
     Canonical(crate::CanonicalDbConn),
 }
 
 impl GuardedReadOnlyConn {
+    /// Take over a FrankenSQLite connection.
+    #[must_use]
+    pub const fn franken(conn: DbConn) -> Self {
+        Self::Franken(crate::guard_db_conn(conn, "guarded read-only connection"))
+    }
+
     /// The engine that served this connection.
     #[must_use]
     pub const fn engine(&self) -> GuardedReadOnlyEngine {
@@ -18081,7 +18846,7 @@ impl GuardedReadOnlyConn {
     /// The underlying FrankenSQLite connection, when the family was
     /// Franken-admitted.
     #[must_use]
-    pub const fn as_franken(&self) -> Option<&DbConn> {
+    pub fn as_franken(&self) -> Option<&DbConn> {
         match self {
             Self::Franken(conn) => Some(conn),
             Self::Canonical(_) => None,
@@ -18094,7 +18859,7 @@ impl GuardedReadOnlyConn {
     #[must_use]
     pub fn into_franken(self) -> Option<DbConn> {
         match self {
-            Self::Franken(conn) => Some(conn),
+            Self::Franken(conn) => Some(conn.into_inner()),
             Self::Canonical(_) => None,
         }
     }
@@ -18139,6 +18904,12 @@ pub trait SyncQuery {
     /// read-only handle).
     #[allow(clippy::result_large_err)]
     fn execute_raw(&self, sql: &str) -> Result<(), SqlError>;
+
+    /// The database whose writer line a write on this connection joins (see
+    /// `turn_queue::sqlite_writer`), if it writes beside the server.
+    fn database_path(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl SyncQuery for DbConn {
@@ -18148,6 +18919,10 @@ impl SyncQuery for DbConn {
 
     fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
         Self::execute_raw(self, sql)
+    }
+
+    fn database_path(&self) -> Option<&str> {
+        Some(self.path())
     }
 }
 
@@ -18337,7 +19112,7 @@ fn open_guarded_read_only_for_shape(
     match shape {
         NamespaceSidecarShape::Complete => {
             open_guarded_read_only_franken_existing_file(sqlite_path, context)
-                .map(GuardedReadOnlyConn::Franken)
+                .map(GuardedReadOnlyConn::franken)
         }
         NamespaceSidecarShape::Absent => {
             open_guarded_read_only_canonical_sqlite_file(sqlite_path, context)
@@ -18684,10 +19459,15 @@ pub fn sqlite_private_copy_passes_full_integrity_check(path: &Path) -> Result<bo
 /// state to a renamed generation.
 #[must_use]
 pub fn sqlite_recovery_candidate_is_standalone(path: &Path) -> bool {
-    !SQLITE_RECOVERY_SIDECAR_SUFFIXES
-        .iter()
-        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES.iter())
+    !sqlite_recovery_companion_suffixes()
         .any(|suffix| path_is_occupied(&sqlite_sidecar_path(path, suffix)))
+}
+
+/// Iterate the SQLite and FrankenSQLite sidecar suffixes checked during recovery.
+pub fn sqlite_recovery_companion_suffixes() -> impl Iterator<Item = &'static str> {
+    SQLITE_RECOVERY_SIDECAR_SUFFIXES
+        .into_iter()
+        .chain(FSQLITE_CANDIDATE_NAMESPACE_SUFFIXES)
 }
 
 /// Validate a materialized recovery database through the canonical
@@ -21925,7 +22705,7 @@ pub fn ensure_sqlite_file_healthy(primary_path: &Path) -> Result<(), SqlError> {
     crate::forensics::verify_recovery_receipt_state(recovery_receipt_root, primary_path)?;
     let exists = primary_path.exists();
     if exists {
-        if !classify_sqlite_family_cleanup(primary_path)?.is_empty() {
+        if damaged_wal_for_cleanup(primary_path)?.is_some() {
             return with_recovery_admission(primary_path, "automatic sqlite recovery", || {
                 ensure_sqlite_file_healthy_inner(primary_path)
             });
@@ -22058,7 +22838,7 @@ pub fn ensure_sqlite_file_healthy_with_archive(
 
     let had_primary = primary_path.exists();
     if had_primary {
-        if !classify_sqlite_family_cleanup(primary_path)?.is_empty() {
+        if damaged_wal_for_cleanup(primary_path)?.is_some() {
             return with_recovery_admission(
                 primary_path,
                 "automatic sqlite archive recovery",
@@ -22497,11 +23277,13 @@ pub fn create_query_only_pool(config: &DbPoolConfig) -> DbResult<DbPool> {
 /// file, or none, is rebuilt the way a per-call pool would have reopened it.
 ///
 /// Only the engine connections are shared: every call returns a wrapper with
-/// its own read-cache generation (see [`with_fresh_cache_generation`]).
+/// its own identity generation and bypasses the process-wide row cache (see
+/// [`with_fresh_cache_generation`] and [`DbPool::read_cache_scope`]).
 pub fn get_or_create_live_query_only_pool(config: &DbPoolConfig) -> DbResult<DbPool> {
     let authority = DbPoolAuthority::resolve(config)?;
     if authority.sqlite_identity.is_none() {
-        return DbPool::new_with_authority(config, true, true, authority);
+        return DbPool::new_with_authority(config, true, true, authority)
+            .map(with_fresh_cache_generation);
     }
     let cache_key = pool_cache_key_from_authority(
         &authority,
@@ -22583,7 +23365,9 @@ pub fn get_or_create_live_query_only_pool(config: &DbPoolConfig) -> DbResult<DbP
 /// agent's profile, contact policy or retirement would read stale for as long
 /// as the entry stayed hot. A fresh generation per call keeps the live lane
 /// cache-cold, as the per-call pool it replaced was, while the engine
-/// connections themselves stay shared (GH#333).
+/// connections themselves stay shared (GH#333). These wrappers also bypass
+/// global row-cache admission: their one-use scopes cannot benefit another
+/// request and otherwise retain request-allocated rows until eviction (GH#417).
 fn with_fresh_cache_generation(mut pool: DbPool) -> DbPool {
     pool.cache_generation = NEXT_POOL_CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
     pool
@@ -23586,7 +24370,8 @@ mod tests {
         const CHILD_ROOT: &str = "MCP_AGENT_MAIL_EPHEMERAL_SNAPSHOT_CHILD_ROOT";
         const TEST: &str =
             "pool_impl::tests::ephemeral_snapshot_cleanup_survives_owner_termination";
-        const KINDS: [EphemeralSnapshotKind; 3] = [
+        const KINDS: [EphemeralSnapshotKind; 4] = [
+            EphemeralSnapshotKind::HealthProbe,
             EphemeralSnapshotKind::LiveSalvage,
             EphemeralSnapshotKind::Mailbox,
             EphemeralSnapshotKind::FullMailbox,
@@ -23677,8 +24462,21 @@ mod tests {
         assert_eq!(
             children.len(),
             KINDS.len(),
-            "child filter must run all three allocations"
+            "the child must allocate every snapshot kind"
         );
+        // A mixed-version installation may still have a long-running probe
+        // owned by an older process. Age alone cannot reclaim its database.
+        let legacy = root
+            .path()
+            .join(format!("{HEALTH_PROBE_DIR_PREFIX}{}-legacy", child.0.id()));
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join(HEALTH_PROBE_STAGED_STEM), b"active").unwrap();
+        assert_eq!(
+            sweep_stale_health_probe_dirs_in(root.path(), Duration::ZERO, SystemTime::now()),
+            0
+        );
+        assert!(legacy.join(HEALTH_PROBE_STAGED_STEM).is_file());
+
         let next = EphemeralSnapshotTempDir::new_in(KINDS[1], root.path()).unwrap();
         assert!(
             children.iter().all(|path| path.exists()),
@@ -23732,6 +24530,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
         for kind in [
+            EphemeralSnapshotKind::HealthProbe,
             EphemeralSnapshotKind::LiveSalvage,
             EphemeralSnapshotKind::Mailbox,
             EphemeralSnapshotKind::FullMailbox,
@@ -24727,6 +25526,34 @@ mod tests {
         );
     }
 
+    /// br-tpcu5, br-ixu46: the drop used to return while the connection's own
+    /// thread still held the files and the namespace lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropped_guarded_read_only_connection_holds_no_file_and_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().canonicalize().unwrap().join("live.sqlite3");
+        seed_settled_diagnostic_database(&db_path);
+        admit_diagnostic_database_with_franken(&db_path);
+
+        for round in 0..30 {
+            let conn = open_guarded_read_only_sqlite_file(&db_path, "drop fixture").unwrap();
+            assert_eq!(conn.engine(), GuardedReadOnlyEngine::Franken);
+            conn.query_sync("SELECT value FROM diagnostic_fixture", &[])
+                .unwrap();
+            drop(conn);
+            let still_open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.starts_with(db_path.parent().unwrap()))
+                .collect();
+            assert!(still_open.is_empty(), "round {round}: {still_open:?}");
+            let namespace = std::fs::File::open(sqlite_sidecar_path(&db_path, "-fsqlite-ns-use"));
+            fs2::FileExt::try_lock_exclusive(&namespace.unwrap())
+                .unwrap_or_else(|error| panic!("round {round}: namespace still held: {error}"));
+        }
+    }
+
     /// A half namespace pair is ambiguous authority: the dispatcher refuses it
     /// explicitly and adds no bypass around either single-engine opener.
     #[test]
@@ -24791,6 +25618,82 @@ mod tests {
                 .any(|identity| identity.slug.as_deref() == Some("restored-project")),
             "project identities must come from the sidecar-less family: {:?}",
             inventory.project_identities
+        );
+    }
+
+    #[test]
+    fn mailbox_db_inventory_keeps_one_snapshot_across_concurrent_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("inventory-snapshot.sqlite3");
+        let writer = std::rc::Rc::new(crate::guard_db_conn(
+            DbConn::open_file(db_path.to_string_lossy().as_ref())
+                .expect("open runtime inventory writer"),
+            "inventory snapshot writer",
+        ));
+        writer
+            .execute_raw(
+                "PRAGMA journal_mode = WAL; \
+                 PRAGMA autocommit_retain = OFF; \
+                 CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT); \
+                 CREATE TABLE agents (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY); \
+                 INSERT INTO projects VALUES (1, 'first', '/first'); \
+                 INSERT INTO agents VALUES (1); \
+                 INSERT INTO messages VALUES (1);",
+            )
+            .expect("seed the first complete mailbox state");
+
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_in_hook = Arc::clone(&committed);
+        // Keep the writer alive until both inventories finish. Closing it in
+        // the hook would exercise checkpoint/teardown while the read snapshot
+        // is still open, obscuring the concurrent-commit behavior under test.
+        let writer_in_hook = std::rc::Rc::clone(&writer);
+        SQLITE_INVENTORY_AFTER_PROJECT_COUNT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                writer_in_hook
+                    .execute_raw(
+                        "BEGIN IMMEDIATE; \
+                         INSERT INTO projects VALUES (2, 'second', '/second'); \
+                         INSERT INTO agents VALUES (2); \
+                         INSERT INTO messages VALUES (73); \
+                         COMMIT;",
+                    )
+                    .expect("a live writer must commit while the inventory snapshot is open");
+                committed_in_hook.store(true, Ordering::Release);
+            }));
+        });
+
+        let before = inspect_mailbox_db_inventory(&db_path)
+            .expect("inventory must retain its original read snapshot");
+        assert!(
+            committed.load(Ordering::Acquire),
+            "the competing commit must execute between inventory queries"
+        );
+        assert_eq!(before.projects, 1);
+        assert_eq!(before.agents, 1);
+        assert_eq!(before.messages, 1);
+        assert_eq!(before.max_message_id, 1);
+        assert_eq!(before.project_identities.len(), 1);
+        assert!(
+            before
+                .project_identities
+                .iter()
+                .all(|identity| identity.slug.as_deref() == Some("first"))
+        );
+
+        let after = inspect_mailbox_db_inventory(&db_path)
+            .expect("the next inventory must observe the committed mailbox state");
+        assert_eq!(after.projects, 2);
+        assert_eq!(after.agents, 2);
+        assert_eq!(after.messages, 2);
+        assert_eq!(after.max_message_id, 73);
+        assert_eq!(after.project_identities.len(), 2);
+        assert!(
+            after
+                .project_identities
+                .iter()
+                .any(|identity| identity.slug.as_deref() == Some("second"))
         );
     }
 
@@ -26301,6 +27204,7 @@ mod tests {
         let error = staged
             .map(drop)
             .expect_err("a live namespace excludes physical staging");
+        assert!(is_health_probe_contention(&error));
         assert!(
             is_lock_error(&error.to_string()),
             "unexpected refusal: {error}"
@@ -26864,6 +27768,92 @@ mod tests {
     }
 
     #[test]
+    fn private_memory_bootstrap_matches_shared_migrations_and_rejects_drift() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let reference = DbConn::open_memory().unwrap();
+        let started = Instant::now();
+        reference.execute_raw(schema::PRAGMA_DB_INIT_SQL).unwrap();
+        reference
+            .execute_raw(&schema::init_schema_sql_base())
+            .unwrap();
+        runtime
+            .block_on(schema::migrate_to_latest_base(&cx, &reference))
+            .into_result()
+            .unwrap();
+        runtime
+            .block_on(schema::migrate_runtime_canonical_followup(&cx, &reference))
+            .into_result()
+            .unwrap();
+        schema::enforce_runtime_fts_cleanup(&reference).unwrap();
+        reference
+            .execute_raw(&schema::schema_user_version_sql())
+            .unwrap();
+        let shared = started.elapsed();
+
+        let private = DbConn::open_memory().unwrap();
+        let started = Instant::now();
+        runtime
+            .block_on(initialize_in_memory_connection(&cx, &private, true))
+            .into_result()
+            .unwrap();
+        eprintln!(
+            "memory bootstrap shared={shared:?} private={:?}",
+            started.elapsed()
+        );
+        // applied_at is wall-clock time. Everything else, including exact
+        // trigger definitions and migration checksums, must be identical.
+        for sql in [
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+            "SELECT id, description, checksum FROM mcp_agent_mail_migrations ORDER BY id",
+            "PRAGMA user_version",
+        ] {
+            let expected = reference.query_sync(sql, &[]).unwrap();
+            let actual = private.query_sync(sql, &[]).unwrap();
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(expected.len(), actual.len(), "{sql}");
+            for (left, right) in expected.iter().zip(&actual) {
+                assert!(
+                    left.values().eq(right.values()),
+                    "{sql}: {left:?} vs {right:?}"
+                );
+            }
+        }
+        private
+            .execute_raw("UPDATE mcp_agent_mail_migrations SET checksum = 'changed' WHERE id = 'v1_create_table_projects'")
+            .unwrap();
+        let error = runtime
+            .block_on(schema::migrate_private_memory(&cx, &private))
+            .into_result()
+            .expect_err("a private ledger must still reject checksum drift");
+        assert!(
+            error.to_string().contains("v1_create_table_projects"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn private_memory_migrations_refuse_file_backed_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = DbConn::open_file(temp.path().join("database").display().to_string()).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(schema::migrate_private_memory(&Cx::for_testing(), &file))
+            .into_result()
+            .expect_err("other processes can update this ledger");
+        assert!(error.to_string().contains(":memory:"));
+        assert!(
+            file.query_sync("SELECT name FROM sqlite_master", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn memory_pool_acquire_initializes_base_and_atc_schema() {
         let cfg = DbPoolConfig {
             database_url: "sqlite:///:memory:".to_string(),
@@ -27162,6 +28152,126 @@ mod tests {
         });
     }
 
+    /// Run `checkout` while another owner holds the pool's one-time
+    /// initializer for `hold` and then gives it up unfinished, so that the
+    /// checkout does the file's setup itself, past its own deadline.
+    fn behind_a_held_initializer<T>(
+        pool: &DbPool,
+        hold: Duration,
+        checkout: impl FnOnce() -> T,
+    ) -> T {
+        let gate = sqlite_init_gate(pool.sqlite_identity.as_deref(), &pool.storage_root);
+        assert_eq!(
+            gate.claim_or_wait(Duration::ZERO),
+            SqliteInitGateClaim::Initialize
+        );
+        std::thread::scope(|scope| {
+            let owner = SqliteInitGateCompletion {
+                gate: &gate,
+                success: false,
+            };
+            scope.spawn(move || {
+                let started = Instant::now();
+                while owner.gate.waiter_count() == 0 {
+                    assert!(started.elapsed() < Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(hold);
+                drop(owner);
+            });
+            checkout()
+        })
+    }
+
+    /// GH#435: on a large mailbox the file's one-time check outlasts the
+    /// deadline for a free slot. The checkout that did that work must get its
+    /// connection; it used to end with "no connections available".
+    #[test]
+    fn a_checkout_that_set_up_the_file_past_its_deadline_gets_its_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_millis(1_500);
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: sqlite_url_from_path(&temp.path().join("private.sqlite3")),
+            storage_root: Some(temp.path().join("archive")),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            acquire_timeout_ms: 1_500,
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let started = Instant::now();
+        let conn = behind_a_held_initializer(&pool, deadline + Duration::from_millis(100), || {
+            runtime.block_on(pool.acquire(&cx)).into_result()
+        })
+        .expect("the setup is done, so the connection opens");
+        assert!(started.elapsed() > deadline, "the setup outlasted the wait");
+        let rows = conn
+            .query_sync("SELECT COUNT(*) AS projects FROM projects", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("projects").unwrap(), 0);
+        assert_eq!(pool.pool_stats().total_connections, 1);
+    }
+
+    #[test]
+    fn checkout_timeout_distinguishes_connection_setup_from_a_held_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: sqlite_url_from_path(&temp.path().join("private.sqlite3")),
+            storage_root: Some(temp.path().join("archive")),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            acquire_timeout_ms: 250,
+            ..Default::default()
+        };
+        let pool = DbPool::new(&config).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        // One attempt: `acquire` itself tries again after its own file setup.
+        let timeout_detail = |pool: &DbPool| {
+            let mut set_up_file = false;
+            let result = runtime
+                .block_on(pool.acquire_once(&cx, &mut set_up_file))
+                .map(drop);
+            let Outcome::Err(SqlError::Pool(error)) = result else {
+                panic!("expected a pool timeout, got {result:?}");
+            };
+            assert_eq!(error.kind, sqlmodel_core::error::PoolErrorKind::Timeout);
+            error.message
+        };
+
+        // Hold the actual initializer past this checkout's deadline, then
+        // let the waiting connection run normal file creation and migrations.
+        let detail =
+            behind_a_held_initializer(&pool, Duration::from_millis(300), || timeout_detail(&pool));
+        assert!(detail.contains("file connection setup started"), "{detail}");
+        assert!(detail.contains("init gate "), "{detail}");
+        assert!(detail.contains("file initialization "), "{detail}");
+        assert!(crate::error::pool_setup_timeout_advice(&detail).is_some());
+        assert!(crate::error::is_pool_exhausted_error(&detail));
+        assert!(!pool.is_initialized());
+        assert_eq!(pool.pool_stats().active_connections, 0);
+        assert_eq!(pool.pool_stats().pending_requests, 0);
+
+        let reader = DbPool::new_query_only(&config).unwrap();
+        let lease = runtime.block_on(reader.acquire(&cx)).into_result().unwrap();
+        let busy = timeout_detail(&reader);
+        assert!(!busy.contains("connection setup"), "{busy}");
+        assert!(crate::error::pool_setup_timeout_advice(&busy).is_none());
+        assert_eq!(reader.pool_stats().active_connections, 1);
+        assert_eq!(reader.pool_stats().pending_requests, 0);
+        lease
+            .query_sync("SELECT 1 FROM projects LIMIT 0", &[])
+            .unwrap();
+    }
+
     /// GH#245 regression guard: the default pool acquire timeout must stay
     /// meaningfully below the MCP request/dispatch deadline. When the two are
     /// equal, a stalled acquire and the outer deadline expire simultaneously,
@@ -27282,6 +28392,13 @@ mod tests {
 
         write_id_floor_canonical_message(&storage_root, "archived-project", 9001);
 
+        let (drift, advance) = pool
+            .check_startup_archive()
+            .expect("inspect startup archive");
+        assert_eq!(drift.state, crate::MailboxArchiveDriftState::ArchiveAhead);
+        assert_eq!(drift.archive_latest_message_id, Some(9001));
+        assert_eq!(advance, None, "reconciliation must precede floor repair");
+
         assert_eq!(
             pool.advance_message_id_floor_from_archive()
                 .expect("advance id floor from archive"),
@@ -27311,6 +28428,105 @@ mod tests {
             Some(9002),
             "next normal INSERT must allocate strictly above the archive max"
         );
+    }
+
+    /// GH#441: a database that lost its newest rows keeps its generation, and
+    /// the archive refuses to give a reservation id to a second owner.
+    #[test]
+    fn reservation_id_floor_skips_the_ids_the_archive_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_root = dir.path().join("storage");
+        let pool = create_pool(&DbPoolConfig {
+            database_url: format!(
+                "sqlite:///{}",
+                dir.path().join("reservation_floor.sqlite3").display()
+            ),
+            storage_root: Some(storage_root.clone()),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("create pool");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (project_id, agent_id, generation) = rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs a context");
+            let project =
+                crate::queries::ensure_project(&cx, &pool, "/data/projects/am-reservation-floor")
+                    .await
+                    .into_result()
+                    .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let agent = crate::queries::register_agent(
+                &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let generation = crate::queries::db_generation_id(&cx, &pool)
+                .await
+                .into_result()
+                .expect("read generation")
+                .expect("a seeded generation");
+            (project_id, agent.id.expect("agent id"), generation)
+        });
+        let reserve = |path: &str| {
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime installs a context");
+                crate::queries::create_file_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    agent_id,
+                    &[path],
+                    3_600,
+                    true,
+                    "floor",
+                )
+                .await
+                .into_result()
+                .expect("create reservation")[0]
+                    .id
+            })
+        };
+        assert_eq!(
+            pool.advance_reservation_id_floor_from_archive()
+                .expect("no archive yet"),
+            None
+        );
+        assert_eq!(reserve("src/one.rs"), Some(1));
+
+        let write = |project: &str, name: &str| {
+            let reservations = storage_root
+                .join("projects")
+                .join(project)
+                .join("file_reservations");
+            std::fs::create_dir_all(&reservations).expect("reservation directory");
+            // The name decides, not the content.
+            std::fs::write(reservations.join(name), "not JSON").expect("artifact");
+        };
+        write("first", &format!("id-3-g{generation}.json"));
+        write("second", &format!("id-7-g{generation}.json"));
+        // None of these can collide with an id of this generation.
+        write("second", "id-9000-gfeedface.json");
+        write("second", "id-8000.json");
+        write("second", "da39a3ee5e6b4b0d3255bfef95601890afd80709.json");
+        std::fs::write(storage_root.join("projects/README"), "").expect("stray file");
+
+        assert_eq!(
+            pool.advance_reservation_id_floor_from_archive()
+                .expect("advance the reservation floor"),
+            Some(7)
+        );
+        assert_eq!(reserve("src/two.rs"), Some(8));
+        assert_eq!(
+            pool.advance_reservation_id_floor_from_archive()
+                .expect("already past the archive"),
+            None
+        );
+        assert_eq!(reserve("src/three.rs"), Some(9));
     }
 
     #[cfg(target_os = "linux")]
@@ -27774,6 +28990,9 @@ mod tests {
 
     #[test]
     fn independent_file_pools_share_allocator_by_normalized_sqlite_identity() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("shared-allocator.sqlite3");
         std::fs::File::create(&db_path).expect("create allocator identity fixture");
@@ -27811,8 +29030,53 @@ mod tests {
             "normalized aliases of one SQLite file must share an allocator"
         );
 
-        // Registry sharing still matters: both pools funnel their archive
-        // seeds through one allocator Arc. Distinct *elected ids* across
+        let first_scope = first_pool.message_id_allocator();
+        let alias_scope = second_pool.message_id_allocator();
+        let reset = first_scope
+            .wal_reset_gate()
+            .try_close()
+            .expect("close the shared database's reset gate");
+        assert!(alias_scope.wal_reset_gate().is_closed());
+        assert!(
+            alias_scope.wal_reset_gate().try_close().is_none(),
+            "an independent pool for the same file must not start a second reset"
+        );
+        first_scope
+            .wal_reset_gate()
+            .defer_retry(Duration::from_secs(60));
+        drop(reset);
+        assert!(
+            alias_scope.wal_reset_gate().try_close().is_none(),
+            "the failed-reset cooldown must also be shared by same-file aliases"
+        );
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("aliased mailbox context");
+            let first_allocator = first_pool.message_id_allocator();
+            let alias_allocator = second_pool.message_id_allocator();
+            let owner = first_allocator.lock_message_write(&cx).await.unwrap();
+            let mut alias_waiter = Box::pin(alias_allocator.lock_message_write(&cx));
+            assert!(
+                alias_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "independent pools for one SQLite file must serialize message writes"
+            );
+            drop(owner);
+            assert!(matches!(
+                alias_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+        });
+
+        // Both pools funnel their archive seeds and message-write admission
+        // through one allocator Arc. Distinct *elected ids* across
         // independent pools/processes are proven by the in-transaction
         // election (`elect_message_id_in_tx`) and the multi-process
         // integration test, which exercise the durable `sqlite_sequence`
@@ -27918,6 +29182,9 @@ mod tests {
 
     #[test]
     fn independent_memory_pools_keep_allocator_and_cache_generation_isolated() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
         let config = DbPoolConfig {
             database_url: "sqlite:///:memory:".to_string(),
             storage_root: None,
@@ -27939,6 +29206,39 @@ mod tests {
             ),
             "distinct in-memory databases must never share an allocator"
         );
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("memory mailbox context");
+            let first_allocator = first_pool.message_id_allocator();
+            let cloned_allocator = first_pool.clone().message_id_allocator();
+            let other_allocator = second_pool.message_id_allocator();
+            let owner = first_allocator.lock_message_write(&cx).await.unwrap();
+            let mut clone_waiter = Box::pin(cloned_allocator.lock_message_write(&cx));
+            assert!(
+                clone_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "clones of one memory database must share write admission"
+            );
+            let mut independent = Box::pin(other_allocator.lock_message_write(&cx));
+            assert!(matches!(
+                independent
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+            drop(owner);
+            assert!(matches!(
+                clone_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+        });
     }
 
     #[test]
@@ -27957,6 +29257,10 @@ mod tests {
         };
         let old_pool = DbPool::new(&config).expect("create pre-recovery pool");
         let old_allocator = old_pool.message_id_allocator();
+        let old_reset = old_allocator
+            .wal_reset_gate()
+            .try_close()
+            .expect("retain a pre-recovery checkpoint drain");
         let identity = normalize_sqlite_identity_path_buf(&db_path);
         assert!(
             invalidate_file_message_id_allocator(&identity),
@@ -27971,6 +29275,23 @@ mod tests {
         assert_ne!(old_pool.cache_generation, replacement.cache_generation);
 
         let replacement_allocator = replacement.message_id_allocator();
+        assert!(
+            old_pool.message_id_allocator().wal_reset_gate().is_closed(),
+            "old wrappers must keep their original reset gate after retirement"
+        );
+        let replacement_reset = replacement_allocator
+            .wal_reset_gate()
+            .try_close()
+            .expect("a retained old reset must not hold the recovered generation");
+        old_allocator
+            .wal_reset_gate()
+            .defer_retry(Duration::from_secs(60));
+        drop(old_reset);
+        drop(replacement_reset);
+        assert!(
+            replacement_allocator.wal_reset_gate().try_close().is_some(),
+            "a retired connection's failed-reset cooldown cannot taint its replacement"
+        );
         let storage_root = config.resolved_storage_root();
         // Retirement is checked at election entry, so the old and replacement
         // seeds need no ordering: the old handle must fail closed whenever it
@@ -28823,6 +30144,7 @@ mod tests {
         {
             let seed_pool = DbPool::new(&DbPoolConfig {
                 database_url: database_url.clone(),
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -28863,6 +30185,7 @@ mod tests {
         {
             let tight_pool = DbPool::new(&DbPoolConfig {
                 database_url: database_url.clone(),
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 2,
                 warmup_connections: 0,
@@ -28911,6 +30234,7 @@ mod tests {
         let wal_unbounded_bytes = {
             let generous_pool = DbPool::new(&DbPoolConfig {
                 database_url: database_url.clone(),
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -29000,6 +30324,7 @@ mod tests {
         {
             let bounded_pool = DbPool::new(&DbPoolConfig {
                 database_url,
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -29160,6 +30485,7 @@ mod tests {
         let db_path = dir.path().join("retained_autocommit_disabled.db");
         let cfg = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -29223,6 +30549,7 @@ mod tests {
                 "sqlite:///{}",
                 dir.path().join("write_mode_pin.db").display()
             ),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 2,
             run_migrations: true,
@@ -29263,6 +30590,7 @@ mod tests {
         let db_path = dir.path().join("second_acquire_reserved_lock.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 0,
             max_connections: 2,
             run_migrations: false,
@@ -29342,6 +30670,7 @@ mod tests {
         let db_path = dir.path().join("ckpt_test.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -32629,7 +33958,34 @@ mod tests {
         // Archive-aware startup must restore durable mail, never turn an
         // unrecoverable mailbox into an empty healthy database. Reuse the
         // real archive fixture, with its seed DB outside the primary family.
-        seed_reconstructed_primary_from_archive(&dir.path().join("seed.db"), &storage_root);
+        let seed = dir.path().join("seed.db");
+        // Since #404, automatic archive-only promotion needs the continuity
+        // evidence that every pool-initialized mailbox already publishes: a
+        // validated recovery checkpoint and a durable cursor ceiling (the
+        // same two calls as `checkpoint_recovery_state_after_init`). The
+        // checkpoint names every agent, and replay refuses one whose archived
+        // profile is missing, so archive the recipient's profile too, as
+        // registration does for every live agent.
+        let bob_dir = storage_root
+            .join("projects")
+            .join("ahead-project")
+            .join("agents")
+            .join("Bob");
+        std::fs::create_dir_all(&bob_dir).expect("create recipient profile dir");
+        std::fs::write(
+            bob_dir.join("profile.json"),
+            r#"{"name":"Bob","program":"coder","model":"test","inception_ts":"2026-03-22T00:00:00Z","last_active_ts":"2026-03-22T00:00:01Z"}"#,
+        )
+        .expect("archive recipient profile");
+        seed_reconstructed_primary_from_archive(&seed, &storage_root);
+        {
+            let source = crate::CanonicalDbConn::open_file(seed.to_str().expect("UTF-8 seed"))
+                .expect("open seed mailbox for its recovery checkpoint");
+            crate::reconstruct_state::checkpoint_cursor(&source, &storage_root)
+                .expect("publish the seed's cursor ceiling");
+            crate::recovery_state::ensure_checkpoint(&source, &storage_root)
+                .expect("publish the seed's recovery checkpoint");
+        }
         std::fs::write(&primary, b"not-a-sqlite-file").expect("write corrupt file");
         let breaker_lock = crate::recovery_breaker::breaker_lock_path(&primary);
         assert!(
@@ -32804,6 +34160,7 @@ mod tests {
         // Create pool - runs migrations + FTS cleanup
         let pool = DbPool::new(&DbPoolConfig {
             database_url: db_url,
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         })
         .expect("create pool");
@@ -32847,6 +34204,7 @@ mod tests {
         let db_path = dir.path().join("healthy_startup.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33260,6 +34618,7 @@ mod tests {
         let db_path = dir.path().join("healthy_full.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33761,6 +35120,7 @@ mod tests {
         let db_path = dir.path().join("refs_seeded.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33818,6 +35178,7 @@ mod tests {
         let db_path = dir.path().join("refs_limited.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33865,6 +35226,7 @@ mod tests {
         let db_path = dir.path().join("refs_orphaned_sender.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -34286,6 +35648,107 @@ mod tests {
         }
     }
 
+    /// A one-shot `am mail send` reads its idempotency record through the live
+    /// read pool and only then initializes the mailbox for writing. The kept
+    /// reader must not make initialization refuse its own schema changes.
+    #[test]
+    fn initialization_lets_go_of_the_live_readers_it_would_conflict_with() {
+        let dir = tempfile::tempdir().expect("temporary mailbox");
+        let db_path = dir.path().join("read-before-init.sqlite3");
+        let path = db_path.to_str().expect("UTF-8 fixture path");
+        let config = DbPoolConfig {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&db_path),
+            storage_root: Some(dir.path().join("archive")),
+            min_connections: 0,
+            max_connections: 2,
+            run_migrations: false,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let cx = Cx::for_testing();
+        let count_projects = |conn: &DbConn| -> i64 {
+            conn.query_sync("SELECT COUNT(*) AS n FROM projects", &[])
+                .expect("count projects")[0]
+                .get_named("n")
+                .expect("project count")
+        };
+        // Commits that stay in the WAL, as an earlier command leaves them.
+        let commit_projects = |first: i64| {
+            let writer = DbConn::open_file(path).expect("open fixture writer");
+            for id in first..first + 5 {
+                writer
+                    .execute_sync(
+                        "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, 1)",
+                        &[
+                            Value::BigInt(id),
+                            Value::Text(format!("project-{id}")),
+                            Value::Text(format!("/project-{id}")),
+                        ],
+                    )
+                    .expect("commit a project");
+            }
+            crate::close_db_conn(writer, "fixture writer");
+            let wal = std::fs::metadata(format!("{path}-wal")).map_or(0, |wal| wal.len());
+            assert!(wal > 0, "the fixture needs committed frames in the WAL");
+            assert!(
+                Path::new(&format!("{path}-shm")).exists(),
+                "the next process needs the index of these frames"
+            );
+        };
+
+        runtime
+            .block_on(run_sqlite_init_once(&cx, path, true))
+            .into_result()
+            .expect("create the mailbox");
+        commit_projects(1);
+
+        // A finished read leaves its connection in the registry's pool.
+        let kept = {
+            let reader = get_or_create_live_query_only_pool(&config).expect("live read pool");
+            let conn = runtime
+                .block_on(reader.acquire(&cx))
+                .into_result()
+                .expect("read before initialization");
+            assert_eq!(count_projects(&conn), 5);
+            drop(conn);
+            Arc::downgrade(&reader.pool)
+        };
+        assert!(kept.upgrade().is_some(), "the registry keeps the read pool");
+        runtime
+            .block_on(run_sqlite_init_once(&cx, path, true))
+            .into_result()
+            .expect("a kept reader must not block initialization");
+        assert!(kept.upgrade().is_none(), "initialization lets go of it");
+        commit_projects(6);
+
+        // A read in progress is never cut off. If it holds initialization
+        // back, that is contention the caller's busy retry waits out.
+        let reader = get_or_create_live_query_only_pool(&config).expect("live read pool");
+        let conn = runtime
+            .block_on(reader.acquire(&cx))
+            .into_result()
+            .expect("read during initialization");
+        assert_eq!(count_projects(&conn), 10);
+        if let Err(error) = runtime
+            .block_on(run_sqlite_init_once(&cx, path, true))
+            .into_result()
+        {
+            assert!(is_lock_error(&error.to_string()), "not retryable: {error}");
+        }
+        assert!(!reader.pool.is_closed());
+        drop(conn);
+        drop(reader);
+        runtime
+            .block_on(run_sqlite_init_once(&cx, path, true))
+            .into_result()
+            .expect("initialization succeeds once the reader has finished");
+        let reopened = DbConn::open_file(path).expect("reopen the mailbox");
+        assert_eq!(count_projects(&reopened), 10, "no committed row is lost");
+    }
+
     /// GH#333 / br-8r6dl: request-path reads must share one strict query-only
     /// pool per mailbox. A per-call pool opened and closed an engine connection
     /// on every read, and wherever the engine cannot reuse the retained
@@ -34677,6 +36140,7 @@ mod tests {
         let db_path = dir.path().join("stats_test.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -34702,6 +36166,164 @@ mod tests {
         );
     }
 
+    /// Exercise real independent write/read engine pools and the production
+    /// registry census. A process boundary isolates the global registry, not
+    /// the driver, acquisition future, or connection-return accounting.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pool_census_uses_capacity_and_preserves_independent_read_pressure() {
+        use asupersync::runtime::RuntimeBuilder;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        const CHILD: &str = "MCP_AGENT_MAIL_POOL_CENSUS_CHILD";
+        const TEST: &str =
+            "pool_impl::tests::pool_census_uses_capacity_and_preserves_independent_read_pressure";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated real-pool census test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: format!("sqlite:///{}", dir.path().join("census.db").display()),
+            storage_root: Some(dir.path().join("archive")),
+            min_connections: 0,
+            max_connections: 32,
+            ..Default::default()
+        };
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let write_pool = DbPool::new(&config).unwrap();
+        let write_clone = with_fresh_cache_generation(write_pool.clone());
+        let write_lease = runtime
+            .block_on(write_pool.acquire(&cx))
+            .into_result()
+            .unwrap();
+        sample_registered_pool_stats();
+        let metrics = &mcp_agent_mail_core::global_metrics().db;
+        let lazy = metrics.snapshot();
+        assert_eq!((lazy.pool_count, lazy.pool_max_connections), (1, 32));
+        assert_eq!(
+            (lazy.pool_total_connections, lazy.pool_active_connections),
+            (1, 1)
+        );
+        assert_eq!(
+            lazy.pool_utilization_pct, 3,
+            "one lazy connection is not the pool's limit"
+        );
+        drop(write_lease);
+
+        let read_config = DbPoolConfig {
+            max_connections: 1,
+            run_migrations: false,
+            ..config
+        };
+        let read_pool = DbPool::new_query_only(&read_config).unwrap();
+        let read_clone = with_fresh_cache_generation(read_pool.clone());
+        let read_lease = runtime
+            .block_on(read_clone.acquire(&cx))
+            .into_result()
+            .unwrap();
+        sample_registered_pool_stats();
+        let used = metrics.snapshot();
+        assert_eq!(
+            (used.pool_active_connections, used.pool_pending_requests),
+            (1, 0)
+        );
+        assert_eq!(
+            used.pool_utilization_pct, 0,
+            "a worker using its only connection keeps nobody waiting"
+        );
+        assert_eq!(used.pool_over_80_since_us, 0);
+
+        let mut waiting = Box::pin(read_pool.acquire(&cx));
+        runtime.block_on(poll_fn(|task_cx| {
+            assert!(matches!(waiting.as_mut().poll(task_cx), Poll::Pending));
+            Poll::Ready(())
+        }));
+
+        // Sampling the idle write wrapper must not erase the saturated live
+        // read pool or its real registered waiter, as the old sampler did.
+        write_pool.sample_pool_stats_now();
+        let saturated = metrics.snapshot();
+        assert_eq!(
+            (saturated.pool_count, saturated.pool_max_connections),
+            (2, 33)
+        );
+        assert_eq!(
+            (
+                saturated.pool_total_connections,
+                saturated.pool_active_connections,
+                saturated.pool_idle_connections,
+                saturated.pool_pending_requests
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(saturated.pool_utilization_pct, 100);
+        let snapshot = mcp_agent_mail_core::GlobalMetricsSnapshot {
+            db: saturated,
+            ..Default::default()
+        };
+        assert_eq!(
+            mcp_agent_mail_core::HealthSignals::from_snapshot(
+                &snapshot,
+                snapshot.db.pool_last_sample_us,
+            )
+            .classify(),
+            mcp_agent_mail_core::HealthLevel::Red
+        );
+
+        drop(waiting);
+        assert_eq!(read_pool.pool_stats().pending_requests, 0);
+        read_pool.pool.close();
+        sample_registered_pool_stats();
+        assert_eq!(
+            metrics.pool_active_connections.load(),
+            1,
+            "closing admission cannot hide a still-held real connection"
+        );
+        drop(read_lease);
+        sample_registered_pool_stats();
+        let drained = metrics.snapshot();
+        assert_eq!((drained.pool_count, drained.pool_max_connections), (1, 32));
+        assert_eq!(
+            (
+                drained.pool_total_connections,
+                drained.pool_idle_connections
+            ),
+            (1, 1)
+        );
+        assert_eq!(drained.pool_active_connections, 0);
+        assert_eq!(drained.pool_pending_requests, 0);
+        assert_eq!(drained.pool_utilization_pct, 0);
+        assert_eq!(drained.pool_over_80_since_us, 0);
+
+        drop((read_clone, read_pool, write_clone, write_pool));
+        sample_registered_pool_stats();
+        let empty = metrics.snapshot();
+        assert_eq!((empty.pool_count, empty.pool_max_connections), (0, 0));
+        assert_eq!(
+            (empty.pool_total_connections, empty.pool_active_connections),
+            (0, 0)
+        );
+        assert_eq!(empty.pool_utilization_pct, 0);
+        assert!(
+            empty.pool_last_sample_us > 0,
+            "an empty census is still an observation"
+        );
+    }
+
     #[test]
     fn pool_startup_strips_identity_fts_artifacts() {
         use asupersync::runtime::RuntimeBuilder;
@@ -34712,6 +36334,7 @@ mod tests {
         let db_url = format!("sqlite:///{}", db_path.display());
         let config = DbPoolConfig {
             database_url: db_url,
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let parsed_path = config
@@ -36139,6 +37762,142 @@ mod tests {
         );
     }
 
+    /// A clean `integrity_check` spares the `quick_check`; any other answer
+    /// leaves both to be judged on their own.
+    #[test]
+    fn quick_check_runs_only_when_integrity_check_is_not_clean() {
+        type Answer = Result<Vec<String>, SqlError>;
+        let rows =
+            |rows: &[&str]| -> Answer { Ok(rows.iter().map(|row| (*row).to_string()).collect()) };
+        let run = |incremental: Answer, quick: Answer| {
+            let mut asked = Vec::new();
+            let mut answers = [Some(incremental), Some(quick)].into_iter();
+            let checks = BothChecks::run(|kind| {
+                asked.push(kind);
+                answers.next().flatten().expect("each check is asked once")
+            });
+            (asked, checks)
+        };
+
+        let (asked, checks) = run(rows(&["ok"]), rows(&["never asked"]));
+        assert_eq!(asked, [integrity::CheckKind::Incremental]);
+        assert!(checks.clean);
+        assert_eq!(checks.quick.unwrap(), ["ok"]);
+        assert_eq!(checks.incremental.unwrap(), ["ok"]);
+
+        for incremental in [
+            rows(&["row 1 missing from index i"]),
+            rows(&["ok", "note: something else"]),
+            rows(&[]),
+            Err(SqlError::Custom("cannot run".to_string())),
+        ] {
+            let expected = incremental.as_ref().ok().cloned();
+            let (asked, checks) = run(incremental, rows(&["NULL value in t.x"]));
+            assert_eq!(
+                asked,
+                [
+                    integrity::CheckKind::Incremental,
+                    integrity::CheckKind::Quick
+                ]
+            );
+            assert!(!checks.clean);
+            assert_eq!(checks.quick.unwrap(), ["NULL value in t.x"]);
+            assert_eq!(checks.incremental.ok(), expected);
+        }
+    }
+
+    /// The premise of [`BothChecks`], on real files in both engines: whatever
+    /// `quick_check` finds, `integrity_check` does not call clean.
+    #[cfg(unix)]
+    #[test]
+    fn integrity_check_is_never_clean_where_quick_check_reports_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let null_row = dir.path().join("null-row.sqlite3");
+        seed_staged_not_null_violation(&null_row);
+        // Without a write-ahead log, which would still hold the whole page.
+        let torn_page = dir.path().join("torn-page.sqlite3");
+        let conn = crate::CanonicalDbConn::open_file(torn_page.to_str().unwrap()).unwrap();
+        conn.execute_raw("CREATE TABLE t (x INTEGER)").unwrap();
+        drop(conn);
+        assert!(!sqlite_sidecar_path(&torn_page, "-wal").exists());
+        let mut bytes = std::fs::read(&torn_page).unwrap();
+        bytes[4_096..4_196].fill(0xff);
+        std::fs::write(&torn_page, bytes).unwrap();
+
+        for damaged in [null_row, torn_page] {
+            let path = damaged.to_str().unwrap();
+            let is_clean = |details: Result<Vec<String>, SqlError>| matches!(details.as_deref(), Ok([row]) if row == "ok");
+            for kind in [
+                integrity::CheckKind::Quick,
+                integrity::CheckKind::Incremental,
+            ] {
+                // A file the engine will not even open is not clean either.
+                let franken = DbConn::open_file(path).and_then(|conn| {
+                    let conn = crate::guard_db_conn(conn, "damaged fixture");
+                    sqlite_pragma_check_details(&conn, kind)
+                });
+                assert!(!is_clean(franken), "{path}: FrankenSQLite {kind}");
+            }
+            let staged = stage_sqlite_family_for_health_probe(&damaged)
+                .unwrap()
+                .expect("copy the damaged family");
+            for kind in [
+                integrity::CheckKind::Quick,
+                integrity::CheckKind::Incremental,
+            ] {
+                let canonical = crate::CanonicalDbConn::open_file(staged.path().to_str().unwrap())
+                    .and_then(|conn| sqlite_pragma_check_details_canonical(&conn, kind));
+                assert!(!is_clean(canonical), "{path}: canonical SQLite {kind}");
+            }
+            assert!(!matches!(sqlite_file_is_healthy(&damaged), Ok(true)));
+            assert!(!canonical_integrity_was_just_proven(&damaged));
+        }
+    }
+
+    #[test]
+    fn canonical_integrity_is_proven_only_for_the_bytes_that_were_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "proven.db");
+        assert!(!canonical_integrity_was_just_proven(&path));
+        assert!(sqlite_file_is_healthy(&path).unwrap());
+        assert!(canonical_integrity_was_just_proven(&path));
+        let overrides = [("AM_HEALTH_VERDICT_REUSE_SECS", "0")];
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(&overrides, || {
+            assert!(!canonical_integrity_was_just_proven(&path));
+        });
+
+        let conn = DbConn::open_file(path.to_string_lossy().as_ref()).unwrap();
+        conn.execute_raw("INSERT INTO t(x) VALUES (2)").unwrap();
+        crate::close_db_conn(conn, "mutate proven db");
+        assert!(!canonical_integrity_was_just_proven(&path));
+
+        // Healthy only once a garbage WAL is out of the way: that copy did not
+        // hold the bytes that are at the path.
+        let path = seed_healthy_probe_db(dir.path(), "cleaned.db");
+        std::fs::write(sqlite_sidecar_path(&path, "-wal"), [0_u8; 32]).unwrap();
+        assert!(sqlite_file_is_healthy(&path).unwrap());
+        assert!(!canonical_integrity_was_just_proven(&path));
+    }
+
+    /// A start checks a private copy before it opens the live family. Its first
+    /// live check rests on that; the later ones read the database.
+    #[test]
+    fn the_first_live_check_of_a_start_does_not_read_the_database_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "start.db");
+        let pool = maintenance_test_pool(&path);
+        let stagings = health_probe_stagings_for_test(&path);
+        let startup = pool.run_startup_integrity_check().expect("startup check");
+        assert!(startup.ok);
+        assert_eq!(startup.kind, integrity::CheckKind::Quick);
+        assert_eq!(startup.details, ["ok"]);
+        assert_eq!(startup.duration_us, 0, "the copy was checked instead");
+        assert_eq!(health_probe_stagings_for_test(&path), stagings + 1);
+        let periodic = pool.run_periodic_integrity_check().expect("later check");
+        assert!(periodic.ok);
+        assert!(periodic.duration_us > 0, "a later check reads the database");
+    }
+
     /// br-eru3j: back-to-back probes of an unchanged family stage and check
     /// it once; the second call reuses the healthy verdict.
     #[test]
@@ -36156,11 +37915,45 @@ mod tests {
             "an unchanged healthy family must not be staged again inside the reuse window"
         );
 
-        // The no-cleanup contract is a stricter verdict and keeps its own entry.
+        // No cleanup was needed, so the same check also settles the stricter
+        // contract. A server start asks both questions seconds apart.
         assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup probe"));
-        assert_eq!(health_probe_stagings_for_test(&path), before + 2);
-        assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup reuse"));
-        assert_eq!(health_probe_stagings_for_test(&path), before + 2);
+        assert_eq!(
+            health_probe_stagings_for_test(&path),
+            before + 1,
+            "a check that needed no cleanup must not be repeated for the no-cleanup contract"
+        );
+
+        // The stricter verdict settles the ordinary one too.
+        let path = seed_healthy_probe_db(dir.path(), "strict-first.db");
+        let before = health_probe_stagings_for_test(&path);
+        assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup probe"));
+        assert!(sqlite_file_is_healthy(&path).expect("ordinary probe"));
+        assert_eq!(health_probe_stagings_for_test(&path), before + 1);
+    }
+
+    /// A family that is healthy only after cleanup must never satisfy the
+    /// no-cleanup contract, however recent the ordinary healthy verdict is.
+    #[test]
+    fn healthy_verdict_that_needed_cleanup_never_satisfies_the_no_cleanup_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        // GH#119: a full-length WAL header without the WAL magic is garbage
+        // that cleanup moves aside; the main file under it is intact.
+        let path = seed_healthy_probe_db(dir.path(), "needs-cleanup.db");
+        std::fs::write(sqlite_sidecar_path(&path, "-wal"), [0_u8; 32]).unwrap();
+        let before = health_probe_stagings_for_test(&path);
+
+        assert!(sqlite_file_is_healthy(&path).expect("ordinary probe"));
+        assert_eq!(health_probe_stagings_for_test(&path), before + 1);
+        for asked in 1..=2 {
+            assert!(
+                !sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup probe"),
+                "an ordinary verdict must not answer for the no-cleanup contract"
+            );
+            assert_eq!(health_probe_stagings_for_test(&path), before + 1 + asked);
+        }
+        assert!(sqlite_file_is_healthy(&path).expect("ordinary verdict is still reusable"));
+        assert_eq!(health_probe_stagings_for_test(&path), before + 3);
     }
 
     #[cfg(unix)]
@@ -36404,6 +38197,43 @@ mod tests {
         );
     }
 
+    /// The longer a probe takes, the further apart the steps of a start are
+    /// that ask for its verdict.
+    #[test]
+    fn the_verdict_of_a_slow_probe_is_reused_for_longer() {
+        let secs = Duration::from_secs;
+        assert_eq!(health_verdict_reuse_window(secs(1)), secs(30));
+        assert_eq!(health_verdict_reuse_window(secs(25)), secs(250));
+        assert_eq!(health_verdict_reuse_window(secs(90)), secs(600));
+        let overrides = [("AM_HEALTH_VERDICT_REUSE_SECS", "5")];
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(&overrides, || {
+            assert_eq!(health_verdict_reuse_window(secs(25)), secs(5));
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "slow.db");
+        let key = (
+            normalize_sqlite_identity_path_buf(&path),
+            HealthVerdictVariant::WithFamilyCleanup,
+        );
+        // A verdict reached 100 s ago, by a probe that took so long.
+        for (probe_took, probes) in [(secs(1), 2), (secs(25), 1)] {
+            let before = health_probe_stagings_for_test(&path);
+            assert!(sqlite_file_is_healthy(&path).unwrap());
+            healthy_verdict_cache()
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .and_modify(|entry| {
+                    entry.verified_at = Instant::now().checked_sub(secs(100)).unwrap();
+                    entry.probe_took = probe_took;
+                });
+            assert!(sqlite_file_is_healthy(&path).unwrap());
+            assert_eq!(health_probe_stagings_for_test(&path) - before, probes);
+            healthy_verdict_cache().lock().unwrap().remove(&key);
+        }
+    }
+
     #[test]
     fn healthy_staged_verdict_reuse_can_be_disabled() {
         let dir = tempfile::tempdir().unwrap();
@@ -36418,6 +38248,269 @@ mod tests {
             health_probe_stagings_for_test(&path),
             before + 2,
             "AM_HEALTH_VERDICT_REUSE_SECS=0 must stage every probe"
+        );
+    }
+
+    /// The engine checks every page of a file that has no record of its
+    /// one-time pass, and repairs what it can. A probe's copy carries the
+    /// record to save that time, but only a healthy answer may rest on it.
+    #[test]
+    fn a_probed_copy_carries_the_engines_record_but_only_to_confirm_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "recorded.db");
+        let record = sqlite_sidecar_path(&path, FSQLITE_MIGRATION_RECORD_SUFFIX);
+        // A time the engine would replace if it did its pass again.
+        let planted = br#"{"last_upgrade_version":1,"last_run_at":7,"repairs_applied":[]}"#;
+        std::fs::write(&record, planted).unwrap();
+        let copied_record = |probed: &ProbedCopy| {
+            std::fs::read(sqlite_sidecar_path(
+                &probed.staged.path,
+                FSQLITE_MIGRATION_RECORD_SUFFIX,
+            ))
+            .expect("a probed copy has a record, carried or written by the engine")
+        };
+
+        for variant in [
+            HealthVerdictVariant::WithFamilyCleanup,
+            HealthVerdictVariant::WithoutFamilyCleanup,
+        ] {
+            let before = health_probe_stagings_for_test(&path);
+            let probed = probe_private_copy(&path, variant).unwrap().unwrap();
+            assert!(probed.healthy.as_ref().is_ok_and(|healthy| *healthy));
+            assert!(probed.without_cleanup);
+            assert_eq!(copied_record(&probed), planted, "no second pass");
+            assert_eq!(health_probe_stagings_for_test(&path), before + 1);
+        }
+
+        // A page that nothing uses any more: with the record the engine leaves
+        // it alone, without it the engine may put it on the free list.
+        let canonical = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        for sql in [
+            "CREATE TABLE lost (x INTEGER)",
+            "INSERT INTO lost VALUES (1)",
+            "PRAGMA writable_schema = ON",
+            "DELETE FROM sqlite_master WHERE name = 'lost'",
+            "PRAGMA writable_schema = OFF",
+        ] {
+            canonical.execute_raw(sql).unwrap();
+        }
+        drop(canonical);
+        let verdict = |recorded: bool| {
+            if recorded {
+                std::fs::write(&record, planted).unwrap();
+            } else {
+                std::fs::rename(&record, dir.path().join("record-aside")).unwrap();
+            }
+            let probed = probe_private_copy(&path, HealthVerdictVariant::WithFamilyCleanup)
+                .unwrap()
+                .unwrap();
+            matches!(probed.healthy, Ok(true))
+        };
+        assert_eq!(
+            verdict(true),
+            verdict(false),
+            "the record must not change what a probe says about a family"
+        );
+
+        // A damaged family is unhealthy with the record as without it.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4_096..4_196].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(!verdict(true));
+        assert!(!verdict(false));
+    }
+
+    /// GH#435: a CLI read works on a private copy of the mailbox's pages. The
+    /// copy must hold what a live writer has committed so far, WAL included,
+    /// and its pool must not copy and check it all over again.
+    #[test]
+    fn a_read_pool_copy_holds_every_commit_and_is_not_checked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "live.db");
+        let writer = DbConn::open_file(path.to_string_lossy().as_ref()).expect("open writer");
+        writer.execute_raw("PRAGMA journal_mode = WAL").unwrap();
+        writer.execute_raw("INSERT INTO t(x) VALUES (2)").unwrap();
+        assert!(
+            std::fs::metadata(sqlite_sidecar_path(&path, "-wal")).is_ok_and(|wal| wal.len() > 32),
+            "the last commit is still in the WAL"
+        );
+
+        let copy = copy_sqlite_family_for_read_pool(&path).expect("copy a quiet live family");
+        for suffix in ["-journal", "-wal", "-wal-cert", "-wal-cert-head"] {
+            assert!(
+                !path_is_occupied(&sqlite_sidecar_path(copy.path(), suffix)),
+                "the copy is one self-contained file, without {suffix}"
+            );
+        }
+        assert!(
+            sqlite_sidecar_path(copy.path(), FSQLITE_MIGRATION_RECORD_SUFFIX).is_file(),
+            "the engine's one-time check is on record for the copied pages"
+        );
+        writer
+            .execute_raw("INSERT INTO t(x) VALUES (3)")
+            .expect("the writer goes on undisturbed");
+
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: sqlite_url_from_path(copy.path()),
+            storage_root: Some(dir.path().join("archive")),
+            run_migrations: false,
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_checked_private_copy();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let conn = runtime
+            .block_on(pool.acquire(&Cx::for_testing()))
+            .into_result()
+            .expect("open the copy");
+        let values = |conn: &DbConn| -> Vec<i64> {
+            conn.query_sync("SELECT x FROM t ORDER BY x", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("x").unwrap())
+                .collect()
+        };
+        assert_eq!(values(&conn), [1, 2]);
+        assert_eq!(values(&writer), [1, 2, 3]);
+        assert_eq!(health_probe_stagings_for_test(copy.path()), 0);
+    }
+
+    /// `am mail inbox` with an older database put back reads a copy rebuilt
+    /// from the archive, which has a generation of its own. Its first checkout
+    /// published that generation, so the archive called the real database
+    /// superseded and no server could start on it again.
+    #[test]
+    fn a_private_copy_publishes_no_recovery_state_for_its_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let state = archive.join("recovery-state");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let pool = |name: &str, archive: &Path| {
+            DbPool::new(&DbPoolConfig {
+                database_url: sqlite_url_from_path(&dir.path().join(name)),
+                storage_root: Some(archive.to_path_buf()),
+                min_connections: 0,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let open = |pool: DbPool| {
+            drop(
+                runtime
+                    .block_on(pool.acquire(&Cx::for_testing()))
+                    .into_result()
+                    .expect("open the database"),
+            );
+        };
+
+        open(pool("copy.db", &archive).with_search_identity_path("/mailbox/storage.sqlite3"));
+        assert!(!state.exists(), "a copy publishes nothing");
+
+        // These copies were rebuilt elsewhere, each with its own generation.
+        for copy in ["rebuilt", "checked"] {
+            let made = dir.path().join("made").join(copy);
+            std::fs::create_dir_all(&made).unwrap();
+            open(pool(&format!("made/{copy}/copy.db"), &made.join("archive")));
+        }
+        std::fs::rename(dir.path().join("made"), dir.path().join("copies")).unwrap();
+
+        open(pool("storage.sqlite3", &archive));
+        let published = |name: &str| std::fs::read(state.join(name)).expect("published state");
+        let names = ["active.json", "delivery-cursor.json", "read-revision.json"];
+        let before = names.map(published);
+        open(
+            pool("copies/rebuilt/copy.db", &archive)
+                .with_search_identity_path("/mailbox/storage.sqlite3"),
+        );
+        open(pool("copies/checked/copy.db", &archive).with_checked_private_copy());
+        assert_eq!(
+            names.map(published),
+            before,
+            "the mailbox stays the one database the archive names"
+        );
+    }
+
+    /// br-h3h7k: maintenance workers ask for no migrations and share the
+    /// mailbox's gate. After a failed start one of them used to open that gate
+    /// for every writer, without migrations and without the archive checkpoint.
+    #[test]
+    fn an_opener_without_migrations_does_not_finish_a_failed_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite3");
+        let archive = dir.path().join("archive");
+        let checkpoint = archive.join("recovery-state/active.json");
+        let older = DbConn::open_file(path.to_str().unwrap()).unwrap();
+        older.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        crate::close_db_conn(older, "older mailbox fixture");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let pool = |run_migrations| {
+            DbPool::new(&DbPoolConfig {
+                database_url: sqlite_url_from_path(&path),
+                storage_root: Some(archive.clone()),
+                min_connections: 0,
+                max_connections: 1,
+                warmup_connections: 0,
+                run_migrations,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let open = |pool: &DbPool| {
+            runtime
+                .block_on(pool.acquire(&Cx::for_testing()))
+                .into_result()
+                .map(drop)
+        };
+        let (serving, worker) = (pool(true), pool(false));
+        assert_eq!(serving.initialization_failure(), None, "nothing was tried");
+
+        SQLITE_INIT_FAULTS.with(|faults| {
+            faults
+                .borrow_mut()
+                .push_back(SqlError::Custom("planted start failure".to_string()));
+        });
+        open(&serving).expect_err("the start fails");
+        open(&worker).expect("a worker may use the file as it is");
+        let failure = serving.initialization_failure().expect("a failed start");
+        assert!(failure.contains("planted start failure"), "{failure}");
+        assert!(!checkpoint.exists());
+
+        open(&serving).expect("the next writer completes the start");
+        assert!(
+            checkpoint.exists(),
+            "the worker's opening did not replace migrations and checkpoint"
+        );
+        assert_eq!(serving.initialization_failure(), None);
+        open(&worker).expect("workers go on");
+    }
+
+    #[test]
+    fn a_damaged_family_gets_no_read_pool_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(copy_sqlite_family_for_read_pool(&dir.path().join("missing.db")).is_none());
+
+        // Page 2 is the only page of table `t`.
+        let path = seed_healthy_probe_db(dir.path(), "damaged.db");
+        let intact = copy_sqlite_family_for_read_pool(&path).expect("copy the intact family");
+        let mut bytes = std::fs::read(intact.path()).unwrap();
+        assert!(bytes.len() >= 8_192);
+        bytes[4_096..4_196].fill(0xff);
+        let damaged = dir.path().join("damaged-copy.db");
+        std::fs::write(&damaged, bytes).unwrap();
+        assert!(
+            copy_sqlite_family_for_read_pool(&damaged).is_none(),
+            "a damaged page must send the caller to the engine's own export"
         );
     }
 
@@ -36500,33 +38593,6 @@ mod tests {
         assert!(state.wal_exists);
         assert_eq!(state.wal_bytes, None);
         assert!(state.live_sidecars);
-    }
-
-    #[test]
-    #[allow(clippy::result_large_err)]
-    fn staged_health_probe_copies_fsqlite_migration_state() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("migration_state.db");
-        let path_str = path.to_string_lossy();
-        let conn = DbConn::open_file(path_str.as_ref()).expect("open");
-        conn.execute_raw("CREATE TABLE t (x INTEGER)")
-            .expect("create");
-        drop(conn);
-
-        let migration_state = sqlite_sidecar_path(&path, FSQLITE_MIGRATION_STATE_SUFFIX);
-        std::fs::write(&migration_state, b"migration-state-witness")
-            .expect("write migration state");
-
-        let staged = stage_sqlite_family_for_health_probe(&path)
-            .expect("stage health probe family")
-            .expect("source exists");
-        let staged_migration_state =
-            sqlite_sidecar_path(staged.path(), FSQLITE_MIGRATION_STATE_SUFFIX);
-
-        assert_eq!(
-            std::fs::read(staged_migration_state).expect("read staged migration state"),
-            b"migration-state-witness"
-        );
     }
 
     #[test]
@@ -38467,6 +40533,106 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_message_stops_a_rebuild_but_not_a_database_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("storage");
+        let project = storage_root.join("projects").join("hurt");
+        let messages = project.join("messages").join("2026").join("03");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"hurt","human_key":"/hurt"}"#,
+        )
+        .unwrap();
+        let file = |id: i64| messages.join(format!("2026-03-22T12-00-0{id}Z__note__{id}.md"));
+        for id in [1, 2] {
+            std::fs::write(
+                file(id),
+                format!(
+                    "---json\n{{\"id\":{id},\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"Note\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-03-22T12:00:0{id}Z\",\"attachments\":[]}}\n---\n\nbody\n"
+                ),
+            )
+            .unwrap();
+        }
+        let conn = crate::CanonicalDbConn::open_file(primary.to_string_lossy().as_ref()).unwrap();
+        conn.execute_raw(&crate::schema::init_schema_sql_base())
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (1, 'hurt', '/hurt', 1); \
+             INSERT INTO agents \
+             (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 1, 'Alice', 'test', 'test', 1, 1), \
+             (2, 1, 'Bob', 'test', 'test', 1, 1); \
+             INSERT INTO messages \
+             (id, project_id, sender_id, subject, body_md, created_ts) \
+             VALUES (1, 1, 1, 'Note', 'body', 1774180801000000), \
+             (2, 1, 1, 'Note', 'body', 1774180802000000); \
+             INSERT INTO message_recipients (message_id, agent_id, kind) \
+             VALUES (1, 2, 'to'), (2, 2, 'to')",
+        )
+        .unwrap();
+        drop(conn);
+        let refused = || {
+            let error = reconcile_archive_state_before_init(&primary, &storage_root)
+                .expect_err("a rebuild would lose the damaged message");
+            assert!(
+                error
+                    .to_string()
+                    .contains("archive inventory is incomplete")
+            );
+            assert!(has_pending_archive_drift(&primary));
+            clear_pending_archive_drift(&primary);
+        };
+        let stored = || {
+            inspect_mailbox_db_inventory(&primary)
+                .expect("the database stays readable")
+                .messages
+        };
+
+        let intact = crate::inspect_mailbox_archive_drift(&primary, &storage_root);
+        assert_ne!(intact.state, crate::MailboxArchiveDriftState::Unknown);
+
+        // The database holds message 2, so its damaged file changes nothing.
+        std::fs::write(file(2), "---json\n{broken\n---\n").unwrap();
+        record_pending_archive_drift(&primary);
+        assert!(!reconcile_archive_state_before_init(&primary, &storage_root).unwrap());
+        assert!(!has_pending_archive_drift(&primary));
+        assert_eq!(stored(), 2);
+        let drift = crate::inspect_mailbox_archive_drift(&primary, &storage_root);
+        assert_eq!(drift.state, intact.state);
+        assert_eq!(drift.archive_messages, 2);
+
+        // It does not hold message 3, which is lost on both sides.
+        std::fs::write(file(3), "---json\n{broken\n---\n").unwrap();
+        refused();
+        assert_eq!(stored(), 2);
+        let drift = crate::inspect_mailbox_archive_drift(&primary, &storage_root);
+        assert_eq!(drift.state, crate::MailboxArchiveDriftState::Unknown);
+        std::fs::rename(file(3), dir.path().join("three")).unwrap();
+
+        // A database that cannot be used, or is gone, is not replaced from it.
+        let healthy = dir.path().join("healthy.sqlite3");
+        std::fs::rename(&primary, &healthy).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = primary.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            if Path::new(&sidecar).exists() {
+                std::fs::rename(&sidecar, dir.path().join(format!("healthy{suffix}"))).unwrap();
+            }
+        }
+        refused();
+        assert!(!primary.exists());
+        let garbage = b"this is not a database".repeat(400);
+        std::fs::write(&primary, &garbage).unwrap();
+        reconcile_archive_state_before_init(&primary, &storage_root)
+            .expect_err("a damaged archive must not replace a damaged database");
+        assert_eq!(std::fs::read(&primary).unwrap(), garbage);
+        clear_pending_archive_drift(&primary);
+    }
+
+    #[test]
     fn reconcile_archive_state_ignores_incomplete_unrelated_default_archive() {
         let dir = tempfile::tempdir().expect("tempdir");
         let primary = dir.path().join("custom.sqlite3");
@@ -40210,7 +42376,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("staging");
         std::fs::create_dir(&root).unwrap();
-        let source = dir.path().join("storage.sqlite3");
+        // A path may contain the engine's exact contention signature.
+        let source = dir.path().join("mailbox activity lock.sqlite3");
         let free = mcp_agent_mail_core::disk::disk_free_bytes(&root).unwrap();
         // Sparse: only the logical length matters, which is what a copy writes.
         std::fs::File::create(&source)
@@ -40250,6 +42417,16 @@ mod tests {
                 && mcp_agent_mail_core::disk::is_host_storage_exhaustion_message(&text),
             "{text}"
         );
+        for probe in [
+            sqlite_primary_read_path_is_healthy,
+            sqlite_file_is_healthy,
+            sqlite_file_is_healthy_without_family_cleanup,
+        ] {
+            assert!(
+                matches!(probe(&source), Err(SqlError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull),
+                "a staging capacity refusal must not be retried on the live mailbox"
+            );
+        }
     }
 
     /// br-acusl: the production automatic archive-recovery entry refuses
@@ -41957,7 +44134,7 @@ mod tests {
         let outcome = crate::reconstruct::apply_archive_ahead_delta(&primary, &storage_root, 64)
             .expect("apply");
         assert!(
-            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r.contains("failed to parse")),
+            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r.contains("could not be read or parsed")),
             "{outcome:?}"
         );
         assert_eq!(
@@ -42011,6 +44188,7 @@ mod tests {
         let db_path = dir.path().join("test_backup.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();
@@ -42049,6 +44227,7 @@ mod tests {
             .join("snapshot_admission.db");
         let pool = DbPool::new(&DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         })
         .unwrap();
@@ -42321,6 +44500,7 @@ mod tests {
         let db_path = dir.path().join("test_skip.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();
@@ -42947,6 +45127,7 @@ mod tests {
         let bak_path = dir.path().join("test_symlink.db.bak");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();
@@ -43834,6 +46015,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = physical_hashes();
+        let unavailable = dir.path().join("missing-staging-root");
+        let error = stage_sqlite_family_for_health_probe_once_in(&source, Some(&unavailable))
+            .err()
+            .expect("a missing staging root must fail while the writer is live");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert!(is_native_health_destination_error(&error), "{error}");
         let staged = stage_native_family_for_health_probe(&source, Some(dir.path()))
             .expect("native copy of hot WAL")
             .expect("physical source");
@@ -44118,6 +46305,12 @@ mod tests {
             .expect("staged directory name")
             .to_string();
 
+        let directory = staged.path().parent().unwrap();
+        assert!(directory.join(EPHEMERAL_SNAPSHOT_LEASE).is_file());
+        assert!(
+            !reclaim_abandoned_ephemeral_snapshot(directory, EphemeralSnapshotKind::HealthProbe)
+                .unwrap()
+        );
         assert_eq!(
             health_probe_dir_owner_pid(&name),
             Some(std::process::id()),
@@ -44183,6 +46376,13 @@ mod tests {
         std::fs::create_dir(&impostor).expect("create impostor");
         std::fs::write(impostor.join("irreplaceable.txt"), b"keep me").expect("impostor payload");
 
+        // A payload sharing the exact database name as a directory must not
+        // authorize recursive removal of unrelated data.
+        let nested = root.join(format!("{HEALTH_PROBE_DIR_PREFIX}nested"));
+        std::fs::create_dir_all(nested.join(HEALTH_PROBE_STAGED_STEM)).unwrap();
+        let nested_payload = nested.join(HEALTH_PROBE_STAGED_STEM).join("keep");
+        std::fs::write(&nested_payload, b"preserve").unwrap();
+
         // The prefix with no random component at all.
         let bare_prefix = root.join(HEALTH_PROBE_DIR_PREFIX);
         std::fs::create_dir(&bare_prefix).expect("create bare prefix dir");
@@ -44216,6 +46416,7 @@ mod tests {
         assert!(!empty_orphan.exists(), "an empty orphan is still an orphan");
         assert!(impostor.exists(), "a foreign payload is never removed");
         assert!(impostor.join("irreplaceable.txt").exists());
+        assert!(nested_payload.exists());
         assert!(bare_prefix.exists(), "the bare prefix is not a probe dir");
         assert!(neighbour.exists(), "unrelated neighbours are never touched");
         assert!(neighbour.join("data.txt").exists());
@@ -44794,12 +46995,15 @@ mod tests {
         std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o000))
             .expect("make SHM descriptor-open hostile");
 
-        let result = classify_sqlite_family_cleanup(&db_path);
+        let result = damaged_wal_for_cleanup(&db_path);
 
         std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(original_mode))
             .expect("restore SHM permissions");
-        let plan = result.expect("healthy WAL classification must inspect SHM metadata only");
-        assert!(plan.is_empty());
+        assert!(
+            result
+                .expect("healthy WAL classification must inspect SHM metadata only")
+                .is_none()
+        );
         assert!(shm_path.exists());
     }
 
@@ -44841,7 +47045,7 @@ mod tests {
     /// for its whole lifetime, letting a foreign stock-SQLite first opener
     /// take DMS EXCLUSIVE and truncate/reinitialize the WAL index beneath the
     /// live mapping. Before the metadata-only `-shm` check in
-    /// `classify_sqlite_family_cleanup`, the classifier raw-opened every
+    /// `damaged_wal_for_cleanup`, the classifier raw-opened every
     /// existing sidecar, including `-shm`, and this test failed. Unlike
     /// `healthy_wal_classification_does_not_open_shm`, it observes the lock
     /// itself from a separate process, and also covers the periodic cycle.
@@ -44946,6 +47150,48 @@ mod tests {
             8
         );
         crate::close_db_conn(writer, "clean up live-SHM lock regression writer");
+
+        // Model an attached but idle engine and a torn WAL in a separate
+        // family. No live mapping is truncated to construct the fixture.
+        let damaged = dir.path().join("torn.sqlite3");
+        std::fs::write(&damaged, b"primary").unwrap();
+        seed_quiescent_franken_namespace(&damaged);
+        let binding = acquire_guarded_read_only_namespace_binding(&damaged, "cleanup fixture")
+            .expect("hold existing namespace as an idle reader");
+        let torn_wal = sqlite_sidecar_path(&damaged, "-wal");
+        std::fs::write(&torn_wal, b"torn").unwrap();
+        let damaged_shm = sqlite_sidecar_path(&damaged, "-shm");
+        let shm_file = std::fs::File::create_new(&damaged_shm).unwrap();
+        let lock = nix::libc::flock {
+            l_type: nix::libc::c_short::try_from(nix::libc::F_RDLCK).unwrap(),
+            l_whence: nix::libc::c_short::try_from(nix::libc::SEEK_SET).unwrap(),
+            l_start: SHM_DMS_BYTE,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&shm_file, nix::fcntl::FcntlArg::F_SETLK(&lock))
+            .expect("hold classic SHM read lock");
+        assert!(child_observes_parent_dms_claim(&damaged_shm));
+        assert!(damaged_wal_for_cleanup(&damaged).unwrap().is_some());
+        assert!(
+            child_observes_parent_dms_claim(&damaged_shm),
+            "classifying a damaged WAL must preserve the held SHM lock"
+        );
+        let error = apply_classified_sqlite_family_cleanup(&damaged)
+            .expect_err("idle attachment must prevent cleanup before any companion open");
+        assert!(error.to_string().contains("exclusively"), "{error}");
+        assert!(child_observes_parent_dms_claim(&damaged_shm));
+        assert_eq!(std::fs::read(&torn_wal).unwrap(), b"torn");
+        drop(shm_file);
+        drop(binding);
+        assert!(matches!(
+            apply_classified_sqlite_family_cleanup(&damaged).unwrap(),
+            SqliteFamilyCleanupOutcome::Quarantined {
+                wal: true,
+                shm: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -46169,8 +48415,6 @@ mod tests {
             .expect("build runtime");
         let cx = asupersync::Cx::for_testing();
         let tmp = tempfile::TempDir::new_in("/tmp").expect("tempdir");
-        let storage_root = tmp.path().join("storage");
-        std::fs::create_dir_all(&storage_root).expect("storage root");
         let busy = || {
             SqlError::Custom(
                 "sqlite init stage=migrate_to_latest_base failed: Query error: database is busy"
@@ -46179,6 +48423,12 @@ mod tests {
         };
         let init = |name: &str, faults: Vec<SqlError>| {
             let db_path = tmp.path().join(name);
+            // One storage root per mailbox. The first, healthy initialization
+            // leaves recovery evidence in its root, and since #404 a fresh
+            // database is refused under a root holding evidence, before any
+            // injected fault could be observed.
+            let storage_root = tmp.path().join(format!("{name}.storage"));
+            std::fs::create_dir_all(&storage_root).expect("storage root");
             SQLITE_INIT_FAULTS.with(|queue| *queue.borrow_mut() = faults.into());
             SQLITE_INIT_BUSY_RETRIES.with(|retries| retries.set(0));
             let out = rt.block_on(initialize_sqlite_file_once(
@@ -47479,6 +49729,10 @@ mod tests {
             "ephemeral project should be rerouted away from the default archive"
         );
         assert!(!rerouted.resolved_storage_root().as_os_str().is_empty());
+        assert_eq!(
+            Path::new(&rerouted.sqlite_path().unwrap()),
+            rerouted.resolved_storage_root().join("storage.sqlite3")
+        );
     }
 
     #[test]
@@ -47542,6 +49796,58 @@ mod tests {
             ..DbPoolConfig::default()
         };
         assert_eq!(config.resolved_storage_root(), custom);
+    }
+
+    /// br-w3fz3: the folder for temporary mailboxes belongs to whoever used it
+    /// first. Another account got only "Permission denied", from a later step.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_folder_for_temporary_mailboxes_is_named_before_anything_is_created() {
+        use mcp_agent_mail_core::config::with_process_env_overrides_for_test;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("db.sqlite3");
+        let config = DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            ..DbPoolConfig::default()
+        };
+        let close = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("close the folder");
+        };
+        let refusal = |base: &Path, open: &dyn Fn() -> DbResult<DbPool>| {
+            let base = base.to_str().expect("UTF-8 path");
+            let text = with_process_env_overrides_for_test(&[("AM_EPHEMERAL_ROOT", base)], || {
+                open().map(|_| ()).expect_err("a closed folder").to_string()
+            });
+            assert!(text.contains(base), "{text}");
+            assert!(text.contains("AM_EPHEMERAL_ROOT"), "{text}");
+            assert!(!db_path.exists());
+        };
+
+        // Root may write into any folder, but not use a plain file as one.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").expect("plain file");
+        close(&file, 0o600);
+        let mut authority = DbPoolAuthority::resolve(&config).expect("authority");
+        authority.storage_root_alias = file.join("mailbox");
+        refusal(&file, &|| {
+            DbPool::new_with_authority(&config, false, false, authority.clone())
+        });
+        // Reading somebody else's mailbox needs no folder of one's own.
+        DbPool::new_with_authority(&config, true, true, authority)
+            .map(|_| ())
+            .expect("a query-only pool");
+
+        if !rustix::process::geteuid().is_root() {
+            let folder = tmp.path().join("folder");
+            std::fs::create_dir(&folder).expect("folder");
+            close(&folder, 0o500);
+            refusal(&folder, &|| DbPool::new(&config));
+            refusal(&folder, &|| get_or_create_pool(&config));
+            assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        }
     }
 
     // ── Canary namespace tests (br-97gc6.5.2.6.5.4) ───────────────────

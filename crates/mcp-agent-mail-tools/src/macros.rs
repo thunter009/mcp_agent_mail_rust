@@ -147,12 +147,13 @@ fn parse_macro_inbox_limit(inbox_limit: Option<i32>) -> McpResult<i32> {
 /// - `file_reservation_reason`: Reason for reservations
 /// - `file_reservation_ttl_seconds`: TTL for reservations
 /// - `inbox_limit`: Max inbox messages to fetch
+/// - `return_registration_token`: Return the rotated credential (default true)
 ///
 /// # Conformance
 /// Python-parity.
 #[allow(clippy::too_many_arguments)]
 #[tool(
-    description = "Macro helper that boots a project session: ensure project, register agent,\noptionally file_reservation paths, and fetch the latest inbox snapshot."
+    description = "Ensure a project, register an agent, optionally reserve paths, and fetch the latest inbox snapshot. Registration rotates the credential. Set return_registration_token=false to omit it from the response and receive agent.registration_token_returned=false. The default is true."
 )]
 pub async fn macro_start_session(
     ctx: &McpContext,
@@ -173,6 +174,7 @@ pub async fn macro_start_session(
     // header and ignores any body value. Ignored when `pane_id` is absent.
     tmux_socket_path: Option<String>,
     registration_proof: Option<String>,
+    return_registration_token: Option<bool>,
 ) -> McpResult<String> {
     let tmux_socket_path =
         crate::identity::validated_tmux_socket_path(tmux_socket_path.as_deref())?;
@@ -229,7 +231,7 @@ pub async fn macro_start_session(
         pane_id,
         tmux_socket_path,
         registration_proof,
-        None,
+        return_registration_token,
     )
     .await?;
     let agent: AgentResponse = parse_json(agent_json, "agent")?;
@@ -320,12 +322,13 @@ pub async fn macro_start_session(
 /// - `llm_mode`: Use LLM for summary refinement
 /// - `llm_model`: Override LLM model
 /// - `inbox_limit`: Max inbox messages
+/// - `return_registration_token`: Return a newly issued credential (default true)
 ///
 /// # Conformance
 /// Python-parity.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[tool(
-    description = "Macro helper that aligns an agent with an existing thread by ensuring registration,\nsummarising the thread, and fetching recent inbox context."
+    description = "Prepare an agent for a thread with optional registration, a summary, and recent inbox context. An existing credential stays private and unchanged. Set return_registration_token=false to also omit any newly issued credential and receive agent.registration_token_returned=false. The default is true."
 )]
 pub async fn macro_prepare_thread(
     ctx: &McpContext,
@@ -342,6 +345,7 @@ pub async fn macro_prepare_thread(
     llm_model: Option<String>,
     inbox_limit: Option<i32>,
     registration_proof: Option<String>,
+    return_registration_token: Option<bool>,
 ) -> McpResult<String> {
     let thread_id_trimmed = thread_id.trim();
     if thread_id_trimmed.is_empty() {
@@ -391,7 +395,7 @@ pub async fn macro_prepare_thread(
         // Refresh (or create) the profile as register_agent does, but leave a
         // running agent's registration token alone: rotating it here would
         // make that agent's next verified send fail with a token mismatch.
-        let agent_json = crate::identity::register_agent_with_token_policy(
+        let agent_json = Box::pin(crate::identity::register_agent_with_token_policy(
             ctx,
             project.human_key.clone(),
             program,
@@ -404,7 +408,8 @@ pub async fn macro_prepare_thread(
             None,
             registration_proof,
             crate::identity::TokenPolicy::KeepExisting,
-        )
+            return_registration_token.unwrap_or(true),
+        ))
         .await?;
         parse_json(agent_json, "agent")?
     } else {
@@ -419,7 +424,9 @@ pub async fn macro_prepare_thread(
         let whois_json =
             crate::identity::whois(ctx, project.human_key.clone(), agent_name, None, None).await?;
         let whois: WhoisResponse = parse_json(whois_json, "agent")?;
-        whois.agent
+        let mut agent = whois.agent;
+        agent.registration_token_returned = return_registration_token.filter(|echo| !echo);
+        agent
     };
 
     let include_examples = include_examples.unwrap_or(true);
@@ -481,7 +488,7 @@ pub async fn macro_prepare_thread(
         llm_stub,
     };
 
-    let inbox_json = crate::messaging::fetch_inbox(
+    let inbox_json = Box::pin(crate::messaging::fetch_inbox(
         ctx,
         project.human_key.clone(),
         agent.name.clone(),
@@ -493,7 +500,7 @@ pub async fn macro_prepare_thread(
         None,
         None,
         None,
-    )
+    ))
     .await?;
     let inbox: Vec<InboxMessage> = parse_json(inbox_json, "inbox")?;
 
@@ -521,9 +528,13 @@ pub async fn macro_prepare_thread(
     }
     tracing::debug!("Inbox limit: {}", inbox_limit);
 
+    if return_registration_token == Some(false) {
+        return serde_json::to_string(&response)
+            .map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")));
+    }
     let mut value = serde_json::to_value(&response)
         .map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")))?;
-    // The agent object always carries `registration_token`, as the Python
+    // By default the agent carries `registration_token`, as the Python
     // response did; a token this call kept (or did not mint) is null, never
     // the running agent's credential.
     if let Some(agent) = value.get_mut("agent").and_then(Value::as_object_mut) {
@@ -825,81 +836,56 @@ pub async fn macro_contact_handshake(
     };
 
     // NOTE: Removed manual same-project fast path that bypassed side effects.
-    // We now always delegate to request_contact/respond_contact to ensure
-    // consistent behavior, normalization, and archive writes.
-    //
-    // GH#313: when this macro approves the request itself, the target must
-    // not receive the ack-required "Contact request from X" intro — it would
-    // look actionable after the link is already approved. The pending intro
-    // is deferred and replaced by a non-actionable approval notice below.
-    let intro = if should_auto_accept {
-        crate::contacts::ContactIntro::Deferred
+    // We now always delegate to the contact tools to ensure consistent
+    // behavior, normalization, and archive writes.
+    let target_project_arg = target_resolution
+        .explicit_project
+        .then_some(target_project_key.clone());
+    let (request_val, response_val) = if should_auto_accept {
+        #[cfg(test)]
+        contact_handshake_tests::pause_before_approval(&source_project_key);
+        let (request, response) = crate::contacts::request_and_approve_contact(
+            ctx,
+            source_project_key.clone(),
+            from_agent.clone(),
+            target_agent_name.clone(),
+            target_project_arg,
+            reason.clone(),
+            Some(ttl),
+            register_if_missing,
+            program.clone(),
+            model.clone(),
+            task_description.clone(),
+        )
+        .await?;
+        let value = serde_json::to_value(request)
+            .and_then(|request| Ok((request, response.map(serde_json::to_value).transpose()?)));
+        value.map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")))?
     } else {
-        crate::contacts::ContactIntro::PendingRequest
+        let request_json = crate::contacts::request_contact(
+            ctx,
+            source_project_key.clone(),
+            from_agent.clone(),
+            target_agent_name.clone(),
+            target_project_arg,
+            reason.clone(),
+            Some(ttl),
+            register_if_missing,
+            program.clone(),
+            model.clone(),
+            task_description.clone(),
+        )
+        .await?;
+        (parse_json(request_json, "request")?, None)
     };
-    let request_json = crate::contacts::request_contact_with_intro(
-        ctx,
-        source_project_key.clone(),
-        from_agent.clone(),
-        target_agent_name.clone(),
-        target_resolution
-            .explicit_project
-            .then_some(target_project_key.clone()),
-        reason.clone(),
-        Some(ttl),
-        register_if_missing,
-        program.clone(),
-        model.clone(),
-        task_description.clone(),
-        intro,
-    )
-    .await?;
-    let request_val: Value = parse_json(request_json, "request")?;
-    #[cfg(test)]
-    contact_handshake_tests::pause_after_request(&source_project_key);
-    // `request_contact` leaves a blocked link blocked. auto_accept approves a
-    // request on the target's behalf; it must not turn the target's explicit
-    // block back into an approval (that would let the blocked requester
-    // deliver into the target's project, GH#335 review).
-    let mut link_blocked = request_val
+    // A request leaves a blocked link blocked. auto_accept approves a request
+    // on the target's behalf; it must not turn the target's explicit block back
+    // into an approval (that would let the blocked requester deliver into the
+    // target's project, GH#335 review).
+    let link_blocked = request_val
         .get("status")
         .and_then(Value::as_str)
         .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
-
-    let response_val = if should_auto_accept && !link_blocked {
-        let respond_json = crate::contacts::approve_contact_unless_blocked(
-            ctx,
-            target_project_key.clone(),
-            target_agent_name.clone(),
-            from_agent.clone(),
-            if is_cross_project {
-                Some(source_project_key.clone())
-            } else {
-                None
-            },
-            Some(ttl),
-        )
-        .await?;
-        let response_val: Value = parse_json(respond_json, "response")?;
-        if response_val.get("approved").and_then(Value::as_bool) == Some(true) {
-            crate::contacts::send_contact_approved_notice(
-                ctx,
-                &source_project_key,
-                &from_agent,
-                &target_project_key,
-                &target_agent_name,
-            )
-            .await?;
-            Some(response_val)
-        } else {
-            // The recipient's block won after the request snapshot. Preserve
-            // the same silent blocked outcome as a block observed up front.
-            link_blocked = true;
-            None
-        }
-    } else {
-        None
-    };
 
     let thread_id_for_log = thread_id.clone();
     let mut welcome_skipped_reason = None;
@@ -918,7 +904,9 @@ pub async fn macro_contact_handshake(
             } else {
                 target_agent_name.clone()
             };
-            let sent = crate::messaging::send_message(
+            // Only a handshake with a welcome message needs the send future.
+            // Keep it out of the state carried by every handshake caller.
+            let sent = Box::pin(crate::messaging::send_message(
                 ctx,
                 source_project_key.clone(),
                 from_agent.clone(),
@@ -941,7 +929,7 @@ pub async fn macro_contact_handshake(
                 // closed under MESSAGING_FAIL_CLOSED_SEND_PROFILE).
                 sender_token,
                 None, // idempotency_key
-            )
+            ))
             .await;
             match sent {
                 Ok(welcome_json) => Some(parse_json(welcome_json, "welcome_message")?),
@@ -1155,6 +1143,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1336,6 +1325,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1525,6 +1515,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1572,6 +1563,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1638,6 +1630,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },

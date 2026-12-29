@@ -57,12 +57,14 @@ pub struct TantivyBridge {
     catch_ups_started: AtomicU64,
     catch_up_completed: AtomicU64,
     backfill_in_progress: AtomicBool,
-    verified_source: Mutex<Option<ObservedLexicalSource>>,
+    // Concurrent readiness readers share each proof. A writer still excludes
+    // them, and none of the reads on the request path waits for publication.
+    verified_source: RwLock<Option<ObservedLexicalSource>>,
     /// Usable generation proof, distinct from exact current-revision coverage.
-    available_source: Mutex<Option<ObservedLexicalSource>>,
+    available_source: RwLock<Option<ObservedLexicalSource>>,
     /// Last source revision seen by this process. A marker refreshed by a
     /// different process cannot invalidate this process's result cache.
-    observed_source: Mutex<Option<ObservedLexicalSource>>,
+    observed_source: RwLock<Option<ObservedLexicalSource>>,
     /// Private snapshot indexes cannot publish shared markers, cache epochs or
     /// live-index health metrics, regardless of their storage backend.
     publish_source_state: bool,
@@ -117,9 +119,9 @@ impl TantivyBridge {
             catch_ups_started: AtomicU64::new(0),
             catch_up_completed: AtomicU64::new(0),
             backfill_in_progress: AtomicBool::new(false),
-            verified_source: Mutex::new(None),
-            available_source: Mutex::new(None),
-            observed_source: Mutex::new(None),
+            verified_source: RwLock::new(None),
+            available_source: RwLock::new(None),
+            observed_source: RwLock::new(None),
             publish_source_state,
             handles,
             index_dir: index_dir.to_owned(),
@@ -140,9 +142,9 @@ impl TantivyBridge {
             catch_ups_started: AtomicU64::new(0),
             catch_up_completed: AtomicU64::new(0),
             backfill_in_progress: AtomicBool::new(false),
-            verified_source: Mutex::new(None),
-            available_source: Mutex::new(None),
-            observed_source: Mutex::new(None),
+            verified_source: RwLock::new(None),
+            available_source: RwLock::new(None),
+            observed_source: RwLock::new(None),
             publish_source_state: false,
             handles,
             index_dir: PathBuf::new(),
@@ -174,10 +176,10 @@ impl TantivyBridge {
     }
 
     pub(crate) fn source_is_verified(&self, path: &str, generation: Option<&str>) -> bool {
-        let Ok(observed) = self.observed_source.try_lock() else {
+        let Ok(observed) = self.observed_source.try_read() else {
             return false;
         };
-        let Ok(verified) = self.verified_source.try_lock() else {
+        let Ok(verified) = self.verified_source.try_read() else {
             return false;
         };
         verified.as_ref().is_some_and(|source| {
@@ -191,10 +193,10 @@ impl TantivyBridge {
     /// still needs the ordinary row-delta, watermark and publication checks;
     /// INSERT OR REPLACE and late commits can require repair.
     pub(crate) fn source_is_available(&self, path: &str, generation: Option<&str>) -> bool {
-        let Ok(observed) = self.observed_source.try_lock() else {
+        let Ok(observed) = self.observed_source.try_read() else {
             return false;
         };
-        let Ok(available) = self.available_source.try_lock() else {
+        let Ok(available) = self.available_source.try_read() else {
             return false;
         };
         let (Some(current), Some(indexed)) = (observed.as_ref(), available.as_ref()) else {
@@ -219,7 +221,7 @@ impl TantivyBridge {
     pub(crate) fn revoke_source_proof_for(&self, path: &str, generation: Option<&str>) {
         let observed = self
             .observed_source
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if observed
             .as_ref()
@@ -234,11 +236,11 @@ impl TantivyBridge {
     pub(crate) fn revoke_source_proof(&self) {
         *self
             .verified_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .available_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
@@ -268,7 +270,10 @@ impl TantivyBridge {
         let text_query: Box<dyn Query> = match outcome {
             ParseOutcome::Parsed(q) | ParseOutcome::Fallback { query: q, .. } => q,
             ParseOutcome::Empty => {
-                if compiled.is_empty() {
+                // Only an absent text constraint means a filter-only search.
+                // An unsearchable expression must not silently broaden into
+                // every message that matches the project or other facets.
+                if !query.text.trim().is_empty() || compiled.is_empty() {
                     return Ok(Vec::new());
                 }
                 Box::new(AllQuery)
@@ -455,7 +460,7 @@ fn build_search_filter(
 
     // Only pure outbox queries can enforce agent_name at lexical-filter time.
     if let Some(ref agent) = query.agent_name
-        && query.doc_kind == DocKind::Message
+        && matches!(query.doc_kind, DocKind::Message | DocKind::Thread)
         && matches!(query.direction, Some(Direction::Outbox))
     {
         filter.sender = Some(agent.clone());
@@ -469,12 +474,14 @@ fn build_search_filter(
     // Importance levels → filter
     filter.importance = importance_plan.filter;
 
-    // Doc kind
+    // Threads are a view over mailbox messages, just as in the SQL planner.
+    // Backfill stores those rows as message documents; there is no separate
+    // thread document to retrieve. Keep the requested kind on the results,
+    // but apply message filters before collecting the candidate page.
     let doc_kind = match query.doc_kind {
-        DocKind::Message => mcp_agent_mail_core::DocKind::Message,
+        DocKind::Message | DocKind::Thread => mcp_agent_mail_core::DocKind::Message,
         DocKind::Agent => mcp_agent_mail_core::DocKind::Agent,
         DocKind::Project => mcp_agent_mail_core::DocKind::Project,
-        DocKind::Thread => mcp_agent_mail_core::DocKind::Thread,
     };
     filter.doc_kind = Some(doc_kind);
 
@@ -846,7 +853,7 @@ fn observe_lexical_source(bridge: &TantivyBridge, source: ObservedLexicalSource)
     }
     let mut observed = bridge
         .observed_source
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if observed.as_ref() != Some(&source) {
         *observed = Some(source);
@@ -864,11 +871,11 @@ fn record_verified_source(bridge: &TantivyBridge, source: ObservedLexicalSource)
     {
         *bridge
             .available_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source.clone());
         *bridge
             .verified_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     }
 }
@@ -933,8 +940,10 @@ pub(crate) fn verify_empty_memory_source(
 }
 
 /// An absent clock is an old schema, never evidence that the index is fresh.
+///
 /// Errors reading a present clock must remain errors rather than becoming a
 /// zero revision that could authorize a stale marker.
+#[cfg(any(test, feature = "hybrid"))]
 pub(crate) fn lexical_change_clock(conn: &DbConn) -> Result<Option<LexicalChangeClock>, String> {
     lexical_change_clock_with_cancellation(conn, None)
 }
@@ -2465,7 +2474,7 @@ fn backfill_into_bridge_locked_with_opener(
     // The unchanged marker is the only exact proof reusable before planning.
     *bridge
         .verified_source
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let db_stats = fetch_db_message_stats(&conn, cancelled)?;
     let index_stats = fetch_index_message_stats(bridge)?;
@@ -2584,7 +2593,7 @@ fn backfill_into_bridge_locked_with_opener(
     if matches!(plan, BackfillPlan::FullRebuild) {
         *bridge
             .available_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     bridge.backfill_in_progress.store(true, Ordering::Release);
@@ -3090,6 +3099,18 @@ mod tests {
         let bridge = TantivyBridge::open(index.path()).unwrap();
         backfill_into_bridge(&bridge, &path, None).unwrap();
         assert!(bridge.source_is_available(&path, Some("gh382-generation")));
+        {
+            let _observed = bridge.observed_source.read().unwrap();
+            let _available = bridge.available_source.read().unwrap();
+            let _verified = bridge.verified_source.read().unwrap();
+            assert!(bridge.source_is_available(&path, Some("gh382-generation")));
+            assert!(bridge.source_is_verified(&path, Some("gh382-generation")));
+        }
+        {
+            let _writer = bridge.observed_source.write().unwrap();
+            assert!(!bridge.source_is_available(&path, Some("gh382-generation")));
+            assert!(!bridge.source_is_verified(&path, Some("gh382-generation")));
+        }
         bridge.revoke_source_proof_for("/unrelated-mailbox", Some("gh382-generation"));
         bridge.revoke_source_proof_for(&path, Some("another-generation"));
         assert!(bridge.source_is_available(&path, Some("gh382-generation")));
@@ -3456,6 +3477,58 @@ mod tests {
     }
 
     #[test]
+    fn thread_search_uses_message_documents_and_preserves_result_kind() {
+        let bridge = setup_bridge_with_docs();
+        let mut query = PlannerQuery {
+            doc_kind: DocKind::Thread,
+            thread_id: Some("br-100".to_string()),
+            ..PlannerQuery::messages("migration", 1)
+        };
+        for canonical_candidates in [false, true] {
+            let results = bridge.search_inner(&query, canonical_candidates).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, 1);
+            assert_eq!(results[0].doc_kind, DocKind::Thread);
+        }
+
+        query.project_id = Some(2);
+        assert!(bridge.search_inner(&query, true).unwrap().is_empty());
+        query.project_id = Some(1);
+        query.thread_id = Some("br-200".to_string());
+        assert!(bridge.search_inner(&query, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn thread_outbox_filters_sender_before_candidate_limit() {
+        let bridge = setup_bridge_with_docs();
+        let query = PlannerQuery {
+            doc_kind: DocKind::Thread,
+            limit: Some(1),
+            ..PlannerQuery::messages("migration OR deployment", 1)
+        };
+        for canonical_candidates in [false, true] {
+            let unfiltered = bridge.search_inner(&query, canonical_candidates).unwrap();
+            assert_eq!(unfiltered.len(), 1);
+            // Select the other sender: post-filtering a single unfiltered
+            // candidate would hide this matching message entirely.
+            let (sender, expected_id) = match unfiltered[0].id {
+                1 => ("RedPeak", 2),
+                2 => ("BlueLake", 1),
+                id => panic!("unexpected project candidate {id}"),
+            };
+            let outbox = PlannerQuery {
+                direction: Some(Direction::Outbox),
+                agent_name: Some(sender.to_string()),
+                ..query.clone()
+            };
+            let results = bridge.search_inner(&outbox, canonical_candidates).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, expected_id);
+            assert_eq!(results[0].doc_kind, DocKind::Thread);
+        }
+    }
+
+    #[test]
     fn text_field_scope_keeps_every_term_to_its_field() {
         let bridge = setup_bridge_with_docs();
         let ids = |text: &str, scope: TextFieldScope| -> Vec<i64> {
@@ -3494,6 +3567,108 @@ mod tests {
             2,
             "Empty query with project filter should return all project documents"
         );
+    }
+
+    #[test]
+    fn unsearchable_text_never_becomes_a_filter_only_search() {
+        let bridge = setup_bridge_with_docs();
+        for canonical_candidates in [false, true] {
+            for text in ["*", "***", "!!!", "???", "()", "AND OR", "NOT", "[ ]"] {
+                let query = PlannerQuery::messages(text, 1);
+                assert!(
+                    bridge
+                        .search_inner(&query, canonical_candidates)
+                        .unwrap()
+                        .is_empty(),
+                    "unsearchable text {text:?} must not return the whole project"
+                );
+            }
+
+            for text in ["", " \t\n"] {
+                let query = PlannerQuery::messages(text, 1);
+                let mut ids = bridge
+                    .search_inner(&query, canonical_candidates)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, [1, 2], "blank text must retain facet-only browsing");
+            }
+
+            let query = PlannerQuery::messages("migration", 1);
+            let ids = bridge
+                .search_inner(&query, canonical_candidates)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1], "ordinary text must still be searched");
+        }
+    }
+
+    #[test]
+    fn negative_queries_and_groups_keep_project_facets() {
+        let bridge = setup_bridge_with_docs();
+        let cases: &[(&str, &[i64])] = &[
+            ("NOT migration", &[2]),
+            ("-migration", &[2]),
+            ("NOT migration AND NOT checklist", &[]),
+            ("NOT migration NOT checklist", &[]),
+            ("NOT subject:migration", &[2]),
+            ("NOT body:plan", &[2]),
+            ("NOT \"migration plan\"", &[2]),
+            ("NOT id:1", &[2]),
+            ("NOT nonexistent", &[1, 2]),
+            ("deployment AND NOT migration", &[2]),
+            ("NOT migration AND deployment", &[2]),
+            ("(migrat*)", &[1]),
+            ("subject:(deploy*)", &[2]),
+            ("migration AND (review OR deployment)", &[1]),
+            ("(migration OR deployment) AND checklist", &[2]),
+        ];
+        for canonical_candidates in [false, true] {
+            for &(text, expected) in cases {
+                let query = PlannerQuery::messages(text, 1);
+                let mut ids = bridge
+                    .search_inner(&query, canonical_candidates)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(
+                    ids, expected,
+                    "{text:?}, canonical_candidates={canonical_candidates}"
+                );
+            }
+            for text in [
+                "NOT migration OR NOT checklist",
+                "NOT subject:\"\"",
+                "NOT body:\"!!!\"",
+                "NOT id:notanumber",
+                "migration NOT unknown:field",
+                "unknown:\"migration review",
+                "migration NOT \"unterminated",
+                "migration (review",
+                "( )",
+                "( * )",
+                "(* OR *)",
+                "(( * ))",
+                "subject:\"\" AND NOT migration",
+                "( AND OR )",
+                "-migrat*",
+            ] {
+                let query = PlannerQuery::messages(text, 1);
+                assert!(
+                    bridge
+                        .search_inner(&query, canonical_candidates)
+                        .unwrap()
+                        .is_empty(),
+                    "refused query {text:?} must not become project-wide browsing"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3644,14 +3819,14 @@ mod tests {
     }
 
     #[test]
-    fn filter_thread_doc_kind() {
+    fn filter_thread_doc_kind_uses_mailbox_message_storage() {
         let query = PlannerQuery {
             text: "test".to_string(),
             doc_kind: DocKind::Thread,
             ..Default::default()
         };
         let filter = build_search_filter(&query, &build_importance_filter_plan(&query));
-        assert_eq!(filter.doc_kind, Some(mcp_agent_mail_core::DocKind::Thread));
+        assert_eq!(filter.doc_kind, Some(mcp_agent_mail_core::DocKind::Message));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 Cargo supplies native-rendered templates. The standalone mode extracts the
 same literal template and performs the renderer's substitutions; it is useful
 when the full Rust workspace cannot be built, but is not a native CLI test.
+The push budget and directory cost cases also run with CLI-installed hooks
+via --install-with in tests/e2e/test_guard.sh.
 Every fixture is private and retained, including failures.
 """
 
@@ -16,17 +18,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
 OPTIONS = argparse.ArgumentParser(add_help=False)
-OPTIONS.add_argument("--templates", type=Path)
+RENDERER = OPTIONS.add_mutually_exclusive_group()
+RENDERER.add_argument("--templates", type=Path)
+RENDERER.add_argument("--install-with", type=Path)
 ARGS, REMAINING = OPTIONS.parse_known_args()
 ROOT = Path(tempfile.mkdtemp(prefix="am-guard-commit-admission-"))
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "lib.rs"
 TEMPLATE = SOURCE.read_text().split('    let template = r##"', 1)[1].split('"##;', 1)[0]
 POLICY = hashlib.sha256(TEMPLATE.encode()).hexdigest()
-PROJECT_TOKEN = "__ADMISSION_TEST_PROJECT__"
+PROJECT_PLACEHOLDER = "__ADMISSION_TEST_PROJECT__"
 
 
 def render(project, hook):
@@ -34,8 +39,8 @@ def render(project, hook):
         script = (ARGS.templates / hook).read_text()
         if f'ADMISSION_POLICY = "{POLICY}"' not in script:
             raise AssertionError("native renderer policy digest differs from its literal template")
-        return script.replace(json.dumps(PROJECT_TOKEN), json.dumps(str(project))).replace(
-            PROJECT_TOKEN, str(project)
+        return script.replace(json.dumps(PROJECT_PLACEHOLDER), json.dumps(str(project))).replace(
+            PROJECT_PLACEHOLDER, str(project)
         )
     return (
         TEMPLATE.replace("__HOOK_NAME_TEXT__", hook)
@@ -93,6 +98,22 @@ class Repository:
             path.write_text(render(self.repo, hook))
             path.chmod(0o755)
 
+    def install_push_hooks(self):
+        hooks = self.repo / ".git" / "hooks"
+        if not ARGS.install_with:
+            self.install("post-commit", "pre-push")
+            return hooks / "pre-push"
+        self.run(str(ARGS.install_with.resolve()), "guard", "install",
+                 str(self.repo), str(self.repo), "--prepush",
+                 env={"DATABASE_URL": f"sqlite:///{self.root}/private.sqlite3"})
+        for hook in ("post-commit", "pre-push"):
+            plugin = hooks / "hooks.d" / hook / "50-agent-mail.py"
+            if not os.access(hooks / hook, os.X_OK) or not os.access(plugin, os.X_OK):
+                raise AssertionError(f"missing executable {hook} chain or plugin")
+            if f'ADMISSION_POLICY = "{POLICY}"' not in plugin.read_text():
+                raise AssertionError(f"installed {hook} policy differs from the checkout")
+        return hooks / "hooks.d" / "pre-push" / "50-agent-mail.py"
+
     def commit_file(self, path, content, message, env=None):
         target = self.repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +153,9 @@ class CommitAdmissionTests(unittest.TestCase):
         return Repository(self._testMethodName + suffix, initial)
 
     def assert_refused(self, result):
-        self.assertNotEqual(result.returncode, 0, result.stderr)
+        # A confirmed conflict has its own exit status. Exit 2 would mean
+        # inspection failed without establishing a conflicting path.
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("reservation conflict", result.stderr)
 
     def test_later_lease_allows_real_push_without_touching_dirty_index(self):
@@ -155,6 +178,227 @@ class CommitAdmissionTests(unittest.TestCase):
         self.assertEqual(before, (index.read_bytes(), target.read_bytes()))
         self.assertIn(tip, repo.git("ls-remote", str(remote), "refs/heads/main"))
         self.assert_refused(repo.run("git", "commit", "-m", "foreign edit", check=False))
+
+    def test_commit_cap_counts_only_unadmitted_commits_on_real_push(self):
+        repo = self.repository()
+        remote = repo.root / "remote.git"
+        repo.git("init", "-q", "--bare", str(remote))
+        repo.git("push", "-q", str(remote), "main", "main:refs/heads/control")
+        repo.install_push_hooks()
+        for number in range(10):
+            repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
+        for number in range(5):
+            repo.commit_file("fresh.txt", f"{number}\n", f"unadmitted {number}",
+                             env={"AGENT_MAIL_BYPASS": "1"})
+        self.assertEqual(len(repo.records()), 10)
+        repo.lease()
+        limit = {"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "5"}
+        started = time.monotonic()
+        pushed = repo.run("git", "push", "-q", str(remote), "main", env=limit, check=False)
+        elapsed = time.monotonic() - started
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertIn(repo.git("rev-parse", "HEAD"),
+                      repo.git("ls-remote", str(remote), "refs/heads/main"))
+        print(json.dumps({"case": "admitted-history-push", "commits": 15,
+                          "admitted": 10, "inspection_cap": 5,
+                          "policy_sha256": POLICY, "installed": bool(ARGS.install_with),
+                          "elapsed_seconds": round(elapsed, 3)}), flush=True)
+
+        # Keep the same base, receipts and foreign lease. Only the number of
+        # unadmitted commits changes. Git maps the hook's exit 2 to push exit 1.
+        repo.commit_file("fresh.txt", "extra\n", "sixth unchecked",
+                         env={"AGENT_MAIL_BYPASS": "1"})
+        self.assertEqual(len(repo.records()), 10)
+        capped = repo.guard("pre-push", env=limit)
+        self.assertEqual(capped.returncode, 2, capped.stderr)
+        self.assertIn("more than 5 commits without valid admission", capped.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", capped.stderr)
+        rejected = repo.run("git", "push", "-q", str(remote), "main:refs/heads/control",
+                            env=limit, check=False)
+        self.assertNotEqual(rejected.returncode, 0, rejected.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", rejected.stderr)
+        self.assertEqual(repo.git("ls-remote", str(remote), "refs/heads/control").split()[0],
+                         repo.base)
+        print(json.dumps({"case": "unadmitted-overflow", "unadmitted": 6,
+                          "hook_exit": capped.returncode, "push_exit": rejected.returncode}),
+              flush=True)
+
+    def test_unadmitted_commit_cap_still_refuses_and_warn_mode_still_warns(self):
+        repo = self.repository()
+        repo.install("pre-push")
+        for number in range(3):
+            repo.commit_file("fresh.txt", f"{number}\n", f"unadmitted {number}")
+        repo.lease()
+        capped = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2"})
+        self.assertEqual(capped.returncode, 2, capped.stderr)
+        self.assertIn("more than 2 commits without valid admission", capped.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", capped.stderr)
+        warned = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2",
+                                            "AGENT_MAIL_GUARD_MODE": "warn"})
+        self.assertEqual(warned.returncode, 0, warned.stderr)
+        self.assertIn("WARNING", warned.stderr)
+        unlimited = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "0"})
+        self.assertEqual(unlimited.returncode, 0, unlimited.stderr)
+
+    def test_pre_push_walks_directory_chains_per_scan_not_per_receipt(self):
+        repo = self.repository()
+        program = repo.install_push_hooks()
+        tips = [repo.commit_file("leased.txt", f"{n}\n", f"checked {n}") for n in range(12)]
+        self.assertEqual(len(repo.records()), len(tips))
+        repo.lease()
+        probe = """
+import json, os, runpy, sys
+guard = runpy.run_path(sys.argv[1], run_name='guard_walk_cost_probe')
+open_chain = guard['_open_directory_chain']
+read_regular = guard['_read_regular']
+walks = []
+reads = []
+directory_opens = 0
+def audit(event, args):
+    global directory_opens
+    if event == 'open' and args[2] & os.O_DIRECTORY:
+        directory_opens += 1
+sys.addaudithook(audit)
+def counted_open(path):
+    walks.append(path)
+    return open_chain(path)
+def counted_read(path, *args, **kwargs):
+    if kwargs.get('private') and path.endswith('.json'):
+        reads.append(path)
+    return read_regular(path, *args, **kwargs)
+scope = guard['main'].__globals__
+scope['_open_directory_chain'] = counted_open
+scope['_read_regular'] = counted_read
+try:
+    guard['main']()
+finally:
+    print(json.dumps({'directory_walks': len(walks), 'receipt_reads': len(reads),
+                      'directory_opens': directory_opens}))
+"""
+        counts = []
+        for commits in (1, len(tips)):
+            update = f"refs/heads/main {tips[commits - 1]} refs/heads/main {repo.base}\n"
+            result = repo.run(sys.executable, "-c", probe, str(program), data=update)
+            stats = json.loads(result.stdout)
+            self.assertEqual(stats["receipt_reads"], commits)
+            self.assertGreater(stats["directory_walks"], 0)
+            self.assertGreaterEqual(stats["directory_opens"], stats["directory_walks"])
+            counts.append((stats["directory_walks"], stats["directory_opens"]))
+            print(json.dumps({"case": "push-directory-walks", **stats}), flush=True)
+        self.assertEqual(counts[0], counts[1])
+
+    def test_swap_receipt_directory_during_scan_refuses_before_push_returns(self):
+        repo = self.repository()
+        repo.install("post-commit", "pre-push")
+        tip = repo.commit_file("leased.txt", "checked\n", "checked")
+        repo.lease()
+        program = repo.repo / ".git" / "hooks" / "pre-push"
+        probe = """
+import os, runpy, sys
+guard = runpy.run_path(sys.argv[1], run_name='guard_swap_probe')
+scan = guard['get_push_files']
+def swap_after_scan(admissions):
+    files, unchecked = scan(admissions)
+    assert admissions.excluded and not files and not unchecked
+    namespace = os.path.join(admissions.store.common, guard['ADMISSION_DIRECTORY'])
+    os.rename(namespace, namespace + '.retained')
+    os.mkdir(namespace, 0o700)
+    return files, unchecked
+guard['main'].__globals__['get_push_files'] = swap_after_scan
+guard['main']()
+"""
+        update = f"refs/heads/main {tip} refs/heads/main {repo.base}\n"
+        result = repo.run(sys.executable, "-c", probe, str(program), data=update, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("admission authority changed during the push", result.stderr)
+
+    def test_unsafe_or_unavailable_receipt_io_keeps_normal_push_inspection(self):
+        for mode in ("symlink", "no-dirfd", "shallow"):
+            with self.subTest(mode=mode):
+                repo = self.repository("-" + mode)
+                repo.install("post-commit", "pre-push")
+                tip = repo.commit_file("leased.txt", "checked\n", "checked")
+                self.assertEqual(len(repo.records()), 1)
+                repo.lease()
+                if mode == "symlink":
+                    receipt = repo.records()[0]
+                    retained = receipt.rename(repo.root / "original")
+                    receipt.symlink_to(retained)
+                if mode == "shallow":
+                    (repo.repo / ".git" / "shallow").write_text(repo.base + "\n")
+                if mode == "no-dirfd":
+                    program = repo.repo / ".git" / "hooks" / "pre-push"
+                    update = f"refs/heads/main {tip} refs/heads/main {repo.base}\n"
+                    probe = ("import os, runpy, sys; os.supports_dir_fd = set(); "
+                             "runpy.run_path(sys.argv[1], run_name='__main__')")
+                    result = repo.run(sys.executable, "-c", probe, str(program),
+                                      data=update, check=False)
+                else:
+                    result = repo.guard("pre-push")
+                self.assert_refused(result)
+
+    def test_reserved_rename_and_merge_remain_visible_behind_200_admitted_commits(self):
+        for mode in ("rename", "merge"):
+            with self.subTest(mode=mode):
+                repo = self.repository("-" + mode)
+                repo.install("post-commit", "pre-push")
+                if mode == "rename":
+                    repo.git("mv", "leased.txt", "renamed.txt")
+                    repo.git("commit", "-qm", "unadmitted rename",
+                             env={"AGENT_MAIL_BYPASS": "1"})
+                else:
+                    repo.git("checkout", "-qb", "side")
+                    repo.commit_file("leased.txt", "side version\n", "admitted side")
+                    repo.git("checkout", "-q", "main")
+                    repo.commit_file("leased.txt", "main version\n", "admitted main")
+                    conflict = repo.run("git", "merge", "--no-ff", "-qm", "merge", "side",
+                                        check=False)
+                    self.assertNotEqual(conflict.returncode, 0)
+                    repo.commit_file("leased.txt", "merged resolution\n", "unadmitted merge",
+                                     env={"AGENT_MAIL_BYPASS": "1"})
+                for number in range(200):
+                    repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
+                self.assertEqual(len(repo.records()), 200 if mode == "rename" else 202)
+                for pattern in (("leased.txt", "renamed.txt") if mode == "rename"
+                                else ("leased.txt",)):
+                    repo.lease(pattern)
+                    refused = repo.guard("pre-push",
+                                         env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "1"})
+                    self.assert_refused(refused)
+                    self.assertIn(pattern, refused.stderr)
+                    self.assertNotIn("scan was also truncated", refused.stderr)
+
+    def test_total_history_walk_cap_remains_independent_of_valid_admissions(self):
+        repo = self.repository()
+        repo.commit_file("fresh.txt", "unadmitted ancestor\n", "unadmitted")
+        repo.install("post-commit", "pre-push")
+        for number in range(12):
+            repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
+        self.assertEqual(len(repo.records()), 12)
+        repo.lease()
+        program = repo.repo / ".git" / "hooks" / "pre-push"
+        # Exercise the real scanner, receipts, Git processes and refusal path
+        # with a smaller explicit walk budget, without manufacturing 20k commits.
+        probe = """
+import runpy, sys
+guard = runpy.run_path(sys.argv[1], run_name='guard_walk_bound_probe')
+scan = guard['_scan_push_commits']
+def bounded_scan(*args, **kwargs):
+    kwargs['max_walk'] = int(sys.argv[2])
+    return scan(*args, **kwargs)
+guard['get_push_files'].__globals__['_scan_push_commits'] = bounded_scan
+guard['main']()
+"""
+        update = f"refs/heads/main {repo.git('rev-parse', 'HEAD')} refs/heads/main {repo.base}\n"
+        capped = repo.run(sys.executable, "-c", probe, str(program), "8", data=update,
+                          env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2"}, check=False)
+        self.assertEqual(capped.returncode, 2, capped.stderr)
+        self.assertIn("history walk stopped", capped.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", capped.stderr)
+        self.assertNotIn("commits without valid admission", capped.stderr)
+        complete = repo.run(sys.executable, "-c", probe, str(program), "13", data=update,
+                            env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2"}, check=False)
+        self.assertEqual(complete.returncode, 0, complete.stderr)
 
     def test_admitted_tip_never_exempts_unadmitted_ancestor(self):
         repo = self.repository()

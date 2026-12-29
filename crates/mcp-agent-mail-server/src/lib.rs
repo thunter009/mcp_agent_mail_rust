@@ -171,18 +171,17 @@ use mcp_agent_mail_tools::{
     AcknowledgeMessage, AcquireBuildSlot, AgentsListResource, CheckFileReservationConflicts,
     CleanupPaneIdentities, ConfigEnvironmentQueryResource, ConfigEnvironmentResource,
     CreateAgentIdentity, DeregisterAgent, EnsureProduct, EnsureProject, FetchInbox,
-    FetchInboxEvents, FetchInboxProduct, FetchSummary, FetchTopic, FileReservationPaths,
+    FetchInboxEvents, FetchInboxProduct, FetchTopic, FileReservationPaths,
     FileReservationsResource, ForceReleaseFileReservation, GetMessageDeliveryReceipt, HealthCheck,
     IdentityProjectResource, InboxResource, InstallPrecommitGuard, ListAgents, ListContacts,
-    ListWindowIdentities, MacroContactHandshake, MacroFileReservationCycle, MacroPrepareThread,
-    MacroStartSession, MailboxResource, MailboxWithCommitsResource, MarkAllRead, MarkMessageRead,
+    MacroContactHandshake, MacroFileReservationCycle, MacroPrepareThread, MacroStartSession,
+    MailboxResource, MailboxWithCommitsResource, MarkAllRead, MarkMessageRead,
     MessageDetailsResource, OutboxResource, ProductDetailsResource, ProductsLink,
     ProjectDetailsResource, ProjectsListQueryResource, ProjectsListResource, RegisterAgent,
     ReleaseBuildSlot, ReleaseFileReservations, RenewBuildSlot, RenewFileReservations, ReplyMessage,
     RequestContact, ResolvePaneIdentity, RespondContact, RetireAgent, RevokeAgentToken,
     RotateAgentToken, SearchMessages, SearchMessagesProduct, SendMessage, SetContactPolicy,
-    SummarizeRecent, SummarizeThread, SummarizeThreadProduct, SweepStaleAgents,
-    ThreadDetailsResource, ToolingCapabilitiesResource,
+    SummarizeThread, SummarizeThreadProduct, ThreadDetailsResource, ToolingCapabilitiesResource,
     ToolingDiagnosticsQueryResource, ToolingDiagnosticsResource, ToolingDirectoryQueryResource,
     ToolingDirectoryResource, ToolingLocksQueryResource, ToolingLocksResource,
     ToolingMetricsCoreQueryResource, ToolingMetricsCoreResource, ToolingMetricsQueryResource,
@@ -202,6 +201,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tui_markdown::has_raw_value_key;
 
 struct InstrumentedTool<T> {
     tool_index: usize,
@@ -384,16 +384,19 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
                 agent.as_deref(),
             );
         }
-        emit_tui_event(tui_events::MailEvent::tool_call_end(
-            self.tool_name,
-            duration_ms,
-            result_preview,
-            queries,
-            query_time_ms,
-            per_table,
-            project,
-            agent,
-        ));
+        emit_tui_event(
+            tui_events::MailEvent::tool_call_end(
+                self.tool_name,
+                duration_ms,
+                result_preview,
+                queries,
+                query_time_ms,
+                per_table,
+                project,
+                agent,
+            )
+            .with_outcome(event_outcome(is_error, is_client_refusal)),
+        );
 
         out.map_err(preserve_legacy_tool_error_payload)
     }
@@ -519,16 +522,19 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
                     agent.as_deref(),
                 );
             }
-            emit_tui_event(tui_events::MailEvent::tool_call_end(
-                self.tool_name,
-                duration_ms,
-                result_preview,
-                queries,
-                query_time_ms,
-                per_table,
-                project,
-                agent,
-            ));
+            emit_tui_event(
+                tui_events::MailEvent::tool_call_end(
+                    self.tool_name,
+                    duration_ms,
+                    result_preview,
+                    queries,
+                    query_time_ms,
+                    per_table,
+                    project,
+                    agent,
+                )
+                .with_outcome(event_outcome(is_error, is_client_refusal)),
+            );
 
             match out {
                 fastmcp_core::Outcome::Err(error) => {
@@ -552,6 +558,15 @@ const fn recent_call_outcome(
         mcp_agent_mail_tools::RecentToolCallOutcome::Error
     } else {
         mcp_agent_mail_tools::RecentToolCallOutcome::Ok
+    }
+}
+
+const fn event_outcome(is_error: bool, is_client_refusal: bool) -> tui_events::ToolCallOutcome {
+    use mcp_agent_mail_tools::RecentToolCallOutcome as Recent;
+    match recent_call_outcome(is_error, is_client_refusal) {
+        Recent::Ok => tui_events::ToolCallOutcome::Ok,
+        Recent::Rejected => tui_events::ToolCallOutcome::Refused,
+        Recent::Error => tui_events::ToolCallOutcome::Failed,
     }
 }
 
@@ -716,23 +731,9 @@ fn build_server_with_startup_workers(
     let server = add_tool(
         server,
         config,
-        "sweep_stale_agents",
-        clusters::IDENTITY,
-        SweepStaleAgents,
-    );
-    let server = add_tool(
-        server,
-        config,
         "rotate_agent_token",
         clusters::IDENTITY,
         RotateAgentToken,
-    );
-    let server = add_tool(
-        server,
-        config,
-        "list_window_identities",
-        clusters::IDENTITY,
-        ListWindowIdentities,
     );
     let server = add_tool(
         server,
@@ -941,20 +942,6 @@ fn build_server_with_startup_workers(
     let server = add_tool(
         server,
         config,
-        "summarize_recent",
-        clusters::SEARCH,
-        SummarizeRecent,
-    );
-    let server = add_tool(
-        server,
-        config,
-        "fetch_summary",
-        clusters::SEARCH,
-        FetchSummary,
-    );
-    let server = add_tool(
-        server,
-        config,
         "macro_start_session",
         clusters::WORKFLOW_MACROS,
         MacroStartSession,
@@ -1076,6 +1063,30 @@ fn build_server_with_startup_workers(
         .build()
 }
 
+// Every transport reaches this point only after mailbox migrations. Each
+// optional worker checks its own flag, independently of archive retention.
+fn start_mailbox_workers(config: &mcp_agent_mail_core::Config) {
+    cleanup::start(config);
+    ack_ttl::start(config);
+    tool_metrics::start(config);
+    retention::start(config);
+}
+
+fn request_mailbox_workers_shutdown() {
+    retention::request_shutdown();
+    tool_metrics::request_shutdown();
+    ack_ttl::request_shutdown();
+    cleanup::request_shutdown();
+}
+
+fn shutdown_mailbox_workers() {
+    request_mailbox_workers_shutdown();
+    retention::shutdown();
+    tool_metrics::shutdown();
+    ack_ttl::shutdown();
+    cleanup::shutdown();
+}
+
 fn shutdown_runtime_services(config: &mcp_agent_mail_core::Config) {
     tracing::info!("server transport exited; performing graceful shutdown of background services");
     // Let independent sleepers stop while earlier services drain. Keep every
@@ -1083,17 +1094,37 @@ fn shutdown_runtime_services(config: &mcp_agent_mail_core::Config) {
     integrity_guard::request_shutdown();
     disk_monitor::request_shutdown();
     maintenance::request_shutdown();
-    retention::request_shutdown();
+    request_mailbox_workers_shutdown();
     stop_atc_operator_runtime();
     integrity_guard::shutdown();
     disk_monitor::shutdown();
-    retention::shutdown();
+    shutdown_mailbox_workers();
     maintenance::shutdown();
-    mcp_agent_mail_storage::wbq_shutdown();
-    mcp_agent_mail_storage::flush_async_commits();
+    shutdown_archive_write_queues();
     // A sync interrupted by exit would leave `.git/index.lock` behind.
     mcp_agent_mail_storage::stop_archive_index_sync(Duration::from_secs(10));
     cleanup_shutdown_sqlite_sidecars(config);
+}
+
+fn start_archive_write_queues(config: &mcp_agent_mail_core::Config) {
+    mcp_agent_mail_storage::wbq_start();
+    // Ack-fast recovery replays writes journaled before a previous server died.
+    mcp_agent_mail_storage::archive_backlog_recover(config);
+    // Receipts and contacts can create recovery debt without enqueueing a
+    // message. Publish it even if this server never sends new mail.
+    let _ = mcp_agent_mail_storage::get_commit_coalescer();
+}
+
+fn shutdown_archive_write_queues() {
+    mcp_agent_mail_storage::wbq_shutdown();
+    // Both archive queues can enqueue Git commits. Stop the retry worker and
+    // its admitted journal publishers before the final coalescer flush.
+    if !mcp_agent_mail_storage::archive_backlog_shutdown(Duration::from_secs(10)) {
+        tracing::warn!(
+            "archive retry shutdown incomplete; final async commit flush is best effort"
+        );
+    }
+    mcp_agent_mail_storage::flush_async_commits();
 }
 
 fn cleanup_shutdown_sqlite_sidecars(config: &mcp_agent_mail_core::Config) {
@@ -1314,7 +1345,9 @@ impl Drop for StartupSearchRefreshGuard {
         STARTUP_SEARCH_REFRESH_ACTIVE.store(false, Ordering::Release);
     }
 }
-const DEFAULT_STARTUP_SEARCH_BACKFILL_DELAY_SECS: u64 = 8;
+/// Mail readiness waits for this worker to certify the lexical index, so any
+/// delay here is added to every boot before `/health` and `READY=1`.
+const DEFAULT_STARTUP_SEARCH_BACKFILL_DELAY_SECS: u64 = 0;
 const SEARCH_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 const SEARCH_MAINTENANCE_MAX_RETRY: Duration = Duration::from_secs(60);
 
@@ -2283,14 +2316,9 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     integrity_guard::start(config);
     disk_monitor::start(config);
     maintenance::start(config);
-    mcp_agent_mail_storage::wbq_start();
-    // Ack-fast crash recovery (br-ack-fast-storage-commit-reply-3ac88): replay any
-    // archive writes journaled by a process killed after the DB commit but before
-    // materialization. The retention worker also reconciles DB-only messages
-    // without requiring a client read or retry, matching HTTP/TUI startup.
-    mcp_agent_mail_storage::archive_backlog_recover(config);
+    start_archive_write_queues(config);
     retention::anchor_settled_writes();
-    retention::start(config);
+    start_mailbox_workers(config);
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
@@ -2325,13 +2353,7 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     {
         tracing::info!("stdio loop exited; performing graceful shutdown of background services");
         startup_scope.workers.shutdown();
-        stop_atc_operator_runtime();
-        integrity_guard::shutdown();
-        disk_monitor::shutdown();
-        retention::shutdown();
-        maintenance::shutdown();
-        mcp_agent_mail_storage::wbq_shutdown();
-        mcp_agent_mail_storage::flush_async_commits();
+        shutdown_runtime_services(config);
         Ok(())
     }
 }
@@ -3488,7 +3510,7 @@ pub(crate) fn open_read_only_sync_db_connection_with_busy_timeout(
 ) -> std::io::Result<mcp_agent_mail_db::GuardedReadOnlyConn> {
     let path = resolve_server_sync_sqlite_path(path);
     let conn = if path == ":memory:" {
-        DbConn::open_memory().map(mcp_agent_mail_db::GuardedReadOnlyConn::Franken)
+        DbConn::open_memory().map(mcp_agent_mail_db::GuardedReadOnlyConn::franken)
     } else {
         // Engine-dispatching: the readiness probe runs right after startup
         // recovery, when the primary may be a reconstructed or restored
@@ -3763,6 +3785,7 @@ enum ObservabilitySyncDbKind {
     ArchiveSnapshot,
 }
 
+#[derive(Debug)]
 pub(crate) struct SnapshotDirGuard {
     path: PathBuf,
 }
@@ -3913,7 +3936,7 @@ pub(crate) struct ObservabilitySyncDb {
     archive_primary_path: Option<String>,
     #[cfg(test)]
     kind: ObservabilitySyncDbKind,
-    _snapshot_dir: Option<SnapshotDirGuard>,
+    _snapshot_dir: Option<Arc<SnapshotDirGuard>>,
 }
 
 /// Suppression window after a *failed* archive-backed observability snapshot
@@ -4019,7 +4042,7 @@ impl ObservabilitySyncDb {
             archive_primary_path: Some(primary_sqlite_path.to_owned()),
             #[cfg(test)]
             kind: ObservabilitySyncDbKind::ArchiveSnapshot,
-            _snapshot_dir: Some(snapshot_dir),
+            _snapshot_dir: Some(Arc::new(snapshot_dir)),
         })
     }
 
@@ -4037,7 +4060,7 @@ impl ObservabilitySyncDb {
             .unwrap_or(&self.sqlite_path)
     }
 
-    pub(crate) fn into_parts(mut self) -> (DbConn, String, Option<SnapshotDirGuard>) {
+    pub(crate) fn into_parts(mut self) -> (DbConn, String, Option<Arc<SnapshotDirGuard>>) {
         let conn = self
             .conn
             .take()
@@ -4061,17 +4084,190 @@ impl Drop for ObservabilitySyncDb {
     }
 }
 
-pub(crate) struct ObservabilityDbPool {
-    pool: mcp_agent_mail_db::DbPool,
-    _snapshot_dir: Option<SnapshotDirGuard>,
+/// Device and inode of a database file, read without opening it: closing a
+/// second descriptor would drop this process's locks on the file.
+#[cfg(unix)]
+fn database_file_identity(sqlite_path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(sqlite_path)
+        .ok()
+        .map(|file| (file.dev(), file.ino()))
 }
 
+#[cfg(not(unix))]
+const fn database_file_identity(_sqlite_path: &str) -> Option<(u64, u64)> {
+    None
+}
+
+/// The mailbox the terminal's poller reads: the live database, or the private
+/// copy it rebuilt because the archive is ahead of the database.
+///
+/// Telling the two apart reads the inventory of the whole archive, and a
+/// rebuild replays it: minutes on a large mailbox. The poller does that on its
+/// own thread. A screen opens what was found, so drawing never waits for it.
+#[derive(Debug)]
+pub(crate) struct ObservedMailbox {
+    database_url: String,
+    storage_root: PathBuf,
+    sqlite_path: String,
+    /// For a rebuilt copy: the database it stands in for.
+    archive_primary_path: Option<String>,
+    snapshot_dir: Option<Arc<SnapshotDirGuard>>,
+    /// The live file as it was found. A repair puts another one in its place.
+    file: Option<(u64, u64)>,
+}
+
+impl ObservedMailbox {
+    pub(crate) fn new(
+        database_url: &str,
+        storage_root: &Path,
+        sqlite_path: &str,
+        primary_sqlite_path: &str,
+        snapshot_dir: Option<Arc<SnapshotDirGuard>>,
+    ) -> Self {
+        Self {
+            database_url: database_url.to_owned(),
+            storage_root: storage_root.to_path_buf(),
+            sqlite_path: sqlite_path.to_owned(),
+            archive_primary_path: snapshot_dir
+                .is_some()
+                .then(|| primary_sqlite_path.to_owned()),
+            snapshot_dir,
+            file: database_file_identity(sqlite_path),
+        }
+    }
+
+    pub(crate) fn serves(&self, database_url: &str, storage_root: &Path) -> bool {
+        self.database_url == database_url && self.storage_root == storage_root
+    }
+
+    pub(crate) const fn is_rebuilt_copy(&self) -> bool {
+        self.snapshot_dir.is_some()
+    }
+
+    /// Whether the archive holds mail or projects this file lacks. May read
+    /// the whole archive.
+    pub(crate) fn archive_holds_more(&self) -> bool {
+        let Ok(conn) = open_best_effort_sync_db_connection(&self.sqlite_path) else {
+            return false;
+        };
+        let drift =
+            inspect_archive_db_drift(&self.storage_root, Path::new(&self.sqlite_path), &conn);
+        mcp_agent_mail_db::close_db_conn(conn, "terminal archive look");
+        matches!(drift, Ok(Some(_)))
+    }
+
+    /// Whether another file took the place of the live one. A file that is
+    /// missing right now is still being replaced.
+    pub(crate) fn file_was_replaced(&self) -> bool {
+        database_file_identity(&self.sqlite_path).is_some_and(|now| self.file != Some(now))
+    }
+
+    /// Whether `other` found the same live file, so connections stay valid.
+    pub(crate) fn is_same_live_file(&self, other: &Self) -> bool {
+        !self.is_rebuilt_copy()
+            && !other.is_rebuilt_copy()
+            && other.serves(&self.database_url, &self.storage_root)
+            && self.sqlite_path == other.sqlite_path
+            && self.file == other.file
+    }
+
+    fn open(&self) -> Result<ObservabilitySyncDb, String> {
+        let conn = open_best_effort_sync_db_connection(&self.sqlite_path)
+            .map_err(|error| format!("failed to open {}: {error}", self.sqlite_path))?;
+        Ok(ObservabilitySyncDb {
+            conn: Some(conn),
+            sqlite_path: self.sqlite_path.clone(),
+            archive_primary_path: self.archive_primary_path.clone(),
+            #[cfg(test)]
+            kind: if self.is_rebuilt_copy() {
+                ObservabilitySyncDbKind::ArchiveSnapshot
+            } else {
+                ObservabilitySyncDbKind::LiveSqlite
+            },
+            _snapshot_dir: self.snapshot_dir.clone(),
+        })
+    }
+}
+
+/// Where a terminal screen reads the mailbox.
+#[derive(Clone, Debug)]
+pub(crate) enum TerminalMailbox {
+    /// No poller watches the mailbox, so the reader examines it itself.
+    Unwatched {
+        database_url: String,
+        storage_root: PathBuf,
+    },
+    /// The poller found no readable mailbox, or none yet.
+    Unreadable,
+    Observed(Arc<ObservedMailbox>),
+}
+
+impl TerminalMailbox {
+    pub(crate) fn open(&self, context: &str) -> Result<Option<ObservabilitySyncDb>, String> {
+        match self {
+            Self::Unwatched {
+                database_url,
+                storage_root,
+            } => open_observability_sync_db_connection(database_url, storage_root, context),
+            Self::Unreadable => Ok(None),
+            Self::Observed(mailbox) => mailbox.open().map(Some),
+        }
+    }
+
+    /// The configured database URL and storage root, where this is known.
+    pub(crate) fn location(&self) -> Option<(&str, &Path)> {
+        match self {
+            Self::Unwatched {
+                database_url,
+                storage_root,
+            } => Some((database_url, storage_root)),
+            Self::Unreadable => None,
+            Self::Observed(mailbox) => Some((&mailbox.database_url, &mailbox.storage_root)),
+        }
+    }
+
+    pub(crate) fn is_same_mailbox(&self, other: &Self) -> bool {
+        self.location().is_some() && self.location() == other.location()
+    }
+
+    /// Whether no poller will ever tell where to read.
+    pub(crate) const fn is_unwatched(&self) -> bool {
+        matches!(self, Self::Unwatched { .. })
+    }
+
+    /// Whether what was opened from `earlier` no longer shows the mailbox:
+    /// another mailbox is configured, or the poller has opened this one anew.
+    pub(crate) fn supersedes(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (Self::Observed(now), Self::Observed(then)) => !Arc::ptr_eq(now, then),
+            (Self::Observed(_), _) => true,
+            (Self::Unwatched { .. }, _) => !self.is_same_mailbox(earlier),
+            (Self::Unreadable, _) => false,
+        }
+    }
+
+    /// Whether the poller has a mailbox a screen has not tried yet, when it
+    /// last tried `earlier`.
+    pub(crate) fn is_new_since(&self, earlier: &Self) -> bool {
+        matches!(self, Self::Observed(_)) && self.supersedes(earlier)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ObservabilityDbPool {
+    pool: mcp_agent_mail_db::DbPool,
+    _snapshot_dir: Option<Arc<SnapshotDirGuard>>,
+}
+
+#[cfg(test)]
 impl ObservabilityDbPool {
     pub(crate) fn pool(&self) -> &mcp_agent_mail_db::DbPool {
         &self.pool
     }
 }
 
+#[cfg(test)]
 pub(crate) fn open_observability_db_pool(
     database_url: &str,
     storage_root: &Path,
@@ -4350,10 +4546,7 @@ fn start_tui_non_db_background_workers(config: &mcp_agent_mail_core::Config) {
 
 fn start_tui_db_background_workers(config: &mcp_agent_mail_core::Config, workers: &StartupWorkers) {
     init_search_bridge(config, workers);
-    cleanup::start(config);
-    ack_ttl::start(config);
-    tool_metrics::start(config);
-    retention::start(config);
+    start_mailbox_workers(config);
     maintenance::start(config);
     if config.integrity_check_on_startup {
         integrity_guard::defer_next_proactive_backup();
@@ -4820,19 +5013,14 @@ fn run_http_supervised(
     let _ = startup_checks::write_listener_pid_hint(&config.http_host, config.http_port);
     heal_storage_lock_artifacts(config, None);
     init_search_bridge(config, &startup_scope.workers);
-    mcp_agent_mail_storage::wbq_start();
-    // Ack-fast crash recovery (br-ack-fast-storage-commit-reply-3ac88).
-    mcp_agent_mail_storage::archive_backlog_recover(config);
+    start_archive_write_queues(config);
     retention::anchor_settled_writes();
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
     start_atc_operator_runtime(config);
 
-    cleanup::start(config);
-    ack_ttl::start(config);
-    tool_metrics::start(config);
-    retention::start(config);
+    start_mailbox_workers(config);
     maintenance::start(config);
     integrity_guard::start(config);
     disk_monitor::start(config);
@@ -4848,16 +5036,12 @@ fn run_http_supervised(
     clear_startup_readiness_fast_path();
 
     startup_scope.workers.shutdown();
-    retention::shutdown();
-    tool_metrics::shutdown();
-    ack_ttl::shutdown();
-    cleanup::shutdown();
+    shutdown_mailbox_workers();
     integrity_guard::shutdown();
     disk_monitor::shutdown();
     maintenance::shutdown();
     stop_atc_operator_runtime();
-    mcp_agent_mail_storage::wbq_shutdown();
-    mcp_agent_mail_storage::flush_async_commits();
+    shutdown_archive_write_queues();
     if let Some(dashboard) = dashboard.as_ref() {
         dashboard.shutdown();
     }
@@ -4909,9 +5093,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
 
     // ── 2. Pre-paint essentials only ────────────────────────────────
     heal_storage_lock_artifacts(config, None);
-    mcp_agent_mail_storage::wbq_start();
-    // Ack-fast crash recovery (br-ack-fast-storage-commit-reply-3ac88).
-    mcp_agent_mail_storage::archive_backlog_recover(config);
+    start_archive_write_queues(config);
     retention::anchor_settled_writes();
     atc::init_global_atc(config);
     start_atc_operator_runtime(config);
@@ -4923,8 +5105,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         Ok(runtime) => runtime,
         Err(err) => {
             stop_atc_operator_runtime();
-            mcp_agent_mail_storage::wbq_shutdown();
-            mcp_agent_mail_storage::flush_async_commits();
+            shutdown_archive_write_queues();
             return Err(err);
         }
     };
@@ -4948,8 +5129,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
             set_tui_state_handle(None);
             drop(http_runtime);
             stop_atc_operator_runtime();
-            mcp_agent_mail_storage::wbq_shutdown();
-            mcp_agent_mail_storage::flush_async_commits();
+            shutdown_archive_write_queues();
             return Err(err);
         }
     };
@@ -5038,16 +5218,12 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         startup_scope.workers.shutdown();
         drop(http_runtime);
 
-        retention::shutdown();
-        tool_metrics::shutdown();
-        ack_ttl::shutdown();
-        cleanup::shutdown();
+        shutdown_mailbox_workers();
         integrity_guard::shutdown();
         disk_monitor::shutdown();
         maintenance::shutdown();
         stop_atc_operator_runtime();
-        mcp_agent_mail_storage::wbq_shutdown();
-        mcp_agent_mail_storage::flush_async_commits();
+        shutdown_archive_write_queues();
 
         return supervisor_result;
     }
@@ -5076,16 +5252,12 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
 
     // Shutdown background workers
     set_tui_state_handle(None);
-    retention::shutdown();
-    tool_metrics::shutdown();
-    ack_ttl::shutdown();
-    cleanup::shutdown();
+    shutdown_mailbox_workers();
     integrity_guard::shutdown();
     disk_monitor::shutdown();
     maintenance::shutdown();
     stop_atc_operator_runtime();
-    mcp_agent_mail_storage::wbq_shutdown();
-    mcp_agent_mail_storage::flush_async_commits();
+    shutdown_archive_write_queues();
 
     // Return first error encountered
     combine_tui_and_supervisor_results(tui_result, supervisor_result)
@@ -5695,6 +5867,7 @@ fn spawn_http_supervisor_task(
 async fn spawn_http_server_instance(
     runtime_handle: &RuntimeHandle,
     config: mcp_agent_mail_core::Config,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
 ) -> std::io::Result<(mcp_agent_mail_core::Config, HttpServerInstance)> {
     let server = build_server(&config);
     let server_info = server.info().clone();
@@ -5724,6 +5897,7 @@ async fn spawn_http_server_instance(
         config.clone(),
         Arc::clone(&request_diagnostics),
         Some(runtime_handle.clone()),
+        tui_state.cloned(),
     ));
     let _ = state.self_ref.set(Arc::downgrade(&state));
 
@@ -5868,6 +6042,7 @@ async fn stop_http_server_instance_with_timeouts(
 async fn respawn_http_server_instance_with_retry<AbortFn, RetryFn>(
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
     last_restart_sleep_ms: &mut u64,
     should_abort: AbortFn,
     on_retry_error: RetryFn,
@@ -5881,7 +6056,7 @@ where
         last_restart_sleep_ms,
         should_abort,
         on_retry_error,
-        |cfg| spawn_http_server_instance(runtime_handle, cfg),
+        |cfg| spawn_http_server_instance(runtime_handle, cfg, tui_state),
         |duration| sleep(wall_now(), duration),
     )
     .await
@@ -5965,7 +6140,7 @@ async fn run_http_server_supervisor(
 ) -> std::io::Result<()> {
     let readiness_started = Instant::now();
     let (updated_config, mut instance) =
-        spawn_http_server_instance(&runtime_handle, config.clone()).await?;
+        spawn_http_server_instance(&runtime_handle, config.clone(), tui_state.as_ref()).await?;
     config = updated_config;
 
     record_http_server_started(
@@ -6045,6 +6220,7 @@ async fn run_http_server_supervisor(
             instance = respawn_http_server_instance_with_retry(
                 &runtime_handle,
                 &mut config,
+                tui_state.as_ref(),
                 &mut last_restart_sleep_ms,
                 || {
                     cx.is_cancel_requested()
@@ -6084,8 +6260,14 @@ async fn run_http_server_supervisor(
         // interval; the supervisor never waits for it. Stopping after the
         // initial notification made every first poll after six idle seconds
         // fail with database_probe_stale on an otherwise healthy mailbox.
-        let readiness = instance.state.mail_readiness().result();
-        if !ready_notified {
+        // Between refreshes a ready server has nothing to look at here: asking
+        // on every wake of this loop cost an idle one about 1% of a core.
+        if ready_notified {
+            if instance.state.mail_readiness_refresh_is_due() {
+                let _ = instance.state.mail_readiness();
+            }
+        } else {
+            let readiness = instance.state.mail_readiness().result();
             match readiness {
                 Ok(()) => {
                     sd_notify_ready();
@@ -6124,7 +6306,7 @@ async fn run_http_server_supervisor(
                     instance = handle_transport_switch(
                         &runtime_handle,
                         &mut config,
-                        tui_state.as_deref(),
+                        tui_state.as_ref(),
                         instance,
                         desired,
                     )
@@ -6139,7 +6321,7 @@ async fn run_http_server_supervisor(
                     instance = handle_transport_switch(
                         &runtime_handle,
                         &mut config,
-                        tui_state.as_deref(),
+                        tui_state.as_ref(),
                         instance,
                         desired,
                     )
@@ -6235,6 +6417,7 @@ async fn run_http_server_supervisor(
         instance = respawn_http_server_instance_with_retry(
             &runtime_handle,
             &mut config,
+            tui_state.as_ref(),
             &mut last_restart_sleep_ms,
             || {
                 cx.is_cancel_requested()
@@ -6272,7 +6455,7 @@ async fn run_http_server_supervisor(
 async fn handle_transport_switch(
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
-    tui_state: Option<&tui_bridge::TuiSharedState>,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
     instance: HttpServerInstance,
     desired: tui_bridge::TransportBase,
 ) -> std::io::Result<HttpServerInstance> {
@@ -6281,17 +6464,17 @@ async fn handle_transport_switch(
     }
 
     let prev_path = config.http_path.clone();
-    record_http_server_shutdown(tui_state);
+    record_http_server_shutdown(tui_state.map(Arc::as_ref));
     if let Err(err) = stop_http_server_instance(instance).await {
         tracing::warn!("failed to stop HTTP server before transport switch: {err}");
     }
 
     config.http_path = desired.http_path().to_string();
-    match spawn_http_server_instance(runtime_handle, config.clone()).await {
+    match spawn_http_server_instance(runtime_handle, config.clone(), tui_state).await {
         Ok((new_cfg, new_instance)) => {
             *config = new_cfg;
             record_http_server_started(
-                tui_state,
+                tui_state.map(Arc::as_ref),
                 config,
                 format!("mode switched to {}", desired.as_str()),
             );
@@ -6306,7 +6489,7 @@ async fn handle_transport_switch(
 async fn rollback_http_transport_switch(
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
-    tui_state: Option<&tui_bridge::TuiSharedState>,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
     prev_path: String,
     switch_err: std::io::Error,
 ) -> std::io::Result<HttpServerInstance> {
@@ -6317,8 +6500,9 @@ async fn rollback_http_transport_switch(
     let rollback_instance = respawn_http_server_instance_with_retry(
         runtime_handle,
         config,
+        tui_state,
         &mut last_restart_sleep_ms,
-        || tui_state.is_some_and(tui_bridge::TuiSharedState::is_shutdown_requested),
+        || tui_state.is_some_and(|state| state.is_shutdown_requested()),
         |err, backoff_ms| {
             tracing::error!(
                 error = %err,
@@ -6331,7 +6515,7 @@ async fn rollback_http_transport_switch(
     )
     .await?;
     record_http_server_started(
-        tui_state,
+        tui_state.map(Arc::as_ref),
         config,
         format!("mode switch failed; rolled back ({switch_err})"),
     );
@@ -6440,6 +6624,16 @@ struct MailReadinessCache {
     last_attempt: Option<Instant>,
     refreshing: bool,
     sample: Option<HealthSample<MailReadinessProbe>>,
+}
+
+impl MailReadinessCache {
+    /// Whether the next observation starts a new probe of the serving pool.
+    fn refresh_is_due(&self) -> bool {
+        !self.refreshing
+            && self
+                .last_attempt
+                .is_none_or(|attempt| attempt.elapsed() >= MAIL_READINESS_REFRESH_INTERVAL)
+    }
 }
 
 struct MailReadinessProbe {
@@ -6631,6 +6825,11 @@ static READINESS_SEMANTIC_CACHE: std::sync::LazyLock<Mutex<ReadinessSemanticCach
 /// instead of queueing, preventing unbounded thread accumulation when the
 /// blocking worker handoff backs up behind a timeout.
 const MAX_CONCURRENT_DISPATCHES: u32 = 128;
+
+// Zombie TTL may restore request admission, but cannot make a stuck native
+// thread disappear. Allow one additional cohort of replacements, then fail
+// fast rather than growing workers and their TLS runtimes without bound.
+const MAX_PHYSICAL_DISPATCH_WORKERS: usize = MAX_CONCURRENT_DISPATCHES as usize * 2;
 
 /// Atomic counter tracking in-flight blocking dispatches (permits whose work
 /// is still within its timeout window and accounted as a live dispatch).
@@ -7183,49 +7382,442 @@ impl<T> Future for DispatchThreadReceiver<T> {
     }
 }
 
+/// A pool can reject a submission or discard queued work without invoking it.
+/// Keep completion ownership in the submitted closure so those paths wake the
+/// request instead of stranding its future until the dispatch deadline.
+struct DispatchThreadCompletion<T> {
+    state: Option<Arc<Mutex<DispatchThreadState<T>>>>,
+    method: String,
+}
+
+impl<T> DispatchThreadCompletion<T> {
+    fn finish(&mut self, result: Result<T, McpError>) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        let waker = {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.result = Some(result);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl<T> Drop for DispatchThreadCompletion<T> {
+    fn drop(&mut self) {
+        if self.state.is_some() {
+            self.finish(Err(McpError::new(
+                McpErrorCode::InternalError,
+                format!("Blocking dispatch ended before executing {}", self.method),
+            )));
+        }
+    }
+}
+
+type DispatchWork = Box<dyn FnOnce() + Send + 'static>;
+
+struct IdleDispatchWorker {
+    thread_id: std::thread::ThreadId,
+    sender: std::sync::mpsc::SyncSender<DispatchWork>,
+}
+
+/// A physical slot belongs to a native thread until its join completes,
+/// including FastMCP's thread-local runtime destruction. Releasing it from
+/// the worker closure would permit replacements while TLS teardown still runs.
+struct DispatchWorkerSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for DispatchWorkerSlot {
+    fn drop(&mut self) {
+        let previous = self.0.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous > 0, "physical dispatch slot released twice");
+    }
+}
+
+struct OwnedDispatchWorker {
+    thread: JoinHandle<()>,
+    slot: DispatchWorkerSlot,
+}
+
+#[derive(Default)]
+struct DispatchWorkerReaperState {
+    started: bool,
+    closed: bool,
+    workers: Vec<OwnedDispatchWorker>,
+    helpers: usize,
+    joining: usize,
+}
+
+/// Owns joins separately from the pool so blocked TLS cleanup cannot hold
+/// the idle-handoff lock or prevent unrelated workers from releasing slots.
+/// One coordinator schedules a bounded set of reusable native join helpers.
+#[derive(Default)]
+struct DispatchWorkerReaper {
+    state: Mutex<DispatchWorkerReaperState>,
+    changed: Condvar,
+}
+
+/// A helper that exits unexpectedly must not advertise idle join capacity.
+/// Its current worker still owns its physical slot until the join completes.
+struct DispatchJoinHelperGuard {
+    reaper: Arc<DispatchWorkerReaper>,
+    joining: bool,
+}
+
+impl Drop for DispatchJoinHelperGuard {
+    fn drop(&mut self) {
+        let mut state = lock_mutex(&self.reaper.state);
+        if self.joining {
+            state.joining -= 1;
+        }
+        state.helpers -= 1;
+        drop(state);
+        self.reaper.changed.notify_all();
+    }
+}
+
+impl DispatchWorkerReaper {
+    fn ensure_started(self: &Arc<Self>) -> std::io::Result<()> {
+        let mut state = lock_mutex(&self.state);
+        if !state.started {
+            let reaper = Arc::clone(self);
+            // The coordinator only schedules joins; native teardown can block.
+            let _reaper = std::thread::Builder::new()
+                .name("dispatch-reaper".to_string())
+                .spawn(move || reaper.run())?;
+            state.started = true;
+        }
+        Ok(())
+    }
+
+    fn register(&self, thread: JoinHandle<()>, slot: DispatchWorkerSlot) {
+        lock_mutex(&self.state)
+            .workers
+            .push(OwnedDispatchWorker { thread, slot });
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        lock_mutex(&self.state).closed = true;
+        self.changed.notify_all();
+    }
+
+    fn run(self: Arc<Self>) {
+        let mut next_helper_attempt = Instant::now();
+        loop {
+            {
+                let mut state = lock_mutex(&self.state);
+                loop {
+                    if state.closed && state.workers.is_empty() && state.helpers == 0 {
+                        return;
+                    }
+                    let has_finished = state
+                        .workers
+                        .iter()
+                        .any(|worker| worker.thread.is_finished());
+                    if has_finished {
+                        // Only this coordinator polls native completion. Idle
+                        // helpers sleep without a timer, even after a burst
+                        // grew the helper pool to a high-water mark.
+                        self.changed.notify_all();
+                    }
+                    let needs_helper = state.helpers == state.joining
+                        && state.helpers < MAX_PHYSICAL_DISPATCH_WORKERS
+                        && has_finished;
+                    if needs_helper && Instant::now() >= next_helper_attempt {
+                        break;
+                    }
+                    let (next, _) = self
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = next;
+                }
+            }
+            // Native thread creation stays outside the registry lock. A failed
+            // spawn retains every dispatch handle and slot for a later retry.
+            let _ = self.spawn_join_helper_with(|work| {
+                std::thread::Builder::new()
+                    .name("dispatch-join".to_string())
+                    .spawn(work)
+            });
+            // Reuse available helpers before growing, and bound retry/growth
+            // churn even if native thread creation is temporarily unavailable.
+            next_helper_attempt = Instant::now() + Duration::from_millis(100);
+        }
+    }
+
+    fn spawn_join_helper_with<S>(self: &Arc<Self>, spawn: S) -> std::io::Result<()>
+    where
+        S: FnOnce(DispatchWork) -> std::io::Result<JoinHandle<()>>,
+    {
+        {
+            let mut state = lock_mutex(&self.state);
+            if state.helpers != state.joining
+                || state.helpers >= MAX_PHYSICAL_DISPATCH_WORKERS
+                || !state
+                    .workers
+                    .iter()
+                    .any(|worker| worker.thread.is_finished())
+            {
+                return Ok(());
+            }
+            // Count the helper before starting it, including the launch window.
+            state.helpers += 1;
+        }
+        let reaper = Arc::clone(self);
+        if let Err(error) = spawn(Box::new(move || reaper.run_join_helper())) {
+            lock_mutex(&self.state).helpers -= 1;
+            self.changed.notify_all();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn run_join_helper(self: Arc<Self>) {
+        let mut helper = DispatchJoinHelperGuard {
+            reaper: Arc::clone(&self),
+            joining: false,
+        };
+        loop {
+            let OwnedDispatchWorker { thread, slot } = {
+                let mut state = lock_mutex(&self.state);
+                loop {
+                    if let Some(index) = state
+                        .workers
+                        .iter()
+                        .position(|worker| worker.thread.is_finished())
+                    {
+                        state.joining += 1;
+                        helper.joining = true;
+                        break state.workers.swap_remove(index);
+                    }
+                    if state.closed && state.workers.is_empty() {
+                        return;
+                    }
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            // is_finished alone does not prove TLS cleanup has finished.
+            // Each blocked join keeps only its own slot and helper occupied.
+            let outcome = thread.join();
+            // A user-defined panic payload may itself panic when dropped.
+            // Keep cleanup charged too, so stuck cleanup cannot create more
+            // outstanding helpers than the physical dispatch bound permits.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)))
+            {
+                // A second user-defined payload may also panic on drop. Do
+                // not run that destructor outside the containment boundary.
+                std::mem::forget(payload);
+            }
+            drop(slot);
+            {
+                let mut state = lock_mutex(&self.state);
+                state.joining -= 1;
+                helper.joining = false;
+            }
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Reuse idle dispatch threads without consuming the request runtime's
+/// blocking pool. Tools can synchronously await nested work on that pool.
+/// Normal admission remains capped at 128. A separate physical limit allows
+/// a finite replacement cohort after zombie expiry, then refuses new work
+/// until a native worker actually exits. No work queues behind a busy worker.
+struct DispatchWorkerPool {
+    idle: Mutex<Vec<IdleDispatchWorker>>,
+    max_idle: usize,
+    max_physical_workers: usize,
+    physical_workers: Arc<std::sync::atomic::AtomicUsize>,
+    reaper: Arc<DispatchWorkerReaper>,
+    idle_timeout: Duration,
+}
+
+impl DispatchWorkerPool {
+    fn new(max_idle: usize, idle_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            idle: Mutex::new(Vec::new()),
+            max_idle,
+            max_physical_workers: MAX_PHYSICAL_DISPATCH_WORKERS,
+            physical_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reaper: Arc::new(DispatchWorkerReaper::default()),
+            idle_timeout,
+        })
+    }
+
+    fn spawn(self: &Arc<Self>, work: DispatchWork) -> std::io::Result<()> {
+        self.spawn_with(work, |worker| {
+            // Preserve the archive reconstruction headroom required by GH#202.
+            mcp_agent_mail_core::worker_thread("dispatch-blocking").spawn(worker)
+        })
+    }
+
+    fn spawn_with<S>(self: &Arc<Self>, mut work: DispatchWork, spawn: S) -> std::io::Result<()>
+    where
+        S: FnOnce(DispatchWork) -> std::io::Result<JoinHandle<()>>,
+    {
+        let slot = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(worker) = idle.pop() {
+                // Hold the registry lock through handoff. A worker whose idle
+                // timeout races this send must observe either its own entry
+                // or an already-delivered job before deciding to retire.
+                match worker.sender.try_send(work) {
+                    Ok(()) => return Ok(()),
+                    Err(
+                        std::sync::mpsc::TrySendError::Disconnected(returned)
+                        | std::sync::mpsc::TrySendError::Full(returned),
+                    ) => {
+                        work = returned;
+                    }
+                }
+            }
+            // Serialize reservation with handoff and every competing spawn.
+            // Expiring a zombie's admission charge cannot free this slot.
+            if self.physical_workers.load(Ordering::Acquire) >= self.max_physical_workers {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "Server overloaded, blocking dispatch worker capacity exhausted (limit={})",
+                        self.max_physical_workers
+                    ),
+                ));
+            }
+            self.physical_workers.fetch_add(1, Ordering::Relaxed);
+            DispatchWorkerSlot(Arc::clone(&self.physical_workers))
+        };
+
+        // Both failure paths drop the reservation and the unexecuted work.
+        // Its completion/permit guards still wake and release the requester.
+        self.reaper.ensure_started()?;
+        let pool = Arc::downgrade(self);
+        let idle_timeout = self.idle_timeout;
+        let thread = spawn(Box::new(move || Self::run_worker(pool, work, idle_timeout)))?;
+        self.reaper.register(thread, slot);
+        Ok(())
+    }
+
+    fn run_worker(pool: std::sync::Weak<Self>, mut work: DispatchWork, idle_timeout: Duration) {
+        let thread_id = std::thread::current().id();
+        loop {
+            // Dispatch catches tool panics and completes its response. Also
+            // contain a panic in completion cleanup so a reusable worker can
+            // continue serving other requests.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let receiver = {
+                let Some(pool) = pool.upgrade() else {
+                    return;
+                };
+                let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.len() >= pool.max_idle {
+                    return;
+                }
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                idle.push(IdleDispatchWorker { thread_id, sender });
+                receiver
+            };
+
+            work = match receiver.recv_timeout(idle_timeout) {
+                Ok(work) => work,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let Some(pool) = pool.upgrade() else {
+                        return;
+                    };
+                    let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(index) =
+                        idle.iter().position(|worker| worker.thread_id == thread_id)
+                    {
+                        idle.swap_remove(index);
+                        return;
+                    }
+                    // A dispatcher removed the entry and sent while holding
+                    // this same lock. Receive that job even though the timed
+                    // wait expired; it must not disappear during retirement.
+                    drop(idle);
+                    match receiver.try_recv() {
+                        Ok(work) => work,
+                        Err(_) => return,
+                    }
+                }
+            };
+        }
+    }
+}
+
+impl Drop for DispatchWorkerPool {
+    fn drop(&mut self) {
+        // Dropping idle senders wakes idle workers; busy workers already hold
+        // only a Weak pool reference and retire after their current work.
+        // The reaper retains joins and slots until those threads fully exit.
+        self.reaper.close();
+    }
+}
+
+fn dispatch_worker_pool() -> &'static Arc<DispatchWorkerPool> {
+    static POOL: OnceLock<Arc<DispatchWorkerPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        DispatchWorkerPool::new(MAX_CONCURRENT_DISPATCHES as usize, Duration::from_secs(30))
+    })
+}
+
 fn spawn_dispatch_thread<T, F>(
     method: String,
     cancel: DispatchCancel,
     shared_permit: SharedPermit,
+    blocking_pool: Option<&Arc<DispatchWorkerPool>>,
     work: F,
 ) -> Result<DispatchThreadReceiver<T>, McpError>
 where
     T: Send + 'static,
     F: FnOnce(DispatchCancel) -> Result<T, McpError> + Send + 'static,
 {
-    // Do not use asupersync::runtime::spawn_blocking here: under a current Cx
-    // with no blocking-pool handle it deliberately runs inline, which prevents
-    // the timeout wrapper from being polled.
+    // Always use an off-thread lane. The generic spawn_blocking helper can
+    // execute inline, preventing the request's timeout from being polled.
     let state = Arc::new(Mutex::new(DispatchThreadState {
         result: None,
         waker: None,
     }));
-    let worker_state = Arc::clone(&state);
-    let worker_permit = Arc::clone(&shared_permit);
-    let worker_method = method.clone();
+    // Acquire both guards before submission. A rejected or discarded closure
+    // must release admission even though its worker body never starts.
+    let worker_permit = SharedPermitGuard(Arc::clone(&shared_permit));
+    let mut completion = DispatchThreadCompletion {
+        state: Some(Arc::clone(&state)),
+        method: method.clone(),
+    };
+    let worker = move || {
+        let _permit_guard = worker_permit;
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A request may time out before its assigned worker starts.
+            // Cancelled work must not begin a late database mutation.
+            cancel.check()?;
+            work(cancel)
+        })) {
+            Ok(result) => result,
+            Err(payload) => Err(dispatch_panic_error(&completion.method, payload.as_ref())),
+        };
+        completion.finish(result);
+    };
 
-    let spawn_result = std::thread::Builder::new()
-        .name("dispatch-blocking".into())
-        .stack_size(mcp_agent_mail_core::worker_stack_size())
-        .spawn(move || {
-            let _permit_guard = SharedPermitGuard(worker_permit);
-            let result =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(cancel))) {
-                    Ok(result) => result,
-                    Err(payload) => Err(dispatch_panic_error(&worker_method, payload.as_ref())),
-                };
-            let waker = {
-                let mut state = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                state.result = Some(result);
-                state.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        });
+    let spawn_result = if let Some(pool) = blocking_pool {
+        // Reuse both the OS thread and FastMCP's per-thread bridge (GH#417).
+        pool.spawn(Box::new(worker))
+    } else {
+        mcp_agent_mail_core::worker_thread("dispatch-blocking")
+            .spawn(worker)
+            .map(|_| ())
+    };
 
     match spawn_result {
-        Ok(_) => Ok(DispatchThreadReceiver { state }),
+        Ok(()) => Ok(DispatchThreadReceiver { state }),
         Err(err) => {
             drop(
                 shared_permit
@@ -7233,10 +7825,12 @@ where
                     .unwrap_or_else(|e| e.into_inner())
                     .take(),
             );
-            Err(McpError::new(
-                McpErrorCode::InternalError,
-                format!("Failed to spawn blocking dispatch thread for {method}: {err}"),
-            ))
+            let message = if err.kind() == std::io::ErrorKind::WouldBlock {
+                err.to_string()
+            } else {
+                format!("Failed to spawn blocking dispatch thread for {method}: {err}")
+            };
+            Err(McpError::new(McpErrorCode::InternalError, message))
         }
     }
 }
@@ -7257,6 +7851,7 @@ where
         method.clone(),
         cancel.clone(),
         Arc::clone(&shared_permit),
+        Some(dispatch_worker_pool()),
         work,
     )?;
     let mut cancellation_guard = DispatchCancellationGuard {
@@ -7702,8 +8297,12 @@ fn atc_status_consumes_cooldown(status: &str) -> bool {
                 | "suppressed:agent_capacity"
                 | "suppressed:conflict_capacity"
                 | "suppressed:agent_coverage_unavailable"
+                | ATC_KILL_SWITCH_STATUS
         )
 }
+
+/// An operator stopped ATC after the action was decided and before it began.
+const ATC_KILL_SWITCH_STATUS: &str = "suppressed:kill_switch_active";
 
 const ATC_QUEUE_BACKPRESSURE_STATUS: &str = "throttled:pending_queue_capacity";
 
@@ -8085,39 +8684,28 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
         decision.action.clone(),
         decision.posterior.clone(),
         decision.expected_loss,
-        decision.evidence_summary.clone(),
+        effect_kind.to_string(),
         decision.calibration_healthy,
         decision.safe_mode_active,
     )
     .features(build_atc_feature_vector(&decision, effect_kind))
     .context(serde_json::json!({
-        "action_family": {
-            "kind": effect.kind.clone(),
-            "category": effect.category.clone(),
-        },
+        "effect_kind": effect_kind,
         "effect_semantics": {
-            "family": effect.semantics.family.clone(),
-            "risk_level": effect.semantics.risk_level.clone(),
-            "utility_model": effect.semantics.utility_model.clone(),
-            "operator_action": effect.semantics.operator_action.clone(),
-            "remediation": effect.semantics.remediation.clone(),
-            "escalation_policy": effect.semantics.escalation_policy.clone(),
-            "evidence_summary": effect.semantics.evidence_summary.clone(),
-            "cooldown_key": effect.semantics.cooldown_key.clone(),
             "cooldown_micros": effect.semantics.cooldown_micros,
             "requires_project": effect.semantics.requires_project,
             "ack_required": effect.semantics.ack_required,
             "high_risk_intervention": effect.semantics.high_risk_intervention,
-            "preconditions": effect.semantics.preconditions.clone(),
+            "precondition_count": effect.semantics.preconditions.len(),
         },
         "decision_timestamp_micros": decision.timestamp_micros,
-        "effect_id_raw": effect.effect_id.clone(),
         "policy_revision": effect.policy_revision,
         "explicit_message_present": atc_effect_has_explicit_message(effect),
-        "fallback_reason": decision.fallback_reason.clone(),
+        "fallback_used": decision.fallback_reason.is_some(),
     }));
-    if let Some(project_key) = effect.project_key.as_ref() {
-        builder = builder.project_key(project_key.clone());
+    if let Some(project_key) = effect.project_key.clone() {
+        // The slug, as in every other learning row: the store holds no paths.
+        builder = builder.project_key(normalize_project_value(project_key));
     }
     if let Some(policy_id) = effect
         .policy_id
@@ -8135,13 +8723,14 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
 fn append_atc_experience_for_effect(
     pool: &mcp_agent_mail_db::DbPool,
     effect: &atc::AtcEffectPlan,
+    decision_row: Result<ExperienceRow, String>,
 ) -> Result<ExperienceRow, String> {
     if !atc_durable_experience_store_writable(pool) {
         return Err("ATC durable experience store is disabled by runtime gate".to_string());
     }
 
     let started_at = Instant::now();
-    let row = match build_atc_experience_row(effect) {
+    let row = match decision_row {
         Ok(row) => row,
         Err(error) => {
             mcp_agent_mail_core::global_metrics()
@@ -8348,36 +8937,22 @@ fn atc_execution_capture(raw_status: &str) -> AtcExecutionCapture {
 fn atc_execution_context_patch(
     capture: &AtcExecutionCapture,
     execution_mode: &str,
-    raw_status: &str,
     ts_micros: i64,
 ) -> serde_json::Value {
-    let mut execution = serde_json::Map::from_iter([
-        (
-            "status".to_string(),
-            serde_json::Value::String(capture.snapshot_status.to_string()),
-        ),
-        (
-            "classification".to_string(),
-            serde_json::Value::String(capture.classification.to_string()),
-        ),
-        (
-            "mode".to_string(),
-            serde_json::Value::String(execution_mode.to_string()),
-        ),
-        (
-            "raw_status".to_string(),
-            serde_json::Value::String(bounded_atc_execution_detail(raw_status)),
-        ),
-        (
-            "captured_ts_micros".to_string(),
-            serde_json::Value::Number(ts_micros.into()),
-        ),
-    ]);
-    if let Some(detail) = capture.detail.as_ref() {
-        execution.insert(
-            "detail".to_string(),
-            serde_json::Value::String(detail.clone()),
-        );
+    let mode = match execution_mode {
+        "live" | "shadow" | "dry_run" | "off" => execution_mode,
+        _ => "unknown",
+    };
+    let mut execution = serde_json::json!({
+        "status": capture.snapshot_status,
+        "classification": capture.classification,
+        "mode": mode,
+        "captured_ts_micros": ts_micros,
+    });
+    if capture.state == ExperienceState::Executed {
+        // The sole success token is fixed. Other statuses can carry a
+        // diagnostic suffix intended only for the operator snapshot.
+        execution["raw_status"] = serde_json::json!("executed");
     }
     serde_json::json!({ "execution": execution })
 }
@@ -8406,11 +8981,34 @@ fn capture_atc_execution_result(
         return;
     };
 
-    let capture = atc_execution_capture(status);
+    if [status, execution_mode]
+        .into_iter()
+        .any(mcp_agent_mail_core::experience::contains_secret)
+    {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_derivation_error("transition_execution_result");
+        tracing::warn!(
+            event = "atc.content_rejected",
+            category = "execution_metadata",
+            "ATC execution rejected before lifecycle mutation"
+        );
+        return;
+    }
+    let mut capture = atc_execution_capture(status);
+    match &mut capture.non_execution_reason {
+        Some(NonExecutionReason::SafetyGate { gate_name, .. }) => {
+            *gate_name = capture.classification.into();
+        }
+        Some(NonExecutionReason::BudgetExhausted { budget_name, .. }) => {
+            *budget_name = capture.classification.into();
+        }
+        _ => {}
+    }
 
     // Validate and persist Planned → Dispatched → execution result atomically.
     // A rejected context or reason must not leave an intermediate state behind.
-    let context_patch = atc_execution_context_patch(&capture, execution_mode, status, ts_micros);
+    let context_patch = atc_execution_context_patch(&capture, execution_mode, ts_micros);
     let cx = runtime_request_cx(Budget::INFINITE);
     match block_on(mcp_agent_mail_db::queries::record_atc_execution_outcome(
         &cx,
@@ -8484,8 +9082,6 @@ fn resolve_reservation_experience(
         regret: Some(0.0),
         evidence: Some(serde_json::json!({
             "resolution_signal": "reservation_event_log",
-            "agent": experience.subject,
-            "project_key": project,
             "event_kind": label,
         })),
     })
@@ -8508,7 +9104,6 @@ fn atc_resolution_outcome_from_activity(
         regret: Some(0.0),
         evidence: Some(serde_json::json!({
             "resolution_signal": "agent_activity",
-            "agent": experience.subject,
             "activity_ts_micros": agent_active_since,
             "latency_micros": agent_active_since - resolution_anchor_micros,
         })),
@@ -8712,7 +9307,7 @@ fn sweep_open_experiences_with_before_message_mutation(
         }
 
         if let Some(candidate) = ack_overdue_candidate {
-            let outcome = build_ack_overdue_message_resolution(experience, candidate, now_micros);
+            let outcome = build_ack_overdue_message_resolution(candidate, now_micros);
             if !atc_resolution_content_is_valid(experience, &outcome, "ack_overdue_sweep") {
                 ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
                 continue;
@@ -8785,10 +9380,36 @@ fn sweep_open_experiences_with_before_message_mutation(
         } else {
             None
         };
-        let agent_active_since = atc::atc_agent_last_activity(&experience.subject).unwrap_or(0);
-        // General activity is indexed by agent name, which is only unique
-        // within a project. It cannot establish a reservation outcome: an
-        // unrelated same-name agent may have made the observed tool call.
+        // The engine's liveness history is indexed by bare agent name. Only
+        // the original project's canonical registration can supply outcome
+        // evidence; a same-name agent or a later replacement cannot certify
+        // this intervention. A failed read leaves the experience unchanged.
+        let agent_active_since =
+            if !reservation_related && let Some(project_key) = experience.project_key.as_deref() {
+                match block_on(mcp_agent_mail_db::queries::get_atc_agent_activity(
+                    &cx,
+                    pool,
+                    project_key,
+                    &experience.subject,
+                    experience.created_ts_micros,
+                )) {
+                    asupersync::Outcome::Ok(activity) => activity.unwrap_or(0),
+                    asupersync::Outcome::Err(error) => {
+                        mcp_agent_mail_core::global_metrics()
+                            .atc
+                            .record_derivation_error("sweep_agent_activity");
+                        tracing::debug!(
+                            experience_id = experience.experience_id,
+                            %error,
+                            "failed to read project-scoped activity for resolution sweep"
+                        );
+                        continue;
+                    }
+                    _ => continue,
+                }
+            } else {
+                0
+            };
         let activity_outcome = if reservation_related {
             None
         } else {
@@ -8856,9 +9477,8 @@ fn sweep_open_experiences_with_before_message_mutation(
             continue;
         }
 
-        // Check if the subject agent has been active since this effect was
-        // actually dispatched/executed. Agent activity is tracked by the
-        // ATC engine.
+        // Check whether the original project-scoped identity was active
+        // after this effect was actually dispatched/executed.
         if let Some(outcome) = activity_outcome {
             // Positive resolution: the agent showed activity after the
             // advisory/probe, indicating the decision was correct.
@@ -9196,7 +9816,10 @@ fn execute_atc_advisory_effect(
                 Some(effect.trace_id.clone()),
                 None,
                 Some(false),
-                Some(false),
+                // Follow the operator's contact setting, as ordinary senders
+                // do. No agent has a reason to approve ATC beforehand, so
+                // `Some(false)` had every deadlock notice refused.
+                None,
                 None,
                 None, // idempotency_key
             )
@@ -9263,6 +9886,48 @@ fn execute_atc_release_effect(
             .await
         })
         .map_err(|error| error.to_string())
+}
+
+/// Record and carry out one queued effect, unless an operator has stopped ATC.
+///
+/// One round can queue many effects and spend seconds on their mail, so the
+/// kill switch read at the start of the round says nothing about the later
+/// ones. The file is read again here, before the effect's ledger row and
+/// before its mail or reservation release. Shadow and dry-run effects change
+/// nothing and stay visible as such.
+fn execute_pending_atc_effect(
+    runtime: Option<&Runtime>,
+    executor_mode: AtcExecutorMode,
+    ensured_projects: &mut AtcExecutorProjectCache,
+    experience_pool: Option<&mcp_agent_mail_db::DbPool>,
+    effect: &mut atc::AtcEffectPlan,
+    decision_row: Option<Result<ExperienceRow, String>>,
+    append_attempted: &mut bool,
+) -> String {
+    if matches!(
+        executor_mode,
+        AtcExecutorMode::Canary | AtcExecutorMode::Live
+    ) {
+        atc::refresh_kill_switch();
+        if atc::atc_kill_switch_active() {
+            atc::withdraw_stopped_notification(effect);
+            return ATC_KILL_SWITCH_STATUS.to_string();
+        }
+    }
+    if let Some(pool) = experience_pool
+        && let Some(row) = decision_row
+    {
+        *append_attempted = true;
+        match append_atc_experience_for_effect(pool, effect, row) {
+            Ok(experience) => effect.experience_id = Some(experience.experience_id),
+            Err(error) => tracing::warn!(
+                decision_id = effect.decision_id,
+                %error,
+                "failed to append ATC experience"
+            ),
+        }
+    }
+    execute_atc_effect(runtime, executor_mode, ensured_projects, effect)
 }
 
 fn execute_atc_effect(
@@ -9565,7 +10230,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     /// Refresh durable ATC population state once per minute to avoid cold-start
     /// emptiness and to absorb agents registered outside the current process.
     const ATC_POPULATION_SYNC_INTERVAL_MICROS: i64 = 60_000_000;
-    let mut pending_effects: VecDeque<atc::AtcEffectPlan> = VecDeque::new();
+    let mut pending_effects = VecDeque::new();
     let mut pending_effect_keys: HashSet<String> = HashSet::new();
     let mut atc_resolution_tick_counter: u64 = 0;
     let mut executor_registered_projects = AtcExecutorProjectCache::default();
@@ -9639,33 +10304,20 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
         // execute effects.  Shadow and DryRun modes suppress all real actions,
         // so recording experiences for them generates write churn without any
         // learning value.
-        for mut effect in new_effects {
-            if durable_writes_enabled {
-                if let Some(pool) = atc_db_pool.as_ref() {
-                    match append_atc_experience_for_effect(pool, &effect) {
-                        Ok(experience) => {
-                            effect.experience_id = Some(experience.experience_id);
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                decision_id = effect.decision_id,
-                                %error,
-                                "failed to append ATC experience"
-                            );
-                        }
-                    }
-                }
-            }
+        for effect in new_effects {
             let effect_key = atc_effect_semantic_key(&effect);
             if pending_effect_keys.insert(effect_key) {
                 // Enforce backpressure: if the queue is full, drop the oldest
                 // pending effect to make room. This prevents unbounded memory
                 // growth under sustained alert conditions.
                 while pending_effects.len() >= MAX_PENDING_EFFECTS {
-                    if let Some(dropped) = pending_effects.pop_front() {
+                    if let Some((dropped, _)) = pending_effects.pop_front() {
                         let dropped_key = atc_effect_semantic_key(&dropped);
                         pending_effect_keys.remove(&dropped_key);
-                        if durable_writes_enabled && let Some(pool) = atc_db_pool.as_ref() {
+                        if durable_writes_enabled
+                            && dropped.experience_id.is_some()
+                            && let Some(pool) = atc_db_pool.as_ref()
+                        {
                             capture_atc_execution_result(
                                 pool,
                                 dropped.experience_id,
@@ -9694,34 +10346,47 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         );
                     }
                 }
-                pending_effects.push_back(effect);
+                // Retain the deciding ledger evidence while it is still available.
+                // Queue pressure or duplicate proposals must never create DB rows.
+                let decision_row = (durable_writes_enabled && effect.experience_id.is_none())
+                    .then(|| build_atc_experience_row(&effect));
+                pending_effects.push_back((effect, decision_row));
             }
         }
 
         cooldowns.prune(now_micros);
         let mut processed_this_tick = 0_usize;
         while processed_this_tick < ATC_OPERATOR_ACTION_CAPACITY {
-            let Some(effect) = pending_effects.pop_front() else {
+            let Some((mut effect, decision_row)) = pending_effects.pop_front() else {
                 break;
             };
             let cooldown_key = atc_effect_semantic_key(&effect);
             pending_effect_keys.remove(&cooldown_key);
+            let family = effect.semantics.family.clone();
+            let mut append_attempted = false;
             let status = cooldowns.execute(
                 &cooldown_key,
-                &effect.semantics.family,
+                &family,
                 effect.semantics.cooldown_micros,
                 now_micros,
                 || {
-                    execute_atc_effect(
+                    execute_pending_atc_effect(
                         executor_runtime.as_ref(),
                         executor_mode,
                         &mut executor_registered_projects,
-                        &effect,
+                        atc_db_pool.as_ref().filter(|_| durable_writes_enabled),
+                        &mut effect,
+                        decision_row,
+                        &mut append_attempted,
                     )
                 },
             );
             // Capture execution result into durable experience store (br-0qt6e.2.2).
-            if durable_writes_enabled && let Some(pool) = atc_db_pool.as_ref() {
+            if durable_writes_enabled
+                && status != ATC_KILL_SWITCH_STATUS
+                && (append_attempted || effect.experience_id.is_some())
+                && let Some(pool) = atc_db_pool.as_ref()
+            {
                 capture_atc_execution_result(
                     pool,
                     effect.experience_id,
@@ -9732,6 +10397,15 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
             }
             let execution =
                 atc_execution_snapshot(now_micros, &effect, executor_mode.as_str(), &status);
+            if execution.status == "failed" {
+                tracing::warn!(
+                    effect_kind = %execution.kind,
+                    agent = %execution.agent,
+                    project = execution.project_key.as_deref().unwrap_or("-"),
+                    detail = execution.status_detail.as_deref().unwrap_or("-"),
+                    "ATC could not carry out an action"
+                );
+            }
             record_atc_operator_execution(
                 &mut recent_executions,
                 &mut recent_actions,
@@ -9753,6 +10427,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
             }
         }
         if durable_writes_enabled
+            && !atc::atc_kill_switch_active()
             && let Some(pool) = atc_db_pool.as_ref()
             && now_micros >= next_rollup_refresh_micros
         {
@@ -11457,16 +12132,15 @@ fn render_dashboard_frame(
         return;
     }
 
+    let tp = tui_theme::TuiThemePalette::current();
     let header_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(218, 244, 255))
-        .bg(ftui::PackedRgba::rgb(12, 36, 84))
+        .fg(tp.tab_active_fg)
+        .bg(tp.tab_active_bg)
         .bold();
-    let card_style = ftui::Style::default().fg(ftui::PackedRgba::rgb(222, 231, 255));
-    let title_style = ftui::Style::default().fg(ftui::PackedRgba::rgb(144, 205, 255));
-    let warn_style = ftui::Style::default().fg(ftui::PackedRgba::rgb(255, 184, 108));
-    let good_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(116, 255, 177))
-        .bold();
+    let card_style = ftui::Style::default().fg(tp.text_primary);
+    let title_style = ftui::Style::default().fg(tp.panel_title_fg);
+    let warn_style = ftui::Style::default().fg(tp.severity_warn);
+    let good_style = ftui::Style::default().fg(tp.severity_ok).bold();
 
     let rows = Flex::vertical()
         .constraints([
@@ -11566,9 +12240,7 @@ fn render_dashboard_frame(
         ]),
     ];
     // Apply highlight style to changed rows (br-1m6a.7)
-    let highlight_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(120, 255, 180))
-        .bold();
+    let highlight_style = good_style;
     let db_rows: Vec<Row> = db_rows
         .into_iter()
         .enumerate()
@@ -11583,13 +12255,12 @@ fn render_dashboard_frame(
 
     // Breathing glow on header: use phase to modulate header brightness
     let glow = (phase * std::f32::consts::TAU).sin().mul_add(0.5, 0.5) * 0.3;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let hdr_r = (144.0 + glow * 80.0).min(255.0) as u8;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let hdr_g = (205.0 + glow * 40.0).min(255.0) as u8;
-    let hdr_b = 255u8;
     let animated_title_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(hdr_r, hdr_g, hdr_b))
+        .fg(tui_theme::lerp_color(
+            tp.panel_title_fg,
+            tp.text_primary,
+            glow,
+        ))
         .bold();
 
     let table = Table::new(
@@ -12271,6 +12942,28 @@ struct JwksCacheEntry {
     jwks: Arc<JwkSet>,
 }
 
+/// Owns the refresh flag across every exit, including cancellation while the
+/// network future is pending. A concurrent forced/bootstrap fetch that did not
+/// acquire the flag must never release another request's refresh.
+struct JwksRefreshGuard<'a> {
+    refreshing: &'a AtomicBool,
+}
+
+impl<'a> JwksRefreshGuard<'a> {
+    fn try_acquire(refreshing: &'a AtomicBool) -> Option<Self> {
+        refreshing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self { refreshing })
+    }
+}
+
+impl Drop for JwksRefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.refreshing.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug)]
 enum RateLimitRedisState {
     Disabled,
@@ -12297,6 +12990,8 @@ struct HttpState {
     web_root: Option<static_files::WebRoot>,
     /// Reused snapshot state for `/mail/ws-state` polling when no live TUI is active.
     ws_state_fallback: Arc<tui_bridge::TuiSharedState>,
+    /// Only the supervisor's actual TUI has a worker that publishes DB readiness.
+    startup_tui: Option<Arc<tui_bridge::TuiSharedState>>,
     request_diagnostics: Arc<HttpRequestRuntimeDiagnostics>,
     /// Aggregates the failed-request WARN for repeated 401/404 probes.
     probe_rejection_log: HttpProbeRejectionLog,
@@ -12451,6 +13146,7 @@ impl HttpState {
         config: mcp_agent_mail_core::Config,
         request_diagnostics: Arc<HttpRequestRuntimeDiagnostics>,
         health_refresh_runtime: Option<RuntimeHandle>,
+        startup_tui: Option<Arc<tui_bridge::TuiSharedState>>,
     ) -> Self {
         let handler = Arc::new(HttpRequestHandler::with_config(HttpHandlerConfig {
             base_path: config.http_path.clone(),
@@ -12495,6 +13191,7 @@ impl HttpState {
             jwks_refreshing: AtomicBool::new(false),
             web_root,
             ws_state_fallback,
+            startup_tui,
             request_diagnostics,
             probe_rejection_log: HttpProbeRejectionLog::default(),
             http_sessions: http_sessions::HttpSessionRegistry::default(),
@@ -12507,7 +13204,9 @@ impl HttpState {
 
     fn startup_initialization_active(&self, reason: &str) -> bool {
         match reason {
-            "database_initializing" => STARTUP_DATABASE_INITIALIZERS.load(Ordering::Acquire) > 0,
+            "database_initializing" | "database_initialization_failed" => {
+                STARTUP_DATABASE_INITIALIZERS.load(Ordering::Acquire) > 0
+            }
             "database_probe_failed" => {
                 // Initial lexical rebuilding can consume the constrained
                 // CPU/I/O budget before a source proof exists. A timed-out
@@ -12526,6 +13225,11 @@ impl HttpState {
             }
             _ => false,
         }
+    }
+
+    /// Whether [`Self::mail_readiness`] would start a new probe now.
+    fn mail_readiness_refresh_is_due(&self) -> bool {
+        lock_mutex(&self.mail_readiness).refresh_is_due()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -12576,8 +13280,14 @@ impl HttpState {
         } else {
             // Health never starts migrations or recovery on a request thread.
             // Startup owns initialization through the existing SqliteInitGate.
-            mcp_agent_mail_db::get_cached_pool(&db_config)
-                .filter(mcp_agent_mail_db::DbPool::is_initialized)
+            match mcp_agent_mail_db::get_cached_pool(&db_config) {
+                Some(pool) if pool.is_initialized() => Some(pool),
+                // Waiting does not end this one: its reason is in health_check.
+                Some(pool) if pool.initialization_failure().is_some() => {
+                    return unavailable("database_initialization_failed");
+                }
+                _ => None,
+            }
         };
         let Some(pool) = pool else {
             return unavailable("database_initializing");
@@ -12590,11 +13300,7 @@ impl HttpState {
                 cache.sample = None;
                 cache.last_attempt = None;
             }
-            let refresh = self.health_refresh_scheduler.is_some()
-                && !cache.refreshing
-                && cache
-                    .last_attempt
-                    .is_none_or(|attempt| attempt.elapsed() >= MAIL_READINESS_REFRESH_INTERVAL);
+            let refresh = self.health_refresh_scheduler.is_some() && cache.refresh_is_due();
             if refresh {
                 cache.refreshing = true;
             }
@@ -12936,11 +13642,20 @@ impl HttpState {
         };
 
         let http_req = to_mcp_http_request(&req, &effective_path);
-        let json_rpc = match self.handler.parse_request(&http_req) {
+        let parsed = if has_raw_value_key(&http_req.body) {
+            Err((
+                fastmcp_transport::http::HttpStatus::BAD_REQUEST,
+                "JSON object key reserved by the server's JSON parser".to_string(),
+            ))
+        } else {
+            self.handler
+                .parse_request(&http_req)
+                .map_err(|err| (http_error_status(&err), err.to_string()))
+        };
+        let json_rpc = match parsed {
             Ok(req) => req,
-            Err(err) => {
-                let status = http_error_status(&err);
-                let resp = self.handler.error_response(status, &err.to_string());
+            Err((status, message)) => {
+                let resp = self.handler.error_response(status, &message);
                 return to_http1_response(
                     resp,
                     self.cors_origin(&req),
@@ -12958,18 +13673,34 @@ impl HttpState {
             return resp;
         }
 
-        let transport_auth = self
-            .verified_transport_auth_context_with_cx(&auth_cx, &req)
-            .await;
         let json_rpc = inject_tmux_pane_header(json_rpc, &req);
-        let (session_state, new_session_id) = self.resolve_mcp_session(&req, &json_rpc);
-        let response = self
-            .dispatch_with_session(json_rpc, session_state, transport_auth)
-            .await
-            .map_or_else(
-                || HttpResponse::new(fastmcp_transport::http::HttpStatus::ACCEPTED),
-                |resp| HttpResponse::ok().with_json(&resp),
-            );
+        let (session_state, initializing) = match self.resolve_mcp_session(&req, &json_rpc) {
+            Ok(session) => session,
+            Err(error) => return self.error_response(&req, error.status(), error.message()),
+        };
+        let pending_session = session_state.clone().filter(|_| initializing);
+        let response = self.dispatch_with_session(json_rpc, session_state).await;
+        // A session is established only by a successful InitializeResult.
+        // Failed initialization must neither evict another client's identity
+        // nor hand this client a session whose handshake never completed.
+        let new_session_id = if response
+            .as_ref()
+            .is_some_and(|response| response.error.is_none() && response.result.is_some())
+            && let Some(state) = pending_session
+        {
+            let principal = http_sessions::principal_digest(header_value(&req, "authorization"));
+            let Some((id, _)) = self.http_sessions.create_with_state(principal, state) else {
+                let error = http_sessions::SessionResolutionError::Unavailable;
+                return self.error_response(&req, error.status(), error.message());
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let response = response.map_or_else(
+            || HttpResponse::new(fastmcp_transport::http::HttpStatus::ACCEPTED),
+            |resp| HttpResponse::ok().with_json(&resp),
+        );
 
         let mut out = to_http1_response(
             response,
@@ -12993,25 +13724,39 @@ impl HttpState {
     /// starts a session whose id is returned to the client; any other request
     /// joins the live session named by its `Mcp-Session-Id` header, provided
     /// it carries the same authorization the session was created under.
-    /// Otherwise the request is stateless, exactly as with the feature off.
+    /// An explicit but unavailable session is an HTTP 404, never a stateless
+    /// fallback that loses actor restrictions. Headerless non-initialization
+    /// requests retain the trusted-local behavior of this opt-in feature.
     fn resolve_mcp_session(
         &self,
         req: &Http1Request,
         request: &JsonRpcRequest,
-    ) -> (Option<SessionState>, Option<String>) {
+    ) -> Result<(Option<SessionState>, bool), http_sessions::SessionResolutionError> {
+        use http_sessions::SessionResolutionError;
+
         if !self.config.messaging_session_identity {
-            return (None, None);
+            return Ok((None, false));
         }
         let principal = http_sessions::principal_digest(header_value(req, "authorization"));
-        if request.method == "initialize" {
-            return self
+        if let Some(id) = header_value(req, http_sessions::MCP_SESSION_ID_HEADER) {
+            let state = self
                 .http_sessions
-                .create(principal)
-                .map_or((None, None), |(id, state)| (Some(state), Some(id)));
+                .lookup(id, principal)
+                .ok_or(SessionResolutionError::NotFound)?;
+            if request.method == "initialize" {
+                // Never replace a session's bound identity merely because an
+                // existing client repeats initialize with its current header.
+                return Err(SessionResolutionError::AlreadyInitialized);
+            }
+            return Ok((Some(state), false));
         }
-        let state = header_value(req, http_sessions::MCP_SESSION_ID_HEADER)
-            .and_then(|id| self.http_sessions.lookup(id, principal));
-        (state, None)
+        if request.method == "initialize" {
+            if request.id.is_none() {
+                return Err(SessionResolutionError::InitializationRequiresRequest);
+            }
+            return Ok((Some(SessionState::new()), true));
+        }
+        Ok((None, false))
     }
 
     fn emit_http_request_log(
@@ -13750,14 +14495,30 @@ to skip auth for local requests.</p>
     }
 
     async fn fetch_jwks_with_cx(&self, cx: &Cx, url: &str, force: bool) -> Result<Arc<JwkSet>, ()> {
+        self.fetch_jwks_with_body(force, async {
+            if let Some(body) = fetch_plain_http_body_blocking(url, JWKS_FETCH_TIMEOUT)? {
+                return Ok(body);
+            }
+            let fut = Box::pin(self.jwks_http_client.send_get(cx, url));
+            let Ok(Ok(resp)) = timeout(wall_now(), JWKS_FETCH_TIMEOUT, fut).await else {
+                return Err(());
+            };
+            if resp.status != 200 {
+                return Err(());
+            }
+            Ok(resp.body)
+        })
+        .await
+    }
+
+    async fn fetch_jwks_with_body(
+        &self,
+        force: bool,
+        fetch_body: impl std::future::Future<Output = Result<Vec<u8>, ()>>,
+    ) -> Result<Arc<JwkSet>, ()> {
         // Fast path: return cached value if still fresh.
-        if force {
-            let _ = self.jwks_refreshing.compare_exchange(
-                false,
-                true,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            );
+        let refresh_guard = if force {
+            JwksRefreshGuard::try_acquire(&self.jwks_refreshing)
         } else {
             let cached = self
                 .jwks_cache
@@ -13770,39 +14531,19 @@ to skip auth for local requests.</p>
                 }
                 // Stale-while-revalidate: if another task is already refreshing,
                 // serve the stale cached value instead of stampeding.
-                if self
-                    .jwks_refreshing
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_err()
-                {
+                let guard = JwksRefreshGuard::try_acquire(&self.jwks_refreshing);
+                if guard.is_none() {
                     return Ok(entry.jwks);
                 }
-                // We won the CAS — proceed to refresh below.
+                guard
             } else {
-                // No cached entry at all — acquire the refresh lock.
-                let _ = self.jwks_refreshing.compare_exchange(
-                    false,
-                    true,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                );
+                // Cold starts still fetch even when another bootstrap is pending.
+                JwksRefreshGuard::try_acquire(&self.jwks_refreshing)
             }
-        }
+        };
 
         let result = async {
-            let body = if let Some(body) = fetch_plain_http_body_blocking(url, JWKS_FETCH_TIMEOUT)?
-            {
-                body
-            } else {
-                let fut = Box::pin(self.jwks_http_client.send_get(cx, url));
-                let Ok(Ok(resp)) = timeout(wall_now(), JWKS_FETCH_TIMEOUT, fut).await else {
-                    return Err(());
-                };
-                if resp.status != 200 {
-                    return Err(());
-                }
-                resp.body
-            };
+            let body = fetch_body.await?;
             let jwks: JwkSet = serde_json::from_slice(&body).map_err(|_| ())?;
             let jwks = Arc::new(jwks);
 
@@ -13820,8 +14561,9 @@ to skip auth for local requests.</p>
         }
         .await;
 
-        // Always release the refresh lock.
-        self.jwks_refreshing.store(false, Ordering::Release);
+        // Drop releases only a flag acquired by this request. The same guard
+        // also releases it if this future is dropped at the network await.
+        drop(refresh_guard);
 
         // GH#221 stale-on-error: a failed refresh must serve the stale cached
         // key set (when one exists) rather than surfacing `Err`. Returning
@@ -14013,30 +14755,6 @@ to skip auth for local requests.</p>
         Ok(JwtContext { roles, sub })
     }
 
-    /// Return only authentication facts verified by the outer HTTP transport.
-    ///
-    /// Localhost bypass and an auth-disabled listener intentionally remain
-    /// anonymous. Static bearer tokens prove authentication but carry no
-    /// subject; JWTs preserve their verified subject when one is present.
-    async fn verified_transport_auth_context_with_cx(
-        &self,
-        cx: &Cx,
-        req: &Http1Request,
-    ) -> Option<fastmcp::AuthContext> {
-        if self.has_expected_bearer_header(req) {
-            return Some(fastmcp::AuthContext::anonymous());
-        }
-        if !self.config.http_jwt_enabled {
-            return None;
-        }
-
-        let jwt = self.decode_jwt_with_cx(cx, req).await.ok()?;
-        Some(jwt.sub.map_or_else(
-            fastmcp::AuthContext::anonymous,
-            fastmcp::AuthContext::with_subject,
-        ))
-    }
-
     async fn rate_limit_redis_client(&self, cx: &Cx) -> Option<Arc<RedisClient>> {
         let url = {
             let guard = self
@@ -14064,6 +14782,11 @@ to skip auth for local requests.</p>
                 Some(client)
             }
             Err(err) => {
+                // Cancellation belongs to this request, not the shared Redis
+                // backend. A later live request must still be able to initialize it.
+                if cx.checkpoint().is_err() {
+                    return None;
+                }
                 tracing::debug!(
                     error = %err,
                     "rate limit redis init failed; falling back to memory"
@@ -14078,39 +14801,56 @@ to skip auth for local requests.</p>
         }
     }
 
-    async fn consume_rate_limit(&self, key: &str, per_minute: u32, burst: u32) -> bool {
+    async fn consume_rate_limit_with_cx(
+        &self,
+        cx: &Cx,
+        key: &str,
+        per_minute: u32,
+        burst: u32,
+    ) -> Result<bool, ()> {
+        // Auth and admission share one request budget. Creating a new context
+        // here would restart that budget and discard cancellation from auth.
+        cx.checkpoint().map_err(|_| ())?;
         if per_minute == 0 {
-            return true;
+            return Ok(true);
         }
         // Tool names and JWT subjects are supplied by clients. Bound retained
         // keys before either backend allocates its own copy; truncating them
         // would merge unrelated clients' quotas.
         if key.len() > RATE_LIMIT_MAX_KEY_BYTES {
-            return false;
+            return Ok(false);
         }
 
         let now = rate_limit_now();
-        let budget = if self.request_timeout_secs == 0 {
-            Budget::INFINITE
-        } else {
-            // Use wall_now() + duration for a RELATIVE deadline, not an absolute epoch time.
-            let deadline = wall_now() + std::time::Duration::from_secs(self.request_timeout_secs);
-            Budget::new().with_deadline(deadline)
-        };
-        let cx = runtime_request_cx(budget);
+        let redis = self.rate_limit_redis_client(cx).await;
+        cx.checkpoint().map_err(|_| ())?;
 
-        let redis = self.rate_limit_redis_client(&cx).await;
-
-        if let Some(redis) = redis
-            && let Ok(allowed) =
-                consume_rate_limit_redis(&cx, &redis, key, per_minute, burst, now).await
-        {
-            return allowed;
+        if let Some(redis) = redis {
+            let consume = consume_rate_limit_redis(cx, &redis, key, per_minute, burst, now);
+            let started = wall_now();
+            let budget = cx.budget();
+            let result = if budget.deadline.is_some() {
+                // An elapsed deadline can also have no remaining duration;
+                // it must never select the unlimited-budget branch.
+                let remaining = budget.remaining_time(started).unwrap_or(Duration::ZERO);
+                // A silent socket need not wake to observe a Cx checkpoint.
+                // Arm a timer for only the budget left after authentication.
+                timeout(started, remaining, consume).await.map_err(|_| ())?
+            } else {
+                consume.await
+            };
+            // Request cancellation must never turn into a second admission
+            // attempt against the independent in-memory fallback quota.
+            cx.checkpoint().map_err(|_| ())?;
+            if let Ok(allowed) = result {
+                return Ok(allowed);
+            }
         }
         // A ready Redis client can keep failing commands for an entire outage.
         // Its fallback needs the same bounded retention as a memory-only server.
-        self.rate_limiter
-            .allow_memory(key, per_minute, burst, now, true)
+        Ok(self
+            .rate_limiter
+            .allow_memory(key, per_minute, burst, now, true))
     }
 
     #[cfg(test)]
@@ -14263,7 +15003,15 @@ to skip auth for local requests.</p>
             let endpoint = tool_name.as_deref().unwrap_or("*");
             let key = format!("{kind}:{endpoint}:{identity}");
 
-            let allowed = self.consume_rate_limit(&key, rpm, burst).await;
+            let Ok(allowed) = self.consume_rate_limit_with_cx(cx, &key, rpm, burst).await else {
+                return Some(self.jsonrpc_error_response(
+                    req,
+                    json_rpc,
+                    503,
+                    McpErrorCode::InternalError,
+                    "Request cancelled or timed out during rate limiting",
+                ));
+            };
             mcp_agent_mail_core::global_metrics()
                 .http
                 .record_rate_limit_check(allowed);
@@ -14283,12 +15031,8 @@ to skip auth for local requests.</p>
 
     /// Stateless dispatch (tests drive the dispatcher directly).
     #[cfg(test)]
-    async fn dispatch(
-        &self,
-        request: JsonRpcRequest,
-        transport_auth: Option<fastmcp::AuthContext>,
-    ) -> Option<JsonRpcResponse> {
-        self.dispatch_with_session(request, None, transport_auth).await
+    async fn dispatch(&self, request: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        self.dispatch_with_session(request, None).await
     }
 
     /// Dispatch one JSON-RPC request. `session` is the persistent state of the
@@ -14298,7 +15042,6 @@ to skip auth for local requests.</p>
         &self,
         request: JsonRpcRequest,
         session: Option<SessionState>,
-        transport_auth: Option<fastmcp::AuthContext>,
     ) -> Option<JsonRpcResponse> {
         // Upgrade self_ref to Arc so we can move into the 'static blocking closure.
         // This keeps ALL synchronous router/DB work off the async worker threads.
@@ -14315,13 +15058,7 @@ to skip auth for local requests.</p>
                     .spawn(|| {
                         let cx = self.request_cx();
                         let cancel = DispatchCancel::new();
-                        self.dispatch_inner_with_cx_and_auth(
-                            request,
-                            session,
-                            &cx,
-                            &cancel,
-                            transport_auth,
-                        )
+                        self.dispatch_inner_with_cx(request, session, &cx, &cancel)
                     })
                     .join()
                     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -14369,15 +15106,7 @@ to skip auth for local requests.</p>
             dispatch_cx,
             DispatchCancel::new(),
             Arc::new(Mutex::new(Some(permit))),
-            move |cancel| {
-                arc_self.dispatch_inner_with_cx_and_auth(
-                    request,
-                    session,
-                    &worker_cx,
-                    &cancel,
-                    transport_auth,
-                )
-            },
+            move |cancel| arc_self.dispatch_inner_with_cx(request, session, &worker_cx, &cancel),
         )
         .await;
 
@@ -14392,27 +15121,56 @@ to skip auth for local requests.</p>
     /// Synchronous stateless dispatch (tests drive the dispatcher directly).
     #[cfg(test)]
     fn dispatch_inner(&self, request: JsonRpcRequest) -> Result<serde_json::Value, McpError> {
-        self.dispatch_inner_with_auth(request, None)
-    }
-
-    fn dispatch_inner_with_auth(
-        &self,
-        request: JsonRpcRequest,
-        transport_auth: Option<fastmcp::AuthContext>,
-    ) -> Result<serde_json::Value, McpError> {
         let cx = self.request_cx();
         let cancel = DispatchCancel::new();
-        self.dispatch_inner_with_cx_and_auth(request, None, &cx, &cancel, transport_auth)
+        self.dispatch_inner_with_cx(request, None, &cx, &cancel)
+    }
+
+    /// The TUI binds before startup recovery completes. In particular, a strict
+    /// query-only checkout can bypass the migration gate and race that recovery.
+    /// Wait on the blocking dispatch worker, before opening any mailbox handles.
+    /// A completed failure still permits the tools' normal degraded read paths.
+    fn wait_for_mailbox_startup(
+        &self,
+        cx: &Cx,
+        cancel: &DispatchCancel,
+        budget: Duration,
+    ) -> Result<(), McpError> {
+        let Some(state) = self.startup_tui.as_ref() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let mut warmup = state.db_warmup_state();
+        loop {
+            dispatch_checkpoint(cx, cancel)?;
+            if state.is_shutdown_requested() {
+                return Err(dispatch_cancelled_error());
+            }
+            if warmup != tui_bridge::DbWarmupState::Pending {
+                return Ok(());
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            // Detach wakes all TUI waiters even if the warmup is still pending.
+            if remaining.is_zero() || state.is_headless_detach_requested() {
+                return Err(mcp_agent_mail_tools::tool_util::legacy_mcp_error(
+                    McpErrorCode::InternalError,
+                    "RESOURCE_BUSY",
+                    "Mailbox database is initializing. Retry shortly.",
+                    true,
+                    serde_json::json!({ "reason": "database_initializing" }),
+                ));
+            }
+            warmup = state.wait_for_db_warmup(remaining.min(Duration::from_millis(25)));
+        }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn dispatch_inner_with_cx_and_auth(
+    fn dispatch_inner_with_cx(
         &self,
         request: JsonRpcRequest,
         session_state: Option<SessionState>,
         cx: &Cx,
         cancel: &DispatchCancel,
-        transport_auth: Option<fastmcp::AuthContext>,
     ) -> Result<serde_json::Value, McpError> {
         let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         dispatch_checkpoint(cx, cancel)?;
@@ -14434,15 +15192,6 @@ to skip auth for local requests.</p>
             )
             .with_budget_ceiling(budget);
         let session_state = session_state.unwrap_or_default();
-        let auth_committed = transport_auth.map_or_else(
-            || request_ctx.commit_anonymous_auth(),
-            |auth| request_ctx.set_auth(auth),
-        );
-        if !auth_committed {
-            return Err(McpError::internal_error(
-                "request authentication admission could not be committed",
-            ));
-        }
 
         match request.method.as_str() {
             "initialize" => {
@@ -14466,6 +15215,9 @@ to skip auth for local requests.</p>
             "tools/call" => {
                 let mut params: fastmcp_protocol::CallToolParams = parse_params(request.params)?;
                 let tool_name = params.name.clone();
+                if tool_name != "health_check" {
+                    self.wait_for_mailbox_startup(cx, cancel, TUI_DEFERRED_WORKER_DB_GRACE)?;
+                }
 
                 if (tool_name == "send_message" || tool_name == "reply_message")
                     && let Some(arguments) = params.arguments.as_mut()
@@ -14656,23 +15408,14 @@ to skip auth for local requests.</p>
                     agent_hint.as_deref(),
                 );
 
-                // Record agent activity in the ATC engine for liveness tracking.
-                if let Some(ref agent) = agent_hint {
-                    atc::atc_observe_activity_with_project(
-                        agent,
-                        project_hint.as_deref(),
-                        mcp_agent_mail_core::timestamps::now_micros(),
-                    );
-                }
-
-                // Register agent in ATC on successful register_agent / macro_start_session.
-                if matches!(tool_name.as_str(), "register_agent" | "macro_start_session")
-                    && let Some(ref agent) = agent_hint
-                {
-                    let program =
-                        extract_arg_str(call_arguments.as_ref(), &["program"]).unwrap_or_default();
-                    atc::atc_register_agent_with_project(agent, &program, project_hint.as_deref());
-                }
+                record_atc_liveness_from_tool_result(
+                    &self.config,
+                    cx,
+                    &tool_name,
+                    call_arguments.as_ref(),
+                    &value,
+                    mcp_agent_mail_core::timestamps::now_micros(),
+                );
 
                 // Emit tool-call-end panel
                 if let Some(start) = call_start {
@@ -14725,6 +15468,11 @@ to skip auth for local requests.</p>
             }
             "resources/read" => {
                 let params: fastmcp_protocol::ReadResourceParams = parse_params(request.params)?;
+                if !params.uri.starts_with("resource://config/")
+                    && !params.uri.starts_with("resource://tooling/")
+                {
+                    self.wait_for_mailbox_startup(cx, cancel, TUI_DEFERRED_WORKER_DB_GRACE)?;
+                }
                 // Extract format from resource URI query params (TOON support)
                 let format_value = extract_format_from_uri(&params.uri);
                 dispatch_checkpoint(cx, cancel)?;
@@ -14942,9 +15690,12 @@ fn extract_arg_str(arguments: Option<&serde_json::Value>, keys: &[&str]) -> Opti
     None
 }
 
+/// The slug under which the mailbox stores a project named by its folder.
+/// `ensure_project` derives it the same way, so links to the folder and Git
+/// identity modes give the stored slug too.
 fn normalize_project_value(value: String) -> String {
     if std::path::Path::new(&value).is_absolute() {
-        mcp_agent_mail_db::queries::generate_slug(&value)
+        mcp_agent_mail_core::resolve_project_identity(&value).slug
     } else {
         value
     }
@@ -14972,6 +15723,163 @@ fn parse_call_tool_result_payload(call_result: &serde_json::Value) -> Option<ser
         }
     }
     None
+}
+
+struct AtcToolLivenessActor {
+    name: String,
+    registration: Option<(String, i64)>,
+}
+
+fn atc_tool_liveness_actor(
+    tool_name: &str,
+    call_args: Option<&serde_json::Value>,
+    call_result: &serde_json::Value,
+) -> Option<AtcToolLivenessActor> {
+    // A router-level Ok can still carry a failed tool result. Neither a failed
+    // registration nor a rejected request is evidence of agent activity.
+    if ["isError", "is_error"].iter().any(|field| {
+        call_result
+            .get(*field)
+            .is_some_and(|value| value.as_bool() != Some(false))
+    }) {
+        return None;
+    }
+    if matches!(
+        tool_name,
+        "register_agent" | "create_agent_identity" | "macro_start_session"
+    ) {
+        let payload = parse_call_tool_result_payload(call_result)?;
+        let agent = if tool_name == "macro_start_session" {
+            payload.get("agent")?
+        } else {
+            &payload
+        };
+        // Registration can generate, normalize, or adopt a name. The returned
+        // identity is authoritative; the optional request hint is not.
+        let name = agent.get("name")?.as_str()?.to_string();
+        let program = agent.get("program")?.as_str()?.to_string();
+        let project_id = json_i64_field(agent, "project_id").filter(|id| *id > 0)?;
+        return (!name.trim().is_empty()).then_some(AtcToolLivenessActor {
+            name,
+            registration: Some((program, project_id)),
+        });
+    }
+
+    // These fields identify the caller of each tool. The shared display hint
+    // also accepts inspection/contact targets and cannot establish liveness.
+    let fields: &[&str] = match tool_name {
+        "send_message" | "reply_message" => &["sender_name"],
+        "request_contact" => &["from_agent"],
+        "respond_contact" => &["to_agent"],
+        "macro_contact_handshake" => &["requester", "agent_name"],
+        "fetch_inbox"
+        | "fetch_inbox_events"
+        | "fetch_inbox_product"
+        | "mark_message_read"
+        | "mark_all_read"
+        | "acknowledge_message"
+        | "set_contact_policy"
+        | "file_reservation_paths"
+        | "release_file_reservations"
+        | "renew_file_reservations"
+        | "force_release_file_reservation"
+        | "check_file_reservation_conflicts"
+        | "acquire_build_slot"
+        | "renew_build_slot"
+        | "release_build_slot"
+        | "macro_prepare_thread"
+        | "macro_file_reservation_cycle" => &["agent_name"],
+        _ => return None,
+    };
+    let name = extract_arg_str(call_args, fields)?;
+    let name = mcp_agent_mail_core::models::normalize_agent_name(&name).unwrap_or(name);
+    (!name.trim().is_empty()).then_some(AtcToolLivenessActor {
+        name,
+        registration: None,
+    })
+}
+
+fn cached_atc_liveness_project(
+    config: &mcp_agent_mail_core::Config,
+    project_key: &str,
+) -> Option<mcp_agent_mail_db::ProjectRow> {
+    let project_key = project_key.trim();
+    if project_key.is_empty()
+        || project_key.len() > mcp_agent_mail_db::models::ATC_POPULATION_MAX_PROJECT_BYTES
+    {
+        return None;
+    }
+    let pool = mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_config(config))?;
+    let scope = pool.sqlite_identity_key();
+    let cache = mcp_agent_mail_db::cache::read_cache();
+    let project = if std::path::Path::new(project_key).is_absolute() {
+        cache.get_project_by_human_key_scoped(&scope, project_key)
+    } else {
+        cache.get_project_scoped(&scope, project_key)
+    }?;
+    // Only the already-resolved row supplies identity. Never turn a display
+    // slug, an unrelated generation's cache entry, or an unresolved path into
+    // a scope. A cache miss leaves durable population hydration responsible
+    // for the next observation; it does not add DB work to the caller's budget.
+    (project.id.is_some_and(|id| id > 0)
+        && !project.human_key.trim().is_empty()
+        && project.human_key.len() <= mcp_agent_mail_db::models::ATC_POPULATION_MAX_PROJECT_BYTES)
+        .then_some(project)
+}
+
+fn record_atc_liveness_from_tool_result(
+    config: &mcp_agent_mail_core::Config,
+    cx: &Cx,
+    tool_name: &str,
+    call_args: Option<&serde_json::Value>,
+    call_result: &serde_json::Value,
+    timestamp_micros: i64,
+) -> bool {
+    let request_is_live = || {
+        cx.checkpoint().is_ok()
+            && cx
+                .budget()
+                .deadline
+                .is_none_or(|deadline| wall_now() < deadline)
+    };
+    if timestamp_micros <= 0 || !request_is_live() || !atc::atc_enabled() {
+        return false;
+    }
+    let Some(actor) = atc_tool_liveness_actor(tool_name, call_args, call_result) else {
+        return false;
+    };
+    let Some(project_key) = extract_arg_str(
+        call_args,
+        &["project_key", "project", "human_key", "project_slug"],
+    ) else {
+        return false;
+    };
+    let Some(project) = cached_atc_liveness_project(config, &project_key) else {
+        return false;
+    };
+    if !request_is_live() {
+        return false;
+    }
+    if let Some((program, registered_project)) = actor.registration {
+        if project.id != Some(registered_project) {
+            return false;
+        }
+        // Keep admission and observation under one engine lock. A rejected
+        // registration must not fall through to activity's unknown-tool path.
+        atc::atc_sync_agent_snapshot(
+            &actor.name,
+            &program,
+            Some(&project.human_key),
+            timestamp_micros,
+        );
+    } else {
+        atc::atc_observe_activity_with_project(
+            &actor.name,
+            Some(&project.human_key),
+            timestamp_micros,
+        );
+    }
+    true
 }
 
 fn parse_text_payload_json(text: &str) -> Option<serde_json::Value> {
@@ -15236,12 +16144,77 @@ where
     })
 }
 
+// A credential scan cannot recognize ordinary prose. Check the complete
+// producer-specific shape before scheduling a write, including unexpected
+// fields that would otherwise ride along with valid counters.
+fn valid_hot_path_observation(row: &ExperienceRow, family: &str) -> bool {
+    if row.decision_class != family
+        || row.evidence_summary != family
+        || row.outcome.is_some()
+        || row.non_execution_reason.is_some()
+        || row.state != ExperienceState::Executed
+    {
+        return false;
+    }
+    let Some(context) = row.context.as_ref().and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let field = |key: &str| context.get(key).unwrap_or(&serde_json::Value::Null);
+    let slot = || {
+        context.get("slot").is_some_and(|value| {
+            value.is_null() || value.as_str().and_then(atc_slot_identifier).is_some()
+        })
+    };
+    let duration = |key| context.get(key).is_some_and(|v| v.is_null() || v.is_i64());
+    let message = || {
+        field("message_id").is_i64()
+            && field("thread_present").is_boolean()
+            && field("subject_hash").as_str().is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    };
+    match family {
+        "message_sent" => {
+            context.len() == 6
+                && message()
+                && field("recipient_count").is_u64()
+                && field("ack_required").is_boolean()
+                && matches!(
+                    field("importance").as_str(),
+                    Some("low" | "normal" | "urgent")
+                )
+        }
+        "message_received" => context.len() == 4 && message() && field("inbox_batch_size").is_u64(),
+        "build_slot_acquired" => {
+            context.len() == 4
+                && slot()
+                && duration("ttl_seconds")
+                && field("exclusive").is_boolean()
+                && field("conflict_count").is_u64()
+        }
+        "build_slot_renewed" => context.len() == 2 && slot() && duration("extend_seconds"),
+        "build_slot_released" => context.len() == 1 && slot(),
+        _ => false,
+    }
+}
+
 fn append_atc_hot_path_observation_row(
     pool: &mcp_agent_mail_db::DbPool,
     row: &ExperienceRow,
     observation_family: &str,
 ) {
     if !atc_durable_experience_store_writable(pool) {
+        return;
+    }
+    if !valid_hot_path_observation(row, observation_family) {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_derivation_error("hot_path_observation_content");
+        tracing::warn!(
+            event = "atc.content_rejected",
+            category = "observation_shape",
+            "ATC observation rejected before publication"
+        );
         return;
     }
     let started_at = Instant::now();
@@ -15259,38 +16232,30 @@ fn append_atc_hot_path_observation_row(
                 event = "atc.hot_path_observation.append",
                 observation_family,
                 experience_id = stored.experience_id,
-                decision_class = %stored.decision_class,
-                subject = %stored.subject,
-                project_slug = %atc_effect_project_slug(stored.project_key.as_deref()),
                 stratum = %stratum_key,
                 feature_vector_size,
                 latency_micros,
                 "ATC hot-path observation appended"
             );
         }
-        asupersync::Outcome::Err(error) => {
+        asupersync::Outcome::Err(_) => {
             mcp_agent_mail_core::global_metrics()
                 .atc
                 .record_derivation_error("hot_path_observation_append");
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_id = row.decision_id,
                 state = %row.state,
-                %error,
                 "failed to append ATC hot-path observation"
             );
         }
-        asupersync::Outcome::Cancelled(reason) => {
+        asupersync::Outcome::Cancelled(_) => {
             mcp_agent_mail_core::global_metrics()
                 .atc
                 .record_derivation_error("hot_path_observation_cancelled");
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_class = %row.decision_class,
-                subject = %row.subject,
-                reason = ?reason,
                 "ATC hot-path observation append cancelled"
             );
         }
@@ -15301,8 +16266,6 @@ fn append_atc_hot_path_observation_row(
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_class = %row.decision_class,
-                subject = %row.subject,
                 "ATC hot-path observation append panicked"
             );
         }
@@ -15351,7 +16314,7 @@ fn build_message_sent_observation_row(
         "MessageSent",
         vec![("observed".to_string(), 1.0)],
         0.0,
-        format!("observed send_message success for message {message_id}"),
+        "message_sent",
         calibration_healthy,
         safe_mode_active,
     )
@@ -15359,11 +16322,10 @@ fn build_message_sent_observation_row(
     .features(features)
     .context(serde_json::json!({
         "message_id": message_id,
-        "thread_id": thread_id,
-        "sender": from,
+        "thread_present": thread_id.is_some(),
         "recipient_count": recipients.len(),
         "ack_required": payload.get("ack_required").and_then(serde_json::Value::as_bool).unwrap_or(false),
-        "importance": payload.get("importance").and_then(serde_json::Value::as_str),
+        "importance": atc_ack_overdue_importance_tier(payload.get("importance").and_then(serde_json::Value::as_str)),
         "subject_hash": format!("{:016x}", stable_fnv1a64(subject.as_bytes())),
     }))
     .build(0, timestamp_micros);
@@ -15377,7 +16339,6 @@ fn build_message_received_observation_row(
     project: &str,
     message_id: i64,
     agent: &str,
-    from: &str,
     thread_id: Option<&str>,
     payload: &serde_json::Value,
     inbox_batch_size: usize,
@@ -15417,7 +16378,7 @@ fn build_message_received_observation_row(
         "MessageReceived",
         vec![("observed".to_string(), 1.0)],
         0.0,
-        format!("observed fetch_inbox receipt for message {message_id}"),
+        "message_received",
         calibration_healthy,
         safe_mode_active,
     )
@@ -15425,9 +16386,7 @@ fn build_message_received_observation_row(
     .features(features)
     .context(serde_json::json!({
         "message_id": message_id,
-        "thread_id": thread_id,
-        "agent": agent,
-        "from": from,
+        "thread_present": thread_id.is_some(),
         "inbox_batch_size": inbox_batch_size,
         "subject_hash": format!("{:016x}", stable_fnv1a64(subject.as_bytes())),
     }))
@@ -15463,6 +16422,18 @@ fn atc_build_slot_feature_vector(
 
 fn atc_build_slot_observation_numeric_id(namespace: &str, observation_key: &str) -> u64 {
     (stable_fnv1a64(format!("{namespace}:{observation_key}").as_bytes()) & (i64::MAX as u64)).max(1)
+}
+
+// The feature extension carries a numeric slot hash even for an arbitrary
+// caller-provided name. Only simple identifiers belong in the context.
+fn atc_slot_identifier(slot: &str) -> Option<&str> {
+    (!slot.is_empty()
+        && slot.len() <= 64
+        && slot
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && !mcp_agent_mail_core::experience::contains_secret(slot))
+    .then_some(slot)
 }
 
 fn build_slot_feature_ext(
@@ -15524,7 +16495,7 @@ fn build_build_slot_observation_row(
         action,
         vec![("observed".to_string(), 1.0)],
         0.0,
-        format!("observed {decision_class} for build slot {slot}"),
+        decision_class,
         calibration_healthy,
         safe_mode_active,
     )
@@ -15580,11 +16551,10 @@ fn record_acquire_build_slot_observation(
         .get("acquired_ts")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
-    let conflicts = payload
+    let conflict_count = payload
         .get("conflicts")
         .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(0, Vec::len);
     let observation_key = format!("build_slot_acquired:{project}:{slot}:{agent}:{acquired_ts}");
     if !claim_atc_build_slot_observation(&observation_key) {
         return;
@@ -15607,19 +16577,15 @@ fn record_acquire_build_slot_observation(
             branch,
             ttl_seconds,
             exclusive,
-            conflicts.len(),
+            conflict_count,
             &observation_key,
             "build_slot_acquired",
             "BuildSlotAcquired",
             serde_json::json!({
-                "slot": slot,
-                "branch": branch,
+                "slot": atc_slot_identifier(&slot),
                 "ttl_seconds": ttl_seconds,
                 "exclusive": exclusive,
-                "acquired_ts": granted.get("acquired_ts").and_then(serde_json::Value::as_str),
-                "expires_ts": granted.get("expires_ts").and_then(serde_json::Value::as_str),
-                "conflict_count": conflicts.len(),
-                "conflicts": conflicts,
+                "conflict_count": conflict_count,
             }),
             timestamp_micros,
         );
@@ -15675,9 +16641,8 @@ fn record_renew_build_slot_observation(
             "build_slot_renewed",
             "BuildSlotRenewed",
             serde_json::json!({
-                "slot": slot,
+                "slot": atc_slot_identifier(&slot),
                 "extend_seconds": extend_seconds,
-                "expires_ts": payload.get("expires_ts").and_then(serde_json::Value::as_str),
             }),
             timestamp_micros,
         );
@@ -15732,8 +16697,7 @@ fn record_release_build_slot_observation(
             "build_slot_released",
             "BuildSlotReleased",
             serde_json::json!({
-                "slot": slot,
-                "released_at": payload.get("released_at").and_then(serde_json::Value::as_str),
+                "slot": atc_slot_identifier(&slot),
             }),
             timestamp_micros,
         );
@@ -15752,6 +16716,9 @@ fn record_send_message_observation(
     else {
         return;
     };
+    // A delivery names its project by folder path. The other learning rows
+    // carry the slug, and the store is not meant to hold paths.
+    let project = normalize_project_value(project);
     let (from, thread_id) = match &sent_event {
         tui_events::MailEvent::MessageSent {
             from, thread_id, ..
@@ -15790,10 +16757,6 @@ fn record_fetch_inbox_message_observation(
     let Some(message_id) = json_i64_field(payload, "id") else {
         return;
     };
-    let from = payload
-        .get("from")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
     let thread_id = payload.get("thread_id").and_then(serde_json::Value::as_str);
     let normalized_thread = normalize_atc_thread_id(thread_id);
     let observation_key = format!("message_received:{project}:{message_id}:{agent}");
@@ -15807,7 +16770,6 @@ fn record_fetch_inbox_message_observation(
             project,
             message_id,
             agent,
-            from,
             normalized_thread,
             payload,
             inbox_batch_size,
@@ -16040,9 +17002,10 @@ fn build_message_outcome_resolution(
     agent: Option<&str>,
     project: Option<&str>,
     observed_ts_micros: i64,
-    note: &str,
-) -> ExperienceOutcome {
-    ExperienceOutcome {
+) -> Result<ExperienceOutcome, &'static str> {
+    // Reject sensitive request metadata before lookup or diagnostics, even
+    // though feedback only persists the typed tool and numeric correlation ID.
+    let mut outcome = ExperienceOutcome {
         observed_ts_micros,
         label: label.to_string(),
         correct: true,
@@ -16053,9 +17016,14 @@ fn build_message_outcome_resolution(
             "message_id": message_id,
             "agent": agent,
             "project": project,
-            "note": note,
         })),
-    }
+    };
+    outcome.validate_content()?;
+    outcome.evidence = Some(serde_json::json!({
+        "tool": tool_name,
+        "message_id": message_id,
+    }));
+    Ok(outcome)
 }
 
 const ACK_OVERDUE_WINDOW_URGENT_MICROS: i64 = 30 * 60 * 1_000_000;
@@ -16141,7 +17109,6 @@ fn ack_overdue_candidate_for_experience(
 }
 
 fn build_ack_overdue_message_resolution(
-    experience: &ExperienceRow,
     candidate: AckOverdueCandidate<'_>,
     observed_ts_micros: i64,
 ) -> ExperienceOutcome {
@@ -16154,12 +17121,9 @@ fn build_ack_overdue_message_resolution(
         evidence: Some(serde_json::json!({
             "tool": "ack_overdue_sweep",
             "message_id": candidate.message_id,
-            "agent": experience.subject,
-            "project": experience.project_key,
-            "importance": candidate.importance,
+            "importance": atc_ack_overdue_importance_tier(Some(candidate.importance)),
             "age_micros": candidate.age_micros,
             "attribution_window_micros": candidate.window_micros,
-            "note": "resolved message_sent experience after ack-overdue attribution window elapsed",
         })),
     }
 }
@@ -16207,28 +17171,29 @@ fn record_atc_message_outcome_with_before_mutation(
         return;
     };
 
-    let outcome = build_message_outcome_resolution(
+    let outcome = match build_message_outcome_resolution(
         target_label,
         tool_name,
         message_id,
         ctx.agent.as_deref(),
         ctx.project.as_deref(),
         mcp_agent_mail_db::now_micros(),
-        "message_outcome_signal",
-    );
-    if let Err(category) = outcome.validate_content() {
-        mcp_agent_mail_core::global_metrics()
-            .atc
-            .record_derivation_error("resolution_content_rejected");
-        tracing::warn!(
-            event = "atc.content_rejected",
-            api = "message_outcome",
-            state = "unfetched",
-            category,
-            "ATC message outcome rejected before lookup or diagnostics"
-        );
-        return;
-    }
+    ) {
+        Ok(outcome) => outcome,
+        Err(category) => {
+            mcp_agent_mail_core::global_metrics()
+                .atc
+                .record_derivation_error("resolution_content_rejected");
+            tracing::warn!(
+                event = "atc.content_rejected",
+                api = "message_outcome",
+                state = "unfetched",
+                category,
+                "ATC message outcome rejected before lookup or diagnostics"
+            );
+            return;
+        }
+    };
     let write_mode = atc_write_mode_label(&config);
     if config.atc_write_mode.is_shadow() {
         mcp_agent_mail_core::global_metrics()
@@ -17670,7 +18635,7 @@ fn readiness_check_quick(config: &mcp_agent_mail_core::Config) -> Result<(), Str
     };
 
     let conn = if is_memory {
-        mcp_agent_mail_db::GuardedReadOnlyConn::Franken(
+        mcp_agent_mail_db::GuardedReadOnlyConn::franken(
             DbConn::open_memory().map_err(|e| e.to_string())?,
         )
     } else {
@@ -17807,7 +18772,7 @@ fn readiness_check_request_path(config: &mcp_agent_mail_core::Config) -> Result<
     };
 
     let conn = if is_memory {
-        mcp_agent_mail_db::GuardedReadOnlyConn::Franken(
+        mcp_agent_mail_db::GuardedReadOnlyConn::franken(
             DbConn::open_memory().map_err(|e| e.to_string())?,
         )
     } else {
@@ -17865,19 +18830,6 @@ fn readiness_check_with_archive_reconcile(
             .map_err(|reconcile_error| {
                 format!("{error}; automatic archive-backed reconcile failed: {reconcile_error}")
             })?;
-            let rebound = DbConn::open_file(sqlite_path.to_string_lossy().as_ref()).map_err(
-            |rebind_error| {
-                format!(
-                    "{error}; archive-backed reconcile completed but runtime rebind failed: {rebind_error}"
-                )
-            },
-        )?;
-            rebound.query_sync("SELECT 1", &[]).map_err(|rebind_error| {
-            format!(
-                "{error}; archive-backed reconcile completed but runtime rebind probe failed: {rebind_error}"
-            )
-        })?;
-            mcp_agent_mail_db::close_db_conn(rebound, "readiness archive reconcile runtime rebind");
             *lock_mutex(&READINESS_SEMANTIC_CACHE) = (Instant::now(), None);
             readiness_check_quick(config).map_err(|post_error| {
                 format!(
@@ -18324,8 +19276,11 @@ fn readiness_check_with_integrity_and_startup_control(
                 "startup integrity quick-check skipped (schema fingerprint unchanged and cache is fresh)"
             );
         } else {
-            // Note: If we just recovered above, this is redundant but extremely fast and safe.
-            pool.run_startup_integrity_check()
+            // `prepare_http_startup` checked a private copy before anything
+            // opened the live family, and the checkout above has opened it
+            // since. What is left to check is the database as migrations and
+            // repairs left it, which another private copy would only check twice.
+            pool.run_periodic_integrity_check()
                 .map_err(|e| format!("startup integrity check failed: {e}"))?;
             checkpoint()?;
             // The guard's first cycle would repeat this quick-check at once; on
@@ -18390,7 +19345,6 @@ fn accepts_pane_id_header(tool_name: &str) -> bool {
             | "retire_agent"
             | "unretire_agent"
             | "deregister_agent"
-            | "sweep_stale_agents"
             | "macro_start_session"
             | "resolve_pane_identity"
     )
@@ -18404,7 +19358,7 @@ fn accepts_pane_id_header(tool_name: &str) -> bool {
 fn requires_lifecycle_auth(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "retire_agent" | "unretire_agent" | "deregister_agent" | "sweep_stale_agents"
+        "retire_agent" | "unretire_agent" | "deregister_agent"
     )
 }
 
@@ -18553,22 +19507,36 @@ fn classify_request(req: &JsonRpcRequest) -> (RequestKind, Option<String>) {
     (RequestKind::Other, None)
 }
 
+// Keep the Redis transition identical to RateLimitBucket::consume. Multiple
+// server processes can share a bucket while their clocks or policies differ;
+// elapsed time belongs to the stored policy, and an outstanding debit must
+// survive a policy change. Legacy two-field hashes retain their tokens and
+// timestamp, using the current policy until a complete policy is first stored.
 const RATE_LIMIT_REDIS_LUA: &str = r"local key = KEYS[1]
-local now = tonumber(ARGV[1])
+local requested_now = tonumber(ARGV[1])
 local rate = tonumber(ARGV[2])
-local burst = tonumber(ARGV[3])
-local state = redis.call('HMGET', key, 'tokens', 'ts')
+local burst = math.max(1, tonumber(ARGV[3]))
+local state = redis.call('HMGET', key, 'tokens', 'ts', 'rate', 'burst')
 local tokens = tonumber(state[1]) or burst
-local ts = tonumber(state[2]) or now
-local delta = now - ts
-tokens = math.min(burst, tokens + delta * rate)
+local ts = tonumber(state[2]) or requested_now
+local previous_rate = tonumber(state[3]) or rate
+local previous_burst = tonumber(state[4]) or burst
+local now = math.max(requested_now, ts)
+local refilled = math.min(previous_burst, tokens + (now - ts) * previous_rate)
+if refilled >= previous_burst then
+  tokens = burst
+else
+  tokens = math.min(refilled, burst)
+end
 local allowed = 0
 if tokens >= 1 then
   tokens = tokens - 1
   allowed = 1
 end
-redis.call('HMSET', key, 'tokens', tokens, 'ts', now)
-redis.call('EXPIRE', key, math.ceil(burst / math.max(rate, 0.001)))
+redis.call('HMSET', key, 'tokens', tokens, 'ts', now, 'rate', rate, 'burst', burst)
+-- Expiry must not forgive debt while a slower peer's clock catches up.
+local ttl = math.ceil((now - requested_now) + burst / rate)
+redis.call('EXPIRE', key, ttl)
 return allowed
 ";
 
@@ -18582,6 +19550,9 @@ async fn consume_rate_limit_redis(
 ) -> Result<bool, ()> {
     if per_minute == 0 {
         return Ok(true);
+    }
+    if key.len() > RATE_LIMIT_MAX_KEY_BYTES || !now.is_finite() {
+        return Ok(false);
     }
 
     let rate_per_sec = f64::from(per_minute) / 60.0;
@@ -20326,6 +21297,7 @@ mod tests {
         }
         let events = state.recent_events(32);
         assert_eq!(events.len(), 8);
+        let mut outcomes = Vec::new();
         for event in &events {
             assert!(event.retained_bytes() < tui_events::MAX_EVENT_RETAINED_BYTES);
             match event {
@@ -20342,11 +21314,13 @@ mod tests {
                     assert!(!preview.contains("original-request-credential"));
                 }
                 tui_events::MailEvent::ToolCallEnd {
+                    outcome,
                     result_preview,
                     project,
                     ..
                 } => {
                     assert!(project.is_none());
+                    outcomes.push(*outcome);
                     if let Some(preview) = result_preview {
                         assert!(preview.len() <= 200);
                         assert!(!preview.contains("original-result-credential"));
@@ -20355,6 +21329,14 @@ mod tests {
                 other => panic!("unexpected diagnostic event: {other:?}"),
             }
         }
+        // Accepted, then refused; first the synchronous call, then the other.
+        let (ok, refused) = (
+            tui_events::ToolCallOutcome::Ok,
+            tui_events::ToolCallOutcome::Refused,
+        );
+        assert_eq!(outcomes, [ok, refused, ok, refused]);
+        let failed = event_outcome(true, false);
+        assert_eq!(failed, tui_events::ToolCallOutcome::Failed);
         let calls = mcp_agent_mail_tools::recent_calls_since(0);
         let ours: Vec<_> = calls
             .iter()
@@ -20732,6 +21714,7 @@ mod tests {
         metrics.db.pool_total_connections.set(100);
         metrics.db.pool_idle_connections.set(100);
         metrics.db.pool_active_connections.set(0);
+        metrics.db.pool_utilization_pct.set(0);
         metrics.db.pool_pending_requests.set(0);
         metrics.db.pool_over_80_since_us.set(0);
         mcp_agent_mail_core::set_shedding_enabled(true);
@@ -20769,6 +21752,10 @@ mod tests {
             .db
             .pool_active_connections
             .set(old.db.pool_active_connections);
+        metrics
+            .db
+            .pool_utilization_pct
+            .set(old.db.pool_utilization_pct);
         metrics
             .db
             .pool_pending_requests
@@ -21186,6 +22173,876 @@ mod tests {
         });
     }
 
+    // GH#417: dispatch workers must not consume the runtime blocking capacity
+    // needed by nested operations such as the real archive ID-floor scan.
+    #[test]
+    fn blocking_dispatch_preserves_nested_request_blocking_capacity() {
+        with_serialized_dispatch_permits(|| {
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(1)
+                .blocking_threads(1, 1)
+                .build()
+                .expect("one-worker runtime");
+            let dispatch_cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let worker_cx = dispatch_cx.clone();
+            let cancel = DispatchCancel::new();
+            let permit = DispatchPermit::try_acquire().expect("permit available");
+            let shared_permit = Arc::new(Mutex::new(Some(permit)));
+            let request_thread = std::thread::current().id();
+
+            let result = runtime.block_on(run_cancellable_blocking_dispatch(
+                "test/nested-blocking-capacity".to_string(),
+                5,
+                dispatch_cx.clone(),
+                cancel.clone(),
+                Arc::clone(&shared_permit),
+                move |cancel| {
+                    let dispatch_thread = std::thread::current().id();
+                    block_on(async move {
+                        dispatch_checkpoint(&worker_cx, &cancel)?;
+                        let mut nested = worker_cx
+                            .spawn_blocking(|child_cx| {
+                                child_cx.checkpoint().expect("live nested request");
+                                std::thread::current().id()
+                            })
+                            .map_err(|error| {
+                                McpError::new(
+                                    McpErrorCode::InternalError,
+                                    format!("nested blocking admission failed: {error:?}"),
+                                )
+                            })?;
+                        let nested_thread = nested.join(&worker_cx).await.map_err(|error| {
+                            McpError::new(
+                                McpErrorCode::InternalError,
+                                format!("nested blocking join failed: {error:?}"),
+                            )
+                        })?;
+                        Ok((dispatch_thread, nested_thread))
+                    })
+                },
+            ));
+
+            // Finish the owned runtime even if the result is an error. A
+            // same-pool regression must fail this bounded test, not orphan it.
+            let release_started = Instant::now();
+            while lock_mutex(&shared_permit).is_some()
+                && release_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let permit_released = lock_mutex(&shared_permit).is_none();
+            let request_cancelled = cancel.is_requested() || dispatch_cx.is_cancel_requested();
+            drop(dispatch_cx);
+            let stopped = runtime.shutdown_timeout(Duration::from_secs(5));
+
+            let (dispatch_thread, nested_thread) =
+                result.expect("nested blocking task must retain independent runtime capacity");
+            assert_ne!(
+                dispatch_thread, request_thread,
+                "dispatch must run off-thread"
+            );
+            assert_ne!(
+                dispatch_thread, nested_thread,
+                "request-Cx blocking work must have capacity outside the dispatch worker"
+            );
+            assert!(
+                permit_released,
+                "completed dispatch must release its permit"
+            );
+            assert!(
+                !request_cancelled,
+                "successful dispatch must disarm cancellation"
+            );
+            assert!(
+                stopped,
+                "owned runtime must shut down within the test bound"
+            );
+        });
+    }
+
+    // Admission may complete after its requester has already been cancelled.
+    // Even a closure that never checks cancellation must not mutate anything.
+    #[test]
+    fn pre_cancelled_blocking_dispatch_never_enters_work() {
+        with_serialized_dispatch_permits(|| {
+            let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+            let cancel = DispatchCancel::new();
+            cancel.request(&dispatch_cx);
+            let permit = DispatchPermit::try_acquire().expect("permit available");
+            let shared_permit = Arc::new(Mutex::new(Some(permit)));
+            let entered = Arc::new(AtomicBool::new(false));
+            let worker_entered = Arc::clone(&entered);
+
+            let error = block_on(run_cancellable_blocking_dispatch(
+                "test/cancelled-before-start".to_string(),
+                5,
+                dispatch_cx,
+                cancel,
+                Arc::clone(&shared_permit),
+                move |_cancel| {
+                    worker_entered.store(true, Ordering::Release);
+                    Ok(())
+                },
+            ))
+            .expect_err("pre-cancelled request must not execute");
+
+            assert!(format!("{error:?}").contains("Request cancelled"));
+            assert!(!entered.load(Ordering::Acquire));
+            let release_started = Instant::now();
+            while lock_mutex(&shared_permit).is_some()
+                && release_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                lock_mutex(&shared_permit).is_none(),
+                "skipped work must still release admission capacity"
+            );
+        });
+    }
+
+    #[test]
+    fn pooled_dispatch_reuses_worker_and_nested_bridge_after_panic() {
+        with_serialized_dispatch_permits(|| {
+            let pool = DispatchWorkerPool::new(1, Duration::from_secs(30));
+            let observed_threads = Arc::new(Mutex::new(Vec::new()));
+            let request_thread = std::thread::current().id();
+
+            for outcome in ["first", "panic", "after-panic"] {
+                let cancel = DispatchCancel::new();
+                let permit = DispatchPermit::try_acquire().expect("permit available");
+                let shared_permit = Arc::new(Mutex::new(Some(permit)));
+                let worker_threads = Arc::clone(&observed_threads);
+                let receiver = spawn_dispatch_thread(
+                    format!("test/pooled-{outcome}"),
+                    cancel,
+                    Arc::clone(&shared_permit),
+                    Some(&pool),
+                    move |cancel| -> Result<u8, McpError> {
+                        lock_mutex(&worker_threads).push(std::thread::current().id());
+                        // The panic is deliberately inside the real per-thread
+                        // FastMCP bridge. Reusing the worker must also leave that
+                        // bridge usable after unwinding.
+                        block_on(async move {
+                            let cx = runtime_request_cx(Budget::INFINITE);
+                            dispatch_checkpoint(&cx, &cancel)?;
+                            await_timer_on_cx_driver(&cx, 1_000_000).await;
+                            if outcome == "panic" {
+                                std::panic::panic_any("pooled nested bridge panic");
+                            }
+                            dispatch_checkpoint(&cx, &cancel)?;
+                            Ok(7)
+                        })
+                    },
+                )
+                .expect("dispatch submitted");
+                let result = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
+                    .expect("pooled dispatch completed within bound");
+
+                if outcome == "panic" {
+                    let error = format!("{:?}", result.expect_err("panic becomes MCP error"));
+                    assert!(error.contains("Blocking dispatch panicked"));
+                    assert!(error.contains("pooled nested bridge panic"));
+                } else {
+                    assert_eq!(result.expect("nested bridge remains healthy"), 7);
+                }
+
+                // Completion is published before the worker returns to its
+                // idle slot. Wait for that handoff instead of racing it.
+                let idle_started = Instant::now();
+                while lock_mutex(&pool.idle).is_empty()
+                    && idle_started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(lock_mutex(&pool.idle).len(), 1, "worker returned to cache");
+                assert!(
+                    lock_mutex(&shared_permit).is_none(),
+                    "completed work releases admission before reuse"
+                );
+            }
+
+            let observed = lock_mutex(&observed_threads);
+            assert_eq!(observed.len(), 3);
+            assert_ne!(observed[0], request_thread, "dispatch never runs inline");
+            assert!(
+                observed.iter().all(|thread| *thread == observed[0]),
+                "all three requests must use the same cached worker: {observed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn pooled_dispatch_expires_idle_workers_and_accepts_later_work() {
+        with_serialized_dispatch_permits(|| {
+            let pool = DispatchWorkerPool::new(1, Duration::from_millis(250));
+            let mut worker_ids = Vec::new();
+
+            for _ in 0..2 {
+                let permit = DispatchPermit::try_acquire().expect("permit available");
+                let shared_permit = Arc::new(Mutex::new(Some(permit)));
+                let receiver = spawn_dispatch_thread(
+                    "test/idle-expiry".to_string(),
+                    DispatchCancel::new(),
+                    Arc::clone(&shared_permit),
+                    Some(&pool),
+                    |_cancel| Ok(std::thread::current().id()),
+                )
+                .expect("dispatch submitted");
+                let worker_id = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
+                    .expect("dispatch completion deadline")
+                    .expect("worker succeeds");
+                worker_ids.push(worker_id);
+
+                let idle_started = Instant::now();
+                while lock_mutex(&pool.idle).is_empty()
+                    && idle_started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(lock_mutex(&pool.idle).len(), 1, "worker becomes idle");
+                assert!(lock_mutex(&shared_permit).is_none());
+
+                let expiry_started = Instant::now();
+                while !lock_mutex(&pool.idle).is_empty()
+                    && expiry_started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    lock_mutex(&pool.idle).is_empty(),
+                    "idle worker must retire without another request"
+                );
+            }
+
+            assert_ne!(
+                worker_ids[0], worker_ids[1],
+                "expired workers are replaced on demand"
+            );
+        });
+    }
+
+    #[test]
+    fn discarded_dispatch_closure_wakes_request_and_releases_permit() {
+        with_serialized_dispatch_permits(|| {
+            #[derive(Default)]
+            struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+            impl std::task::Wake for WakeCounter {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            let permit = DispatchPermit::try_acquire().expect("permit available");
+            let shared_permit = Arc::new(Mutex::new(Some(permit)));
+            let state = Arc::new(Mutex::new(DispatchThreadState::<()> {
+                result: None,
+                waker: None,
+            }));
+            let mut receiver = Box::pin(DispatchThreadReceiver {
+                state: Arc::clone(&state),
+            });
+            let notifications = Arc::new(WakeCounter::default());
+            let waker = std::task::Waker::from(Arc::clone(&notifications));
+            let mut task_cx = Context::from_waker(&waker);
+            assert!(receiver.as_mut().poll(&mut task_cx).is_pending());
+
+            let permit_guard = SharedPermitGuard(Arc::clone(&shared_permit));
+            let mut completion = DispatchThreadCompletion {
+                state: Some(state),
+                method: "test/discarded-before-start".to_string(),
+            };
+            let submitted = move || {
+                let _permit_guard = permit_guard;
+                completion.finish(Ok(()));
+            };
+            // Model ownership of a submitted closure being discarded before
+            // entry, as on failed thread creation. Neither its body nor the
+            // receiver's deadline should be needed for cleanup.
+            drop(submitted);
+
+            assert!(lock_mutex(&shared_permit).is_none());
+            assert_eq!(notifications.0.load(Ordering::Relaxed), 1);
+            let Poll::Ready(Err(error)) = receiver.as_mut().poll(&mut task_cx) else {
+                panic!("discarded closure must publish a terminal error");
+            };
+            let expected = "Blocking dispatch ended before executing test/discarded-before-start";
+            assert!(format!("{error:?}").contains(expected));
+        });
+    }
+
+    #[test]
+    fn idle_dispatch_cache_does_not_queue_behind_a_busy_worker() {
+        with_serialized_dispatch_permits(|| {
+            let pool = DispatchWorkerPool::new(1, Duration::from_secs(30));
+            let first_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("first permit"),
+            )));
+            let second_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("second permit"),
+            )));
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let first = spawn_dispatch_thread(
+                "test/busy-cache-worker".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&first_permit),
+                Some(&pool),
+                move |_cancel| {
+                    let thread = std::thread::current().id();
+                    let _ = started_tx.send(thread);
+                    let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                    Ok(thread)
+                },
+            )
+            .expect("first dispatch");
+            let busy_thread = started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first worker is busy");
+
+            let second = spawn_dispatch_thread(
+                "test/independent-cache-worker".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&second_permit),
+                Some(&pool),
+                |_cancel| Ok(std::thread::current().id()),
+            )
+            .expect("second dispatch");
+            let second_result = block_on(timeout(wall_now(), Duration::from_secs(5), second));
+
+            // Release the bounded blocker before making assertions, including
+            // when a queue regression made the second request time out.
+            let _ = release_tx.send(());
+            let first_result = block_on(timeout(wall_now(), Duration::from_secs(5), first));
+            let second_thread = second_result
+                .expect("busy worker must not delay independent admitted work")
+                .expect("second worker succeeds");
+            assert_ne!(busy_thread, second_thread);
+            assert_eq!(
+                first_result
+                    .expect("first worker finishes after release")
+                    .expect("first worker succeeds"),
+                busy_thread
+            );
+
+            let release_started = Instant::now();
+            while (lock_mutex(&first_permit).is_some() || lock_mutex(&second_permit).is_some())
+                && release_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(lock_mutex(&first_permit).is_none());
+            assert!(lock_mutex(&second_permit).is_none());
+        });
+    }
+
+    #[test]
+    fn dispatch_idle_retirement_preserves_a_racing_handoff() {
+        let pool = DispatchWorkerPool::new(1, Duration::from_millis(100));
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            let _ = first_tx.send(std::thread::current().id());
+        }))
+        .expect("first worker");
+        let first_thread = first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first job completed");
+
+        let idle_started = Instant::now();
+        while lock_mutex(&pool.idle).is_empty() && idle_started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut idle = lock_mutex(&pool.idle);
+        let worker = idle.pop().expect("first worker is registered as idle");
+        assert_eq!(worker.thread_id, first_thread);
+
+        // Hold the same lock used by spawn across the worker's idle deadline.
+        // Its retirement cannot inspect the registry until handoff completes.
+        std::thread::sleep(Duration::from_millis(250));
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_executed = Arc::clone(&executed);
+        let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
+        let delivered = worker
+            .sender
+            .try_send(Box::new(move || {
+                worker_executed.fetch_add(1, Ordering::Relaxed);
+                let _ = handoff_tx.send(std::thread::current().id());
+            }))
+            .is_ok();
+        drop(idle);
+        assert!(delivered, "handoff accepted while retirement was blocked");
+        assert_eq!(
+            handoff_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expired wait must still consume an accepted handoff"),
+            first_thread,
+            "the raced job must execute on its original worker"
+        );
+        assert_eq!(executed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dispatch_physical_cap_rejects_work_and_reuses_idle_capacity() {
+        with_serialized_dispatch_permits(|| {
+            let mut pool = DispatchWorkerPool::new(2, Duration::from_secs(30));
+            Arc::get_mut(&mut pool)
+                .expect("unique pool")
+                .max_physical_workers = 2;
+            let physical_workers = Arc::clone(&pool.physical_workers);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let mut releases = Vec::new();
+            let mut receivers = Vec::new();
+            let mut permits = Vec::new();
+
+            for index in 0..2 {
+                let permit = Arc::new(Mutex::new(Some(
+                    DispatchPermit::try_acquire().expect("normal admission available"),
+                )));
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let started = started_tx.clone();
+                let receiver = spawn_dispatch_thread(
+                    format!("test/physical-cap-{index}"),
+                    DispatchCancel::new(),
+                    Arc::clone(&permit),
+                    Some(&pool),
+                    move |_cancel| {
+                        let thread = std::thread::current().id();
+                        let _ = started.send((index, thread));
+                        let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                        Ok(thread)
+                    },
+                )
+                .expect("worker within physical cap");
+                releases.push(release_tx);
+                receivers.push(receiver);
+                permits.push(permit);
+            }
+            let mut started = [
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first worker started"),
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("second worker started"),
+            ];
+            started.sort_by_key(|(index, _)| *index);
+            assert_ne!(started[0].1, started[1].1, "two independent native workers");
+
+            // Admission is deliberately still available. Physical capacity
+            // must independently reject work, as it does after zombie expiry.
+            let refused_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("admission is not the physical bound"),
+            )));
+            let entered = Arc::new(AtomicBool::new(false));
+            let worker_entered = Arc::clone(&entered);
+            let refusal_started = Instant::now();
+            let refusal = spawn_dispatch_thread(
+                "test/physical-cap-refusal".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&refused_permit),
+                Some(&pool),
+                move |_cancel| {
+                    worker_entered.store(true, Ordering::Release);
+                    Ok(())
+                },
+            );
+            let refusal_elapsed = refusal_started.elapsed();
+            let refusal_message = refusal.err().map(|error| error.to_string());
+
+            releases.remove(0).send(()).expect("release first worker");
+            let first = block_on(timeout(
+                wall_now(),
+                Duration::from_secs(5),
+                receivers.remove(0),
+            ))
+            .expect("first completion deadline")
+            .expect("first worker succeeds");
+            let idle_started = Instant::now();
+            while lock_mutex(&pool.idle).is_empty()
+                && idle_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let idle_admission = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("replacement admission"),
+            )));
+            let reused = spawn_dispatch_thread(
+                "test/physical-cap-idle-reuse".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&idle_admission),
+                Some(&pool),
+                |_cancel| Ok(std::thread::current().id()),
+            )
+            .expect("an idle worker remains usable at the physical cap");
+            let reused_thread = block_on(timeout(wall_now(), Duration::from_secs(5), reused))
+                .expect("reuse completion deadline")
+                .expect("reused worker succeeds");
+            releases.remove(0).send(()).expect("release second worker");
+            let _ = block_on(timeout(
+                wall_now(),
+                Duration::from_secs(5),
+                receivers.remove(0),
+            ))
+            .expect("second completion deadline")
+            .expect("second worker succeeds");
+
+            assert!(
+                refusal_message.is_some_and(|message| message.contains("Server overloaded")),
+                "physical exhaustion must return an overload error"
+            );
+            assert!(
+                refusal_elapsed < Duration::from_secs(1),
+                "refusal must not wait for workers"
+            );
+            assert!(
+                !entered.load(Ordering::Acquire),
+                "rejected work must not execute"
+            );
+            assert!(
+                lock_mutex(&refused_permit).is_none(),
+                "refusal must release admission"
+            );
+            assert_eq!(first, reused_thread, "reuse must not spawn a replacement");
+            assert_eq!(physical_workers.load(Ordering::Acquire), 2);
+
+            // Private-pool destruction wakes idle workers, then the independent
+            // reaper releases their slots only after joining them.
+            drop(pool);
+            let stopped = Instant::now();
+            while physical_workers.load(Ordering::Acquire) != 0
+                && stopped.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(physical_workers.load(Ordering::Acquire), 0);
+            assert!(permits.iter().all(|permit| lock_mutex(permit).is_none()));
+            assert!(lock_mutex(&idle_admission).is_none());
+        });
+    }
+
+    #[test]
+    fn dispatch_physical_slot_survives_thread_local_destructors() {
+        struct BlockingTlsDrop {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingTlsDrop {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(15));
+            }
+        }
+        thread_local! {
+            static TLS_DROP_BARRIER: std::cell::RefCell<Option<BlockingTlsDrop>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
+        Arc::get_mut(&mut pool)
+            .expect("unique pool")
+            .max_physical_workers = 1;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            // Exercise the real TLS bridge as well as a deliberately stalled
+            // destructor. Neither may release the native slot prematurely.
+            block_on(async {});
+            TLS_DROP_BARRIER.with(|slot| {
+                *slot.borrow_mut() = Some(BlockingTlsDrop {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            });
+        }))
+        .expect("worker starts");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker closure returned and TLS destruction started");
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
+        let held_during_tls = pool.physical_workers.load(Ordering::Acquire);
+        let started = Instant::now();
+        let refusal = pool.spawn(Box::new(move || {
+            worker_entered.store(true, Ordering::Release);
+        }));
+        let elapsed = started.elapsed();
+        // Always unblock teardown before assertions, including regressions.
+        let _ = release_tx.send(());
+        let released = Instant::now();
+        while pool.physical_workers.load(Ordering::Acquire) != 0
+            && released.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            held_during_tls, 1,
+            "TLS teardown still owns physical capacity"
+        );
+        assert_eq!(
+            refusal
+                .expect_err("TLS teardown must prevent replacement")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "request path must not join"
+        );
+        assert!(!entered.load(Ordering::Acquire));
+        assert_eq!(pool.physical_workers.load(Ordering::Acquire), 0);
+
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            let _ = finished_tx.send(());
+        }))
+        .expect("joined worker releases capacity for a later request");
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("later work executes");
+    }
+
+    mod dispatch_reaper_isolation_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::mpsc::{Receiver, Sender};
+        use std::time::Instant;
+
+        const TEST_WAIT: Duration = Duration::from_secs(5);
+
+        struct BlockedTlsDestructor {
+            entered: Sender<()>,
+            release: Receiver<()>,
+            completed: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
+        }
+
+        impl Drop for BlockedTlsDestructor {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                if self.release.recv_timeout(Duration::from_secs(15)).is_err() {
+                    self.timed_out.store(true, Ordering::Release);
+                }
+                self.completed.store(true, Ordering::Release);
+            }
+        }
+
+        thread_local! {
+            static BLOCKED_NATIVE_TLS: std::cell::RefCell<Option<BlockedTlsDestructor>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        // Unblock native teardown even if setup or an assertion panics.
+        struct ReleaseTlsOnDrop {
+            release: Option<Sender<()>>,
+            completed: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
+        }
+
+        impl ReleaseTlsOnDrop {
+            fn release(&mut self) {
+                if let Some(release) = self.release.take() {
+                    let _ = release.send(());
+                }
+            }
+        }
+
+        impl Drop for ReleaseTlsOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + TEST_WAIT;
+            loop {
+                if predicate() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn private_pool(capacity: usize) -> Arc<DispatchWorkerPool> {
+            // Retire each worker; idle reuse must not hide a leaked reservation.
+            let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
+            Arc::get_mut(&mut pool)
+                .expect("new pool is uniquely owned")
+                .max_physical_workers = capacity;
+            pool
+        }
+
+        fn block_native_tls(pool: &Arc<DispatchWorkerPool>) -> ReleaseTlsOnDrop {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let completed = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let guard = ReleaseTlsOnDrop {
+                release: Some(release_tx),
+                completed: Arc::clone(&completed),
+                timed_out: Arc::clone(&timed_out),
+            };
+            pool.spawn(Box::new(move || {
+                BLOCKED_NATIVE_TLS.with(|slot| {
+                    *slot.borrow_mut() = Some(BlockedTlsDestructor {
+                        entered: entered_tx,
+                        release: release_rx,
+                        completed,
+                        timed_out,
+                    });
+                });
+            }))
+            .expect("blocked-destructor worker starts");
+            entered_rx
+                .recv_timeout(TEST_WAIT)
+                .expect("native TLS destructor runs after the worker closure returns");
+            guard
+        }
+
+        fn execute_retiring_job(pool: &Arc<DispatchWorkerPool>) -> std::io::Result<bool> {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            pool.spawn(Box::new(move || {
+                let _ = done_tx.send(());
+            }))?;
+            Ok(done_rx.recv_timeout(TEST_WAIT).is_ok())
+        }
+
+        #[test]
+        fn blocked_tls_does_not_prevent_reclaiming_an_unrelated_worker() {
+            let pool = private_pool(2);
+            let mut blocked = block_native_tls(&pool);
+            // Ensure the old single reaper selects A before creating B.
+            assert!(
+                wait_until(|| lock_mutex(&pool.reaper.state).workers.is_empty()),
+                "reaper must select the first finished closure"
+            );
+            assert_eq!(pool.physical_workers.load(Ordering::Acquire), 1);
+            assert!(!blocked.completed.load(Ordering::Acquire));
+
+            assert!(execute_retiring_job(&pool).expect("second physical slot is free"));
+            let reclaimed = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 1);
+            let held_before_release = pool.physical_workers.load(Ordering::Acquire);
+            let replacement = execute_retiring_job(&pool);
+            let still_blocked = !blocked.completed.load(Ordering::Acquire);
+
+            // Cleanup precedes failure assertions, including the old-code red.
+            blocked.release();
+            let all_released = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 0);
+            assert!(!blocked.timed_out.load(Ordering::Acquire));
+            assert!(
+                still_blocked,
+                "the test must not silently unblock its fault"
+            );
+            assert!(
+                reclaimed,
+                "the unrelated worker's reservation stayed charged: {held_before_release}"
+            );
+            assert!(
+                replacement.is_ok_and(|executed| executed),
+                "reclaimed capacity must execute another job"
+            );
+            assert!(
+                all_released,
+                "both native workers must eventually release their slots"
+            );
+        }
+
+        #[test]
+        fn two_blocked_tls_destructors_leave_the_third_slot_reusable() {
+            let pool = private_pool(3);
+            let mut first = block_native_tls(&pool);
+            assert!(
+                wait_until(|| lock_mutex(&pool.reaper.state).workers.is_empty()),
+                "reaper must select the first finished closure"
+            );
+            let mut second = block_native_tls(&pool);
+            assert_eq!(pool.physical_workers.load(Ordering::Acquire), 2);
+
+            let completed_jobs = AtomicUsize::new(0);
+            let mut reclaimed = true;
+            for _ in 0..3 {
+                if execute_retiring_job(&pool).is_ok_and(|executed| executed) {
+                    completed_jobs.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    reclaimed = false;
+                    break;
+                }
+                if !wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 2) {
+                    reclaimed = false;
+                    break;
+                }
+            }
+            let held_before_release = pool.physical_workers.load(Ordering::Acquire);
+            let both_still_blocked = !first.completed.load(Ordering::Acquire)
+                && !second.completed.load(Ordering::Acquire);
+            first.release();
+            second.release();
+            let all_released = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 0);
+
+            assert!(!first.timed_out.load(Ordering::Acquire));
+            assert!(!second.timed_out.load(Ordering::Acquire));
+            assert!(
+                both_still_blocked,
+                "both TLS fault injections must remain active"
+            );
+            assert!(
+                reclaimed,
+                "healthy retirement stopped behind TLS teardown: {held_before_release} slots held"
+            );
+            assert_eq!(completed_jobs.load(Ordering::Relaxed), 3);
+            assert!(
+                all_released,
+                "cleanup must release every physical reservation"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_worker_spawn_failure_releases_physical_reservation() {
+        let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
+        Arc::get_mut(&mut pool)
+            .expect("unique pool")
+            .max_physical_workers = 1;
+        let payload = Arc::new(());
+        let payload_weak = Arc::downgrade(&payload);
+        let entered = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
+        let error = pool
+            .spawn_with(
+                Box::new(move || {
+                    worker_entered.store(true, Ordering::Release);
+                    drop(payload);
+                }),
+                |_worker| Err(std::io::Error::other("injected native spawn refusal")),
+            )
+            .expect_err("injected spawn refusal");
+        assert!(error.to_string().contains("injected native spawn refusal"));
+        assert_eq!(pool.physical_workers.load(Ordering::Acquire), 0);
+        assert!(
+            payload_weak.upgrade().is_none(),
+            "unexecuted work must be dropped"
+        );
+        assert!(!entered.load(Ordering::Acquire));
+
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            let _ = finished_tx.send(());
+        }))
+        .expect("spawn failure must not consume the only physical slot");
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("later work executes");
+    }
+
     #[test]
     fn completed_dispatch_disarms_cancellation_for_success_error_and_panic() {
         with_serialized_dispatch_permits(|| {
@@ -21427,6 +23284,7 @@ mod tests {
                 "test/watchdog-completion".to_string(),
                 cancel.clone(),
                 Arc::clone(&shared_permit),
+                None,
                 move |cancel| -> Result<(), McpError> {
                     let _ = started_tx.send(());
                     // Sender disconnection or the bound also ends this real
@@ -22018,6 +23876,9 @@ mod tests {
                         "integrity-guard",
                         "disk-monitor",
                         "archive-mainten",
+                        "file-res-cleanu",
+                        "ack-ttl-scan",
+                        "tool-metrics-em",
                         "retention-quota",
                         "active-lease",
                         "degraded-acknow",
@@ -22041,17 +23902,36 @@ mod tests {
         if run_prepared_http_test_in_child(TEST) {
             return;
         }
-        let config = prepared_http_test_config();
+        let mut config = prepared_http_test_config();
+        config.retention_report_enabled = false;
+        config.file_reservations_cleanup_enabled = false;
+        config.ack_ttl_enabled = false;
+        config.tool_metrics_emit_enabled = false;
+        let mut enabled = config.clone();
+        enabled.file_reservations_cleanup_enabled = true;
+        enabled.ack_ttl_enabled = true;
+        enabled.tool_metrics_emit_enabled = true;
         let _cleanup = StopServices(&config);
         integrity_guard::start(&config);
         disk_monitor::start(&config);
         maintenance::start(&config);
-        retention::start(&config);
+        start_mailbox_workers(&config);
         let deadline = Instant::now() + Duration::from_secs(5);
         while live_services().len() != 8 {
             assert!(
                 Instant::now() < deadline,
                 "all eight real service workers must start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        start_mailbox_workers(&enabled);
+        start_mailbox_workers(&enabled);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while live_services().len() != 11 {
+            assert!(
+                Instant::now() < deadline,
+                "each opt-in worker must start exactly once with retention reports off"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -22797,6 +24677,111 @@ mod tests {
         handle_tui_readiness_warmup_result(Some(&state), Err("boom".to_string()));
 
         assert_eq!(state.db_warmup_state(), tui_bridge::DbWarmupState::Failed);
+    }
+
+    #[test]
+    fn mailbox_startup_only_waits_for_a_pending_supervised_database() {
+        let mut http = build_state(mcp_agent_mail_core::Config::default());
+        let cx = http.request_cx();
+        let cancel = DispatchCancel::new();
+        // Headless servers also have a pending websocket snapshot. It has no
+        // warmup worker and must never prevent dispatch.
+        http.wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect("headless");
+        let state = tui_bridge::TuiSharedState::new(&http.config);
+        http.startup_tui = Some(Arc::clone(&state));
+        let error = http
+            .wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect_err("pending mailbox cannot be opened");
+        assert_eq!(
+            mcp_agent_mail_tools::tool_error_code(&error),
+            Some("RESOURCE_BUSY")
+        );
+        let data = error.data.expect("retry details");
+        assert_eq!(data["error"]["recoverable"], true);
+        assert_eq!(data["error"]["data"]["reason"], "database_initializing");
+        assert_eq!(state.db_warmup_state(), tui_bridge::DbWarmupState::Pending);
+        state.mark_db_warmup_failed();
+        http.wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect("degraded reads after terminal failure");
+        state.mark_db_ready();
+        http.wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect("poller recovery");
+    }
+
+    #[test]
+    fn mailbox_startup_intercepts_early_requests_but_keeps_discovery_available() {
+        let mut http = build_state(mcp_agent_mail_core::Config::default());
+        let state = tui_bridge::TuiSharedState::new(&http.config);
+        http.startup_tui = Some(Arc::clone(&state));
+        // A detach wakes pending waiters without granting DB access. This also
+        // makes a busy response observable without waiting for the whole grace.
+        state.request_headless_detach();
+        for request in [
+            tool_call("fetch_inbox", serde_json::json!({})),
+            JsonRpcRequest::new(
+                "resources/read",
+                Some(serde_json::json!({"uri": "resource://projects"})),
+                2,
+            ),
+        ] {
+            let error = http.dispatch_inner(request).expect_err("pending warmup");
+            assert_eq!(
+                mcp_agent_mail_tools::tool_error_code(&error),
+                Some("RESOURCE_BUSY")
+            );
+        }
+        let catalog = http
+            .dispatch_inner(JsonRpcRequest::new("tools/list", None, 3))
+            .expect("discovery during warmup");
+        assert!(
+            catalog["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        assert!(state.take_headless_detach_requested());
+        let cx = http.request_cx();
+        let cancel = DispatchCancel::new();
+        cancel.request(&cx);
+        let error = http
+            .wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect_err("cancelled dispatch");
+        assert_eq!(error.message, "Request cancelled");
+        state.request_shutdown();
+        let error = http
+            .wait_for_mailbox_startup(&http.request_cx(), &DispatchCancel::new(), Duration::ZERO)
+            .expect_err("supervisor shutdown");
+        assert_eq!(error.message, "Request cancelled");
+    }
+
+    #[test]
+    fn mailbox_startup_resumes_on_warmup_completion() {
+        let mut http = build_state(mcp_agent_mail_core::Config::default());
+        let state = tui_bridge::TuiSharedState::new(&http.config);
+        http.startup_tui = Some(Arc::clone(&state));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (started, waiting) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                let cx = http.request_cx();
+                started.send(()).expect("start dispatch");
+                let outcome = http.wait_for_mailbox_startup(
+                    &cx,
+                    &DispatchCancel::new(),
+                    TUI_DEFERRED_WORKER_DB_GRACE,
+                );
+                tx.send(outcome).expect("send dispatch result");
+            });
+            waiting.recv().expect("dispatch worker");
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            handle_tui_readiness_warmup_result(Some(&state), Ok(()));
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("warmup released waiter")
+                .expect("ready");
+        });
     }
 
     #[test]
@@ -23863,7 +25848,8 @@ first body
         );
 
         let retry = StartupWorkerScope::default();
-        spawn_startup_search_backfill_after(&config, &retry.workers, Duration::ZERO);
+        let booted = Instant::now();
+        spawn_startup_search_backfill(&config, &retry.workers);
         let wait_for_verified = || {
             let deadline = Instant::now() + Duration::from_secs(30);
             while !mcp_agent_mail_db::search_service::lexical_readiness(&pool).verified {
@@ -23875,6 +25861,12 @@ first body
             }
         };
         wait_for_verified();
+        // Readiness waits for this proof. The former default slept for 8 s
+        // first, and two messages index in well under that.
+        assert!(
+            booted.elapsed() < Duration::from_secs(8),
+            "a default boot delayed the proof that readiness waits for"
+        );
         assert!(STARTUP_SEARCH_MAINTENANCE_RUNNING.load(Ordering::Acquire));
         let first = bridge.search(&query);
         let second = bridge.search(&mcp_agent_mail_db::search_planner::SearchQuery::messages(
@@ -24674,6 +26666,7 @@ first body
             config,
             Arc::new(HttpRequestRuntimeDiagnostics::default()),
             None,
+            None,
         )
     }
 
@@ -24806,41 +26799,25 @@ first body
         }
     }
 
+    #[test]
+    fn a_readiness_refresh_is_due_only_when_a_probe_would_start() {
+        let mut cache = MailReadinessCache::default();
+        assert!(cache.refresh_is_due(), "nothing was ever sampled");
+        cache.refreshing = true;
+        assert!(!cache.refresh_is_due(), "one probe is already running");
+        cache.refreshing = false;
+        cache.last_attempt = Some(Instant::now());
+        assert!(!cache.refresh_is_due(), "the last attempt just ended");
+        cache.last_attempt = Instant::now().checked_sub(MAIL_READINESS_REFRESH_INTERVAL);
+        assert!(cache.refresh_is_due(), "the interval has passed");
+    }
+
     fn isolated_health_config() -> mcp_agent_mail_core::Config {
         clear_startup_readiness_fast_path();
         mcp_agent_mail_core::Config {
             database_url: "sqlite:///:memory:".to_string(),
             ..Default::default()
         }
-    }
-
-    fn with_isolated_http_config<T>(f: impl FnOnce(mcp_agent_mail_core::Config) -> T) -> T {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let storage_root = temp.path().join("storage");
-        std::fs::create_dir_all(&storage_root).expect("create isolated storage root");
-
-        let database_path = temp.path().join("mailbox.sqlite3");
-        let conn = mcp_agent_mail_db::DbConn::open_file(database_path.to_string_lossy().as_ref())
-            .expect("open isolated HTTP database");
-        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
-            .expect("initialize isolated HTTP database");
-        drop(conn);
-
-        let database_url = format!("sqlite:///{}", database_path.display());
-        let storage_root_str = storage_root.to_string_lossy().into_owned();
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", database_url.as_str()),
-                ("STORAGE_ROOT", storage_root_str.as_str()),
-            ],
-            || {
-                f(mcp_agent_mail_core::Config {
-                    database_url: database_url.clone(),
-                    storage_root: storage_root.clone(),
-                    ..Default::default()
-                })
-            },
-        )
     }
 
     fn with_serialized_health_route<F, T>(f: F) -> T
@@ -24954,73 +26931,6 @@ first body
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
-    }
-
-    // Fork-only assertion (transport auth stands in for agent_name on
-    // fetch_topic). Since upstream v0.3.36 the query-only read lane opens the
-    // mailbox file without the writer's unpublished WAL, so inside one test
-    // process the ensure_project write is invisible to the following read and
-    // the call reports NOT_FOUND. The behavior itself is verified live against
-    // the built binary (2026-09-16: bearer-only fetch_topic over /api -> "[]").
-    #[test]
-    #[ignore = "query-only read lane cannot observe an unpublished WAL write in-process since v0.3.36; verified live instead"]
-    fn authenticated_http_fetch_topic_receives_transport_auth_context() {
-        with_serialized_tool_dispatch_env(&[], |project_key| {
-            let config = mcp_agent_mail_core::Config {
-                http_bearer_token: Some("transport-secret".to_string()),
-                http_allow_localhost_unauthenticated: false,
-                http_rbac_enabled: false,
-                ..mcp_agent_mail_core::Config::from_env()
-            };
-            let state = build_state(config);
-
-            let ensure_project = state.dispatch_inner(JsonRpcRequest::new(
-                "tools/call",
-                Some(serde_json::json!({
-                    "name": "ensure_project",
-                    "arguments": { "human_key": project_key.as_str() }
-                })),
-                1_i64,
-            ));
-            assert!(
-                ensure_project.is_ok(),
-                "ensure_project should succeed before HTTP fetch_topic: {ensure_project:?}"
-            );
-
-            let mut request = make_request_with_peer_addr(
-                Http1Method::Post,
-                "/api",
-                &[("Authorization", "Bearer transport-secret")],
-                Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
-            );
-            request.body = serde_json::to_vec(&JsonRpcRequest::new(
-                "tools/call",
-                Some(serde_json::json!({
-                    "name": "fetch_topic",
-                    "arguments": {
-                        "project_key": project_key,
-                        "topic_name": "br-auth-context"
-                    }
-                })),
-                2_i64,
-            ))
-            .expect("serialize authenticated fetch_topic request");
-
-            let response = block_on(state.handle(request));
-            assert_eq!(response.status, 200);
-            let body: serde_json::Value =
-                serde_json::from_slice(&response.body).expect("JSON-RPC response JSON");
-            assert_eq!(body["jsonrpc"], "2.0");
-            assert_eq!(body["id"], 2);
-            assert!(
-                body.get("error").is_none(),
-                "unexpected JSON-RPC error: {body}"
-            );
-            assert_eq!(
-                body["result"]["content"][0]["text"], "[]",
-                "verified HTTP auth must permit fetch_topic without agent_name: {body}"
-            );
-        });
     }
 
     #[test]
@@ -26430,6 +28340,158 @@ first body
         );
     }
 
+    fn agents_told_about_a_deadlock() -> Vec<String> {
+        crate::tui_screens::with_operator_test_conn(|conn| {
+            conn.query_sync(
+                "SELECT r.name AS name FROM messages m \
+                 JOIN agents s ON s.id = m.sender_id \
+                 JOIN message_recipients mr ON mr.message_id = m.id \
+                 JOIN agents r ON r.id = mr.agent_id \
+                 WHERE s.name = 'AirTrafficControl' \
+                   AND m.subject LIKE '[ATC] deadlock remediation%' \
+                 ORDER BY m.id",
+                &[],
+            )
+            .expect("read delivered notices")
+            .iter()
+            .map(|row| row.get_named::<String>("name").expect("recipient name"))
+            .collect()
+        })
+    }
+
+    #[test]
+    fn live_deadlock_notice_reaches_agents_that_never_approved_atc() {
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            assert!(mcp_agent_mail_core::Config::get().contact_enforcement_enabled);
+            crate::tui_screens::seed_operator_test_project(project_key, &["GreenStone", "RedFox"]);
+            let ctx = crate::tui_screens::operator_tool_context();
+            for (agent, policy) in [("GreenStone", "auto"), ("RedFox", "block_all")] {
+                block_on(mcp_agent_mail_tools::set_contact_policy(
+                    &ctx,
+                    project_key.to_string(),
+                    agent.to_string(),
+                    policy.to_string(),
+                ))
+                .expect("set_contact_policy");
+            }
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("ATC executor runtime");
+            let mut ensured_projects = AtcExecutorProjectCache::default();
+            let mut deliver = |mode: AtcExecutorMode, agent: &str| {
+                let mut effect = sample_probe_effect();
+                effect.kind = "send_advisory".to_string();
+                effect.category = "conflict".to_string();
+                effect.agent = agent.to_string();
+                effect.project_key = Some(project_key.to_string());
+                effect.message = Some("[ATC] Deadlock: GreenStone and RedFox".to_string());
+                effect.semantics =
+                    sample_effect_semantics("deadlock_remediation", agent, Some(project_key));
+                execute_atc_effect(Some(&runtime), mode, &mut ensured_projects, &effect)
+            };
+
+            assert_eq!(
+                deliver(AtcExecutorMode::Shadow, "GreenStone"),
+                "suppressed:executor_mode_shadow"
+            );
+            assert_eq!(deliver(AtcExecutorMode::Live, "GreenStone"), "executed");
+            let refused = deliver(AtcExecutorMode::Live, "RedFox");
+            assert!(
+                refused.starts_with("failed:"),
+                "an agent that blocks everyone blocks ATC too: {refused}"
+            );
+
+            assert_eq!(agents_told_about_a_deadlock(), ["GreenStone"]);
+        });
+    }
+
+    #[test]
+    fn a_kill_switch_thrown_mid_round_stops_the_actions_still_queued() {
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            crate::tui_screens::seed_operator_test_project(project_key, &["GreenStone", "RedFox"]);
+            let config = mcp_agent_mail_core::Config::get();
+            atc::reset_global_atc_state_for_test(&config);
+            let pool = mcp_agent_mail_db::get_or_create_pool(&DbPoolConfig::from_env())
+                .expect("mailbox pool");
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("ATC executor runtime");
+            let mut ensured_projects = AtcExecutorProjectCache::default();
+            let mut decision = 7_600_u64;
+            let mut run = |mode: AtcExecutorMode, agent: &str| {
+                let mut effect = sample_probe_effect();
+                effect.experience_id = None;
+                effect.kind = "send_advisory".to_string();
+                effect.category = "conflict".to_string();
+                effect.agent = agent.to_string();
+                effect.project_key = Some(project_key.to_string());
+                effect.message = Some("[ATC] Deadlock: GreenStone and RedFox".to_string());
+                effect.semantics =
+                    sample_effect_semantics("deadlock_remediation", agent, Some(project_key));
+                decision += 1;
+                let now = mcp_agent_mail_db::now_micros();
+                let mut row = sample_resolution_experience(now, Some(now), Some(now));
+                row.experience_id = 0;
+                row.decision_id = decision;
+                row.effect_id = decision;
+                row.state = ExperienceState::Executed;
+                row.subsystem = ExperienceSubsystem::Conflict;
+                let mut append_attempted = false;
+                let status = execute_pending_atc_effect(
+                    Some(&runtime),
+                    mode,
+                    &mut ensured_projects,
+                    Some(&pool),
+                    &mut effect,
+                    Some(Ok(row)),
+                    &mut append_attempted,
+                );
+                assert_eq!(append_attempted, effect.experience_id.is_some());
+                status
+            };
+            let ledger_rows = || {
+                block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
+                    &Cx::for_testing(),
+                    &pool,
+                    None,
+                    10,
+                ))
+                .into_result()
+                .expect("read ATC ledger")
+                .len()
+            };
+
+            assert_eq!(run(AtcExecutorMode::Live, "GreenStone"), "executed");
+            assert_eq!(ledger_rows(), 1);
+
+            // Only the file appears. No new round has begun that would read it.
+            std::fs::write(config.storage_root.join(".atc_kill_switch"), "stop")
+                .expect("throw the switch");
+            assert!(!atc::atc_kill_switch_active());
+            for mode in [AtcExecutorMode::Live, AtcExecutorMode::Canary] {
+                assert_eq!(run(mode, "RedFox"), ATC_KILL_SWITCH_STATUS);
+            }
+            assert_eq!(
+                run(AtcExecutorMode::DryRun, "RedFox"),
+                "suppressed:executor_mode_dry_run",
+                "a mode without effects keeps its own status"
+            );
+            assert_eq!(agents_told_about_a_deadlock(), ["GreenStone"]);
+            assert!(
+                !atc_status_consumes_cooldown(ATC_KILL_SWITCH_STATUS),
+                "a stopped notice may go out as soon as ATC may act again"
+            );
+
+            atc::deactivate_kill_switch().expect("take the switch away");
+            assert_eq!(run(AtcExecutorMode::Live, "RedFox"), "executed");
+            assert_eq!(agents_told_about_a_deadlock(), ["GreenStone", "RedFox"]);
+        });
+        atc::reset_global_atc_state_for_test(&mcp_agent_mail_core::Config::default());
+    }
+
     #[test]
     fn queued_atc_release_rechecks_capacity_before_dispatch() {
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
@@ -26615,6 +28677,231 @@ first body
     }
 
     #[test]
+    fn resolution_sweep_requires_activity_from_the_original_project_identity() {
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("scoped resolution fixture");
+        let db_path = dir.path().join("scoped-resolution.sqlite3");
+        let pool = create_pool(&DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("file-backed resolution pool");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("AM_ATC_ENABLED", "true"),
+                ("AM_ATC_WRITE_MODE", "live"),
+                ("ATC_LEARNING_DISABLED", "0"),
+            ],
+            || {
+                mcp_agent_mail_core::Config::reset_cached();
+                let config = mcp_agent_mail_core::Config::get();
+                atc::reset_global_atc_state_for_test(&config);
+                let cx = Cx::for_testing();
+                let created = mcp_agent_mail_db::now_micros();
+                let original = created - 100;
+                let replacement = created + 1;
+                let before_effect = created + 150;
+                let foreign_activity = created + 350;
+                let conn = block_on(pool.acquire(&cx))
+                    .into_result()
+                    .expect("seed project identities");
+                conn.execute_raw(&format!(
+                    "INSERT INTO projects (id, slug, human_key, created_at) VALUES \
+                     (1, 'activity-a', '/tmp/activity-a', {original}), \
+                     (2, 'activity-b', '/tmp/activity-b', {original}), \
+                     (3, 'activity-c', '/tmp/activity-c', {original}), \
+                     (4, 'activity-d', '/tmp/activity-d', {original}); \
+                     INSERT INTO agents \
+                     (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES \
+                     (10, 1, 'BlueLake', 'test', 'test', {original}, {before_effect}), \
+                     (11, 1, 'GreenPond', 'test', 'test', {original}, {before_effect}), \
+                     (20, 2, 'BlueLake', 'test', 'test', {original}, {foreign_activity}), \
+                     (30, 3, 'BlueLake', 'test', 'test', {original}, {before_effect}), \
+                     (40, 4, 'BlueLake', 'test', 'test', {original}, {before_effect})"
+                ))
+                .expect("seed original scoped registrations");
+                drop(conn);
+
+                let append = |id: u64, project: Option<&str>, subject: &str| {
+                    let mut row = sample_resolution_experience(
+                        created,
+                        Some(created + 100),
+                        Some(created + 200),
+                    );
+                    row.experience_id = 0;
+                    row.decision_id = id;
+                    row.effect_id = id;
+                    row.trace_id = format!("scoped-activity-trace-{id}");
+                    row.claim_id = format!("scoped-activity-claim-{id}");
+                    row.evidence_id = format!("scoped-activity-evidence-{id}");
+                    row.state = ExperienceState::Executed;
+                    row.project_key = project.map(str::to_string);
+                    row.subject = subject.to_string();
+                    block_on(mcp_agent_mail_db::queries::append_atc_experience(
+                        &cx, &pool, &row,
+                    ))
+                    .into_result()
+                    .expect("persist original intervention")
+                };
+                for (id, project, subject) in [
+                    (1, Some("/tmp/activity-a"), "BlueLake"),
+                    (2, Some("ACTIVITY-A"), "BLUELAKE"),
+                    (3, Some("/tmp/activity-b"), "BlueLake"),
+                    (4, Some("activity-b"), "BlueLake"),
+                    (5, None, "BlueLake"),
+                    (6, Some(" "), "BlueLake"),
+                    (7, Some("missing-project"), "BlueLake"),
+                    (8, Some("/tmp/activity-a"), "MissingAgent"),
+                    (9, Some("/tmp/activity-a"), "GreenPond"),
+                    (10, Some("/tmp/activity-c"), "BlueLake"),
+                    (11, Some("/tmp/activity-d"), "BlueLake"),
+                ] {
+                    append(id, project, subject);
+                }
+
+                // Replacements are born after the decision but before its
+                // dispatch/execution. Checking only the execution anchor would
+                // incorrectly let them certify their predecessors' effects.
+                let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
+                conn.execute_raw(&format!(
+                    "DELETE FROM agents WHERE id IN (11, 30, 40); \
+                     DELETE FROM projects WHERE id IN (3, 4); \
+                     INSERT INTO projects (id, slug, human_key, created_at) \
+                     VALUES (5, 'activity-c', '/tmp/activity-c', {replacement}); \
+                     INSERT INTO agents \
+                     (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES \
+                     (50, 1, 'GreenPond', 'test', 'test', {replacement}, {foreign_activity}), \
+                     (60, 5, 'BlueLake', 'test', 'test', {replacement}, {foreign_activity})"
+                ))
+                .expect("replace identities without changing their names");
+                drop(conn);
+                atc::atc_register_agent_with_project(
+                    "BlueLake",
+                    "codex-cli",
+                    Some("/tmp/activity-b"),
+                );
+                atc::atc_observe_activity_with_project(
+                    "BlueLake",
+                    Some("/tmp/activity-b"),
+                    foreign_activity,
+                );
+                assert_eq!(
+                    atc::atc_agent_last_activity("BlueLake"),
+                    Some(foreign_activity),
+                    "wrong-project activity is present in the historical engine"
+                );
+                let stored_outcomes = || {
+                    let sidecar =
+                        mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(pool.sqlite_path());
+                    let verify = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
+                        .expect("independently reopen durable outcomes");
+                    verify
+                        .query_sync(
+                            "SELECT effect_id, state, outcome_json, project_key, subject
+                             FROM atc_experiences ORDER BY effect_id",
+                            &[],
+                        )
+                        .expect("read durable outcomes")
+                        .into_iter()
+                        .map(|row| {
+                            (
+                                row.get_named::<i64>("effect_id").unwrap(),
+                                (
+                                    row.get_named::<String>("state").unwrap(),
+                                    row.get_named::<Option<String>>("outcome_json").unwrap(),
+                                    row.get_named::<Option<String>>("project_key").unwrap(),
+                                    row.get_named::<String>("subject").unwrap(),
+                                ),
+                            )
+                        })
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                };
+                sweep_open_experiences_for_resolution(&pool, created + 400, 600_000_000);
+                let stored = stored_outcomes();
+                assert_eq!(stored.len(), 11);
+                for (id, (state, outcome, _, _)) in &stored {
+                    if matches!(*id, 3 | 4) {
+                        assert_eq!(state, "resolved", "positive control {id}");
+                        let outcome: serde_json::Value =
+                            serde_json::from_str(outcome.as_deref().unwrap()).unwrap();
+                        assert_eq!(outcome["label"], "later_activity");
+                        assert_eq!(outcome["observed_ts_micros"], foreign_activity);
+                    } else {
+                        assert_eq!(state, "open", "unproven experience {id}");
+                        assert!(outcome.is_none(), "unproven experience {id}");
+                    }
+                }
+
+                // Actual activity in A resolves both path and slug spellings
+                // even while the in-memory engine still only knows about B.
+                let original_activity = created + 500;
+                let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
+                conn.execute_raw(&format!(
+                    "UPDATE agents SET last_active_ts = {original_activity} WHERE id = 10"
+                ))
+                .expect("observe original project's agent");
+                drop(conn);
+                sweep_open_experiences_for_resolution(&pool, created + 600, 600_000_000);
+                let stored = stored_outcomes();
+                for id in [1, 2] {
+                    assert_eq!(stored[&id].0, "resolved");
+                    let outcome: serde_json::Value =
+                        serde_json::from_str(stored[&id].1.as_deref().unwrap()).unwrap();
+                    assert_eq!(outcome["observed_ts_micros"], original_activity);
+                    // Verify the original scope on disk. Do not duplicate it
+                    // in the outcome, which may travel with exported metrics.
+                    let (project, agent) = if id == 1 {
+                        ("/tmp/activity-a", "BlueLake")
+                    } else {
+                        ("ACTIVITY-A", "BLUELAKE")
+                    };
+                    assert_eq!(stored[&id].2.as_deref(), Some(project));
+                    assert_eq!(stored[&id].3, agent);
+                    assert_eq!(
+                        outcome["evidence"],
+                        serde_json::json!({
+                            "resolution_signal": "agent_activity",
+                            "activity_ts_micros": original_activity,
+                            "latency_micros": 300,
+                        })
+                    );
+                }
+                for id in 5..=11 {
+                    assert_eq!(stored[&id].0, "open");
+                    assert!(stored[&id].1.is_none());
+                }
+
+                // A failed authority read cannot fall back to cached or global
+                // activity, nor expire the row merely because a window elapsed.
+                append(12, Some("/tmp/activity-a"), "BlueLake");
+                let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
+                conn.execute_raw("UPDATE projects SET created_at = 'unreadable' WHERE id = 1")
+                    .expect("make identity authority unreadable");
+                drop(conn);
+                sweep_open_experiences_for_resolution(&pool, created + 700, 0);
+                let stored = stored_outcomes();
+                assert_eq!(stored[&12].0, "executed");
+                assert!(stored[&12].1.is_none());
+                let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
+                conn.execute_raw(&format!(
+                    "UPDATE projects SET created_at = {original} WHERE id = 1"
+                ))
+                .expect("restore identity authority");
+                drop(conn);
+                sweep_open_experiences_for_resolution(&pool, created + 800, 0);
+                assert_eq!(stored_outcomes()[&12].0, "resolved");
+                atc::reset_global_atc_state_for_test(&config);
+            },
+        );
+        mcp_agent_mail_core::Config::reset_cached();
+    }
+
+    #[test]
     fn atc_execution_capture_distinguishes_runtime_from_policy_results() {
         let suppressed = atc_execution_capture("suppressed:executor_mode_dry_run");
         assert_eq!(suppressed.snapshot_status, "suppressed");
@@ -26670,10 +28957,37 @@ first body
     }
 
     #[test]
+    fn atc_learning_context_excludes_free_text_and_identifiers_from_feedback() {
+        let private = "Review draft for /home/example/design";
+        let capture = atc_execution_capture(&format!("failed:{private}"));
+        let patch = atc_execution_context_patch(&capture, private, 42);
+        assert_eq!(capture.detail.as_deref(), Some(private));
+        assert_eq!(patch["execution"]["classification"], "runtime_failure");
+        assert_eq!(patch["execution"]["mode"], "unknown");
+        assert!(!patch.to_string().contains(private));
+        assert_eq!(atc_slot_identifier("cargo-build"), Some("cargo-build"));
+        assert!(atc_slot_identifier(private).is_none());
+        assert!(atc_slot_identifier("src/main.rs").is_none());
+        assert!(atc_slot_identifier("").is_none());
+        let feedback = build_message_outcome_resolution(
+            "acknowledged",
+            "acknowledge_message",
+            42,
+            Some("BlueLake"),
+            Some(private),
+            43,
+        )
+        .unwrap();
+        assert_eq!(
+            feedback.evidence,
+            Some(serde_json::json!({"tool":"acknowledge_message","message_id":42}))
+        );
+    }
+
+    #[test]
     fn atc_execution_context_patch_omits_detail_for_success() {
         let capture = atc_execution_capture("executed");
-        let patch =
-            atc_execution_context_patch(&capture, "live", "executed", 1_700_000_000_000_111);
+        let patch = atc_execution_context_patch(&capture, "live", 1_700_000_000_000_111);
 
         let execution = patch
             .get("execution")
@@ -27116,7 +29430,8 @@ first body
                 .expect("private fingerprint writer");
             let changed = writer
                 .execute_sync(
-                    "UPDATE atc_experiences SET privacy_classification = 'metadata_only'",
+                    "UPDATE atc_experiences SET privacy_classification = 'derived_pseudonymous' \
+                     WHERE privacy_classification = 'metadata_only'",
                     &[],
                 )
                 .expect("change persisted field absent from ExperienceRow");
@@ -27293,6 +29608,28 @@ first body
                     "message content must not enter ATC"
                 );
 
+                for (field, value) in [
+                    ("subject", serde_json::json!("Meeting on Tuesday")),
+                    ("thread_id", serde_json::json!("topic-7")),
+                    ("message_id", serde_json::json!("42")),
+                    ("importance", serde_json::json!("private priority note")),
+                    ("subject_hash", serde_json::json!("/tmp/secret-plan")),
+                    (
+                        "thread_present",
+                        serde_json::json!({"name": "Project update"}),
+                    ),
+                ] {
+                    let mut invalid = observation.clone();
+                    invalid.decision_id = 7402;
+                    invalid.effect_id = 7402;
+                    invalid.context.as_mut().unwrap()[field] = value;
+                    assert!(!valid_hot_path_observation(&invalid, "message_sent"));
+                    append_atc_hot_path_observation_row(&pool, &invalid, "message_sent");
+                    assert!(
+                        reopened_atc_content_snapshot(&db_path_str) == baseline,
+                        "rejected {field} changed persisted rows or rollups"
+                    );
+                }
                 let mut rejected = observation;
                 rejected.decision_id = 7402;
                 rejected.effect_id = 7402;
@@ -27567,7 +29904,7 @@ first body
         let state = build_state(config);
         let req = make_request(
             Http1Method::Get,
-            "/mail/archive/time-travel/snapshot?project=demo&agent=bad_name&timestamp=2026-02-11T12:30",
+            "/mail/archive/time-travel/snapshot?project=demo&agent=bad%20name&timestamp=2026-02-11T12:30",
             &[],
         );
         let resp = block_on(state.handle(req));
@@ -27831,19 +30168,23 @@ first body
             serde_json::from_slice(&resp.body).expect("bearer auth response json");
         assert_eq!(body["detail"], "Unauthorized");
 
-        // Health routes must bypass bearer auth.
-        for path in &[
-            "/health/liveness",
-            "/health/readiness",
-            "/health",
-            "/healthz",
+        // Health routes must bypass bearer auth. Nothing started a mailbox
+        // here, so readiness has to say no, but without asking for a token.
+        for (path, expected, health) in [
+            ("/health/liveness", 200, "alive"),
+            ("/health/readiness", 503, "unavailable"),
+            ("/health", 503, "unavailable"),
+            ("/healthz", 200, "alive"),
         ] {
             let req_health = make_request(Http1Method::Get, path, &[]);
             let resp_health = block_on(state.handle(req_health));
             assert_eq!(
-                resp_health.status, 200,
+                resp_health.status, expected,
                 "health path should bypass auth: {path}"
             );
+            let body: serde_json::Value =
+                serde_json::from_slice(&resp_health.body).expect("health response json");
+            assert_eq!(body["status"], health, "{path}");
         }
     }
 
@@ -28485,6 +30826,14 @@ first body
     fn mail_post_rbac_preserves_auth_csrf_and_local_policy() {
         with_serialized_tool_dispatch_env(&[], |_| {
             let config = mail_rbac_test_config();
+            // The real handler answers 503 until a mailbox has started.
+            let pool = mcp_agent_mail_db::get_or_create_pool(&DbPoolConfig::from_env())
+                .expect("private mailbox");
+            drop(
+                block_on(pool.acquire(&Cx::for_testing()))
+                    .into_result()
+                    .expect("started mailbox"),
+            );
             let state = build_state(config.clone());
             let uri = "/mail/p/overseer/send";
             let reader = format!(
@@ -28926,7 +31275,7 @@ first body
         let state = build_state(config);
         let notification = JsonRpcRequest::notification("notifications/cancelled", None);
         // Stateless dispatch: notification returns None (no response)
-        assert!(block_on(state.dispatch(notification, None)).is_none());
+        assert!(block_on(state.dispatch(notification)).is_none());
     }
 
     #[test]
@@ -28934,7 +31283,7 @@ first body
         let config = mcp_agent_mail_core::Config::default();
         let state = build_state(config);
         let request = JsonRpcRequest::new("nonexistent/method", None, 1_i64);
-        let resp = block_on(state.dispatch(request, None));
+        let resp = block_on(state.dispatch(request));
         assert!(
             resp.is_some(),
             "unknown method should still return a response"
@@ -29217,16 +31566,23 @@ first body
                     .expect("initialize mints a session id")
                     .to_string();
 
-                for (header, expected) in [
-                    (Some(session.as_str()), true),
-                    (None, false),
-                    (Some("unknown-session"), false),
-                ] {
+                for (header, expected) in [(Some(session.as_str()), true), (None, false)] {
                     let (failed, presence) =
                         tool("session_state_probe", serde_json::json!({}), 10, header);
                     assert!(!failed, "{presence}");
                     assert_eq!(presence["has_session_state"], expected);
                 }
+                assert_eq!(
+                    post(
+                        "tools/list",
+                        serde_json::json!({}),
+                        12,
+                        Some("unknown-session")
+                    )
+                    .status,
+                    404,
+                    "an explicit unknown session must not become stateless"
+                );
 
                 let (failed, project) = tool(
                     "ensure_project",
@@ -29283,7 +31639,7 @@ first body
                 assert_eq!(receipt["verified_sender"], true);
                 assert_eq!(receipt["sender_verification"], "session");
 
-                let (failed, _) = tool("send_message", send_args.clone(), 8, None);
+                let (failed, _) = tool("send_message", send_args, 8, None);
                 assert!(failed, "a stateless request has no session identity");
 
                 let mut end = make_request(
@@ -29293,18 +31649,182 @@ first body
                 );
                 end.body = Vec::new();
                 assert_eq!(block_on(state.handle(end)).status, 204);
-                let (failed, _) = tool("send_message", send_args, 9, Some(&session));
-                assert!(failed, "an ended session has no identity");
-                let (failed, presence) = tool(
-                    "session_state_probe",
-                    serde_json::json!({}),
-                    11,
+                let refused = post(
+                    "tools/call",
+                    serde_json::json!({
+                        "name": "set_contact_policy",
+                        "arguments": {
+                            "project_key": project_key,
+                            "agent_name": bob,
+                            "policy": "block_all",
+                        },
+                    }),
+                    9,
                     Some(&session),
                 );
-                assert!(!failed, "{presence}");
-                assert_eq!(presence["has_session_state"], false);
+                assert_eq!(refused.status, 404, "an ended session cannot run tools");
+                let (failed, agents) = tool(
+                    "list_agents",
+                    serde_json::json!({"project_key": project_key}),
+                    11,
+                    None,
+                );
+                assert!(!failed, "{agents}");
+                let profile = agents
+                    .as_array()
+                    .expect("agent list")
+                    .iter()
+                    .find(|agent| agent["name"].as_str() == Some(bob.as_str()))
+                    .expect("Bob remains registered");
+                assert_eq!(
+                    profile["contact_policy"], "open",
+                    "refusal must not mutate Bob"
+                );
             },
         );
+    }
+
+    #[test]
+    fn opt_in_http_sessions_reject_unavailable_ids_before_dispatch() {
+        for scenario in ["unknown", "expired", "evicted", "principal", "restart"] {
+            let mut state = build_state(mcp_agent_mail_core::Config {
+                messaging_session_identity: true,
+                http_rbac_enabled: false,
+                http_bearer_token: None,
+                http_jwt_enabled: false,
+                http_cors_origins: vec!["https://client.example".to_string()],
+                ..Default::default()
+            });
+            let ttl = if scenario == "expired" {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(60)
+            };
+            state.http_sessions = http_sessions::HttpSessionRegistry::with_limits(1, ttl);
+            let principal = http_sessions::principal_digest(None);
+            let (id, _) = state.http_sessions.create(principal).expect("session");
+            if scenario == "evicted" {
+                state.http_sessions.create(principal).expect("new session");
+            } else if scenario == "restart" {
+                state.http_sessions = http_sessions::HttpSessionRegistry::default();
+            }
+            let supplied_id = if scenario == "unknown" {
+                "missing"
+            } else {
+                &id
+            };
+            let mut headers = vec![
+                ("Mcp-Session-Id", supplied_id),
+                ("Origin", "https://client.example"),
+            ];
+            if scenario == "principal" {
+                headers.push(("Authorization", "Bearer different-principal"));
+            }
+            let mut req = make_request(Http1Method::Post, "/api", &headers);
+            req.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
+                .expect("serialize request");
+            let resp = block_on(state.handle(req));
+            assert_eq!(resp.status, 404, "{scenario}");
+            assert_eq!(response_header(&resp, "mcp-session-id"), None, "{scenario}");
+            assert_eq!(
+                response_header(&resp, "access-control-allow-origin"),
+                Some("https://client.example"),
+                "session errors must preserve CORS: {scenario}"
+            );
+            let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("error body");
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("initialize")),
+                "client must be told to initialize again: {scenario}: {body}"
+            );
+
+            let mut stateless = make_request(Http1Method::Post, "/api", &[]);
+            stateless.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 2_i64))
+                .expect("serialize stateless request");
+            assert_eq!(block_on(state.handle(stateless)).status, 200, "{scenario}");
+        }
+    }
+
+    #[test]
+    fn opt_in_http_sessions_publish_only_successful_initialization() {
+        let mut state = build_state(mcp_agent_mail_core::Config {
+            messaging_session_identity: true,
+            http_rbac_enabled: false,
+            http_bearer_token: None,
+            http_jwt_enabled: false,
+            ..Default::default()
+        });
+        state.http_sessions =
+            http_sessions::HttpSessionRegistry::with_limits(1, Duration::from_secs(60));
+        let principal = http_sessions::principal_digest(None);
+        let (original, original_state) = state.http_sessions.create(principal).expect("session");
+        original_state.set("preserved", 7_i64);
+        let post = |request: &JsonRpcRequest, session: Option<&str>| {
+            let headers: Vec<(&str, &str)> = session
+                .map(|id| vec![("Mcp-Session-Id", id)])
+                .unwrap_or_default();
+            let mut req = make_request(Http1Method::Post, "/api", &headers);
+            req.body = serde_json::to_vec(request).expect("serialize request");
+            block_on(state.handle(req))
+        };
+        let valid_params = serde_json::json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "session-test", "version": "1"},
+        });
+        let invalid = JsonRpcRequest::new(
+            "initialize",
+            Some(serde_json::json!({
+                "protocolVersion": 7,
+                "capabilities": {},
+                "clientInfo": {"name": "session-test", "version": "1"},
+            })),
+            1_i64,
+        );
+        let failed = post(&invalid, None);
+        assert_eq!(failed.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&failed.body).expect("json-rpc error");
+        assert!(body.get("error").is_some(), "{body}");
+        assert_eq!(response_header(&failed, "mcp-session-id"), None);
+
+        let notification = JsonRpcRequest::notification("initialize", Some(valid_params.clone()));
+        assert_eq!(post(&notification, None).status, 400);
+        let initialize = JsonRpcRequest::new("initialize", Some(valid_params), 2_i64);
+        assert_eq!(post(&initialize, Some(&original)).status, 400);
+        assert_eq!(post(&initialize, Some("missing")).status, 404);
+        assert_eq!(
+            state
+                .http_sessions
+                .lookup(&original, principal)
+                .expect("failed handshakes must not evict live sessions")
+                .get::<i64>("preserved"),
+            Some(7)
+        );
+
+        let successful = post(&initialize, None);
+        assert_eq!(successful.status, 200);
+        let new_id = response_header(&successful, "mcp-session-id").expect("new session");
+        assert_ne!(new_id, original);
+        assert!(state.http_sessions.lookup(new_id, principal).is_some());
+        assert!(state.http_sessions.lookup(&original, principal).is_none());
+    }
+
+    #[test]
+    fn disabled_http_sessions_keep_stateless_header_behavior() {
+        let state = build_state(mcp_agent_mail_core::Config {
+            messaging_session_identity: false,
+            http_rbac_enabled: false,
+            http_bearer_token: None,
+            http_jwt_enabled: false,
+            ..Default::default()
+        });
+        let mut req = make_request(Http1Method::Post, "/api", &[("Mcp-Session-Id", "ignored")]);
+        req.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
+            .expect("serialize request");
+        let resp = block_on(state.handle(req));
+        assert_eq!(resp.status, 200);
+        assert_eq!(response_header(&resp, "mcp-session-id"), None);
     }
 
     #[test]
@@ -29655,6 +32175,63 @@ first body
             message.contains("body too large"),
             "unexpected oversized-body transport error message: {message}"
         );
+    }
+
+    #[test]
+    fn raw_value_key_is_found_in_every_spelling_and_only_as_a_key() {
+        for json in [
+            r#"{"$serde_json::private::RawValue":"1"}"#,
+            r#"{"a":[{"b":1,"$serde_json::private::RawValue" : "1"}]}"#,
+            r#"{"say \"hi\"":"\\","\u0024serde_json::private::Raw\u0056alue":"1"}"#,
+        ] {
+            assert!(has_raw_value_key(json.as_bytes()), "{json}");
+        }
+        for json in [
+            r#"{"body_md":"$serde_json::private::RawValue"}"#,
+            r#"{"body_md":"{\"$serde_json::private::RawValue\":\"1\"}"}"#,
+            r#"["$serde_json::private::RawValue"]"#,
+            r#"{"$serde_json::private::RawValues":"1"}"#,
+            r#"{"unfinished"#,
+            r#"{"unfinished\"#,
+            "",
+        ] {
+            assert!(!has_raw_value_key(json.as_bytes()), "{json}");
+        }
+    }
+
+    /// The example of RUSTSEC-2026-0650: every layer is a string that holds
+    /// JSON text again, so the parser's nesting limit started over each time.
+    /// With `serde_json` 1.0.151, 40 layers in a 27 KB request overflowed the
+    /// stack and ended the server. An overflow here ends the test process too.
+    #[test]
+    fn http_post_refuses_json_nested_inside_raw_value_strings() {
+        let mut nested = "1".to_string();
+        for _ in 0..80 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let post = |body: String| {
+            let state = build_state(mcp_agent_mail_core::Config::default());
+            let mut req = make_request(
+                Http1Method::Post,
+                "/api",
+                &[("Content-Type", "application/json")],
+            );
+            req.body = body.into_bytes();
+            block_on(state.handle(req))
+        };
+
+        let refused = post(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"health_check","arguments":{{"x":{nested}}}}}}}"#
+        ));
+        assert_eq!(refused.status, 400);
+        let body: serde_json::Value = serde_json::from_slice(&refused.body).expect("json response");
+        assert!(body["error"]["code"].is_i64(), "{body}");
+
+        let listed = post(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.into());
+        assert_eq!(listed.status, 200);
     }
 
     #[test]
@@ -30570,6 +33147,8 @@ first body
         static V1_EXPECTED: &[bool] = &[true, true, false, true];
         static V2_TIMES: &[f64] = &[2000.0, 2000.0, 2000.49, 2000.51];
         static V2_EXPECTED: &[bool] = &[true, false, false, true];
+        static BACKWARDS_TIMES: &[f64] = &[1000.0, 990.0, 1000.0, 1000.5, 1001.0];
+        static BACKWARDS_EXPECTED: &[bool] = &[true, true, false, false, true];
 
         const VECTORS: &[Vector] = &[
             Vector {
@@ -30583,6 +33162,20 @@ first body
                 name: "rpm120_burst1",
                 rpm: 120,
                 burst: 1,
+                times: V2_TIMES,
+                expected: V2_EXPECTED,
+            },
+            Vector {
+                name: "backwards_clock_preserves_remaining_credit",
+                rpm: 60,
+                burst: 2,
+                times: BACKWARDS_TIMES,
+                expected: BACKWARDS_EXPECTED,
+            },
+            Vector {
+                name: "zero_burst_normalizes_to_one",
+                rpm: 120,
+                burst: 0,
                 times: V2_TIMES,
                 expected: V2_EXPECTED,
             },
@@ -30693,6 +33286,171 @@ first body
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rate_limit_policy_changes_match_memory_and_redis_when_available() {
+        struct Scenario {
+            name: &'static str,
+            steps: &'static [(u32, u32, f64, bool)],
+        }
+
+        let scenarios = [
+            Scenario {
+                name: "faster_policy_cannot_refill_the_past",
+                steps: &[
+                    (1, 2, 1000.0, true),
+                    (1, 2, 1000.0, true),
+                    (600, 2, 1001.0, false),
+                    (600, 2, 1001.1, true),
+                    (600, 2, 1001.1, false),
+                ],
+            },
+            Scenario {
+                name: "slower_policy_preserves_earned_credit",
+                steps: &[
+                    (600, 2, 1000.0, true),
+                    (600, 2, 1000.0, true),
+                    (1, 2, 1000.25, true),
+                    (1, 2, 1000.25, true),
+                    (1, 2, 1000.25, false),
+                ],
+            },
+            Scenario {
+                name: "larger_burst_preserves_outstanding_debt",
+                steps: &[
+                    (60, 2, 1000.0, true),
+                    (60, 2, 1000.0, true),
+                    (60, 4, 1000.0, false),
+                    (60, 4, 1001.0, true),
+                    (60, 4, 1001.0, false),
+                ],
+            },
+            Scenario {
+                name: "fully_repaid_bucket_adopts_new_burst",
+                steps: &[
+                    (60, 1, 1000.0, true),
+                    (60, 3, 1001.0, true),
+                    (60, 3, 1001.0, true),
+                    (60, 3, 1001.0, true),
+                    (60, 3, 1001.0, false),
+                ],
+            },
+            Scenario {
+                name: "smaller_burst_caps_existing_credit",
+                steps: &[
+                    (60, 4, 1000.0, true),
+                    (60, 1, 1000.0, true),
+                    (60, 1, 1000.0, false),
+                ],
+            },
+        ];
+
+        for scenario in &scenarios {
+            let limiter = RateLimiter::new();
+            for &(rpm, burst, now, expected) in scenario.steps {
+                assert_eq!(
+                    limiter.allow_memory(scenario.name, rpm, burst, now, false),
+                    expected,
+                    "memory scenario={} time={now}",
+                    scenario.name,
+                );
+            }
+        }
+
+        let Some(redis_url) =
+            redis_url_or_skip("rate_limit_policy_changes_match_memory_and_redis_when_available")
+        else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let redis = block_on(RedisClient::connect(&cx, &redis_url)).expect("connect redis");
+        for scenario in &scenarios {
+            let suffix = REDIS_RATE_LIMIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let key = format!(
+                "tools:policy:{}:{suffix}:{}",
+                std::process::id(),
+                scenario.name,
+            );
+            let redis_key = format!("rl:{key}");
+            let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+            for &(rpm, burst, now, expected) in scenario.steps {
+                let allowed =
+                    block_on(consume_rate_limit_redis(&cx, &redis, &key, rpm, burst, now))
+                        .expect("redis eval");
+                assert_eq!(
+                    allowed, expected,
+                    "redis scenario={} time={now}",
+                    scenario.name,
+                );
+            }
+            let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+        }
+    }
+
+    #[test]
+    fn rate_limit_redis_clock_skew_retains_timestamp_and_expiry_when_available() {
+        let Some(redis_url) = redis_url_or_skip(
+            "rate_limit_redis_clock_skew_retains_timestamp_and_expiry_when_available",
+        ) else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let redis = block_on(RedisClient::connect(&cx, &redis_url)).expect("connect redis");
+        let suffix = REDIS_RATE_LIMIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let key = format!("tools:clock_skew:{}:{suffix}", std::process::id());
+        let redis_key = format!("rl:{key}");
+        let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+
+        assert!(block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 1, 1000.0)).unwrap());
+        assert!(!block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 1, 990.0)).unwrap());
+        let timestamp = block_on(redis.hget(&cx, &redis_key, "ts"))
+            .expect("read timestamp")
+            .expect("timestamp persisted");
+        assert_eq!(std::str::from_utf8(&timestamp).unwrap(), "1000");
+        let ttl = block_on(redis.cmd(&cx, &["TTL", redis_key.as_str()]))
+            .expect("TTL")
+            .as_integer()
+            .expect("integer TTL");
+        assert!(
+            (9..=11).contains(&ttl),
+            "clock-skew debt expired early: ttl={ttl}"
+        );
+        assert!(!block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 1, 1000.0)).unwrap());
+        assert!(block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 1, 1001.0)).unwrap());
+        let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+    }
+
+    #[test]
+    fn rate_limit_redis_legacy_bucket_preserves_debit_when_available() {
+        let Some(redis_url) =
+            redis_url_or_skip("rate_limit_redis_legacy_bucket_preserves_debit_when_available")
+        else {
+            return;
+        };
+        let cx = Cx::for_testing();
+        let redis = block_on(RedisClient::connect(&cx, &redis_url)).expect("connect redis");
+        let suffix = REDIS_RATE_LIMIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let key = format!("tools:legacy_policy:{}:{suffix}", std::process::id());
+        let redis_key = format!("rl:{key}");
+        let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+        block_on(redis.cmd(
+            &cx,
+            &["HSET", redis_key.as_str(), "tokens", "0", "ts", "1000"],
+        ))
+        .expect("seed legacy two-field bucket");
+
+        assert!(!block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 2, 1000.0)).unwrap());
+        for (field, expected) in [("rate", "1"), ("burst", "2")] {
+            let value = block_on(redis.hget(&cx, &redis_key, field))
+                .expect("read stored policy")
+                .expect("policy field persisted");
+            assert_eq!(std::str::from_utf8(&value).unwrap(), expected);
+        }
+        assert!(block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 2, 1001.0)).unwrap());
+        assert!(!block_on(consume_rate_limit_redis(&cx, &redis, &key, 60, 2, 1001.0)).unwrap());
+        let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+    }
+
+    #[test]
     fn rate_limit_redis_ttl_matches_legacy_formula_when_available() {
         let Some(redis_url) =
             redis_url_or_skip("rate_limit_redis_ttl_matches_legacy_formula_when_available")
@@ -30729,6 +33487,162 @@ first body
 
         // Best-effort cleanup
         let _ = block_on(redis.del(&cx, &[redis_key.as_str()]));
+    }
+
+    #[test]
+    fn http_rate_limit_preserves_cancelled_and_expired_caller_contexts() {
+        for backend in [
+            mcp_agent_mail_core::RateLimitBackend::Memory,
+            mcp_agent_mail_core::RateLimitBackend::Redis,
+        ] {
+            for expired in [false, true] {
+                let config = mcp_agent_mail_core::Config {
+                    http_bearer_token: Some("budget-secret".to_string()),
+                    http_allow_localhost_unauthenticated: false,
+                    http_rate_limit_enabled: true,
+                    http_rate_limit_backend: backend,
+                    http_rate_limit_redis_url: Some("not-a-url".to_string()),
+                    http_rate_limit_tools_per_minute: 1,
+                    http_rate_limit_tools_burst: 1,
+                    ..Default::default()
+                };
+                let state = build_state(config);
+                let req = make_request_with_peer_addr(
+                    Http1Method::Post,
+                    "/api/",
+                    &[("Authorization", "Bearer budget-secret")],
+                    Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
+                );
+                let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
+                let cx = if expired {
+                    Cx::for_testing_with_budget(
+                        Budget::INFINITE.with_deadline(asupersync::Time::from_secs(0)),
+                    )
+                } else {
+                    let cx = Cx::for_testing();
+                    cx.cancel_with(asupersync::types::CancelKind::User, None);
+                    cx
+                };
+
+                let response =
+                    block_on(state.check_rbac_and_rate_limit_with_cx(&cx, &req, &json_rpc))
+                        .expect("abandoned admission must not proceed to dispatch");
+                assert_jsonrpc_error_response(
+                    &response,
+                    503,
+                    serde_json::json!(1),
+                    -32603,
+                    "Request cancelled or timed out during rate limiting",
+                );
+                assert!(cx.is_cancel_requested());
+                assert!(state.rate_limiter.buckets.lock().unwrap().is_empty());
+                if backend == mcp_agent_mail_core::RateLimitBackend::Redis {
+                    assert!(matches!(
+                        &*state.rate_limit_redis.lock().unwrap(),
+                        RateLimitRedisState::Uninitialized { .. }
+                    ));
+                }
+
+                // The aborted request consumed no quota. A healthy request
+                // still gets its first token, including Redis memory fallback.
+                assert!(block_on(state.check_rbac_and_rate_limit(&req, &json_rpc)).is_none());
+                let limited = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc))
+                    .expect("healthy request consumed the one-token burst");
+                assert_eq!(limited.status, 429);
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limit_redis_cancelled_initialization_remains_retryable() {
+        let config = mcp_agent_mail_core::Config {
+            http_rate_limit_enabled: true,
+            http_rate_limit_backend: mcp_agent_mail_core::RateLimitBackend::Redis,
+            http_rate_limit_redis_url: Some("redis://127.0.0.1:1/0".to_string()),
+            ..Default::default()
+        };
+        let state = build_state(config);
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(asupersync::types::CancelKind::User, None);
+
+        // Exercise RedisClient::connect's cancellation error directly, as
+        // when cancellation races the caller's admission checkpoint.
+        assert!(block_on(state.rate_limit_redis_client(&cancelled)).is_none());
+        assert!(matches!(
+            &*state.rate_limit_redis.lock().unwrap(),
+            RateLimitRedisState::Uninitialized { .. }
+        ));
+
+        // Redis initialization is lazy and opens no socket until a command.
+        let healthy = Cx::for_testing();
+        assert!(block_on(state.rate_limit_redis_client(&healthy)).is_some());
+        assert!(matches!(
+            &*state.rate_limit_redis.lock().unwrap(),
+            RateLimitRedisState::Ready(_)
+        ));
+        assert!(state.rate_limiter.buckets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn http_rate_limit_silent_redis_respects_remaining_caller_deadline() {
+        use std::io::Read;
+
+        // The kernel completes the TCP connection, but this peer never replies.
+        // No Redis process or external network service is required.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent peer");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("listener address");
+        let config = mcp_agent_mail_core::Config {
+            http_rate_limit_enabled: true,
+            http_rate_limit_backend: mcp_agent_mail_core::RateLimitBackend::Redis,
+            http_rate_limit_redis_url: Some(format!("redis://{address}/0")),
+            http_rate_limit_tools_per_minute: 1,
+            http_rate_limit_tools_burst: 1,
+            http_rbac_enabled: false,
+            ..Default::default()
+        };
+        let mut state = build_state(config);
+        state.request_timeout_secs = 60;
+        let req = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/api/",
+            &[],
+            Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
+        );
+        let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
+        let response = block_on(async {
+            let cx = runtime_request_cx(
+                Budget::INFINITE.with_timeout(wall_now(), Duration::from_secs(1)),
+            );
+            timeout(
+                wall_now(),
+                Duration::from_secs(5),
+                state.check_rbac_and_rate_limit_with_cx(&cx, &req, &json_rpc),
+            )
+            .await
+        })
+        .expect("caller deadline must complete admission before the watchdog")
+        .expect("silent Redis must abort expired admission");
+        assert_jsonrpc_error_response(
+            &response,
+            503,
+            serde_json::json!(1),
+            -32603,
+            "Request cancelled or timed out during rate limiting",
+        );
+        assert!(state.rate_limiter.buckets.lock().unwrap().is_empty());
+        assert!(matches!(
+            &*state.rate_limit_redis.lock().unwrap(),
+            RateLimitRedisState::Ready(_)
+        ));
+
+        let (mut peer, _) = listener.accept().expect("Redis opened a real connection");
+        peer.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bounded peer read");
+        let mut received = [0_u8; 1];
+        assert_eq!(peer.read(&mut received).expect("Redis command bytes"), 1);
     }
 
     #[test]
@@ -33180,6 +36094,97 @@ first body
     }
 
     #[test]
+    fn jwks_cancelled_refresh_releases_guard_and_allows_retry() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for force in [false, true] {
+            for with_stale_cache in [false, true] {
+                let state = build_jwt_state_with_url("https://unused.invalid/jwks");
+                if with_stale_cache {
+                    *state.jwks_cache.lock().unwrap() = Some(JwksCacheEntry {
+                        fetched_at: Instant::now().checked_sub(Duration::from_mins(2)).unwrap(),
+                        jwks: make_test_jwks_set(),
+                    });
+                }
+                let mut refresh =
+                    Box::pin(state.fetch_jwks_with_body(force, std::future::pending()));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(refresh.as_mut(), &mut context).is_pending());
+                assert!(state.jwks_refreshing.load(Ordering::Acquire));
+
+                // Cancel the real cache/refresh path while its body fetch is pending.
+                drop(refresh);
+                assert!(
+                    !state.jwks_refreshing.load(Ordering::Acquire),
+                    "cancellation must release the refresh owner"
+                );
+                let result =
+                    runtime.block_on(state.fetch_jwks_with_body(
+                        false,
+                        std::future::ready(Ok(make_test_jwks_bytes())),
+                    ));
+                assert!(result.is_ok(), "the next request must be able to refresh");
+                assert!(!state.jwks_refreshing.load(Ordering::Acquire));
+                assert!(
+                    state
+                        .jwks_cache
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .fetched_at
+                        .elapsed()
+                        < JWKS_CACHE_TTL,
+                    "the retry must publish a fresh cache entry"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jwks_concurrent_fetch_does_not_release_refresh_owner() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for force in [false, true] {
+            for succeeds in [false, true] {
+                let state = build_jwt_state_with_url("https://unused.invalid/jwks");
+                if force {
+                    *state.jwks_cache.lock().unwrap() = Some(JwksCacheEntry {
+                        fetched_at: Instant::now().checked_sub(Duration::from_mins(2)).unwrap(),
+                        jwks: make_test_jwks_set(),
+                    });
+                }
+                let mut owner = Box::pin(state.fetch_jwks_with_body(false, std::future::pending()));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(owner.as_mut(), &mut context).is_pending());
+
+                // Force refresh and cold bootstrap may fetch concurrently, but
+                // neither owns the flag already held by the first request.
+                let mut follower =
+                    Box::pin(state.fetch_jwks_with_body(force, std::future::pending()));
+                assert!(std::future::Future::poll(follower.as_mut(), &mut context).is_pending());
+                drop(follower);
+                assert!(
+                    state.jwks_refreshing.load(Ordering::Acquire),
+                    "cancelling a follower must not release the owner"
+                );
+                let body = if succeeds {
+                    Ok(make_test_jwks_bytes())
+                } else {
+                    Err(())
+                };
+                let result =
+                    runtime.block_on(state.fetch_jwks_with_body(force, std::future::ready(body)));
+                assert_eq!(result.is_ok(), succeeds);
+                assert!(
+                    state.jwks_refreshing.load(Ordering::Acquire),
+                    "a completed follower must not release the owner"
+                );
+                drop(owner);
+                assert!(!state.jwks_refreshing.load(Ordering::Acquire));
+            }
+        }
+    }
+
+    #[test]
     fn jwks_stale_cache_triggers_refresh_when_not_refreshing() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         let jwks_bytes = make_test_jwks_bytes();
@@ -34577,6 +37582,48 @@ first body
     }
 
     #[test]
+    fn health_says_that_the_mailbox_start_failed() {
+        with_serialized_health_route(|| {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let path = temp.path().join("newer.sqlite3");
+            let conn = DbConn::open_file(path.to_str().unwrap()).expect("fixture database");
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .expect("valid mail schema");
+            conn.execute_raw("PRAGMA user_version = 999999")
+                .expect("a schema this build refuses to open");
+            mcp_agent_mail_db::close_db_conn(conn, "newer mailbox fixture");
+            let config = mcp_agent_mail_core::Config {
+                database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+                storage_root: temp.path().join("archive"),
+                database_pool_size: Some(1),
+                database_max_overflow: Some(0),
+                integrity_check_on_startup: false,
+                ..Default::default()
+            };
+            with_health_serving_env(&config, || {
+                let pool = create_pool(&DbPoolConfig::from_env()).expect("lazy pool");
+                let state = build_state(config.clone());
+                let reason = || {
+                    let response =
+                        block_on(state.handle(make_request(Http1Method::Get, "/health", &[])));
+                    assert_eq!(response.status, 503);
+                    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                    body["reason"].as_str().expect("reason").to_string()
+                };
+                assert_eq!(reason(), "database_initializing");
+                block_on(pool.acquire(&Cx::for_testing()))
+                    .into_result()
+                    .map(drop)
+                    .expect_err("this build cannot open the mailbox");
+                assert_eq!(reason(), "database_initialization_failed");
+                assert!(!state.startup_initialization_active("database_initialization_failed"));
+                let _starting = StartupDatabaseInitialization::begin();
+                assert!(state.startup_initialization_active("database_initialization_failed"));
+            });
+        });
+    }
+
+    #[test]
     fn mail_routes_refuse_uninitialized_serving_pool_without_starting_recovery() {
         with_serialized_health_route(|| {
             let temp = tempfile::tempdir().expect("private mailbox");
@@ -35030,6 +38077,21 @@ first body
             with_ready_health_state(isolated_health_config(), |state, archive| {
                 let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
                 assert!(state.mail_readiness().result().is_ok());
+                // What the health_check tool tells agents about refused mail.
+                let refusal = || {
+                    let ctx = McpContext::new(Cx::for_testing(), 1);
+                    let answer = mcp_agent_mail_tools::health_check(&ctx).expect("health_check");
+                    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                    let entry = answer["health_level_contributors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["name"] == "mail_refused")
+                        .cloned();
+                    (answer["health_level"].clone(), entry)
+                };
+                assert_eq!(refusal().1, None);
+
                 let blocked_root = archive.join("not-a-directory");
                 std::fs::write(&blocked_root, b"block archive creation").expect("real I/O failure");
                 let mut failing_config = state.config.clone();
@@ -35047,12 +38109,25 @@ first body
                     ),
                     mcp_agent_mail_storage::WbqEnqueueResult::Enqueued
                 ));
-                assert!(matches!(
+                // The barrier is reached, but the write before it failed and
+                // has not been repaired, so the flush must not report Drained.
+                assert_eq!(
                     mcp_agent_mail_storage::wbq_flush_status(),
-                    mcp_agent_mail_storage::WbqFlushOutcome::Drained
-                ));
+                    mcp_agent_mail_storage::WbqFlushOutcome::PersistenceFailed,
+                    "a flush barrier must report the failed archive write before it"
+                );
                 mcp_agent_mail_storage::wbq_shutdown();
                 assert!(mcp_agent_mail_storage::durability_degraded());
+                let (level, entry) = refusal();
+                let entry = entry.expect("health_check names the refusal");
+                assert_eq!(level, "red");
+                assert_eq!(entry["level"], "red");
+                assert!(
+                    entry["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("DURABILITY_DEGRADED")),
+                    "{entry}"
+                );
                 // Re-probe reads so a slow CI filesystem cannot turn this into
                 // a sample-expiry test. This never clears the real write latch.
                 prime_health_admission(state, &pool);
@@ -36443,11 +39518,9 @@ first body
             mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).expect("open db");
 
         conn.execute_raw(
-            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT, program TEXT, last_active_ts DATETIME, retired_at DATETIME)",
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT, program TEXT, last_active_ts DATETIME)",
         )
         .expect("create agents");
-        conn.execute_raw("CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY)")
-            .expect("create agent deregistrations");
 
         conn.execute_sync(
             "INSERT INTO agents (id, name, program, last_active_ts) VALUES (?1, ?2, ?3, ?4)",
@@ -38441,12 +41514,12 @@ first body
                     "granted": {
                         "slot": "cargo-build",
                         "agent": "GoldFox",
-                        "branch": "main",
+                        "branch": "private/customer-branch",
                         "exclusive": true,
                         "acquired_ts": "2026-04-18T20:41:00Z",
                         "expires_ts": "2026-04-18T20:46:00Z"
                     },
-                    "conflicts": []
+                    "conflicts": [{"agent": "BlueLake", "reason": "private customer draft"}]
                 });
                 let renew_args = serde_json::json!({
                     "project_key": "/tmp/alpha",
@@ -38503,6 +41576,15 @@ first body
                 .expect("fetch build slot ATC experiences");
 
                 assert_eq!(rows.len(), 3);
+                let acquired = rows
+                    .iter()
+                    .find(|row| row.decision_class == "build_slot_acquired")
+                    .unwrap();
+                let context = acquired.context.as_ref().unwrap();
+                assert_eq!(context["conflict_count"], 1);
+                assert!(context.get("conflicts").is_none());
+                assert!(context.get("branch").is_none());
+                assert!(!context.to_string().contains("private"));
                 assert!(
                     rows.iter()
                         .all(|row| row.state == ExperienceState::Executed)
@@ -38730,6 +41812,12 @@ first body
                         .and_then(serde_json::Value::as_i64),
                     Some(4201)
                 );
+                let context = rows[0].context.as_ref().unwrap();
+                assert_eq!(context["importance"], "urgent");
+                assert_eq!(context["thread_present"], true);
+                for private in ["br-bn0vb.6", "Seam 3.1 send", "RedFox", "GrayWolf"] {
+                    assert!(!context.to_string().contains(private));
+                }
                 assert_eq!(
                     rows[0]
                         .context
@@ -39651,8 +42739,8 @@ first body
                         Some("BlueLake"),
                         Some("feedback-privacy-project"),
                         now + 1,
-                        "privacy fixture",
-                    );
+                    )
+                    .expect("valid acknowledgement metadata");
                     block_on(mcp_agent_mail_db::queries::resolve_atc_message_outcome(
                         &cx,
                         &pool,
@@ -40497,6 +43585,317 @@ first body
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn atc_liveness_actor_distinguishes_callers_from_inspection_targets() {
+        let arguments = serde_json::json!({
+            "agent_name": "InspectionTarget",
+            "from_agent": "ContactRequester",
+            "to_agent": "ContactResponder",
+            "requester": "HandshakeCaller",
+        });
+        let success = serde_json::json!({"isError": false});
+        for tool in ["whois", "list_contacts", "list_agents"] {
+            assert!(atc_tool_liveness_actor(tool, Some(&arguments), &success).is_none());
+        }
+        for (tool, expected) in [
+            ("request_contact", "ContactRequester"),
+            ("respond_contact", "ContactResponder"),
+            ("macro_contact_handshake", "HandshakeCaller"),
+        ] {
+            assert_eq!(
+                atc_tool_liveness_actor(tool, Some(&arguments), &success)
+                    .expect("actual tool caller")
+                    .name,
+                expected
+            );
+        }
+        let registration = serde_json::json!({
+            "structuredContent": {
+                "name": "ReturnedIdentity",
+                "program": "codex-cli",
+                "project_id": 7,
+            },
+        });
+        let request = serde_json::json!({"name": "requested-name"});
+        assert_eq!(
+            atc_tool_liveness_actor("register_agent", Some(&request), &registration)
+                .expect("returned registration identity")
+                .name,
+            "ReturnedIdentity"
+        );
+        for flag in ["isError", "is_error"] {
+            let mut failed = registration.clone();
+            failed[flag] = serde_json::json!(true);
+            assert!(atc_tool_liveness_actor("register_agent", Some(&request), &failed).is_none());
+        }
+    }
+
+    #[test]
+    fn atc_liveness_ingress_preserves_canonical_scope_and_generated_identity() {
+        const CHILD: &str = "AM_TEST_ATC_LIVENESS_INGRESS_CHILD";
+        const CHILD_COMPLETE: &str = "atc-liveness-ingress-child-complete";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::Builder::new()
+                .prefix("am-atc-liveness-ingress-")
+                .tempdir()
+                .expect("isolated liveness ingress fixture");
+            std::fs::create_dir(dir.path().join("project-alpha")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::atc_liveness_ingress_preserves_canonical_scope_and_generated_identity",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(
+                    "DATABASE_URL",
+                    format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
+                )
+                .env("STORAGE_ROOT", dir.path().join("archive"))
+                .env("AM_ATC_ENABLED", "true")
+                .env("AM_ATC_WRITE_MODE", "live")
+                .env("AM_ATC_EXECUTOR_MODE", "shadow")
+                .env("ATC_LEARNING_DISABLED", "0")
+                .env("WORKTREES_ENABLED", "false")
+                .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env("XDG_DATA_HOME", dir.path().join("data"))
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .current_dir(dir.path())
+                .output()
+                .expect("run isolated liveness ingress test");
+            assert!(
+                output.status.success(),
+                "liveness ingress fixture failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(CHILD_COMPLETE),
+                "the isolated child must execute the full ingress regression"
+            );
+            return;
+        }
+
+        let config = mcp_agent_mail_core::Config::get();
+        atc::init_global_atc(&config);
+        let pool = {
+            let request_pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
+            (*request_pool).clone()
+        };
+        let cx = Cx::for_testing();
+        let ctx = McpContext::new(cx.clone(), 1);
+        let root = std::env::current_dir().unwrap();
+        let project_key = root.join("project-alpha").to_string_lossy().into_owned();
+        let project = block_on(mcp_agent_mail_db::queries::ensure_project(
+            &cx,
+            &pool,
+            &project_key,
+        ))
+        .into_result()
+        .expect("real project and scoped project cache");
+        let registration = block_on(mcp_agent_mail_tools::register_agent(
+            &ctx,
+            project_key.clone(),
+            "codex-cli".to_string(),
+            "test-model".to_string(),
+            None,
+            Some("liveness ingress regression".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        ))
+        .expect("real registration generates an agent name");
+        let agent: serde_json::Value = serde_json::from_str(&registration).unwrap();
+        let name = agent["name"].as_str().expect("generated name").to_string();
+        assert_ne!(name, "");
+        let registration_args = serde_json::json!({
+            "project_key": project_key,
+            "program": "codex-cli",
+            "model": "test-model",
+        });
+        assert!(registration_args.get("name").is_none());
+        assert!(atc::atc_agent_scope_and_activity_for_test(&name).is_none());
+        let registration_result = serde_json::json!({
+            "content": [{"type": "text", "text": registration}],
+            "isError": false,
+        });
+        let anchor = mcp_agent_mail_db::now_micros() + 10_000_000;
+        assert!(record_atc_liveness_from_tool_result(
+            &config,
+            &cx,
+            "register_agent",
+            Some(&registration_args),
+            &registration_result,
+            anchor,
+        ));
+        assert_eq!(
+            atc::atc_agent_scope_and_activity_for_test(&name),
+            Some((Some(project.human_key.clone()), anchor))
+        );
+
+        let macro_args = serde_json::json!({"human_key": project_key, "program": "codex-cli"});
+        let macro_result = serde_json::json!({
+            "structuredContent": {"project": {
+                "id": project.id,
+                "human_key": project.human_key,
+                "slug": project.slug,
+            }, "agent": agent},
+        });
+        assert!(record_atc_liveness_from_tool_result(
+            &config,
+            &cx,
+            "macro_start_session",
+            Some(&macro_args),
+            &macro_result,
+            anchor + 1,
+        ));
+        let success = serde_json::json!({"content": [{"type": "text", "text": "[]"}]});
+        for (identifier, timestamp) in [
+            (&project.human_key, anchor + 2),
+            (&project.slug, anchor + 3),
+        ] {
+            let arguments = serde_json::json!({"project_key": identifier, "agent_name": name});
+            assert!(record_atc_liveness_from_tool_result(
+                &config,
+                &cx,
+                "fetch_inbox",
+                Some(&arguments),
+                &success,
+                timestamp,
+            ));
+            assert_eq!(
+                atc::atc_agent_scope_and_activity_for_test(&name),
+                Some((Some(project.human_key.clone()), timestamp))
+            );
+        }
+        let lowercase_name = name.to_ascii_lowercase();
+        assert_ne!(lowercase_name, name);
+        assert!(record_atc_liveness_from_tool_result(
+            &config,
+            &cx,
+            "fetch_inbox",
+            Some(&serde_json::json!({
+                "project_key": project.slug,
+                "agent_name": lowercase_name,
+            })),
+            &success,
+            anchor + 4,
+        ));
+        assert!(atc::atc_agent_scope_and_activity_for_test(&lowercase_name).is_none());
+        let retained = Some((Some(project.human_key.clone()), anchor + 4));
+        assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+
+        let colliding_path = root.join("Project-Alpha").to_string_lossy().into_owned();
+        assert_ne!(colliding_path, project.human_key);
+        assert_eq!(
+            normalize_project_value(colliding_path.clone()),
+            normalize_project_value(project.human_key.clone()),
+            "the unresolved path must really collide as a display slug"
+        );
+        for identifier in [colliding_path, "missing-project".to_string()] {
+            let arguments = serde_json::json!({"project_key": identifier, "agent_name": name});
+            assert!(!record_atc_liveness_from_tool_result(
+                &config,
+                &cx,
+                "fetch_inbox",
+                Some(&arguments),
+                &success,
+                anchor + 100,
+            ));
+            assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+        }
+        let mut mismatched_agent = agent;
+        mismatched_agent["project_id"] = serde_json::json!(project.id.unwrap() + 1);
+        assert!(!record_atc_liveness_from_tool_result(
+            &config,
+            &cx,
+            "register_agent",
+            Some(&registration_args),
+            &serde_json::json!({"structuredContent": mismatched_agent}),
+            anchor + 100,
+        ));
+        assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+
+        let arguments = serde_json::json!({"project_key": project.slug, "agent_name": name});
+        for flag in ["isError", "is_error"] {
+            let mut failed = success.clone();
+            failed[flag] = serde_json::json!(true);
+            assert!(!record_atc_liveness_from_tool_result(
+                &config,
+                &cx,
+                "fetch_inbox",
+                Some(&arguments),
+                &failed,
+                anchor + 100,
+            ));
+            assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+        }
+        for tool in ["whois", "list_contacts"] {
+            assert!(!record_atc_liveness_from_tool_result(
+                &config,
+                &cx,
+                tool,
+                Some(&arguments),
+                &success,
+                anchor + 100,
+            ));
+            assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+        }
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(asupersync::types::CancelKind::User, None);
+        let expired = Cx::for_testing_with_budget(
+            Budget::INFINITE.with_deadline(asupersync::Time::from_secs(0)),
+        );
+        for rejected_cx in [cancelled, expired] {
+            assert!(!record_atc_liveness_from_tool_result(
+                &config,
+                &rejected_cx,
+                "fetch_inbox",
+                Some(&arguments),
+                &success,
+                anchor + 100,
+            ));
+            assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+        }
+
+        let unopened_path = root.join("must-not-bootstrap.sqlite3");
+        let mut unopened_config = config;
+        unopened_config.database_url = format!("sqlite:///{}", unopened_path.display());
+        assert!(!record_atc_liveness_from_tool_result(
+            &unopened_config,
+            &cx,
+            "fetch_inbox",
+            Some(&arguments),
+            &success,
+            anchor + 100,
+        ));
+        assert!(
+            !unopened_path.exists(),
+            "observations cannot bootstrap a mailbox"
+        );
+        assert!(
+            mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_config(&unopened_config))
+                .is_none()
+        );
+        assert_eq!(atc::atc_agent_scope_and_activity_for_test(&name), retained);
+        let connection = block_on(pool.acquire(&cx)).into_result().unwrap();
+        assert_eq!(
+            connection
+                .query_sync("SELECT COUNT(*) FROM projects", &[])
+                .unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            1,
+            "unresolved observation scopes cannot create projects"
+        );
+        println!("{CHILD_COMPLETE}");
     }
 
     #[test]
@@ -41699,7 +45098,7 @@ first body
 
         // /mail should not 404 — it routes to mail_ui::dispatch
         let req = make_request(Http1Method::Get, COMPAT_MAIL_UI_PREFIX, &[]);
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         // Mail UI may return 200, 302, or even 404 for specific sub-paths,
         // but it must NOT return 401 (auth is only for MCP endpoint).
         assert_ne!(
@@ -41800,7 +45199,7 @@ first body
 
         // Request with correct ?token= query param should NOT get 401.
         let req = make_request(Http1Method::Get, "/mail?token=test-secret-42", &[]);
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         assert_ne!(resp.status, 401, "/mail with correct ?token= must not 401");
     }
 
@@ -41839,7 +45238,7 @@ first body
         let state = build_state(config);
 
         let req = make_request(Http1Method::Get, "/mail/dashboard?token=abc123", &[]);
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         assert_ne!(
             resp.status, 401,
             "/mail/dashboard with correct token must not 401"
@@ -41855,7 +45254,7 @@ first body
         let state = build_state(config);
 
         let req = make_request(Http1Method::Get, "/mail?token=a%2Bb%2Fc%3Fd%3De%26f", &[]);
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         assert_ne!(
             resp.status, 401,
             "/mail with percent-encoded token must authenticate"
@@ -41872,7 +45271,7 @@ first body
         let state = build_state(config);
 
         let req = make_request(Http1Method::Get, "/web-dashboard?token=dash-secret", &[]);
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         assert_ne!(
             resp.status, 401,
             "/web-dashboard query token must authenticate"
@@ -41893,7 +45292,7 @@ first body
             "/web-dashboard/state?token=dash-secret",
             &[],
         );
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         assert_ne!(
             resp.status, 401,
             "/web-dashboard/state query token must authenticate"
@@ -41914,7 +45313,7 @@ first body
             "/web-dashboard/stream?token=dash-secret",
             &[],
         );
-        let resp = with_isolated_http_config(|_| block_on(state.handle(req)));
+        let resp = block_on(state.handle(req));
         assert_ne!(
             resp.status, 401,
             "/web-dashboard/stream query token must authenticate"
@@ -41949,28 +45348,26 @@ first body
 
     #[test]
     fn mail_route_accepts_valid_jwt_when_jwt_only_enabled() {
-        with_isolated_http_config(|base| {
-            let config = mcp_agent_mail_core::Config {
-                http_jwt_enabled: true,
-                http_jwt_secret: Some("jwt-only-secret".to_string()),
-                http_allow_localhost_unauthenticated: false,
-                ..base
-            };
-            let state = build_state(config);
-            let claims = serde_json::json!({ "sub": "mail-user", "role": "writer" });
-            let token = hs256_token(b"jwt-only-secret", &claims);
-            let auth = format!("Bearer {token}");
-            let req = make_request(
-                Http1Method::Get,
-                "/mail",
-                &[("Authorization", auth.as_str())],
-            );
-            let resp = block_on(state.handle(req));
-            assert_ne!(
-                resp.status, 401,
-                "/mail with valid JWT must authenticate successfully"
-            );
-        });
+        let config = mcp_agent_mail_core::Config {
+            http_jwt_enabled: true,
+            http_jwt_secret: Some("jwt-only-secret".to_string()),
+            http_allow_localhost_unauthenticated: false,
+            ..Default::default()
+        };
+        let state = build_state(config);
+        let claims = serde_json::json!({ "sub": "mail-user", "role": "writer" });
+        let token = hs256_token(b"jwt-only-secret", &claims);
+        let auth = format!("Bearer {token}");
+        let req = make_request(
+            Http1Method::Get,
+            "/mail",
+            &[("Authorization", auth.as_str())],
+        );
+        let resp = block_on(state.handle(req));
+        assert_ne!(
+            resp.status, 401,
+            "/mail with valid JWT must authenticate successfully"
+        );
     }
 
     // ── D4: actionable HTML for unauthorized browser routes ──────
@@ -42166,23 +45563,21 @@ first body
 
     #[test]
     fn e4_no_bearer_config_allows_all_routes() {
-        with_isolated_http_config(|base| {
-            let config = mcp_agent_mail_core::Config {
-                http_bearer_token: None,
-                http_jwt_enabled: false,
-                ..base
-            };
-            let state = build_state(config);
+        let config = mcp_agent_mail_core::Config {
+            http_bearer_token: None,
+            http_jwt_enabled: false,
+            ..Default::default()
+        };
+        let state = build_state(config);
 
-            // Without any auth configured, /mail should be accessible.
-            let req = make_request(Http1Method::Get, "/mail", &[]);
-            let resp = block_on(state.handle(req));
-            assert_ne!(
-                resp.status, 401,
-                "/mail without auth config must not return 401 (got {})",
-                resp.status
-            );
-        });
+        // Without any auth configured, /mail should be accessible.
+        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let resp = block_on(state.handle(req));
+        assert_ne!(
+            resp.status, 401,
+            "/mail without auth config must not return 401 (got {})",
+            resp.status
+        );
     }
 
     #[test]
@@ -42251,37 +45646,35 @@ first body
 
     #[test]
     fn e4_bearer_header_and_query_token_both_accepted() {
-        with_isolated_http_config(|base| {
-            let config = mcp_agent_mail_core::Config {
-                http_bearer_token: Some("dual-test-token".to_string()),
-                http_allow_localhost_unauthenticated: false,
-                ..base
-            };
-            let state = build_state(config);
+        let config = mcp_agent_mail_core::Config {
+            http_bearer_token: Some("dual-test-token".to_string()),
+            http_allow_localhost_unauthenticated: false,
+            ..Default::default()
+        };
+        let state = build_state(config);
 
-            // Bearer header auth.
-            let req = make_request(
-                Http1Method::Get,
-                "/mail",
-                &[("Authorization", "Bearer dual-test-token")],
-            );
-            let resp = block_on(state.handle(req));
-            assert_ne!(resp.status, 401, "Bearer header must authenticate");
+        // Bearer header auth.
+        let req = make_request(
+            Http1Method::Get,
+            "/mail",
+            &[("Authorization", "Bearer dual-test-token")],
+        );
+        let resp = block_on(state.handle(req));
+        assert_ne!(resp.status, 401, "Bearer header must authenticate");
 
-            // Query token auth.
-            let req = make_request(Http1Method::Get, "/mail?token=dual-test-token", &[]);
-            let resp = block_on(state.handle(req));
-            assert_ne!(resp.status, 401, "query token must authenticate");
+        // Query token auth.
+        let req = make_request(Http1Method::Get, "/mail?token=dual-test-token", &[]);
+        let resp = block_on(state.handle(req));
+        assert_ne!(resp.status, 401, "query token must authenticate");
 
-            // Dashboard query token auth.
-            let req = make_request(
-                Http1Method::Get,
-                "/web-dashboard?token=dual-test-token",
-                &[],
-            );
-            let resp = block_on(state.handle(req));
-            assert_ne!(resp.status, 401, "dashboard query token must authenticate");
-        });
+        // Dashboard query token auth.
+        let req = make_request(
+            Http1Method::Get,
+            "/web-dashboard?token=dual-test-token",
+            &[],
+        );
+        let resp = block_on(state.handle(req));
+        assert_ne!(resp.status, 401, "dashboard query token must authenticate");
     }
 
     #[test]

@@ -8,14 +8,85 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::recovery::message_reconcile::database::durability::releases;
 
 mod checkpoint;
 
 const MAX_RETRY_IDS: usize = 1024;
 const RETRY_IDS_PER_BATCH: usize = 8;
 const RETRY_REPAIRS_PER_BATCH: usize = 2;
+const RETRY_ADMISSIONS_PER_BATCH: usize = 2;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const PRIORITY_ROWS_PER_PAGE: usize = 128;
+/// Rest earned per unit of history round, about 1.5% of a core at the
+/// worker's 20% duty target.
+const HISTORY_REST_FACTOR: u32 = 12;
+/// Rests shorter than the worker's idle minute would change nothing.
+const MIN_HISTORY_REST: Duration = Duration::from_secs(60);
+const MAX_HISTORY_REST: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Pause between whole-history rounds, proportional to how long one takes.
+///
+/// A round re-verifies every terminal release ever recorded. Restarting it a
+/// minute after it ends keeps a large, idle mailbox at the full duty cap
+/// forever (br-bzzj0). Only this lane rests: retained retries and unexpired
+/// leases, which still block other agents, keep their own cadence. The state
+/// is process-local, so a restart always begins with a fresh round.
+///
+/// Rounds over the agent roster rest in the same way.
+#[derive(Debug, Default)]
+pub(in crate::recovery) struct HistoryPace {
+    /// Absent between rounds, and for a round resumed from a checkpoint whose
+    /// real duration this process did not observe.
+    round: Option<HistoryRound>,
+    unresolved: usize,
+    rest_until: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct HistoryRound {
+    started: Instant,
+    deferred: usize,
+}
+
+impl HistoryPace {
+    pub(in crate::recovery) fn resting(&self, now: Instant) -> bool {
+        self.rest_until.is_some_and(|until| now < until)
+    }
+
+    pub(in crate::recovery) const fn begin(&mut self, now: Instant) {
+        self.rest_until = None;
+        self.round = Some(HistoryRound {
+            started: now,
+            deferred: 0,
+        });
+    }
+
+    pub(in crate::recovery) const fn record_deferred(&mut self, deferred: usize) {
+        if let Some(round) = &mut self.round {
+            round.deferred += deferred;
+        }
+    }
+
+    /// Newly unresolved evidence earns one prompt second look. The same
+    /// conflicts found again wait for an operator and must not hot-scan.
+    pub(in crate::recovery) fn finish(&mut self, now: Instant) {
+        let Some(round) = self.round.take() else {
+            return;
+        };
+        let previous = std::mem::replace(&mut self.unresolved, round.deferred);
+        if round.deferred != previous {
+            return;
+        }
+        let rest = now
+            .saturating_duration_since(round.started)
+            .saturating_mul(HISTORY_REST_FACTOR)
+            .min(MAX_HISTORY_REST);
+        if rest >= MIN_HISTORY_REST {
+            self.rest_until = Some(now + rest);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct DeferredRelease {
@@ -27,6 +98,9 @@ struct DeferredRelease {
 #[derive(Debug, Default)]
 pub(super) struct RetryQueue {
     pending: VecDeque<DeferredRelease>,
+    // The publication fence is process-local. Only the IDs and scan positions
+    // need to survive a restart, never an observation of a previous holder.
+    fence_blocked: bool,
     checkpoint: checkpoint::State,
 }
 
@@ -84,14 +158,21 @@ pub(super) fn transient(error: &StorageError) -> bool {
     // A failed write/fsync under resource pressure is not contrary release
     // evidence. Retain only its ID: the next pass must reread the live source
     // and revalidate every archive target, including partially written work.
-    // Do not classify by error text, broaden permission/path failures, or
-    // turn cancellation into another scheduled publication.
+    // Git reference contention and allocation failures can occur after the
+    // working file changed but before its release reached HEAD. Their typed
+    // errors retain the same bounded debt; neither proves that the native
+    // publication fence is busy or grants authority over conflicting bytes.
+    // Do not classify by error text, broaden ordinary permission/path
+    // failures, or turn cancellation into another scheduled publication.
     matches!(
         error,
         StorageError::LockContention { .. }
             | StorageError::LockTimeout(_)
             | StorageError::GitIndexLock { .. }
-    ) || matches!(error, StorageError::Io(error)
+    ) || matches!(error, StorageError::Git(error)
+        if error.code() == git2::ErrorCode::Locked
+            || error.class() == git2::ErrorClass::NoMemory)
+        || matches!(error, StorageError::Io(error)
         if matches!(error.kind(),
             ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ResourceBusy
                 | ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::OutOfMemory)
@@ -155,7 +236,6 @@ fn admit_source(
     Ok(activity)
 }
 
-#[derive(Clone, Copy)]
 struct PassControl<'a> {
     identity: &'a str,
     // The checkpointed maintenance path binds its logical generation too.
@@ -163,11 +243,14 @@ struct PassControl<'a> {
     // None preserves the ordinary in-memory API's per-release source proof.
     generation: Option<Option<&'a str>>,
     stop: &'a AtomicBool,
+    verification: &'a mut PassVerification,
+    retry_admissions: usize,
 }
 
-// History already walks a bounded primary-key page. Priority must bound the
-// metadata walk BEFORE filtering, too: LIMIT on matching releases alone can
-// examine every reservation in a healthy mailbox on every maintenance pass.
+// History already walks a bounded primary-key page. Priority must bound its
+// metadata walk, too: a primary-key scan for live leases can examine every
+// expired reservation in a healthy mailbox. Name the expiry index so the cost
+// follows unexpired leases, not mailbox age, and one page normally suffices.
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
@@ -203,15 +286,15 @@ fn select_ids(
             selected.after = 0;
         }
         let ceiling = selected.ceiling.unwrap_or(0);
-        // Eligibility is a projection, not a WHERE predicate. One SQL snapshot
-        // supplies the bounded IDs and both hot-row/ledger release evidence.
+        // Release evidence is a projection, not a WHERE predicate. One SQL
+        // snapshot supplies the bounded IDs and both hot-row/ledger evidence.
         // No unbounded path/reason strings are materialized during discovery.
         let sql = format!(
-            "SELECT fr.id, CASE WHEN fr.expires_ts > ?3 AND \
-         (fr.released_ts IS NOT NULL OR EXISTS \
-          (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)) \
+            "SELECT fr.id, CASE WHEN fr.released_ts IS NOT NULL OR EXISTS \
+          (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id) \
          THEN 1 ELSE 0 END AS eligible \
-         FROM file_reservations fr WHERE fr.id > ?1 AND fr.id <= ?2 \
+         FROM file_reservations fr INDEXED BY idx_file_reservations_expires_ts \
+         WHERE fr.expires_ts > ?3 AND fr.id > ?1 AND fr.id <= ?2 \
          ORDER BY fr.id LIMIT {PRIORITY_ROWS_PER_PAGE}"
         );
         let rows = discovery_query(
@@ -257,7 +340,7 @@ fn attempt(
     cx: &Cx,
     pool: &DbPool,
     config: &Config,
-    control: PassControl<'_>,
+    control: &mut PassControl<'_>,
     id: i64,
     queue: &mut RetryQueue,
     report: &mut ReservationReconcileReport,
@@ -288,15 +371,39 @@ fn attempt(
                     "reservation reconciliation source generation changed; rescan required".into(),
                 ));
             }
+            // Capture the failure sequence before publication. A later WBQ
+            // failure requires another complete proof even for identical bytes.
+            let tickets = releases::tickets_for(config, &source.project_slug, &source.artifact);
+            let admission = if control.generation.is_some() && queue.contains(id) {
+                control.retry_admissions += 1;
+                ReleaseAdmission::RetainedRetry(control.stop)
+            } else {
+                ReleaseAdmission::Immediate
+            };
             let result = publish_release(
                 cx,
                 pool,
                 config,
                 &source,
                 ReleaseTargets::WithOwnedAliases,
+                admission,
                 &mut attempted,
                 &mut archive_state,
+                control.verification,
             );
+            if result.is_ok() {
+                // Publication guards have unwound; retain the source lease
+                // until fresh source and complete canonical/alias proof ends.
+                durability::confirm_repaired(
+                    cx,
+                    pool,
+                    config,
+                    control.identity,
+                    &source,
+                    &tickets,
+                    control.stop,
+                );
+            }
             (Some(source), result)
         }
         Ok(None) => (None, Ok(false)),
@@ -306,9 +413,16 @@ fn attempt(
     // Neither diagnostics nor another item may prolong this exclusion.
     drop(activity);
     #[cfg(test)]
-    tests::observe_boundary(tests::Boundary::Attempt(id));
-    if let Some(source) = source {
-        log_release_decision(&source, &archive_state, &result);
+    {
+        tests::observe_boundary(tests::Boundary::Verification {
+            discoveries: control.verification.discoveries,
+            project_decodes: control.verification.project_decodes,
+            directory_reads: control.verification.directories.reads(),
+        });
+        tests::observe_boundary(tests::Boundary::Attempt(id));
+    }
+    if let Some(source) = &source {
+        log_release_decision(source, &archive_state, &result);
     } else {
         super::super::log_reservation_source_decision(
             id,
@@ -325,6 +439,11 @@ fn attempt(
     if control.stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
         report.interrupted = true;
         return Ok(false);
+    }
+    // Only a terminal source reached publish_release. Active rows also
+    // return Ok(false), but their scan says nothing about fence availability.
+    if source.is_some() && matches!(&result, Ok(false)) {
+        report.verified_releases += 1;
     }
     Ok(record_result(id, result, queue, report, Instant::now()))
 }
@@ -359,6 +478,14 @@ fn record_result(
                     // ID. Keep this defensive path no-loss if that changes.
                     report.budget_exhausted = true;
                     return false;
+                }
+                if error.publication_fence_busy {
+                    queue.fence_blocked = true;
+                    report.publication_fence_busy = true;
+                    tracing::debug!(target: "maintenance", event = "reservation_release_reconcile_fence_busy",
+                        reservation_id = id, reason = %error, retry_len = queue.pending.len(),
+                        "retained release and paused reconciliation at the shared publication fence");
+                    return true;
                 }
             } else {
                 queue.forget(id);
@@ -446,42 +573,106 @@ fn run_batch(
     expected_generation: Option<Option<&str>>,
 ) -> Result<ReservationReconcileReport, String> {
     let mut report = ReservationReconcileReport::default();
+    let mut release_turn = None;
+    if cursor.retries.fence_blocked {
+        // GH#428: one stalled publisher blocks *all* releases. Do not rotate
+        // through the FIFO or discover more debt while it still owns the
+        // fence. Request a bounded cooperative opening so back-to-back native
+        // publishers cannot starve this probe. It grants no authority, holds
+        // no source lease/connection, and stamps no mutation epoch; publication
+        // still acquires the real guard and revalidates the live source.
+        if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
+            report.interrupted = true;
+            return Ok(finish(report, &cursor.retries));
+        }
+        // The checkpointed worker owns no DB lease or reader here. Ask
+        // back-to-back publishers for an opening instead of sampling a
+        // saturated fence once per minute. One-shot callers never wait.
+        let available = if expected_generation.is_some()
+            && cursor
+                .next_retry_at()
+                .is_some_and(|at| at <= Instant::now())
+        {
+            release_turn = repair_lock::wait_for_release_turn(|| {
+                report.interrupted = stop.load(Ordering::Acquire) || cx.checkpoint().is_err();
+                report.interrupted
+            });
+            release_turn.is_some()
+        } else {
+            crate::publication_fence_available_for_repair_turn()
+        };
+        if !available {
+            report.publication_fence_busy = !report.interrupted;
+            return Ok(finish(report, &cursor.retries));
+        }
+        cursor.retries.fence_blocked = false;
+        #[cfg(test)]
+        tests::observe_boundary(tests::Boundary::FenceReady);
+    }
+    if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
+        report.interrupted = true;
+        return Ok(finish(report, &cursor.retries));
+    }
+    // Checkpoint restoration and busy-fence deferral precede injection. A
+    // retained ID keeps its FIFO position and cooldown; ledger recovery never
+    // consumes capacity twice or grants authority to a captured release.
+    let now = Instant::now();
+    releases::seed_retries(config, expected_generation.flatten(), |id| {
+        if cursor.retries.contains(id) || cursor.retries.is_full() {
+            return false;
+        }
+        cursor.retries.defer(id, now)
+    });
     let source_identity = cursor.source_identity.clone();
-    let control = PassControl {
+    let mut verification = PassVerification::for_batch();
+    let mut control = PassControl {
         identity: &source_identity,
         generation: expected_generation,
         stop,
+        verification: &mut verification,
+        retry_admissions: 0,
     };
     let due = cursor.retries.due(Instant::now());
     let mut selected_count = i64::try_from(due.len()).expect("bounded retry selection");
     let mut seen = HashSet::new();
     let mut discovery_progress = false;
+    let mut history_rested = false;
     for id in due {
         if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
             report.interrupted = true;
             return Ok(finish(report, &cursor.retries));
         }
-        if report.attempted >= RETRY_REPAIRS_PER_BATCH {
+        // A busy fence refuses before a write is attempted. Bound admission
+        // waits independently, so contention cannot spend eight 50 ms waits
+        // in one pass or consume the fresh-discovery lanes' publication slots.
+        if report.attempted >= RETRY_REPAIRS_PER_BATCH
+            || control.retry_admissions >= RETRY_ADMISSIONS_PER_BATCH
+        {
             report.budget_exhausted = true;
             break;
         }
         if corruption_circuit_breaker().is_tripped() {
             return Err("reservation reconciliation stopped: source corruption observed".into());
         }
-        match attempt(
+        let result = attempt(
             cx,
             pool,
             config,
-            control,
+            &mut control,
             id,
             &mut cursor.retries,
             &mut report,
-        ) {
+        );
+        drop(release_turn.take());
+        match result {
             Ok(true) => {}
             Ok(false) => return Ok(finish(report, &cursor.retries)),
             Err(error) => {
                 return refused_pass(error, report, &cursor.retries, discovery_progress);
             }
+        }
+        if report.publication_fence_busy {
+            return Ok(finish(report, &cursor.retries));
         }
         seen.insert(id);
     }
@@ -504,6 +695,15 @@ fn run_batch(
         if id_limit == 0 {
             break;
         }
+        if !unexpired_only && position.ceiling.is_none() {
+            let now = Instant::now();
+            if cursor.pace.resting(now) {
+                history_rested = true;
+                break;
+            }
+            cursor.pace.begin(now);
+        }
+        let deferred_before = report.deferred;
         let repair_limit = if unexpired_only {
             priority_limit
         } else {
@@ -547,7 +747,7 @@ fn run_batch(
                 cx,
                 pool,
                 config,
-                control,
+                &mut control,
                 id,
                 &mut cursor.retries,
                 &mut report,
@@ -561,6 +761,17 @@ fn run_batch(
             seen.insert(id);
             advance(position, id);
             report.scan_advanced = true;
+            if report.publication_fence_busy {
+                return Ok(finish(report, &cursor.retries));
+            }
+        }
+        if !unexpired_only {
+            cursor
+                .pace
+                .record_deferred(report.deferred - deferred_before);
+            if position.ceiling.is_none() {
+                cursor.pace.finish(Instant::now());
+            }
         }
     }
     // Consuming a healthy page is discovery progress, not proof that the
@@ -572,10 +783,14 @@ fn run_batch(
     // one round while the other ends, hot-scanning a fully healthy mailbox.
     // Conflicts do not accelerate discovery, and history completion returns
     // to idle unless actual publication limits or retry debt require more work.
-    if report.deferred == 0
-        && (report.scanned > 0 || report.scan_advanced)
-        && cursor.history.ceiling.is_some()
-    {
+    // While history rests, an unfinished priority round must drive itself: it
+    // cannot restart history, so this ends with that round.
+    let unfinished = if history_rested {
+        cursor.priority.ceiling.is_some()
+    } else {
+        cursor.history.ceiling.is_some()
+    };
+    if report.deferred == 0 && (report.scanned > 0 || report.scan_advanced) && unfinished {
         report.budget_exhausted = true;
     }
     Ok(finish(report, &cursor.retries))
@@ -587,8 +802,14 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Boundary {
+        FenceReady,
         Selection(bool),
         Attempt(i64),
+        Verification {
+            discoveries: usize,
+            project_decodes: usize,
+            directory_reads: usize,
+        },
     }
 
     type BoundaryObserver = Box<dyn FnMut(Boundary)>;
@@ -624,6 +845,543 @@ mod tests {
                 slot.borrow_mut().take();
             });
         }
+    }
+
+    fn seed_healthy_releases(cx: &Cx, pool: &DbPool, config: &Config, count: i64) -> Vec<PathBuf> {
+        assert!((2..=IDS_PER_BATCH).contains(&count));
+        let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+        for id in 402..401 + count {
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES({id},71,81,'file-{id}.rs',1,'terminal',1000000,9000000,5000000)"
+            )).unwrap();
+        }
+        drop(conn);
+        let archive = crate::ensure_archive(config, "project").unwrap();
+        let project = archive.root.join("project.json");
+        fs::write(&project, br#"{"slug":"project","human_key":"/project"}"#).unwrap();
+        let mut relative = vec!["projects/project/project.json".to_string()];
+        let mut paths = Vec::new();
+        for id in 401..401 + count {
+            let source = read_source(cx, pool, id).unwrap().unwrap();
+            let path = archive
+                .root
+                .join("file_reservations")
+                .join(reservation_artifact_filename(
+                    source.generation.as_deref(),
+                    id,
+                ));
+            crate::ensure_parent_dir(&path).unwrap();
+            fs::write(&path, serde_json::to_vec_pretty(&source.artifact).unwrap()).unwrap();
+            relative.push(crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap());
+            paths.push(path);
+        }
+        crate::commit_paths_with_retry(
+            &archive.repo_root,
+            config,
+            "test: healthy reservation history",
+            &relative.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        paths
+    }
+
+    #[test]
+    fn gh428_verifying_a_current_release_counts_before_the_next_fence_refusal() {
+        super::super::tests::fixture(|cx, pool, config| {
+            seed_healthy_releases(cx, pool, config, 2);
+            // Close the fence after 401 has returned its guard, before 402.
+            let mut owner = None;
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) {
+                    assert!(owner.is_none());
+                    owner = crate::FenceLease::try_acquire();
+                    assert!(owner.is_some());
+                }
+            });
+            let mut cursor = ReservationReconcileCursor::default();
+            let report = run(cx, pool, config, &mut cursor, &AtomicBool::new(false)).unwrap();
+            drop(observer);
+            assert!(report.publication_fence_busy);
+            assert_eq!(
+                (report.scanned, report.unchanged, report.verified_releases),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert_eq!((report.deferred_transient, report.retry_len), (1, 1));
+            assert!(cursor.retries.contains(402));
+            assert!(!cursor.retries.contains(401));
+        });
+    }
+
+    #[test]
+    fn cancelled_verification_does_not_count_as_completed_progress() {
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            seed_healthy_releases(cx, pool, config, 2);
+            let stop = Rc::new(AtomicBool::new(false));
+            let cancel = Rc::clone(&stop);
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) {
+                    cancel.store(true, Ordering::Release);
+                }
+            });
+            let mut cursor = ReservationReconcileCursor::default();
+            let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            drop(observer);
+            assert!(report.interrupted);
+            assert_eq!(
+                (report.scanned, report.unchanged, report.verified_releases),
+                (0, 0, 0)
+            );
+            assert_eq!(cursor.history.after, 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_batch_reads_repository_project_and_directories_once() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, IDS_PER_BATCH);
+            let before = paths
+                .iter()
+                .map(fs::read)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let head = Repository::open(&config.storage_root)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target();
+            let observations = Rc::new(RefCell::new(Vec::new()));
+            let observed = Rc::clone(&observations);
+            let observer = ObserveBoundary::new(move |boundary| {
+                if let Boundary::Verification {
+                    discoveries,
+                    project_decodes,
+                    directory_reads,
+                } = boundary
+                {
+                    observed
+                        .borrow_mut()
+                        .push((discoveries, project_decodes, directory_reads));
+                }
+            });
+            // Independent passes cannot inherit discovery or identity proof,
+            // even when they revisit the same healthy history immediately.
+            for _ in 0..2 {
+                let report = run(
+                    cx,
+                    pool,
+                    config,
+                    &mut ReservationReconcileCursor::default(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                assert_eq!(report.scanned, usize::try_from(IDS_PER_BATCH).unwrap());
+                assert_eq!(report.unchanged, report.scanned);
+                assert_eq!(
+                    (report.attempted, report.repaired, report.deferred),
+                    (0, 0, 0)
+                );
+            }
+            drop(observer);
+            assert_eq!(
+                observations.borrow().len(),
+                usize::try_from(2 * IDS_PER_BATCH).unwrap()
+            );
+            // Root, `projects`, the project and its reservations.
+            assert!(
+                observations
+                    .borrow()
+                    .iter()
+                    .all(|entry| *entry == (1, 1, 4))
+            );
+            assert_eq!(
+                paths
+                    .iter()
+                    .map(fs::read)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                before
+            );
+            assert_eq!(
+                Repository::open(&config.storage_root)
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .target(),
+                head
+            );
+        });
+    }
+
+    fn project_change_between_rows_is_freshly_verified(committed_only: bool) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, 2);
+            let second_before = fs::read(&paths[1]).unwrap();
+            let project = config.storage_root.join("projects/project/project.json");
+            let original = fs::read(&project).unwrap();
+            let changed = br#"{"slug":"project","human_key":"/foreign"}"#;
+            let observed = Rc::new(Cell::new(false));
+            let visited = Rc::clone(&observed);
+            let mutation_config = config.clone();
+            let mutation_project = project.clone();
+            let original_for_mutation = original.clone();
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary != Boundary::Attempt(401) || visited.replace(true) {
+                    return;
+                }
+                let modified = fs::metadata(&mutation_project).unwrap().modified().unwrap();
+                fs::write(&mutation_project, changed).unwrap();
+                if committed_only {
+                    crate::commit_paths_with_retry(
+                        &mutation_config.storage_root,
+                        &mutation_config,
+                        "test: changed committed project identity",
+                        &["projects/project/project.json"],
+                    )
+                    .unwrap();
+                    fs::write(&mutation_project, &original_for_mutation).unwrap();
+                } else {
+                    // Identical length and mtime cannot stand in for the
+                    // fresh working-byte comparison under project ownership.
+                    fs::File::options()
+                        .write(true)
+                        .open(&mutation_project)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                }
+            });
+            let report = run(
+                cx,
+                pool,
+                config,
+                &mut ReservationReconcileCursor::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            drop(observer);
+            assert!(observed.get());
+            assert_eq!(
+                (report.scanned, report.unchanged, report.deferred),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert_eq!(fs::read(&paths[1]).unwrap(), second_before);
+            assert_eq!(
+                fs::read(project).unwrap(),
+                if committed_only {
+                    original
+                } else {
+                    changed.to_vec()
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn pass_rechecks_changed_working_project_bytes_between_rows() {
+        project_change_between_rows_is_freshly_verified(false);
+    }
+
+    #[test]
+    fn pass_rechecks_new_head_project_identity_between_rows() {
+        project_change_between_rows_is_freshly_verified(true);
+    }
+
+    #[test]
+    fn pass_rechecks_changed_repository_configuration_between_rows() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, 2);
+            let second_before = fs::read(&paths[1]).unwrap();
+            let config_path = config.storage_root.join(".git/config");
+            let original = fs::read(&config_path).unwrap();
+            let mut changed = original.clone();
+            changed.extend_from_slice(b"\n[unfinished-section\n");
+            let observed = Rc::new(Cell::new(false));
+            let visited = Rc::clone(&observed);
+            let mutation_path = config_path.clone();
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) && !visited.replace(true) {
+                    fs::write(&mutation_path, &changed).unwrap();
+                }
+            });
+            let result = run(
+                cx,
+                pool,
+                config,
+                &mut ReservationReconcileCursor::default(),
+                &AtomicBool::new(false),
+            );
+            drop(observer);
+            assert!(observed.get());
+            // Establish that actual Git discovery rejects the changed config,
+            // rather than asserting only a cache counter.
+            let discovery_failed = Repository::open(&config.storage_root).is_err();
+            fs::write(config_path, original).unwrap();
+            assert!(discovery_failed);
+            let report = result.unwrap();
+            assert_eq!(
+                (report.scanned, report.unchanged, report.deferred),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert_eq!(fs::read(&paths[1]).unwrap(), second_before);
+        });
+    }
+
+    #[test]
+    fn pass_rechecks_packed_reference_bytes_with_preserved_mtime() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, 2);
+            let second_before = fs::read(&paths[1]).unwrap();
+            let repository = Repository::open(&config.storage_root).unwrap();
+            let head = repository.head().unwrap();
+            let healthy = head.target().unwrap();
+            let branch = head.name().unwrap().to_string();
+            drop(head);
+            let project = config.storage_root.join("projects/project/project.json");
+            let original = fs::read(&project).unwrap();
+            fs::write(&project, br#"{"slug":"project","human_key":"/foreign"}"#).unwrap();
+            crate::commit_paths_with_retry(
+                &config.storage_root,
+                config,
+                "test: packed reference changes project identity",
+                &["projects/project/project.json"],
+            )
+            .unwrap();
+            let conflicting = repository.head().unwrap().target().unwrap();
+            assert_ne!(healthy, conflicting);
+            fs::write(&project, original).unwrap();
+            let packed = repository.path().join("packed-refs");
+            let healthy_refs = format!("# pack-refs with: peeled\n{healthy} {branch}\n");
+            let conflicting_refs = format!("# pack-refs with: peeled\n{conflicting} {branch}\n");
+            assert_eq!(healthy_refs.len(), conflicting_refs.len());
+            fs::write(&packed, healthy_refs).unwrap();
+            // Preserve the loose reference as evidence while making the real
+            // repository resolve HEAD through its packed reference file.
+            fs::rename(
+                repository.path().join(&branch),
+                repository.path().join("held-loose-head"),
+            )
+            .unwrap();
+            assert_eq!(
+                Repository::open(&config.storage_root)
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .target(),
+                Some(healthy)
+            );
+            let modified = fs::metadata(&packed).unwrap().modified().unwrap();
+            let observed = Rc::new(Cell::new(false));
+            let visited = Rc::clone(&observed);
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) && !visited.replace(true) {
+                    fs::write(&packed, &conflicting_refs).unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&packed)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                }
+            });
+            let report = run(
+                cx,
+                pool,
+                config,
+                &mut ReservationReconcileCursor::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            drop(observer);
+            assert!(observed.get());
+            assert_eq!(
+                Repository::open(&config.storage_root)
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .target(),
+                Some(conflicting)
+            );
+            assert_eq!(
+                (report.scanned, report.unchanged, report.deferred),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert_eq!(fs::read(&paths[1]).unwrap(), second_before);
+        });
+    }
+
+    #[test]
+    fn pass_refuses_missing_objects_before_unborn_head_publication() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, 2);
+            let second_before = fs::read(&paths[1]).unwrap();
+            let repository = Repository::open(&config.storage_root).unwrap();
+            let branch = repository.head().unwrap().name().unwrap().to_string();
+            let objects = repository.path().join("objects");
+            let held = repository.path().join("held-objects-directory");
+            let observed = Rc::new(Cell::new(false));
+            let visited = Rc::clone(&observed);
+            let mutation_root = config.storage_root.clone();
+            let mutation_objects = objects.clone();
+            let mutation_held = held.clone();
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) && !visited.replace(true) {
+                    Repository::open(&mutation_root)
+                        .unwrap()
+                        .set_head("refs/heads/missing-objects-test")
+                        .unwrap();
+                    fs::rename(&mutation_objects, &mutation_held).unwrap();
+                }
+            });
+            let result = run(
+                cx,
+                pool,
+                config,
+                &mut ReservationReconcileCursor::default(),
+                &AtomicBool::new(false),
+            );
+            drop(observer);
+            assert!(observed.get());
+            let untouched = !objects.exists();
+            fs::rename(held, objects).unwrap();
+            Repository::open(&config.storage_root)
+                .unwrap()
+                .set_head(&branch)
+                .unwrap();
+            let report = result.unwrap();
+            assert_eq!(
+                (report.scanned, report.unchanged, report.deferred),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert!(untouched, "refused publication recreated object storage");
+            assert_eq!(fs::read(&paths[1]).unwrap(), second_before);
+        });
+    }
+
+    #[test]
+    fn pass_does_not_hide_a_removed_project_blob_in_the_object_cache() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, 2);
+            let second_before = fs::read(&paths[1]).unwrap();
+            let repository = Repository::open(&config.storage_root).unwrap();
+            let tree = head_tree(&repository).unwrap().unwrap();
+            let oid = tree
+                .get_path(Path::new("projects/project/project.json"))
+                .unwrap()
+                .id()
+                .to_string();
+            let object = repository
+                .path()
+                .join("objects")
+                .join(&oid[..2])
+                .join(&oid[2..]);
+            let held = repository.path().join("held-project-object");
+            assert!(
+                object.is_file(),
+                "fixture must exercise a real loose Git object"
+            );
+            let observed = Rc::new(Cell::new(false));
+            let visited = Rc::clone(&observed);
+            let moved_object = object.clone();
+            let moved_held = held.clone();
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) && !visited.replace(true) {
+                    fs::rename(&moved_object, &moved_held).unwrap();
+                }
+            });
+            let result = run(
+                cx,
+                pool,
+                config,
+                &mut ReservationReconcileCursor::default(),
+                &AtomicBool::new(false),
+            );
+            drop(observer);
+            assert!(observed.get());
+            fs::rename(held, object).unwrap();
+            let report = result.unwrap();
+            assert_eq!(
+                (report.scanned, report.unchanged, report.deferred),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert_eq!(fs::read(&paths[1]).unwrap(), second_before);
+        });
+    }
+
+    #[test]
+    fn pass_rediscovers_a_replaced_git_directory_between_rows() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let paths = seed_healthy_releases(cx, pool, config, 2);
+            let second_before = fs::read(&paths[1]).unwrap();
+            let observed = Rc::new(Cell::new(false));
+            let visited = Rc::clone(&observed);
+            let root = config.storage_root.clone();
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) && !visited.replace(true) {
+                    fs::rename(root.join(".git"), root.join("held-git-directory")).unwrap();
+                    Repository::init(&root).unwrap();
+                }
+            });
+            let report = run(
+                cx,
+                pool,
+                config,
+                &mut ReservationReconcileCursor::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            drop(observer);
+            assert!(observed.get());
+            assert_eq!(
+                (report.scanned, report.unchanged, report.deferred),
+                (2, 1, 0)
+            );
+            assert_eq!((report.attempted, report.repaired), (1, 1));
+            assert_eq!(fs::read(&paths[1]).unwrap(), second_before);
+            let repository = Repository::open(&config.storage_root).unwrap();
+            let tree = head_tree(&repository).unwrap().unwrap();
+            let entry = tree
+                .get_path(Path::new(
+                    "projects/project/file_reservations/id-402-gaabb.json",
+                ))
+                .unwrap();
+            assert_eq!(
+                repository.find_blob(entry.id()).unwrap().content(),
+                second_before
+            );
+            // The former repository cannot supply a false "already committed"
+            // result for the replacement repository's initially unborn HEAD.
+            assert!(config.storage_root.join("held-git-directory").is_dir());
+        });
     }
 
     fn exercise_promotion_between_items(boundary: Boundary) {
@@ -831,6 +1589,48 @@ mod tests {
     }
 
     #[test]
+    fn git_lock_and_allocation_errors_retain_debt_without_claiming_fence_contention() {
+        for (code, class) in [
+            (git2::ErrorCode::Locked, git2::ErrorClass::Reference),
+            (git2::ErrorCode::Locked, git2::ErrorClass::Os),
+            (git2::ErrorCode::GenericError, git2::ErrorClass::NoMemory),
+        ] {
+            let error = StorageError::Git(git2::Error::new(code, class, "opaque Git failure"));
+            let failure = ReleaseFailure::from(error);
+            assert!(failure.transient, "{code:?}/{class:?}");
+            assert!(!failure.publication_fence_busy);
+            let now = Instant::now();
+            let mut queue = RetryQueue::default();
+            let mut report = ReservationReconcileReport::default();
+            assert!(record_result(
+                401,
+                Err(failure),
+                &mut queue,
+                &mut report,
+                now
+            ));
+            assert_eq!((report.deferred, report.deferred_transient), (1, 1));
+            assert_eq!(queue.due(now), [401]);
+            assert!(!report.publication_fence_busy);
+            assert!(!queue.fence_blocked);
+        }
+        // Neither a repository error class nor a message mentioning locks or
+        // memory proves transient contention. Preserve ordinary refusals.
+        for (code, class) in [
+            (git2::ErrorCode::GenericError, git2::ErrorClass::Os),
+            (git2::ErrorCode::GenericError, git2::ErrorClass::Reference),
+            (git2::ErrorCode::NotFound, git2::ErrorClass::Odb),
+            (git2::ErrorCode::Modified, git2::ErrorClass::Reference),
+        ] {
+            assert!(!transient(&StorageError::Git(git2::Error::new(
+                code,
+                class,
+                "reference locked; out of memory",
+            ))));
+        }
+    }
+
+    #[test]
     fn pressure_results_retain_ids_and_rotate_with_bounded_backoff() {
         use std::io::{Error, ErrorKind};
 
@@ -984,8 +1784,10 @@ mod tests {
                     config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut attempted,
                     &mut ReservationArchiveState::default(),
+                    &mut PassVerification::default(),
                 );
                 assert!(
                     !attempted,
@@ -1004,10 +1806,12 @@ mod tests {
                         cx,
                         pool,
                         config,
-                        PassControl {
+                        &mut PassControl {
                             identity: &pool.sqlite_identity_key(),
                             generation: None,
+                            retry_admissions: 0,
                             stop: &AtomicBool::new(false),
+                            verification: &mut PassVerification::default(),
                         },
                         401,
                         &mut cursor.retries,
@@ -1121,10 +1925,12 @@ mod tests {
                     cx,
                     pool,
                     config,
-                    PassControl {
+                    &mut PassControl {
                         identity: &pool.sqlite_identity_key(),
                         generation: None,
+                        retry_admissions: 0,
                         stop: &AtomicBool::new(false),
+                        verification: &mut PassVerification::default(),
                     },
                     401,
                     &mut queue,
@@ -1308,6 +2114,171 @@ mod tests {
         });
     }
 
+    fn seed_reservations(
+        cx: &Cx,
+        pool: &DbPool,
+        ids: std::ops::RangeInclusive<i64>,
+        expires_us: i64,
+        released_us: Option<i64>,
+    ) {
+        let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+        let released = released_us.map_or_else(|| "NULL".to_owned(), |ts| ts.to_string());
+        let rows = ids
+            .map(|id| {
+                format!(
+                    "({id}, 71, 81, 'seeded/{id}.rs', 1, 'seeded', 1000000, {expires_us}, {released})"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute_raw(&format!(
+            "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES {rows}"
+        ))
+        .unwrap();
+    }
+
+    fn release_is_archived(config: &Config, id: i64) -> bool {
+        let path = config
+            .storage_root
+            .join("projects/project/file_reservations")
+            .join(reservation_artifact_filename(Some("aabb"), id));
+        read_artifact(&path)
+            .unwrap()
+            .is_some_and(|artifact| artifact.value["released_ts"].is_string())
+    }
+
+    // br-bzzj0: 260 expired rows used to take three passes to walk past.
+    #[test]
+    fn priority_discovery_skips_expired_history() {
+        super::super::tests::fixture(|cx, pool, _config| {
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            seed_reservations(cx, pool, 1..=260, 9_000_000, Some(5_000_000));
+            seed_reservations(cx, pool, 500..=500, future, Some(5_000_000));
+            seed_reservations(cx, pool, 501..=501, future, None);
+            let mut position = ScanPosition::default();
+            assert_eq!(
+                select_ids(cx, pool, &mut position, 16, true).unwrap(),
+                [500]
+            );
+            advance(&mut position, 500);
+            // The live, unreleased lease ends the round in one more page.
+            assert!(
+                select_ids(cx, pool, &mut position, 16, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(position.ceiling, None);
+        });
+    }
+
+    #[test]
+    fn long_history_round_rests_without_delaying_urgent_releases() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let stop = AtomicBool::new(false);
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            let started = Instant::now()
+                .checked_sub(Duration::from_secs(100))
+                .expect("the host has been up for 100 seconds");
+            // The last page of a round that began 100 seconds ago.
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                history: ScanPosition {
+                    after: 400,
+                    ceiling: Some(401),
+                },
+                ..Default::default()
+            };
+            cursor.pace.begin(started);
+            let last = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((last.scanned, last.repaired), (1, 1), "{last:?}");
+            assert!(!last.budget_exhausted);
+            assert_eq!(cursor.history.ceiling, None);
+            assert!(cursor.pace.resting(Instant::now()));
+
+            // Lost while history rests: one expired release, one that still
+            // blocks other agents.
+            seed_reservations(cx, pool, 402..=402, 9_000_000, Some(5_000_000));
+            seed_reservations(cx, pool, 403..=403, future, Some(5_000_000));
+            let resting = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((resting.scanned, resting.repaired), (1, 1), "{resting:?}");
+            assert!(!resting.budget_exhausted, "{resting:?}");
+            assert!(release_is_archived(config, 403));
+            assert!(!release_is_archived(config, 402));
+
+            // Once the rest lapses, history reaches the expired one too.
+            cursor.pace.rest_until = Some(Instant::now());
+            let resumed = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(resumed.repaired, 1, "{resumed:?}");
+            assert!(release_is_archived(config, 402));
+        });
+    }
+
+    #[test]
+    fn resting_history_leaves_an_unfinished_priority_round_at_catch_up_cadence() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let stop = AtomicBool::new(false);
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            seed_reservations(cx, pool, 402..=601, future, None);
+            seed_reservations(cx, pool, 602..=602, future, Some(5_000_000));
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                pace: HistoryPace {
+                    rest_until: Some(Instant::now() + Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((first.scanned, cursor.priority.after), (0, 529));
+            assert!(first.budget_exhausted, "128 live leases do not end a round");
+            let second = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((second.scanned, second.repaired), (1, 1), "{second:?}");
+            assert!(!second.budget_exhausted, "a finished round returns to idle");
+            assert_eq!(cursor.priority.ceiling, None);
+            assert_eq!((cursor.history.after, cursor.history.ceiling), (0, None));
+            assert!(release_is_archived(config, 602));
+            assert!(!release_is_archived(config, 401), "history kept resting");
+        });
+    }
+
+    #[test]
+    fn history_rest_is_proportional_bounded_and_waits_for_a_stable_result() {
+        let start = Instant::now();
+        let rest_after = |pace: &mut HistoryPace, round: Duration, deferred: usize| {
+            pace.begin(start);
+            pace.record_deferred(deferred);
+            pace.finish(start + round);
+            pace.rest_until
+                .map(|until| until.saturating_duration_since(start + round))
+        };
+        let mut pace = HistoryPace::default();
+        let round = Duration::from_secs(100);
+        assert_eq!(
+            rest_after(&mut pace, round, 0),
+            Some(Duration::from_secs(1200))
+        );
+        assert!(pace.resting(start + Duration::from_secs(1299)));
+        assert!(!pace.resting(start + Duration::from_secs(1300)));
+        // Small mailboxes keep the worker's ordinary minute.
+        assert_eq!(rest_after(&mut pace, Duration::from_secs(4), 0), None);
+        assert_eq!(
+            rest_after(&mut pace, Duration::from_secs(86_400), 0),
+            Some(MAX_HISTORY_REST)
+        );
+        // New trouble gets one prompt second look, then waits like the rest.
+        assert_eq!(rest_after(&mut pace, round, 3), None);
+        assert_eq!(
+            rest_after(&mut pace, round, 3),
+            Some(Duration::from_secs(1200))
+        );
+        assert_eq!(rest_after(&mut pace, round, 0), None);
+        // A round resumed from a checkpoint has no observed duration.
+        let mut resumed = HistoryPace::default();
+        resumed.record_deferred(1);
+        resumed.finish(start + round);
+        assert!(!resumed.resting(start + round));
+    }
+
     #[test]
     fn priority_discovery_does_not_consume_candidates_beyond_the_write_budget() {
         super::super::tests::fixture(|cx, pool, config| {
@@ -1422,6 +2393,7 @@ mod tests {
             for after in [432, 464] {
                 let page = run(cx, pool, config, &mut cursor, &stop).unwrap();
                 assert_eq!((page.scanned, page.unchanged, page.repaired), (32, 32, 0));
+                assert_eq!(page.verified_releases, usize::from(after == 432));
                 assert_eq!((page.attempted, page.deferred, page.retry_len), (0, 0, 0));
                 assert!(
                     page.budget_exhausted,
@@ -1501,8 +2473,10 @@ mod tests {
                     config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut false,
                     &mut ReservationArchiveState::default(),
+                    &mut PassVerification::default(),
                 )
                 .unwrap()
             );
@@ -1568,6 +2542,75 @@ mod tests {
     }
 
     #[test]
+    fn busy_fence_stops_at_one_due_retry_and_preserves_the_rest_of_the_queue() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            for id in 402..=403 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                     VALUES({id}, 71, 81, 'retry/{id}.rs', 1, 'released', 1000000, {future}, 5000000)"
+                )).unwrap();
+            }
+            drop(conn);
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                ..Default::default()
+            };
+            for id in [401, 402] {
+                assert!(cursor.retries.defer(id, Instant::now()));
+            }
+            let stop = AtomicBool::new(false);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                crate::with_archive_snapshot_publication_fence(|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(20))
+                })
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(first.publication_fence_busy);
+            assert_eq!(
+                (first.scanned, first.deferred_transient, first.retry_len),
+                (1, 1, 2)
+            );
+            assert!(!first.scan_advanced);
+            let pending = |cursor: &ReservationReconcileCursor| {
+                cursor
+                    .retries
+                    .pending
+                    .iter()
+                    .map(|item| (item.id, item.attempts, item.ready_at))
+                    .collect::<Vec<_>>()
+            };
+            let before = pending(&cursor);
+            assert_eq!((before[0].0, before[0].1), (402, 0));
+            assert_eq!((before[1].0, before[1].1), (401, 1));
+            let blocked = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(blocked.publication_fence_busy);
+            assert_eq!(
+                (blocked.scanned, blocked.deferred, blocked.retry_len),
+                (0, 0, 2)
+            );
+            assert_eq!(pending(&cursor), before);
+            assert!(!blocked.scan_advanced);
+            release_tx.send(()).unwrap();
+            owner.join().unwrap().unwrap();
+
+            // Expire the individual cooldown without relying on wall time.
+            cursor.retries.pending.back_mut().unwrap().ready_at = Instant::now();
+            let resumed = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(!resumed.publication_fence_busy);
+            assert_eq!(
+                (resumed.repaired, resumed.deferred, resumed.retry_len),
+                (3, 0, 0)
+            );
+        });
+    }
+
+    #[test]
     fn busy_release_is_repaired_before_history_wrap_with_current_live_metadata() {
         super::super::tests::fixture(|cx, pool, config| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
@@ -1584,6 +2627,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
             assert_eq!(first.scanned, 32);
+            assert!(!first.publication_fence_busy, "project contention is local");
             assert_eq!(first.deferred_transient, 1);
             assert_eq!(first.retry_len, 1);
             assert_eq!(first.repaired, 0);
@@ -1652,6 +2696,369 @@ mod tests {
                     .unwrap(),
                 81
             );
+        });
+    }
+
+    fn recurring_fence_contention_converges_before_the_next_publisher(direct: bool) {
+        use std::sync::{Arc, mpsc};
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            for id in 402..562 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES({id}, 71, 81, 'active/{id}.rs', 1, 'active', 1000000, 9000000, NULL)"
+                )).unwrap();
+            }
+            drop(conn);
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let (path, before) = super::super::tests::seed_artifact(config, &source, "aabb", false);
+            let relative = "projects/project/file_reservations/id-401-gaabb.json";
+            crate::flush_async_commits();
+            crate::commit_paths_with_retry(
+                &config.storage_root,
+                config,
+                "test: stale reservation release",
+                &[relative],
+            )
+            .unwrap();
+            let repo = Repository::open(&config.storage_root).unwrap();
+            let head_before = repo.head().unwrap().target();
+
+            let writer_root = config.storage_root.clone();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (opening_tx, opening_rx) = mpsc::channel();
+            let (observed_ready_tx, observed_ready_rx) = mpsc::channel();
+            let (second_ready_tx, second_ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let finished = Arc::new(AtomicBool::new(false));
+            let writer_finished = Arc::clone(&finished);
+            let writer = std::thread::spawn(move || {
+                let admit = || {
+                    if direct {
+                        crate::admit_direct_publication(
+                            &writer_root,
+                            Instant::now() + Duration::from_secs(5),
+                            &mut || false,
+                        )
+                        .unwrap()
+                    } else {
+                        crate::ArchiveMutationGuard::begin_at(&writer_root)
+                    }
+                };
+                let held = admit();
+                ready_tx.send(()).unwrap();
+                opening_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let wait_for_repair = || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) == 0
+                        && !writer_finished.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                    crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
+                };
+                let readiness_registered = wait_for_repair();
+                drop(held);
+                if !readiness_registered {
+                    return (false, false);
+                }
+                observed_ready_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                // Consume the readiness opening before source preparation.
+                // That observation must not substitute for real admission.
+                let second = admit();
+                second_ready_tx.send(()).unwrap();
+                let publication_registered = wait_for_repair();
+                drop(second);
+                if publication_registered {
+                    // Exercise the native reacquisition after a second busy
+                    // window. If this publisher barges ahead of the actual
+                    // release, keep its third hold until the pass reports;
+                    // later cleanup cannot accidentally satisfy the test.
+                    let third = admit();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(third);
+                }
+                (readiness_registered, publication_registered)
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReservationReconcileCursor::default();
+            let first = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (
+                    first.scanned,
+                    first.repaired,
+                    first.deferred_transient,
+                    first.retry_len
+                ),
+                (1, 0, 1, 1)
+            );
+            assert!(first.publication_fence_busy);
+            assert_eq!(cursor.history.after, 401);
+            let retry = cursor.retries.pending.front().unwrap();
+            let pending_before = (retry.id, retry.attempts, retry.ready_at);
+            assert_eq!((retry.id, retry.attempts), (401, 0));
+            let positions = |cursor: &ReservationReconcileCursor| {
+                (
+                    cursor.priority.after,
+                    cursor.priority.ceiling,
+                    cursor.history.after,
+                    cursor.history.ceiling,
+                )
+            };
+            let positions_before = positions(&cursor);
+            let epoch_before = crate::archive_mutation_epoch();
+            let stamp_path = config
+                .storage_root
+                .join(".git")
+                .join(crate::ARCHIVE_EPOCH_FILE_NAME);
+            let stamp_before = fs::read(&stamp_path).unwrap();
+            for _ in 0..3 {
+                let repeated = cursor
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap();
+                assert!(repeated.publication_fence_busy);
+                assert_eq!(
+                    (
+                        repeated.scanned,
+                        repeated.attempted,
+                        repeated.repaired,
+                        repeated.deferred,
+                        repeated.retry_len
+                    ),
+                    (0, 0, 0, 0, 1)
+                );
+                assert!(!repeated.scan_advanced);
+                let retry = cursor.retries.pending.front().unwrap();
+                assert_eq!((retry.id, retry.attempts, retry.ready_at), pending_before);
+                assert_eq!(positions(&cursor), positions_before);
+                assert_eq!(crate::archive_mutation_epoch(), epoch_before);
+                assert_eq!(fs::read(&stamp_path).unwrap(), stamp_before);
+                assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(repo.head().unwrap().target(), head_before);
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET reason='after repeated fence contention' WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            let readiness_observed = Arc::new(AtomicBool::new(false));
+            let observer_readiness = Arc::clone(&readiness_observed);
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::FenceReady {
+                    assert!(!observer_readiness.swap(true, Ordering::AcqRel));
+                    assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+                    observed_ready_tx.send(()).unwrap();
+                    second_ready_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            });
+            opening_tx.send(()).unwrap();
+            let resumed = cursor.reconcile_checkpointed(cx, pool, config, &stop);
+            drop(observer);
+            finished.store(true, Ordering::Release);
+            let _ = release_tx.send(());
+            let registrations = writer.join().unwrap();
+            assert_eq!(
+                registrations,
+                (true, true),
+                "readiness and actual publication each need a cooperative turn"
+            );
+            assert!(readiness_observed.load(Ordering::Acquire));
+            let resumed = resumed.unwrap();
+            assert!(!resumed.publication_fence_busy);
+            assert_eq!(
+                (resumed.repaired, resumed.retry_len, resumed.deferred),
+                (1, 0, 0)
+            );
+            assert!(cursor.history.after > 401 && cursor.history.after < 561);
+            assert!(resumed.scanned <= usize::try_from(IDS_PER_BATCH).unwrap());
+            assert!(resumed.attempted <= MAX_REPAIRS_PER_BATCH);
+
+            let artifact = read_artifact(&path).unwrap().unwrap();
+            assert_eq!(artifact.value["reason"], "after repeated fence contention");
+            assert_eq!(artifact.value["operator_note"], "preserve this note");
+            assert_eq!(
+                artifact.value["released_ts"],
+                source.artifact["released_ts"]
+            );
+            let tree = head_tree(&repo).unwrap().unwrap();
+            assert_eq!(
+                committed_artifact(&repo, Some(&tree), relative)
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                artifact.bytes
+            );
+            let repaired_head = repo.head().unwrap().target();
+            assert_ne!(repaired_head, head_before);
+            let mut fresh = ReservationReconcileCursor::default();
+            let unchanged = run(cx, pool, config, &mut fresh, &stop).unwrap();
+            assert_eq!(
+                (unchanged.repaired, unchanged.retry_len, unchanged.deferred),
+                (0, 0, 0)
+            );
+            assert_eq!(fs::read(&path).unwrap(), artifact.bytes);
+            assert_eq!(repo.head().unwrap().target(), repaired_head);
+            assert_eq!(crate::archive_mutations_active(), 0);
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            assert_eq!(crate::DIRECT_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync(
+                    "SELECT released_ts FROM file_reservations WHERE id=401",
+                    &[]
+                )
+                .unwrap()[0]
+                    .get_as::<Option<i64>>(0)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                conn.query_sync(
+                    "SELECT released_ts FROM file_reservation_releases WHERE reservation_id=401",
+                    &[]
+                )
+                .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                5_000_000
+            );
+        });
+    }
+
+    #[test]
+    fn recurring_release_contention_converges_before_background_reacquisition() {
+        recurring_fence_contention_converges_before_the_next_publisher(false);
+    }
+
+    #[test]
+    fn recurring_release_contention_converges_before_direct_reacquisition() {
+        recurring_fence_contention_converges_before_the_next_publisher(true);
+    }
+
+    #[test]
+    fn retained_release_admissions_are_bounded_before_any_publication_succeeds() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            for id in 402..404 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES({id}, 71, 81, 'released/{id}.rs', 1, 'released', 1000000, 9000000, 5000000)"
+                )).unwrap();
+            }
+            drop(conn);
+            let archive = crate::ensure_archive(config, "project").unwrap();
+            crate::flush_async_commits();
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                ..Default::default()
+            };
+            for id in 401..404 {
+                assert!(cursor.retries.defer(id, Instant::now()));
+            }
+            // Shared-fence refusal stops after one ID. Hold only this
+            // project's real mutex to exercise the separate two-admission
+            // budget while unrelated publication remains available.
+            let process = crate::archive_process_lock(&archive).unwrap();
+            let held = process.lock().unwrap();
+            let stop = AtomicBool::new(false);
+            let blocked = cursor.reconcile_checkpointed(cx, pool, config, &stop);
+            drop(held);
+            let blocked = blocked.unwrap();
+            assert!(
+                !blocked.publication_fence_busy,
+                "project contention is local"
+            );
+            assert_eq!((blocked.scanned, blocked.deferred_transient), (2, 2));
+            assert_eq!(
+                (blocked.attempted, blocked.repaired, blocked.retry_len),
+                (0, 0, 3)
+            );
+            assert!(blocked.budget_exhausted);
+            assert_eq!(
+                cursor
+                    .retries
+                    .pending
+                    .iter()
+                    .map(|retry| (retry.id, retry.attempts))
+                    .collect::<Vec<_>>(),
+                [(403, 0), (401, 1), (402, 1)],
+                "unattempted work must retain its turn ahead of cooling retries"
+            );
+            let directory = config
+                .storage_root
+                .join("projects/project/file_reservations");
+            for id in 401..404 {
+                assert!(
+                    !directory
+                        .join(reservation_artifact_filename(Some("aabb"), id))
+                        .exists()
+                );
+            }
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            for retry in &mut cursor.retries.pending {
+                retry.ready_at = Instant::now();
+            }
+            let first = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!((first.repaired, first.deferred, first.retry_len), (2, 0, 1));
+            for (id, published) in [(403, true), (401, true), (402, false)] {
+                assert_eq!(
+                    directory
+                        .join(reservation_artifact_filename(Some("aabb"), id))
+                        .exists(),
+                    published,
+                    "the unattempted release must publish before cooling retries"
+                );
+            }
+            let second = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (second.repaired, second.deferred, second.retry_len),
+                (1, 0, 0)
+            );
+            let repo = Repository::open(&config.storage_root).unwrap();
+            let tree = head_tree(&repo).unwrap().unwrap();
+            for id in 401..404 {
+                let name = reservation_artifact_filename(Some("aabb"), id);
+                let artifact = read_artifact(&directory.join(&name)).unwrap().unwrap();
+                assert_eq!(artifact.value["id"], id);
+                assert_eq!(artifact.value["db_generation"], "aabb");
+                assert_eq!(timestamp(&artifact.value["released_ts"]), Some(5_000_000));
+                assert_eq!(
+                    committed_artifact(
+                        &repo,
+                        Some(&tree),
+                        &format!("projects/project/file_reservations/{name}")
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                    artifact.bytes
+                );
+            }
+            let repaired_head = repo.head().unwrap().target();
+            let mut fresh = ReservationReconcileCursor::default();
+            let idle = run(cx, pool, config, &mut fresh, &stop).unwrap();
+            assert_eq!(
+                (idle.attempted, idle.repaired, idle.deferred, idle.retry_len),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(repo.head().unwrap().target(), repaired_head);
+            assert_eq!(crate::archive_mutations_active(), 0);
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
         });
     }
 

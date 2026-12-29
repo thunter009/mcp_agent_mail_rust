@@ -26,6 +26,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+// Cargo unifies the feature choices of the server and the CLI dev dependency.
+// Check the database actually linked into this test, including workspace runs.
+#[cfg(any(feature = "portable", feature = "default"))]
+#[test]
+fn conformance_uses_selected_search_tier() {
+    assert_eq!(
+        mcp_agent_mail_db::search_service::SEMANTIC_TIER_COMPILED,
+        cfg!(feature = "default"),
+        "a portable-only run must exercise lexical search, and defaults must retain hybrid"
+    );
+}
+
 /// Auto-increment ID field names that are non-deterministic across test runs.
 ///
 /// Includes both a row's own `id` and foreign keys that REFERENCE an
@@ -100,6 +112,56 @@ fn relocate_identity_fixture(uri: &str, mut expected: Value) -> Value {
     expected["human_key"] = Value::String(path.to_string());
     expected["slug"] = Value::String(slug);
     expected["project_uid"] = Value::String(uid);
+    expected
+}
+
+/// Apply only the intentional directory differences to the frozen Python
+/// expectation. Keep the complete policy record and compare tools in order.
+fn rust_directory_expectation(mut expected: Value) -> Value {
+    let clusters = &mut expected["clusters"];
+    assert_eq!(clusters[1]["name"], "Identity & Directory");
+    assert_eq!(clusters[3]["name"], "Contact Governance");
+    assert_eq!(clusters[6]["name"], "Workflow Macros");
+    let policy = clusters[1]["tools"]
+        .as_array_mut()
+        .expect("recorded identity tools")
+        .pop()
+        .expect("recorded policy tool");
+    assert_eq!(policy["name"], "set_contact_policy");
+    clusters[3]["tools"]
+        .as_array_mut()
+        .expect("recorded contact tools")
+        .push(policy);
+
+    // All four examples opt out of credential output. The legacy registration
+    // example creates a fresh identity, and ThreadHelper fails name validation.
+    for (cluster, index, name) in [
+        (1, 0, "register_agent"),
+        (1, 1, "create_agent_identity"),
+        (6, 0, "macro_start_session"),
+        (6, 1, "macro_prepare_thread"),
+    ] {
+        let tool = &mut clusters[cluster]["tools"][index];
+        assert_eq!(tool["name"], name);
+        let example = &mut tool["usage_examples"][0];
+        if name == "register_agent" {
+            assert_eq!(example["hint"], "Resume persona");
+            example["hint"] = Value::from("Register privately");
+        }
+        let sample = example["sample"]
+            .as_str()
+            .and_then(|sample| sample.strip_suffix(')'))
+            .expect("recorded call example");
+        let call = if name == "macro_prepare_thread" {
+            let prefix = sample
+                .strip_suffix("agent_name='ThreadHelper'")
+                .expect("recorded invalid agent name");
+            format!("{prefix}agent_name='GreenCastle'")
+        } else {
+            sample.to_owned()
+        };
+        example["sample"] = Value::String(format!("{call}, return_registration_token=false)"));
+    }
     expected
 }
 
@@ -1627,6 +1689,42 @@ fn supported_legacy_contract_allows_additive_fields_but_not_semantic_drift() {
 }
 
 #[test]
+fn directory_contract_rejects_misplaced_policy_and_unsafe_examples() {
+    let fixtures = Fixtures::load_default().expect("load recorded resources");
+    let case = &fixtures.resources["resource://tooling/directory"].cases[0];
+    let legacy = case.expect.ok.as_ref().expect("recorded directory");
+    let expected = rust_directory_expectation(legacy.clone());
+    let reject = |actual| {
+        let (actual, expected) = normalize_pair(actual, expected.clone(), &case.normalize);
+        assert!(supported_compatibility_mismatch(&actual, &expected, "$").is_some());
+    };
+    let mut misplaced = expected.clone();
+    let policy = misplaced["clusters"][3]["tools"]
+        .as_array_mut()
+        .expect("contact tools")
+        .pop()
+        .expect("policy");
+    assert_eq!(policy["name"], "set_contact_policy");
+    misplaced["clusters"][1]["tools"]
+        .as_array_mut()
+        .expect("identity tools")
+        .push(policy);
+    reject(misplaced);
+    for (cluster, index) in [(1, 0), (1, 1), (6, 0), (6, 1)] {
+        let mut unsafe_example = expected.clone();
+        let sample =
+            &mut unsafe_example["clusters"][cluster]["tools"][index]["usage_examples"][0]["sample"];
+        let call = sample
+            .as_str()
+            .expect("native call")
+            .strip_suffix(", return_registration_token=false)")
+            .expect("credential suppression in each native example");
+        *sample = Value::String(format!("{call})"));
+        reject(unsafe_example);
+    }
+}
+
+#[test]
 fn resolved_value_rewrites_legacy_fixture_repo_paths() {
     let value = serde_json::json!({
         "install": LEGACY_FIXTURE_REPO_INSTALL_PATH,
@@ -1792,7 +1890,13 @@ fn run_fixtures_against_rust_server_router() {
                     });
                     let actual = decode_json_from_resource_contents(uri, &read_result.contents)
                         .unwrap_or_else(|e| panic!("resource {uri} case {}: {e}", case.name));
-                    let expected = relocate_identity_fixture(uri, expected_ok.clone());
+                    let expected = match uri.as_str() {
+                        "resource://tooling/directory"
+                        | "resource://tooling/directory?format=json" => {
+                            rust_directory_expectation(expected_ok.clone())
+                        }
+                        _ => relocate_identity_fixture(uri, expected_ok.clone()),
+                    };
                     let (actual, expected) = normalize_pair(actual, expected, &case.normalize);
                     if let Some(mismatch) =
                         supported_compatibility_mismatch(&actual, &expected, "$")
@@ -3431,7 +3535,7 @@ fn credential_tools_rotate_and_revoke_through_the_router_without_exposing_secret
             let replacement = rotated["registration_token"]
                 .as_str()
                 .expect("explicit opt-in returns replacement");
-            assert!(!replacement.is_empty());
+            assert_ne!(replacement, "");
             assert_ne!(replacement, original_token);
             let revoked = invoke(
                 "revoke_agent_token",
@@ -3900,12 +4004,14 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
     let original_pool_total = metrics.db.pool_total_connections.load();
     let original_pool_active = metrics.db.pool_active_connections.load();
     let original_pool_idle = metrics.db.pool_idle_connections.load();
+    let original_pool_utilization = metrics.db.pool_utilization_pct.load();
     let original_shedding_enabled = mcp_agent_mail_core::shedding_enabled();
 
     // Force a deterministic Red level via pool utilization threshold.
     metrics.db.pool_total_connections.set(100);
     metrics.db.pool_active_connections.set(95);
     metrics.db.pool_idle_connections.set(5);
+    metrics.db.pool_utilization_pct.set(95);
     let (level, _) = mcp_agent_mail_core::refresh_health_level();
     assert_eq!(
         level,
@@ -3978,6 +4084,10 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
     metrics.db.pool_total_connections.set(original_pool_total);
     metrics.db.pool_active_connections.set(original_pool_active);
     metrics.db.pool_idle_connections.set(original_pool_idle);
+    metrics
+        .db
+        .pool_utilization_pct
+        .set(original_pool_utilization);
     mcp_agent_mail_core::set_shedding_enabled(original_shedding_enabled);
     let _ = mcp_agent_mail_core::refresh_health_level();
 }

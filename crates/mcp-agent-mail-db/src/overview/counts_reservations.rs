@@ -1,11 +1,22 @@
-//! Reservation presence for `overview --counts`, not reservation multiplicity.
+//! Shared reservation presence for overview counts, not reservation multiplicity.
 //!
 //! Registered projects and message/agent orphans are already in the inventory.
 //! Their reservations cannot change the counts payload. Only a previously
 //! unknown project with at least one active, unreleased reservation can do so.
 //! All reads use the caller's overview snapshot; no schema or data is written.
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use sqlmodel_core::{Row, Value};
+
+use super::{
+    OverviewProject, RELEASE_LOOKUP_SQL, ScanWork, active_reservation_candidate_sql, bounded_query,
+    has_file_reservation_release_ledger, has_file_reservations_released_ts_column, integer,
+    lookup_ids, project, project_inventory_index, quoted_identifier, scan_reservation_pages,
+    scan_reservation_pages_while,
+};
+use crate::error::DbError;
+use crate::pool::SyncQuery;
 
 const RESERVATION_PROJECTS_SQL: &str = "SELECT project_id FROM file_reservations";
 const INITIAL_PAGES: usize = 4;
@@ -13,11 +24,11 @@ const MAX_INDEX_QUERIES: usize = 64;
 const MAX_ORPHAN_PAGES: usize = 4;
 
 pub(super) fn collect(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     now_us: i64,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
-) -> Result<(), CliError> {
+) -> Result<(), DbError> {
     let ledger = has_file_reservation_release_ledger(conn)?;
     let legacy = has_file_reservations_released_ts_column(conn)?;
     let predicate = active_reservation_candidate_sql(legacy, "fr");
@@ -50,12 +61,12 @@ pub(super) fn collect(
 }
 
 fn add_orphans(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     rows: &[Row],
     ledger: bool,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
-) -> Result<(), CliError> {
+) -> Result<(), DbError> {
     let mut candidates = Vec::new();
     for row in rows {
         let project_id = integer(row, "project_id")?;
@@ -79,7 +90,7 @@ fn add_orphans(
     for (id, project_id) in candidates {
         // Ledger membership releases a reservation even with NULL/zero time.
         if !released.contains(&id) {
-            project(projects, project_id);
+            project(projects, project_id, work.bounds)?;
         }
     }
     Ok(())
@@ -99,14 +110,14 @@ fn empty_integer_gap(lower: Option<i64>, upper: Option<i64>) -> bool {
 /// Unseen IDs are checked for active/unreleased presence before being added.
 /// False means the strategy budget ran out and the caller must finish by scan.
 fn seek_unknown_projects(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     now_us: i64,
     predicate: &str,
     ledger: bool,
     index: &str,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
-) -> Result<bool, CliError> {
+) -> Result<bool, DbError> {
     let mut known: Vec<_> = projects.keys().copied().collect();
     known.sort_unstable();
     let index = quoted_identifier(index);
@@ -147,13 +158,13 @@ fn seek_unknown_projects(
                 break;
             }
             if rows.len() != 1 {
-                return Err(CliError::Other(
+                return Err(DbError::Internal(
                     "overview project seek exceeded one key".to_string(),
                 ));
             }
             let id = integer(&rows[0], "project_id")?;
             if after.is_some_and(|value| id <= value) || upper.is_some_and(|value| id >= value) {
-                return Err(CliError::Other(
+                return Err(DbError::Internal(
                     "overview project seek left its gap".to_string(),
                 ));
             }
@@ -165,7 +176,7 @@ fn seek_unknown_projects(
                 scan_reservation_pages_while(conn, work, &scoped, now_us, |rows, work| {
                     for row in rows {
                         if integer(row, "project_id")? != id {
-                            return Err(CliError::Other(
+                            return Err(DbError::Internal(
                                 "overview reservation escaped its project".to_string(),
                             ));
                         }
@@ -187,8 +198,14 @@ fn seek_unknown_projects(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::super::{
+        OVERVIEW_PAGE_ROWS, OverviewCounts, build_at, build_at_mode, collect_reservations,
+        counts_snapshot_from_conn,
+    };
+    use super::*;
+    use crate::DbConn;
 
     const NOW: i64 = 18_000_000_000;
 
@@ -261,11 +278,7 @@ mod tests {
     }
 
     fn payload(rows: &[OverviewProject]) -> serde_json::Value {
-        let mut json: serde_json::Value =
-            serde_json::from_str(&render(rows, true, OutputFormat::Json).expect("counts render"))
-                .expect("counts JSON");
-        json.as_object_mut().unwrap().remove("_meta");
-        json
+        serde_json::to_value(OverviewCounts::from(rows)).expect("counts JSON")
     }
 
     fn compare(conn: &DbConn, now: i64) -> (ScanWork, ScanWork) {
@@ -401,7 +414,10 @@ mod tests {
             "INSERT INTO file_reservation_releases VALUES (99999, NULL)",
         );
         compare(&conn, NOW);
-        assert!(build_at_mode(&conn, NOW, true).unwrap().0.is_empty());
+        assert_eq!(
+            build_at_mode(&conn, NOW, true).unwrap().0,
+            Vec::<OverviewProject>::new()
+        );
     }
 
     #[test]
@@ -510,7 +526,10 @@ mod tests {
         assert_eq!(build_at_mode(&conn, NOW, true).unwrap().0.len(), 1);
         execute(&conn, "ROLLBACK");
         execute(&conn, "PRAGMA query_only = ON");
-        assert!(build_at_mode(&conn, NOW, true).unwrap().0.is_empty());
+        assert_eq!(
+            build_at_mode(&conn, NOW, true).unwrap().0,
+            Vec::<OverviewProject>::new()
+        );
         execute(&conn, "PRAGMA query_only = OFF");
         execute(&conn, "DROP TABLE file_reservation_releases");
         execute(
@@ -519,7 +538,7 @@ mod tests {
         );
         assert!(build_at_mode(&conn, NOW, true).is_err());
         assert!(
-            conn.execute_sync("RELEASE robot_overview_read", &[])
+            conn.execute_sync("RELEASE SAVEPOINT am_inbox_read", &[])
                 .is_err()
         );
         execute(&conn, "DROP TABLE file_reservation_releases");
@@ -534,20 +553,17 @@ mod tests {
     fn counts_entry_point_does_not_expose_uncounted_reservation_fields() {
         let (_dir, conn) = fixture(false, false);
         execute(&conn, "INSERT INTO projects VALUES (1, 'alpha')");
-        let json: serde_json::Value =
-            serde_json::from_str(&build_counts_output(&conn, OutputFormat::Json).unwrap()).unwrap();
-        assert_eq!(json["_meta"]["command"], "robot overview");
+        let snapshot = counts_snapshot_from_conn(&conn).unwrap();
+        assert_eq!(snapshot.schema_version, 1);
+        assert!(snapshot.complete);
+        assert!(snapshot.captured_ts > 0);
+        let json = serde_json::to_value(snapshot.counts).unwrap();
         assert_eq!(json["project_count"], 1);
         for key in ["unread", "urgent", "ack_overdue"] {
             assert_eq!(json[key], 0);
         }
         assert!(json.get("projects").is_none());
         assert!(json.get("reservations").is_none());
-        assert!(
-            !build_counts_output(&conn, OutputFormat::Toon)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]
@@ -566,7 +582,7 @@ mod tests {
             for counts in [iteration % 2 == 0, iteration % 2 != 0] {
                 let mut projects = HashMap::new();
                 for id in 1..=33 {
-                    project(&mut projects, id);
+                    project(&mut projects, id, None).unwrap();
                 }
                 let mut work = ScanWork::default();
                 let start = Instant::now();

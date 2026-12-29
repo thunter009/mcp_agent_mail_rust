@@ -40,7 +40,7 @@ checks before either the file-backed sidecar or in-memory backend writes.
 | `subsystem` | enum | A | ATC subsystem (5 fixed variants) |
 | `decision_class` | String | B | Constrained vocabulary (e.g. "liveness.check") |
 | `subject` | String | **C** | Agent name (pseudonymous: adjective+noun) |
-| `project_key` | Option\<String\> | **C** | Project path — may reveal org structure |
+| `project_key` | Option\<String\> | **C** | Project slug, never the path — may reveal org structure |
 | `policy_id` | Option\<String\> | B | Policy artifact reference |
 | `effect_kind` | enum | A | Effect taxonomy (7 fixed variants) |
 | `action` | String | B | Action label from constrained vocabulary |
@@ -164,6 +164,13 @@ Rejected mutations report fixed field/reason categories without echoing rejected
 bytes. Invalid updates preserve the existing row and rollups. These checks do
 not redact historical rows or change retention or default ATC write/executor modes.
 
+Before scheduling a message or build-slot observation, the server also checks
+the exact fields and scalar types for that event. The summary must match the
+event class. A message can carry a numeric ID, thread presence, a subject hash
+and delivery metrics. Build-slot events accept a bounded slot identifier,
+durations, exclusivity and conflict counts. Both reject extra keys. The generic
+database API still accepts other bounded metric contexts for direct callers.
+
 `ExperienceRow::validate()` retains the stricter Bayesian/lifecycle requirements
 for learning inserts. Direct append also serves event-only observations such as
 deadlock advisories with no posterior, so it enforces shared content validation
@@ -181,14 +188,14 @@ the shared bounds and secret checks before persistence.
 
 ## Retention & Archive Rules
 
-| Artifact | SQLite TTL | Git Archive | Enforced By |
+| Artifact | Policy window | Git Archive | Current handling |
 |----------|-----------|-------------|-------------|
-| Open experience rows | Max 30d | Never | Denylist |
-| Resolved experience rows | 365d | Never | Denylist |
-| Experience rollups | 730d | Never | Denylist |
-| Evidence ledger entries | 30d | Never | BoundedDebugTail |
-| Transparency cards | 365d | Never (folded) | Batched audit |
-| Audit summaries | 730d | Archived | Aggregated only |
+| Open experience rows | 7d stale, 30d terminalize or hold | Never | Scheduled age sweep for open and executed rows |
+| Resolved experience rows | 30d detail, 365d with verified rollup | Never | Bounded age sweep and independent hard cap |
+| Experience rollups | 730d minimum availability | Never | Aggregate only, no automatic drop |
+| Evidence ledger entries | 7d hot, 30d limit | Never | JSONL disposal pending summary and authorization |
+| Transparency cards | 180d hot, 365d limit | Never (folded) | Pending batched audit witness |
+| Audit summaries | 730d minimum discoverability | Archived | Aggregated only |
 | Feature vectors | With parent | Never | Parent denylist |
 
 ## Operator Privacy Report
@@ -203,9 +210,19 @@ the local SQLite mailbox is available. The report is intentionally inventory-onl
 - per-stratum counts using `{subsystem}:{effect_kind}:{state}` only
 - retention windows, redaction options, and schema classification summary from
   this document
+- outstanding age counts and last committed cursor progress in `retention_debt`
+  (see the [operator runbook](OPERATOR_RUNBOOK.md#atc-retention))
+
+The local rollup fallback groups unrecognized subsystem, effect or risk
+labels under `unknown` and includes their counts in the total.
 
 The report never renders raw `subject`, `project_key`, `evidence_summary`,
-`outcome_json`, or `context_json` values. Rows are counted as redaction
-candidates when they have `contained_suspected_secret = 1`, are classified as
-`legacy_unclassified` or `redacted_due_to_secret`, or carry non-empty Category D
-payload columns that require operator review.
+`outcome_json`, or `context_json` values.
+
+A row is stored as `metadata_only` once its content has passed the checks above.
+Rows written before that was recorded keep `legacy_unclassified`, also when they
+were checked. Rows are counted as redaction candidates when they have
+`contained_suspected_secret = 1` or any class other than `metadata_only` and
+`derived_pseudonymous`. The checks recognize known credential patterns; they do
+not prove that a row holds nothing private. `category_d_payload_rows` therefore
+counts every row with a non-empty Category D column, whatever its class.

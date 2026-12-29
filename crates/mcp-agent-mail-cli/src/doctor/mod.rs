@@ -79,17 +79,16 @@ pub fn handle_robot_docs() -> CliResult<()> {
 /// Reads `.doctor/latest/report.json` if available; else returns a stub
 /// directing the agent to `am doctor` first. JSON only.
 ///
-/// In addition to the cached report, triage always runs the same cheap
-/// read-only live-mailbox probe as `am doctor health` and injects a synthetic
-/// P0 finding when it fails (GH#185): the cached report describes the LAST
-/// doctor run, and returning `total_findings: 0` during an active corruption
-/// incident made triage look "all clear" while `health` was failing in the
-/// same minute. The probe verdict is also surfaced verbatim under
-/// `live_health`.
+/// Full triage runs the same read-only live-mailbox probe as
+/// `am doctor health` and injects a synthetic finding when it fails
+/// (GH#185). Cached findings never replace that live evidence.
 ///
-/// `quick=true` is recorded as metadata in the envelope. Detector-level
-/// filtering is available once the detector registry is wired; today the
-/// `quick_mode_eligible` attribute lives on the capabilities side.
+/// `--quick` runs only bounded filesystem metadata and recovery-control
+/// checks against the locally configured mailbox. It does not contact the
+/// daemon, open SQLite, copy its family, or traverse the archive. Its
+/// `live_health.coverage` lists the executed and skipped checks, and a clean
+/// preflight remains `partial`: it cannot establish database integrity.
+/// Existing findings remain visible in both modes.
 pub fn handle_triage(target: &std::path::Path, quick: bool) -> CliResult<()> {
     let envelope = triage_envelope(target, quick)?;
     let output = serde_json::to_string_pretty(&envelope)
@@ -99,8 +98,38 @@ pub fn handle_triage(target: &std::path::Path, quick: bool) -> CliResult<()> {
 }
 
 fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_json::Value> {
+    let core_config = Config::from_env();
+    let probe_target = if quick {
+        // Network discovery is deliberately outside the quick-mode budget.
+        // Keep the existing explicit "local_config_unattested" attribution.
+        doctor_live_probe_target_from_server_config(&core_config, None)
+    } else {
+        doctor_live_probe_target(&core_config)
+    };
+    triage_envelope_with_probe(
+        target,
+        quick,
+        &probe_target,
+        crate::doctor_database_fix_strategy_read_only,
+    )
+}
+
+fn triage_envelope_with_probe(
+    target: &Path,
+    quick: bool,
+    probe_target: &DoctorLiveProbeTarget,
+    full_probe: impl FnOnce(&str, &Path) -> CliResult<crate::DoctorDatabaseFixStrategy>,
+) -> CliResult<serde_json::Value> {
     let root = runs::doctor_root(target);
-    let report_path = latest_doctor_report_path_for_root(&root);
+    let report_path = if quick {
+        // Preserve a present but unreadable leaf as evidence. In particular,
+        // a symlinked report is available, but the bounded loader refuses it.
+        resolve_latest_doctor_run_dir(&root)
+            .map(|run_dir| run_dir.join("report.json"))
+            .filter(|path| !path_absent_without_following_symlink(path))
+    } else {
+        latest_doctor_report_path_for_root(&root)
+    };
 
     // A report is historical evidence, not a prerequisite for inspecting the
     // live mailbox. An interrupted `--fix` can leave an empty or truncated
@@ -108,7 +137,12 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
     // behind an unrelated EOF parse failure.
     let (report_value, report_warning): (serde_json::Value, Option<String>) =
         if let Some(rp) = report_path.as_ref() {
-            match load_stored_doctor_report(rp) {
+            let report = if quick {
+                load_quick_triage_doctor_report(rp)
+            } else {
+                load_stored_doctor_report(rp)
+            };
+            match report {
                 Ok(value) => (value, None),
                 Err(reason) => (
                     serde_json::json!({
@@ -133,6 +167,13 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
                 None,
             )
         };
+    let report_warning = report_warning.map(|warning| {
+        if quick {
+            format!("{warning}; run `{TRIAGE_SCAN_COMMAND}` for the full read-only scan")
+        } else {
+            warning
+        }
+    });
     let report_usable = report_path.is_some() && report_warning.is_none();
 
     let summary = report_value
@@ -161,11 +202,11 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
     // GH#185: live read-only mailbox probe (identical to `am doctor health`,
     // safe while a server owns the mailbox). A failing live probe must never
     // hide behind a stale-but-green cached report.
-    let core_config = Config::from_env();
-    let probe_target = doctor_live_probe_target(&core_config);
     let probe_source = probe_target.source;
-    let (live_health, live_finding, live_recommended) =
-        match crate::doctor_database_fix_strategy_read_only(
+    let (live_health, live_findings, live_recommended) = if quick {
+        quick_triage_live_probe(probe_target)?
+    } else {
+        let (health, finding, recommended) = match full_probe(
             &probe_target.database_url,
             &probe_target.storage_root,
         ) {
@@ -353,7 +394,9 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
                 }
             }
         };
-    if let Some(finding) = live_finding {
+        (health, finding.into_iter().collect::<Vec<_>>(), recommended)
+    };
+    for finding in live_findings.into_iter().rev() {
         if let Some(arr) = findings.as_array_mut() {
             arr.insert(0, finding);
         } else {
@@ -469,6 +512,169 @@ fn triage_envelope(target: &std::path::Path, quick: bool) -> CliResult<serde_jso
     }
 
     Ok(envelope)
+}
+
+type TriageLiveProbe = (serde_json::Value, Vec<serde_json::Value>, Option<String>);
+
+/// Bounded checks for the quick path. In particular, do not open the primary
+/// SQLite inode: closing an extra descriptor can release this process's
+/// classic fcntl locks if another library consumer already has it open.
+fn quick_triage_live_probe(target: &DoctorLiveProbeTarget) -> CliResult<TriageLiveProbe> {
+    let mut checks = Vec::new();
+    let mut findings = Vec::new();
+    let config = mcp_agent_mail_db::DbPoolConfig {
+        database_url: target.database_url.clone(),
+        ..Default::default()
+    };
+    let database_path = match config.sqlite_path() {
+        Ok(path) if path == ":memory:" => {
+            checks.push(serde_json::json!({
+                "id": "database_file_metadata",
+                "status": "skipped",
+                "reason": "in_memory_database_has_no_disk_metadata",
+            }));
+            None
+        }
+        Ok(path) => Some(PathBuf::from(crate::resolve_sqlite_runtime_path(&path))),
+        Err(error) => {
+            let detail = format!("Cannot resolve the configured database: {error}");
+            checks.push(serde_json::json!({
+                "id": "database_file_metadata", "status": "fail", "detail": detail,
+            }));
+            findings.push(quick_triage_problem(
+                "live-mailbox-preflight-failed",
+                "P0",
+                &detail,
+            ));
+            None
+        }
+    };
+
+    if let Some(path) = database_path {
+        match crate::require_existing_regular_sqlite_path_metadata(&path, "quick triage") {
+            Ok(()) => {
+                checks.push(serde_json::json!({
+                    "id": "database_file_metadata",
+                    "status": "ok",
+                    "detail": "Regular file with space for a SQLite header; contents were not read.",
+                }));
+                let permissions =
+                    fixers::world_readable_storage_db::detect(std::slice::from_ref(&path));
+                checks.push(serde_json::json!({
+                    "id": fixers::world_readable_storage_db::FM_ID,
+                    "status": if cfg!(unix) {
+                        if permissions.is_empty() { "ok" } else { "fail" }
+                    } else {
+                        "not_applicable"
+                    },
+                }));
+                for permission in permissions {
+                    let mut finding =
+                        serde_json::to_value(permission.to_finding()).map_err(|error| {
+                            CliError::Other(format!(
+                                "serializing quick permission finding: {error}"
+                            ))
+                        })?;
+                    finding["source"] = serde_json::json!("quick_probe");
+                    findings.push(finding);
+                }
+            }
+            Err(error) => {
+                let detail = error.to_string();
+                checks.push(serde_json::json!({
+                    "id": "database_file_metadata", "status": "fail", "detail": detail,
+                }));
+                findings.push(quick_triage_problem(
+                    "live-mailbox-preflight-failed",
+                    "P0",
+                    &detail,
+                ));
+            }
+        }
+
+        // The shared loader rejects symlinks and caps this control file at
+        // 16 KiB. Historical failures are evidence to inspect, not proof that
+        // today's primary is corrupt or authority to reconstruct it.
+        match mcp_agent_mail_db::recovery_breaker::load(&path) {
+            Ok(state) => {
+                let has_history = state.as_ref().is_some_and(|state| {
+                    state.tripped || state.consecutive_failures > 0 || state.attempt_in_progress
+                });
+                checks.push(serde_json::json!({
+                    "id": "recovery_breaker",
+                    "status": if has_history { "warning" } else { "ok" },
+                    "recorded_state": state,
+                    "current_database_fingerprint_verified": false,
+                }));
+                if has_history {
+                    findings.push(quick_triage_problem(
+                        "live-mailbox-recorded-recovery-failures",
+                        "P1",
+                        "Recovery history records failures or an unfinished attempt. Verify the current mailbox with full read-only triage before choosing a repair.",
+                    ));
+                }
+            }
+            Err(error) => {
+                let detail = format!("Recovery-breaker evidence could not be read: {error}");
+                checks.push(serde_json::json!({
+                    "id": "recovery_breaker", "status": "fail", "detail": detail,
+                }));
+                findings.push(quick_triage_problem(
+                    "live-mailbox-recovery-evidence-unavailable",
+                    "P1",
+                    &detail,
+                ));
+            }
+        }
+    }
+
+    let failed = checks.iter().any(|check| check["status"] == "fail");
+    let status = if failed {
+        "fail"
+    } else if findings.is_empty() {
+        "partial"
+    } else {
+        "degraded"
+    };
+    let recommended = findings
+        .iter()
+        .any(|finding| finding["source"] == "live_probe")
+        .then(|| "am doctor health".to_string());
+    Ok((
+        serde_json::json!({
+            "status": status,
+            "detail": "Quick preflight does not establish mailbox integrity; use full triage or am doctor health for the live read-only checks.",
+            "probe_target": target.source,
+            "coverage": {
+                "mode": "quick",
+                "integrity_verified": false,
+                "database_opened": false,
+                "checks": checks,
+                "skipped": [
+                    "live_server_mailbox_discovery",
+                    "database_header_and_schema",
+                    "database_integrity",
+                    "relational_consistency",
+                    "archive_db_parity",
+                    "canonical_corruption_cross_check",
+                ],
+            },
+        }),
+        findings,
+        recommended,
+    ))
+}
+
+fn quick_triage_problem(id: &str, severity: &str, detail: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "severity": severity,
+        "source": "live_probe",
+        "summary": detail,
+        "remediation": "am doctor health",
+        "probe_scope": "metadata_only",
+        "corruption_established": false,
+    })
 }
 
 /// The read-only scan of every registered FM: triage's next step whenever no
@@ -2203,6 +2409,8 @@ fn short_run_suffix(fm_id: &str) -> String {
     (0..3).map(|i| format!("{:02x}", digest[i])).collect()
 }
 
+const SELFTEST_RUN_ID: &str = "selftest__inline";
+
 /// Exit 0 on pass, 1 on fail. For operators after install/upgrade.
 pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
     use std::fs;
@@ -2217,7 +2425,7 @@ pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
         }
     };
 
-    let run_id = "selftest__inline";
+    let run_id = SELFTEST_RUN_ID;
     let run_dir = match runs::scaffold_run_dir(td.path(), run_id) {
         Ok(d) => d,
         Err(e) => {
@@ -2342,16 +2550,11 @@ pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
         "seq_dir_count": seq_dirs.len(),
     }));
 
-    // Step 6: Run undo. Verify byte-identical recovery.
-    // Round-6: selftest exercises a temp-dir round trip, so it
-    // grants the temp dir explicit scope rather than relying on
-    // default_write_scopes() (which doesn't cover /tmp paths).
-    let undo_summary =
-        undo::run_undo_with_scopes(td.path(), run_id, false, false, &[td.path().to_path_buf()]);
+    // Step 6: Seal the run, verify it at replay time and check byte-identical recovery.
+    let undo_summary = undo::run_selftest_undo(&td);
     let ok6 = undo_summary
         .as_ref()
-        .map(|s| s.failures.is_empty())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.manifest_status == "verified" && s.failures.is_empty())
         && fs::read_to_string(&target_a).ok().as_deref() == Some("alpha original\n")
         && fs::read_to_string(&target_b).ok().as_deref() == Some("beta original\n")
         && !quarantine.exists();
@@ -2359,11 +2562,12 @@ pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
     checks.push(serde_json::json!({
         "name": "undo_round_trip_byte_identical",
         "ok": ok6,
+        "manifest_status": undo_summary.as_ref().ok().map(|s| &s.manifest_status),
         "actions_replayed": undo_summary.as_ref().map(|s| s.actions_replayed).unwrap_or(0),
         "failures": undo_summary
             .as_ref()
             .map(|s| s.failures.clone())
-            .unwrap_or_default(),
+            .unwrap_or_else(|error| vec![error.to_string()]),
     }));
 
     let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -3210,6 +3414,23 @@ fn load_stored_doctor_report(path: &Path) -> Result<serde_json::Value, UnusableD
     }
 }
 
+/// Historical reports can grow with the archive. Quick triage must reject
+/// oversized evidence instead of turning its metadata preflight into a scan.
+const QUICK_TRIAGE_REPORT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+fn load_quick_triage_doctor_report(path: &Path) -> Result<serde_json::Value, UnusableDoctorReport> {
+    reject_symlink_ancestor(path, "doctor report")
+        .map_err(|error| UnusableDoctorReport::Unreadable(error.to_string()))?;
+    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        path,
+        QUICK_TRIAGE_REPORT_MAX_BYTES,
+    )
+    .map_err(|error| UnusableDoctorReport::Unreadable(error.to_string()))?;
+    let body = std::str::from_utf8(&bytes)
+        .map_err(|error| UnusableDoctorReport::Unreadable(error.to_string()))?;
+    parse_stored_doctor_report(body)
+}
+
 /// A stale run whose report could not be used, with the evidence an operator
 /// needs to decide what to do about it.
 #[derive(Debug, Clone)]
@@ -3599,6 +3820,23 @@ fn redact_support_text(input: &str, ctx: &SupportRedactionContext) -> String {
     out
 }
 
+/// Size of a `-wal` file with content that has no `-shm` file beside it, as a
+/// killed command or a copy of the mailbox can leave it. Commands open the
+/// mailbox read-only first when no server runs, and the engine never creates a
+/// missing `-shm` for a reader, so all of them refuse it (br-5f9al).
+fn wal_without_shared_index(database_url: &str) -> Option<u64> {
+    let path = mcp_agent_mail_db::DbPoolConfig {
+        database_url: database_url.to_string(),
+        ..Default::default()
+    }
+    .sqlite_path()
+    .ok()?;
+    let sidecars = mcp_agent_mail_db::pool::inspect_mailbox_sidecar_state(Path::new(&path));
+    sidecars.wal_bytes.filter(|bytes| {
+        !sidecars.shm_exists && *bytes > mcp_agent_mail_db::pool::SQLITE_WAL_HEADER_BYTES
+    })
+}
+
 /// Print `am doctor health` — one-line liveness summary + exit 0/1.
 ///
 /// Cheap. For CI scheduling. Probes the live mailbox first, then reads
@@ -3635,6 +3873,7 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
         }
     }
     let mut live_mailbox_degraded = false;
+    let served = live_health.is_some();
     let fix_strategy = if live_health.is_some_and(|health| health.mailbox_healthy) {
         Ok(crate::DoctorDatabaseFixStrategy::None(
             "Database passed live server health_check probes".to_string(),
@@ -3711,6 +3950,14 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
             ftui_runtime::ftui_println!("fail: live mailbox health probe failed: {error}");
             return Err(CliError::ExitCode(1));
         }
+    }
+    if !served && let Some(bytes) = wal_without_shared_index(&probe_target.database_url) {
+        ftui_runtime::ftui_println!(
+            "fail: the live mailbox has a -wal file of {bytes} bytes but no -shm file, so \
+             commands refuse it while no server runs; next: start the server, or run \
+             am doctor repair --yes"
+        );
+        return Err(CliError::ExitCode(1));
     }
 
     // A5 (br-bvq1x.1.5): surface corruption-class metrics when any have fired
@@ -5147,6 +5394,308 @@ mod tests {
         assert_eq!(with.recorded_action_bytes, 10);
     }
 
+    fn quick_triage_test_target(database_path: &Path) -> DoctorLiveProbeTarget {
+        DoctorLiveProbeTarget {
+            database_url: format!("sqlite:///{}", database_path.display()),
+            storage_root: database_path.parent().unwrap().to_path_buf(),
+            source: "local_config_unattested",
+            server_uptime_secs: None,
+            integrity_guard_enabled: None,
+        }
+    }
+
+    fn write_quick_triage_metadata_fixture(path: &Path) {
+        // Deliberately not a valid database: a plausible file length/header
+        // must never make a metadata-only preflight attest to its integrity.
+        let mut bytes = [0u8; 100];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn quick_triage_skips_full_probe_and_keeps_integrity_unknown() {
+        let target = tempfile::tempdir().unwrap();
+        let database_path = target.path().join("storage.sqlite3");
+        write_quick_triage_metadata_fixture(&database_path);
+        let original = fs::read(&database_path).unwrap();
+        let probe_target = quick_triage_test_target(&database_path);
+        let envelope = triage_envelope_with_probe(target.path(), true, &probe_target, |_, _| {
+            panic!("quick triage must not run the full probe")
+        })
+        .unwrap();
+
+        assert_eq!(envelope["live_health"]["status"], "partial");
+        assert_eq!(
+            envelope["live_health"]["probe_target"],
+            "local_config_unattested"
+        );
+        let coverage = &envelope["live_health"]["coverage"];
+        assert_eq!(coverage["mode"], "quick");
+        assert_eq!(coverage["database_opened"], false);
+        assert_eq!(coverage["integrity_verified"], false);
+        assert!(
+            coverage["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| check == "database_integrity")
+        );
+        assert!(envelope["total_findings"].is_null());
+        assert!(envelope["findings"].as_array().unwrap().is_empty());
+        assert_eq!(envelope["recommended_command"], TRIAGE_SCAN_COMMAND);
+        assert_eq!(fs::read(&database_path).unwrap(), original);
+
+        // Negative dispatch control: the same entry point in full mode must
+        // invoke the full probe. This tests routing, not a synthetic verdict.
+        let full_calls = std::cell::Cell::new(0);
+        let full = triage_envelope_with_probe(target.path(), false, &probe_target, |_, _| {
+            full_calls.set(full_calls.get() + 1);
+            Err(CliError::Other("full probe routing witness".to_string()))
+        })
+        .unwrap();
+        assert_eq!(full_calls.get(), 1);
+        assert_eq!(full["live_health"]["status"], "error");
+        assert!(full["live_health"].get("coverage").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_triage_preserves_real_mailbox_bytes_and_namespace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = tempfile::tempdir().unwrap();
+        let database_path = target.path().join("storage.sqlite3");
+        seed_healthy_live_mailbox(&database_path);
+        fs::set_permissions(&database_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original = fs::read(&database_path).unwrap();
+        let directory_entries = || {
+            let mut entries: Vec<_> = fs::read_dir(target.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            entries.sort();
+            entries
+        };
+        let entries_before = directory_entries();
+        let envelope = triage_envelope_with_probe(
+            target.path(),
+            true,
+            &quick_triage_test_target(&database_path),
+            |_, _| panic!("quick triage must not open the live mailbox"),
+        )
+        .unwrap();
+
+        assert_eq!(envelope["live_health"]["status"], "partial");
+        assert_eq!(fs::read(&database_path).unwrap(), original);
+        assert_eq!(directory_entries(), entries_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_triage_retains_cached_corruption_findings() {
+        let target = tempfile::tempdir().unwrap();
+        let database_path = target.path().join("storage.sqlite3");
+        write_quick_triage_metadata_fixture(&database_path);
+        let run_dir = target.path().join(".doctor/runs/prior");
+        fs::create_dir_all(&run_dir).unwrap();
+        let finding = serde_json::json!({
+            "id": fixers::empty_or_truncated_db::FM_ID,
+            "severity": "P0",
+            "summary": "Prior full scan found a truncated mailbox",
+        });
+        fs::write(
+            run_dir.join("report.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "summary": { "total_findings": 1 },
+                "findings": [finding.clone()],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("runs/prior", target.path().join(".doctor/latest")).unwrap();
+
+        let envelope = triage_envelope_with_probe(
+            target.path(),
+            true,
+            &quick_triage_test_target(&database_path),
+            |_, _| panic!("cached findings must not trigger the full probe in quick mode"),
+        )
+        .unwrap();
+        assert_eq!(envelope["report_usable"], true);
+        assert_eq!(envelope["live_health"]["status"], "partial");
+        assert_eq!(envelope["total_findings"], 1);
+        assert_eq!(envelope["findings"], serde_json::json!([finding]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_triage_reports_permissions_and_unreadable_recovery_authority() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = tempfile::tempdir().unwrap();
+        let database_path = target.path().join("storage.sqlite3");
+        write_quick_triage_metadata_fixture(&database_path);
+        fs::set_permissions(&database_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let breaker_path =
+            mcp_agent_mail_db::recovery_breaker::breaker_sidecar_path(&database_path);
+        let breaker_bytes = b"{unfinished recovery record";
+        fs::write(&breaker_path, breaker_bytes).unwrap();
+
+        let envelope = triage_envelope_with_probe(
+            target.path(),
+            true,
+            &quick_triage_test_target(&database_path),
+            |_, _| panic!("quick triage must not run recovery or integrity scans"),
+        )
+        .unwrap();
+        let findings = envelope["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().any(|finding| {
+            finding["id"] == fixers::world_readable_storage_db::FM_ID
+                && finding["source"] == "quick_probe"
+        }));
+        assert!(findings.iter().any(|finding| {
+            finding["id"] == "live-mailbox-recovery-evidence-unavailable"
+                && finding["corruption_established"] == false
+        }));
+        assert_eq!(envelope["total_findings"], 2);
+        assert_eq!(envelope["live_health"]["status"], "fail");
+        assert_eq!(envelope["recommended_command"], "am doctor health");
+        assert_eq!(fs::read(&breaker_path).unwrap(), breaker_bytes);
+        assert_eq!(
+            fs::metadata(&database_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_triage_rejects_truncated_and_symlinked_primaries_without_repair() {
+        for symlinked in [false, true] {
+            let target = tempfile::tempdir().unwrap();
+            let database_path = target.path().join("storage.sqlite3");
+            let sentinel_path = target.path().join("sentinel.sqlite3");
+            write_quick_triage_metadata_fixture(&sentinel_path);
+            let sentinel_bytes = fs::read(&sentinel_path).unwrap();
+            if symlinked {
+                std::os::unix::fs::symlink(&sentinel_path, &database_path).unwrap();
+            } else {
+                fs::write(&database_path, b"truncated").unwrap();
+            }
+            let envelope = triage_envelope_with_probe(
+                target.path(),
+                true,
+                &quick_triage_test_target(&database_path),
+                |_, _| panic!("quick triage must not repair a rejected primary"),
+            )
+            .unwrap();
+
+            assert_eq!(envelope["live_health"]["status"], "fail");
+            let finding = &envelope["findings"][0];
+            assert_eq!(finding["id"], "live-mailbox-preflight-failed");
+            assert_eq!(finding["corruption_established"], false);
+            assert_eq!(envelope["recommended_command"], "am doctor health");
+            assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel_bytes);
+            assert_eq!(
+                fs::symlink_metadata(&database_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                symlinked
+            );
+            if !symlinked {
+                assert_eq!(fs::read(&database_path).unwrap(), b"truncated");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_triage_bounds_historical_reports_and_refuses_report_symlinks() {
+        for symlinked in [false, true] {
+            let target = tempfile::tempdir().unwrap();
+            let database_path = target.path().join("storage.sqlite3");
+            write_quick_triage_metadata_fixture(&database_path);
+            let run_dir = target.path().join(".doctor/runs/prior");
+            fs::create_dir_all(&run_dir).unwrap();
+            let report_path = run_dir.join("report.json");
+            let sentinel_path = target.path().join("sentinel-report.json");
+            let sentinel = br#"{"findings":[]}"#;
+            fs::write(&sentinel_path, sentinel).unwrap();
+            if symlinked {
+                std::os::unix::fs::symlink(&sentinel_path, &report_path).unwrap();
+            } else {
+                let oversized = serde_json::json!({
+                    "findings": [],
+                    "padding": "x".repeat(usize::try_from(QUICK_TRIAGE_REPORT_MAX_BYTES).unwrap()),
+                });
+                fs::write(&report_path, serde_json::to_vec(&oversized).unwrap()).unwrap();
+                // The cap belongs only to quick mode. Full triage can still
+                // read a valid large report through the existing loader.
+                assert!(load_stored_doctor_report(&report_path).is_ok());
+            }
+            std::os::unix::fs::symlink("runs/prior", target.path().join(".doctor/latest")).unwrap();
+
+            let envelope = triage_envelope_with_probe(
+                target.path(),
+                true,
+                &quick_triage_test_target(&database_path),
+                |_, _| panic!("an unusable report must not run the full probe"),
+            )
+            .unwrap();
+            assert_eq!(envelope["report_available"], true);
+            assert_eq!(envelope["report_usable"], false);
+            assert!(envelope["total_findings"].is_null());
+            assert!(envelope["summary"].is_null());
+            assert!(envelope["findings"].as_array().unwrap().is_empty());
+            assert_eq!(envelope["live_health"]["status"], "partial");
+            assert_eq!(envelope["recommended_command"], TRIAGE_SCAN_COMMAND);
+            let warning = envelope["report_warning"].as_str().unwrap();
+            assert!(warning.contains(TRIAGE_SCAN_COMMAND), "{warning}");
+            assert!(
+                warning.contains(if symlinked {
+                    "symlink component"
+                } else {
+                    "control-file limit"
+                }),
+                "{warning}"
+            );
+            assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel);
+            assert_eq!(
+                fs::symlink_metadata(&report_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                symlinked
+            );
+            if !symlinked {
+                // Live findings still materialize their known count, without
+                // inferring any count from the oversized historical report.
+                fs::write(&database_path, b"truncated").unwrap();
+                let with_live_failure = triage_envelope_with_probe(
+                    target.path(),
+                    true,
+                    &quick_triage_test_target(&database_path),
+                    |_, _| panic!("quick failure must remain metadata-only"),
+                )
+                .unwrap();
+                assert_eq!(with_live_failure["total_findings"], 1);
+                assert_eq!(with_live_failure["report_usable"], false);
+                assert!(
+                    with_live_failure["report_warning"]
+                        .as_str()
+                        .unwrap()
+                        .contains(TRIAGE_SCAN_COMMAND)
+                );
+            }
+        }
+    }
+
     fn seed_healthy_live_mailbox(db_path: &std::path::Path) {
         let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.display().to_string())
             .expect("open live db");
@@ -5466,6 +6015,27 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn a_wal_with_content_and_no_shared_index_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite3");
+        let url = format!("sqlite:///{}", path.display());
+        let wal = dir.path().join("storage.sqlite3-wal");
+        fs::write(&path, b"database").unwrap();
+        assert_eq!(wal_without_shared_index(&url), None, "no WAL");
+        let header = mcp_agent_mail_db::pool::SQLITE_WAL_HEADER_BYTES;
+        for (bytes, expected) in [(0, None), (header, None), (header + 1, Some(header + 1))] {
+            fs::write(&wal, vec![1; usize::try_from(bytes).unwrap()]).unwrap();
+            assert_eq!(wal_without_shared_index(&url), expected, "{bytes} bytes");
+        }
+        fs::write(dir.path().join("storage.sqlite3-shm"), b"").unwrap();
+        assert_eq!(
+            wal_without_shared_index(&url),
+            None,
+            "the engine rebuilds an empty one"
+        );
     }
 
     #[test]

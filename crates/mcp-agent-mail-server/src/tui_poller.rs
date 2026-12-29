@@ -6,10 +6,12 @@
 //! snapshot, refreshes shared stats every cycle, and emits health pulses
 //! on data changes plus periodic heartbeat intervals.
 
+use std::borrow::Cow;
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,6 +32,8 @@ use crate::tui_bridge::{DbWarmupState, TuiLoopHeartbeatKind, TuiSharedState};
 use crate::tui_events::{
     AgentSummary, ContactSummary, DbStatSnapshot, MailEvent, ProjectSummary, ReservationSnapshot,
 };
+use crate::tui_screens::explorer::deliveries::visit_shared_receipts;
+use crate::tui_screens::names_by_key;
 
 /// Default polling interval (2 seconds).
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -50,9 +54,8 @@ const PROJECTION_RETRY_INTERVAL_MICROS: i64 = 30_000_000;
 const MAX_AGENTS: usize = 500;
 const AGENT_HEALTH_WINDOW_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 const ACK_ON_TIME_THRESHOLD_MICROS: i64 = 30 * 60 * 1_000_000;
-/// Bound shared delivery joins independently of mailbox history and fleet size.
-const SHARED_ACK_MESSAGE_PAGE: usize = 128;
-const SHARED_ACK_VIEWER_PAGE: usize = 32;
+/// Shared messages looked up in one statement.
+const SHARED_ACK_MESSAGE_PAGE: usize = 256;
 
 /// Maximum projects to fetch per poll cycle.  Raised from 100 to 500 to avoid
 /// silently truncating the project list in large deployments (B5 truthfulness).
@@ -63,6 +66,15 @@ const MAX_CONTACTS: usize = 200;
 
 /// Maximum reservation rows to fetch per poll cycle.
 const MAX_RESERVATIONS: usize = 1000;
+/// Messages counted in one step; a stop request is honoured between steps.
+const MESSAGE_COUNT_PAGE: usize = 20_000;
+/// Shortest pause between two counts of the whole history.
+const MESSAGE_RECOUNT_INTERVAL: Duration = Duration::from_mins(1);
+/// Shortest pause before a copy rebuilt from the archive is rebuilt again.
+const REBUILT_COPY_INTERVAL: Duration = Duration::from_mins(1);
+/// Shortest pause between two looks at whether the archive holds more than the
+/// open database.
+const ARCHIVE_LOOK_INTERVAL: Duration = Duration::from_secs(15);
 /// Maximum silent interval before a heartbeat `HealthPulse` is emitted.
 const HEALTH_PULSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// Re-evaluate legacy reservation scan mode periodically (per DB path).
@@ -219,6 +231,10 @@ impl<'a> DbStatQueryBatcher<'a> {
             fetch_reservation_snapshot_bundle(self.conn, now, self.sqlite_path, previous);
         let counts =
             self.fetch_counts_with_reservation_count(reservation_bundle.active_count, previous);
+        // The total includes historical identities. A successful live roster
+        // query can legitimately return fewer rows, including none.
+        let roster = fetch_agents_list(self.conn, self.primary_sqlite_path);
+        let retry_roster = roster.is_none();
         let mut snapshot = DbStatSnapshot {
             projects: counts.projects,
             agents: counts.agents,
@@ -226,7 +242,11 @@ impl<'a> DbStatQueryBatcher<'a> {
             file_reservations: counts.file_reservations,
             contact_links: counts.contact_links,
             ack_pending: counts.ack_pending,
-            agents_list: fetch_agents_list(self.conn, self.primary_sqlite_path),
+            agents_list: roster.unwrap_or_else(|| {
+                previous
+                    .filter(|_| counts.agents > 0)
+                    .map_or_else(Vec::new, |snapshot| snapshot.agents_list.clone())
+            }),
             projects_list: fetch_projects_list_with_reservation_counts(
                 self.conn,
                 Some(&reservation_bundle.active_counts_by_project),
@@ -240,6 +260,7 @@ impl<'a> DbStatQueryBatcher<'a> {
             &mut snapshot,
             self.sqlite_path,
             self.primary_sqlite_path,
+            retry_roster,
             &reservation_bundle.active_counts_by_project,
         );
         restore_missing_project_rollup_counts_from_previous(
@@ -435,13 +456,257 @@ struct PollerConnectionState {
     conn: DbConn,
     sqlite_path: String,
     primary_sqlite_path: String,
-    _snapshot_dir: Option<crate::SnapshotDirGuard>,
+    _snapshot_dir: Option<Arc<crate::SnapshotDirGuard>>,
     last_data_version: Option<i64>,
     last_reservation_snapshot_gap_refresh_micros: i64,
     /// Completion time of the last full projection, including detail fallback.
     /// Bounds unknown-version polling and repeated unchanged detail gaps.
     last_full_snapshot_micros: i64,
     last_decision_refresh_micros: i64,
+}
+
+/// The mailbox the poller has open and what it keeps about it between polls.
+struct MailboxWatch {
+    connection: PollerConnectionState,
+    mailbox: Arc<crate::ObservedMailbox>,
+    examined: Instant,
+    examination_took: Duration,
+    archive_look: ArchiveLook,
+    message_counts: RunningMessageCounts,
+}
+
+impl MailboxWatch {
+    /// Whether the mailbox has to be examined again. Mail that arrives never
+    /// reaches a rebuilt copy, but rebuilding takes minutes on a large
+    /// mailbox, so the pause grows with its cost.
+    fn is_outdated(&mut self) -> bool {
+        if self.mailbox.is_rebuilt_copy() {
+            self.examined.elapsed()
+                >= REBUILT_COPY_INTERVAL.max(self.examination_took.saturating_mul(20))
+        } else if self.mailbox.file_was_replaced() {
+            // A file that cannot be opened is not examined without a pause.
+            self.examined.elapsed() >= self.examination_took
+        } else {
+            self.archive_look.found_more(&self.mailbox)
+        }
+    }
+}
+
+/// Looks now and then whether the archive holds more than a live file, as
+/// after a pull or a restore the server had no part in.
+///
+/// Every archived message is read once mail has arrived since the last look,
+/// so each look runs beside the poller and costs at most a fiftieth of the time.
+struct ArchiveLook {
+    running: Option<Receiver<(bool, Duration)>>,
+    last: Instant,
+    took: Duration,
+}
+
+impl ArchiveLook {
+    fn found_more(&mut self, mailbox: &Arc<crate::ObservedMailbox>) -> bool {
+        if let Some(answers) = &self.running {
+            let (more, took) = match answers.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => (false, self.last.elapsed()),
+            };
+            *self = Self {
+                running: None,
+                last: Instant::now(),
+                took,
+            };
+            return more;
+        }
+        if self.last.elapsed() >= ARCHIVE_LOOK_INTERVAL.max(self.took.saturating_mul(50)) {
+            let mailbox = Arc::clone(mailbox);
+            let (answer, answers) = sync_channel(1);
+            let spawned = thread::Builder::new()
+                .name("tui-archive-look".into())
+                .stack_size(mcp_agent_mail_core::worker_stack_size())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let more = mailbox.archive_holds_more();
+                    let _ = answer.send((more, started.elapsed()));
+                });
+            if let Err(error) = spawned {
+                tracing::debug!(%error, "tui poller could not look at the archive");
+            }
+            self.last = Instant::now();
+            self.running = Some(answers);
+        }
+        false
+    }
+}
+
+/// How many messages each agent sent or received.
+///
+/// Every poll reads only the messages it had not seen. One statement over both
+/// tables takes most of a minute on a mailbox of 200,000 messages.
+#[derive(Default)]
+struct RunningMessageCounts {
+    by_agent: HashMap<i64, u64>,
+    /// Messages counted so far, and the highest id among them.
+    counted: u64,
+    last_id: Option<i64>,
+    complete: bool,
+    /// When the whole history was last counted again, and how long that took.
+    recounted: Option<(Instant, Duration)>,
+}
+
+impl RunningMessageCounts {
+    /// Bring the counts up to date. `total` is the number of messages the
+    /// poller read since the previous call.
+    fn refresh(
+        &mut self,
+        conn: &DbConn,
+        total: u64,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        let before = self.counted;
+        self.count_new_messages(conn, &mut keep_going)?;
+        // Messages are appended, so the total lies between both counts. It
+        // does not when rows were removed, or restored below the highest id.
+        let recount_due = self.recounted.is_none_or(|(at, took)| {
+            at.elapsed() >= MESSAGE_RECOUNT_INTERVAL.max(took.saturating_mul(50))
+        });
+        if self.complete && !(before..=self.counted).contains(&total) && recount_due {
+            let started = Instant::now();
+            *self = Self::default();
+            let result = self.count_new_messages(conn, &mut keep_going);
+            self.recounted = Some((Instant::now(), started.elapsed()));
+            result?;
+        }
+        Ok(())
+    }
+
+    fn count_new_messages(
+        &mut self,
+        conn: &DbConn,
+        keep_going: &mut impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        self.complete = false;
+        while keep_going() {
+            // The bounds are written out: the engine seeks a row-id range only
+            // for integer literals.
+            let newer = self
+                .last_id
+                .map_or_else(String::new, |id| format!("WHERE id > {id} "));
+            let page = query_id_pairs(
+                conn,
+                &format!(
+                    "SELECT id, sender_id FROM messages {newer}ORDER BY id \
+                     LIMIT {MESSAGE_COUNT_PAGE}"
+                ),
+            )?;
+            let Some(&(last_id, _)) = page.last() else {
+                self.complete = true;
+                break;
+            };
+            let newer = self
+                .last_id
+                .map_or_else(String::new, |id| format!("message_id > {id} AND "));
+            let receipts = query_id_pairs(
+                conn,
+                &format!(
+                    "SELECT message_id, agent_id FROM message_recipients \
+                     WHERE {newer}message_id <= {last_id}"
+                ),
+            )?;
+            for (_, sender) in &page {
+                *self.by_agent.entry(*sender).or_insert(0) += 1;
+            }
+            for (message, recipient) in receipts {
+                // A message to oneself is one message.
+                let sender = page
+                    .binary_search_by_key(&message, |(id, _)| *id)
+                    .ok()
+                    .map(|position| page[position].1);
+                if sender != Some(recipient) {
+                    *self.by_agent.entry(recipient).or_insert(0) += 1;
+                }
+            }
+            self.last_id = Some(last_id);
+            self.counted = self
+                .counted
+                .saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
+            if page.len() < MESSAGE_COUNT_PAGE {
+                self.complete = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The counts of the listed agents, under the names the list shows.
+    fn of_listed_agents(
+        &self,
+        conn: &DbConn,
+        listed: &[AgentSummary],
+    ) -> Result<Vec<AgentMessageCount>, String> {
+        let listed: HashSet<(&str, &str)> = listed
+            .iter()
+            .map(|agent| (agent.project.as_str(), agent.name.as_str()))
+            .collect();
+        let slugs: HashMap<i64, String> = conn
+            .query_sync("SELECT id, slug FROM projects", &[])
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter_map(|row| {
+                let slug = row.get_as::<String>(1).ok()?.trim().to_string();
+                (!slug.is_empty()).then_some((row.get_as::<i64>(0).ok()?, slug))
+            })
+            .collect();
+        let agents = conn
+            .query_sync("SELECT id, project_id, name FROM agents", &[])
+            .map_err(|error| error.to_string())?;
+        Ok(agents
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get_as::<i64>(0).ok()?;
+                let project_id = row.get_as::<i64>(1).unwrap_or(0);
+                let project = slugs
+                    .get(&project_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("[unknown-project-{project_id}]"));
+                let name = row
+                    .get_as::<String>(2)
+                    .ok()
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("[unknown-agent-{id}]"));
+                listed
+                    .contains(&(project.as_str(), name.as_str()))
+                    .then(|| AgentMessageCount {
+                        messages: self.by_agent.get(&id).copied().unwrap_or(0),
+                        project,
+                        name,
+                    })
+            })
+            .collect())
+    }
+}
+
+/// How many messages one listed agent sent or received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentMessageCount {
+    pub(crate) project: String,
+    pub(crate) name: String,
+    pub(crate) messages: u64,
+}
+
+/// Rows of two ids. A row that cannot be read as such fails the whole read, so
+/// a count is never silently too low.
+fn query_id_pairs(conn: &DbConn, sql: &str) -> Result<Vec<(i64, i64)>, String> {
+    conn.query_sync(sql, &[])
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|row| {
+            row.get_as::<i64>(0)
+                .and_then(|first| Ok((first, row.get_as::<i64>(1)?)))
+                .map_err(|error| error.to_string())
+        })
+        .collect()
 }
 
 /// Handle returned by [`DbPoller::start`].
@@ -478,6 +743,10 @@ impl DbPoller {
         let stop = Arc::clone(&self.stop);
         let wake = Arc::clone(&self.wake);
         let state = Arc::clone(&self.state);
+        // From here on the poller examines the mailbox. A screen drawn before
+        // it is done waits for its answer instead of examining it as well.
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Unreadable));
         let join = thread::Builder::new()
             .name("tui-db-poller".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
@@ -487,11 +756,99 @@ impl DbPoller {
         let join = match join {
             Ok(join) => Some(join),
             Err(error) => {
+                state.publish_observed_mailbox(None);
                 handle_poller_spawn_failure(&state, &error);
                 None
             }
         };
         DbPollerHandle { join, stop, wake }
+    }
+
+    /// Open the mailbox if none is open, and look again when what is open can
+    /// no longer be current. The screens open what is found here.
+    fn renew_watch(
+        &self,
+        watch: &mut Option<MailboxWatch>,
+        published: &mut Option<Arc<crate::ObservedMailbox>>,
+    ) {
+        if watch.as_mut().is_some_and(|open| !open.is_outdated()) {
+            return;
+        }
+        let config = self.state.config_snapshot();
+        let storage_root = std::path::Path::new(&config.storage_root);
+        let started = Instant::now();
+        let Some(connection) = open_poller_connection_state(&self.database_url, storage_root)
+        else {
+            if let Some(open) = watch.as_mut() {
+                // An older view of the mailbox is better than none.
+                open.examined = Instant::now();
+                open.examination_took = started.elapsed();
+            } else {
+                *published = None;
+                self.state
+                    .publish_observed_mailbox(Some(crate::TerminalMailbox::Unreadable));
+            }
+            return;
+        };
+        let found = crate::ObservedMailbox::new(
+            &self.database_url,
+            storage_root,
+            &connection.sqlite_path,
+            &connection.primary_sqlite_path,
+            connection._snapshot_dir.clone(),
+        );
+        // Screens reopen the mailbox when they are handed another one. The
+        // same live file is no reason to.
+        let mailbox = published
+            .take()
+            .filter(|known| known.is_same_live_file(&found))
+            .unwrap_or_else(|| Arc::new(found));
+        *published = Some(Arc::clone(&mailbox));
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Observed(Arc::clone(&mailbox))));
+        let examination_took = started.elapsed();
+        *watch = Some(MailboxWatch {
+            connection,
+            mailbox,
+            examined: Instant::now(),
+            examination_took,
+            archive_look: ArchiveLook {
+                running: None,
+                last: Instant::now(),
+                took: examination_took,
+            },
+            message_counts: RunningMessageCounts::default(),
+        });
+    }
+
+    /// Count the messages that arrived since the previous poll and tell the
+    /// Agents screen. A failure leaves the last counts standing.
+    fn refresh_message_counts(&self, watch: &mut MailboxWatch, snapshot: &DbStatSnapshot) {
+        let conn = &watch.connection.conn;
+        let result = watch
+            .message_counts
+            .refresh(conn, snapshot.messages, || {
+                self.state.mark_loop_tick(TuiLoopHeartbeatKind::DbPoll);
+                !self.stop.load(Ordering::Relaxed)
+            })
+            .and_then(|()| {
+                if watch.message_counts.complete {
+                    watch
+                        .message_counts
+                        .of_listed_agents(conn, &snapshot.agents_list)
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+        match result {
+            Ok(Some(counts)) => self.state.publish_agent_message_counts(counts),
+            Ok(None) => {}
+            Err(error) => {
+                watch.message_counts.complete = false;
+                tracing::debug!(%error, "tui poller could not count the messages per agent");
+            }
+        }
     }
 
     /// Main polling loop.
@@ -503,7 +860,8 @@ impl DbPoller {
             .checked_sub(HEALTH_PULSE_HEARTBEAT_INTERVAL)
             .unwrap_or(now);
         let mut panic_recovery_active = false;
-        let mut connection_state: Option<PollerConnectionState> = None;
+        let mut watch: Option<MailboxWatch> = None;
+        let mut published: Option<Arc<crate::ObservedMailbox>> = None;
         let mut last_warmup_failure_retry = now
             .checked_sub(DB_WARMUP_FAILURE_RETRY_INTERVAL)
             .unwrap_or(now);
@@ -514,7 +872,7 @@ impl DbPoller {
             let mut allow_poll = true;
             let mut warmup_wait_consumed_interval = false;
             let mut poll_fetch_started = None;
-            if connection_state.is_none() && prev.timestamp_micros == 0 {
+            if watch.is_none() && prev.timestamp_micros == 0 {
                 match self.state.wait_for_db_warmup(self.interval) {
                     DbWarmupState::Ready => {}
                     DbWarmupState::Pending => {
@@ -542,16 +900,10 @@ impl DbPoller {
             let snapshot_update = if allow_poll {
                 poll_fetch_started = Some(Instant::now());
                 if let Ok(snapshot) = catch_optional_panic(std::panic::AssertUnwindSafe(|| {
-                    if connection_state.is_none() {
-                        let config = self.state.config_snapshot();
-                        connection_state = open_poller_connection_state(
-                            &self.database_url,
-                            std::path::Path::new(&config.storage_root),
-                        );
-                    }
-                    connection_state
-                        .as_mut()
-                        .and_then(|state| fetch_db_stats_with_connection(state, &prev))
+                    self.renew_watch(&mut watch, &mut published);
+                    watch.as_mut().and_then(|open| {
+                        fetch_db_stats_with_connection(&mut open.connection, &prev)
+                    })
                 })) {
                     if panic_recovery_active {
                         tracing::info!(
@@ -561,7 +913,7 @@ impl DbPoller {
                     }
                     snapshot
                 } else {
-                    connection_state = None;
+                    watch = None;
                     self.state.mark_db_context_unavailable();
                     if !panic_recovery_active {
                         tracing::warn!(
@@ -581,6 +933,7 @@ impl DbPoller {
                 );
                 self.state.mark_db_context_available();
                 self.state.mark_db_ready();
+                let new_snapshot = matches!(update, DbPollSnapshotUpdate::Snapshot(_));
                 match update {
                     DbPollSnapshotUpdate::Snapshot(snapshot) => {
                         let changed = snapshot_delta(&prev, &snapshot).any_changed();
@@ -603,13 +956,23 @@ impl DbPoller {
                         }
                     }
                 }
+                // The roster is on screen by now, so the first count of a long
+                // history holds nothing up.
+                let counted = catch_optional_panic(std::panic::AssertUnwindSafe(|| {
+                    let open = watch.as_mut()?;
+                    (new_snapshot || !open.message_counts.complete)
+                        .then(|| self.refresh_message_counts(open, &prev))
+                }));
+                if counted.is_err() {
+                    watch = None;
+                }
                 last_warmup_failure_retry = Instant::now()
                     .checked_sub(DB_WARMUP_FAILURE_RETRY_INTERVAL)
                     .unwrap_or_else(Instant::now);
             } else if allow_poll {
                 self.state.mark_loop_failure(TuiLoopHeartbeatKind::DbPoll);
                 self.state.mark_db_context_unavailable();
-                connection_state = None;
+                watch = None;
             }
 
             if self.stop.load(Ordering::Relaxed) {
@@ -624,9 +987,9 @@ impl DbPoller {
             // the poller cannot cheaply detect changes and must run full
             // snapshots periodically.  Extend the sleep interval between polls
             // to avoid burning CPU on expensive no-op queries.
-            let effective_interval = if connection_state
+            let effective_interval = if watch
                 .as_ref()
-                .is_some_and(|s| s.last_data_version.is_none())
+                .is_some_and(|open| open.connection.last_data_version.is_none())
             {
                 self.interval.max(Duration::from_secs(5))
             } else {
@@ -805,6 +1168,22 @@ where
 fn fetch_db_stats(database_url: &str) -> Option<DbStatSnapshot> {
     let (conn, sqlite_path) = open_sync_connection_with_path(database_url)?;
     Some(DbStatQueryBatcher::new_with_paths(&conn, &sqlite_path, &sqlite_path).fetch_snapshot(None))
+}
+
+/// Hand a screen under test what one poll of this database publishes.
+#[cfg(test)]
+pub(crate) fn publish_one_poll(state: &TuiSharedState, database_url: &str) {
+    let snapshot = fetch_db_stats(database_url).expect("poll the test database");
+    let (conn, _) = open_sync_connection_with_path(database_url).expect("open the test database");
+    let mut counts = RunningMessageCounts::default();
+    counts
+        .refresh(&conn, snapshot.messages, || true)
+        .expect("count the messages");
+    let counts = counts
+        .of_listed_agents(&conn, &snapshot.agents_list)
+        .expect("name the counted agents");
+    state.update_db_stats(snapshot);
+    state.publish_agent_message_counts(counts);
 }
 
 fn open_poller_connection_state(
@@ -1301,14 +1680,6 @@ fn restore_missing_detail_lists_from_previous(
         return;
     };
 
-    maybe_reuse_previous_detail_list(
-        "agents",
-        snapshot.agents,
-        MAX_AGENTS,
-        &mut snapshot.agents_list,
-        &previous.agents_list,
-        sqlite_path,
-    );
     restore_missing_agent_fields_from_previous(
         &mut snapshot.agents_list,
         &previous.agents_list,
@@ -1351,7 +1722,12 @@ fn restore_missing_agent_fields_from_previous(
         && current_agents.iter().any(agent_summary_missing_core_fields)
         && current_agents
             .iter()
-            .all(|agent| unique_previous_agent_summary(previous_agents, agent).is_some())
+            .zip(previous_agents)
+            .all(|(current, previous)| {
+                current.name == previous.name
+                    && current.project == previous.project
+                    && unique_previous_agent_summary(previous_agents, current).is_some()
+            })
     {
         current_agents.clone_from_slice(previous_agents);
         tracing::warn!(
@@ -1611,9 +1987,14 @@ fn refill_missing_detail_lists_from_sqlite(
     snapshot: &mut DbStatSnapshot,
     sqlite_path: Option<&str>,
     primary_sqlite_path: Option<&str>,
+    retry_roster: bool,
     reservation_counts: &HashMap<i64, u64>,
 ) {
-    if !snapshot_has_missing_detail_lists(snapshot) {
+    let refill_agents = retry_roster && snapshot.agents > 0 && snapshot.agents_list.is_empty();
+    if !refill_agents
+        && (snapshot.projects == 0 || !snapshot.projects_list.is_empty())
+        && (snapshot.contact_links == 0 || !snapshot.contacts_list.is_empty())
+    {
         return;
     }
     let Some(sqlite_path) = sqlite_path else {
@@ -1626,8 +2007,8 @@ fn refill_missing_detail_lists_from_sqlite(
     // exit.
     let conn = guard_db_conn(conn, "tui_poller::refill_missing_detail_lists");
 
-    if snapshot.agents > 0 && snapshot.agents_list.is_empty() {
-        snapshot.agents_list = fetch_agents_list(&conn, primary_sqlite_path);
+    if refill_agents {
+        snapshot.agents_list = fetch_agents_list(&conn, primary_sqlite_path).unwrap_or_default();
     }
     if snapshot.projects > 0 && snapshot.projects_list.is_empty() {
         snapshot.projects_list =
@@ -1709,13 +2090,13 @@ pub(crate) fn timestamp_sort_expr(column: &str) -> String {
 }
 
 /// Fetch the agent list ordered by most recently active.
-fn fetch_agents_list(conn: &DbConn, primary_sqlite_path: Option<&str>) -> Vec<AgentSummary> {
-    let base_rows = fetch_agent_list_rows(conn);
-    if base_rows.is_empty() {
-        return Vec::new();
-    }
+fn fetch_agents_list(
+    conn: &DbConn,
+    primary_sqlite_path: Option<&str>,
+) -> Option<Vec<AgentSummary>> {
+    let base_rows = fetch_agent_list_rows(conn)?;
     let health_inputs = fetch_agent_health_inputs(conn, &base_rows, primary_sqlite_path);
-    base_rows
+    let agents = base_rows
         .into_iter()
         .map(|row| {
             let health = health_inputs.get(&row.id).map(compute_agent_health);
@@ -1728,34 +2109,29 @@ fn fetch_agents_list(conn: &DbConn, primary_sqlite_path: Option<&str>) -> Vec<Ag
                 health,
             }
         })
-        .collect()
+        .collect();
+    Some(agents)
 }
 
-fn fetch_agent_list_rows(conn: &DbConn) -> Vec<AgentListRow> {
-    let available_columns = table_column_names(conn, "agents").unwrap_or_default();
-    if available_columns.is_empty() || !available_columns.contains("id") {
-        return Vec::new();
+fn fetch_agent_list_rows(conn: &DbConn) -> Option<Vec<AgentListRow>> {
+    let available_columns = table_column_names(conn, "agents")?;
+    if !available_columns.contains("id") {
+        return None;
     }
     let has_project_id = available_columns.contains("project_id");
-    let has_projects_slug =
-        table_has_required_columns(conn, "projects", &["id", "slug"]).unwrap_or(false);
+    let has_projects_slug = table_has_required_columns(conn, "projects", &["id", "slug"])?;
     let has_name = available_columns.contains("name");
     let has_program = available_columns.contains("program");
     let has_model = available_columns.contains("model");
     let has_last_active = available_columns.contains("last_active_ts");
     let has_retired_at = available_columns.contains("retired_at");
     let has_deregistration_ledger =
-        table_has_required_columns(conn, "agent_deregistrations", &["agent_id"]).unwrap_or(false);
+        table_has_required_columns(conn, "agent_deregistrations", &["agent_id"])?;
 
     let raw_project_id_select = if has_project_id {
         "a.project_id AS raw_project_id"
     } else {
         "0 AS raw_project_id"
-    };
-    let project_slug_select = if has_project_id && has_projects_slug {
-        "COALESCE(p.slug, '') AS project_slug"
-    } else {
-        "'' AS project_slug"
     };
     let name_select = if has_name { "a.name" } else { "NULL AS name" };
     let program_select = if has_program {
@@ -1773,15 +2149,13 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Vec<AgentListRow> {
     } else {
         "0 AS last_active_ts"
     };
-    let project_join = if has_project_id && has_projects_slug {
-        "LEFT JOIN projects p ON p.id = a.project_id"
+    let roster_order = if has_last_active {
+        format!(
+            "{} DESC, a.id DESC",
+            timestamp_sort_expr("a.last_active_ts")
+        )
     } else {
-        ""
-    };
-    let last_active_sort = if has_last_active {
-        timestamp_sort_expr("a.last_active_ts")
-    } else {
-        "0".to_string()
+        "a.id DESC".to_string()
     };
     let mut lifecycle_predicates = Vec::with_capacity(2);
     if has_retired_at {
@@ -1796,74 +2170,76 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Vec<AgentListRow> {
     } else {
         format!("WHERE {}", lifecycle_predicates.join(" AND "))
     };
-    conn.query_sync(
-        &format!(
-            "SELECT \
-                a.id AS raw_agent_id, \
-                {raw_project_id_select}, \
-                {project_slug_select}, \
-                {name_select}, \
-                {program_select}, \
-                {model_select}, \
-                {last_active_select} \
-             FROM agents a \
-             {project_join} \
-             {lifecycle_where} \
-             ORDER BY {last_active_sort} DESC, a.id DESC \
-             LIMIT {MAX_AGENTS}"
-        ),
-        &[],
-    )
-    .ok()
-    .map(|rows| {
-        rows.into_iter()
-            .filter_map(|row| {
-                let agent_id = parse_raw_i64(&row, "raw_agent_id")?;
-                let project_id = parse_raw_i64(&row, "raw_project_id").unwrap_or(0);
-                let project = row
-                    .get_named::<String>("project_slug")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(2).ok())
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| {
-                        if has_project_id {
-                            format!("[unknown-project-{project_id}]")
-                        } else {
-                            String::new()
-                        }
-                    });
-                let name = row
-                    .get_named::<String>("name")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(3).ok())
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
-                let program = row
-                    .get_named::<String>("program")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(4).ok())
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_default();
-                let model = row
-                    .get_named::<String>("model")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(5).ok())
-                    .unwrap_or_default();
-                Some(AgentListRow {
-                    id: agent_id,
-                    project,
-                    name,
-                    program,
-                    model,
-                    last_active_ts: parse_raw_ts(&row, "last_active_ts"),
-                })
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT \
+                    a.id AS raw_agent_id, \
+                    {raw_project_id_select}, \
+                    {name_select}, \
+                    {program_select}, \
+                    {model_select}, \
+                    {last_active_select} \
+                 FROM agents a \
+                 {lifecycle_where} \
+                 ORDER BY {roster_order} \
+                 LIMIT {MAX_AGENTS}"
+            ),
+            &[],
+        )
+        .ok()?;
+    let slugs = if has_project_id && has_projects_slug {
+        names_by_key(
+            conn,
+            "projects",
+            "slug",
+            rows.iter()
+                .filter_map(|row| parse_raw_i64(row, "raw_project_id")),
+        )
+        .ok()?
+    } else {
+        HashMap::new()
+    };
+    rows.into_iter()
+        .map(|row| {
+            let agent_id = parse_raw_i64(&row, "raw_agent_id")?;
+            let project_id = parse_raw_i64(&row, "raw_project_id").unwrap_or(0);
+            let project = slugs.get(&project_id).cloned().unwrap_or_else(|| {
+                if has_project_id {
+                    format!("[unknown-project-{project_id}]")
+                } else {
+                    String::new()
+                }
+            });
+            let name = row
+                .get_named::<String>("name")
+                .ok()
+                .or_else(|| row.get_as::<String>(2).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
+            let program = row
+                .get_named::<String>("program")
+                .ok()
+                .or_else(|| row.get_as::<String>(3).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default();
+            let model = row
+                .get_named::<String>("model")
+                .ok()
+                .or_else(|| row.get_as::<String>(4).ok())
+                .unwrap_or_default();
+            Some(AgentListRow {
+                id: agent_id,
+                project,
+                name,
+                program,
+                model,
+                last_active_ts: parse_raw_ts(&row, "last_active_ts"),
             })
-            .collect()
-    })
-    .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn fetch_agent_health_inputs(
@@ -2012,96 +2388,55 @@ fn with_poller_read_snapshot<C: SyncQuery, T>(
     result
 }
 
-/// Page stored deliveries before expanding their eligible audience. Selection
-/// comes from typed caller values; neither global counters nor health scores
-/// impose a result limit on the mailbox. The caller owns one read snapshot.
-fn visit_shared_ack_message_pages(
-    conn: &impl SyncQuery,
-    selection: &str,
-    selection_params: &[Value],
-    mut visit: impl FnMut(&[i64]) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut after = None;
-    loop {
-        let mut params = selection_params.to_vec();
-        let continuation = after.map_or("", |id| {
-            params.push(Value::BigInt(id));
-            " AND d.message_id > ?"
-        });
-        let rows = conn
-            .query_sync(
-                &format!(
-                    "SELECT d.message_id FROM project_mailbox_deliveries d \
-                     JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
-                     WHERE {selection}{continuation} \
-                     ORDER BY d.message_id LIMIT {SHARED_ACK_MESSAGE_PAGE}"
-                ),
-                &params,
-            )
-            .map_err(|error| error.to_string())?;
-        if rows.len() > SHARED_ACK_MESSAGE_PAGE {
-            return Err("shared acknowledgement page exceeded its bound".to_string());
-        }
-        let mut ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id = row
-                .get_named::<i64>("message_id")
-                .map_err(|error| error.to_string())?;
-            if after.is_some_and(|previous| id <= previous) {
-                return Err("shared acknowledgement cursor did not advance".to_string());
+/// The messages sent to a whole project that ask for an acknowledgement, with
+/// their times. The caller owns one read snapshot.
+///
+/// The deliveries are read alone and their messages by nothing but the key.
+/// Joined, or with a second condition beside the key, the engine reads every
+/// message of the mailbox, even when none of them was shared.
+fn shared_ack_messages(conn: &impl SyncQuery) -> Result<BTreeMap<i64, i64>, String> {
+    let number = |row: &Row, name: &str| {
+        row.get_named::<i64>(name)
+            .map_err(|error| error.to_string())
+    };
+    let ids = conn
+        .query_sync(
+            "SELECT message_id FROM project_mailbox_deliveries ORDER BY message_id",
+            &[],
+        )
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|row| number(row, "message_id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let created = timestamp_sort_expr("created_ts");
+    let mut messages = BTreeMap::new();
+    for page in ids.chunks(SHARED_ACK_MESSAGE_PAGE) {
+        let keys = vec!["?"; page.len()].join(",");
+        let params: Vec<_> = page.iter().copied().map(Value::BigInt).collect();
+        let sql = format!(
+            "SELECT id, ack_required, {created} AS created FROM messages WHERE id IN ({keys})"
+        );
+        for row in conn
+            .query_sync(&sql, &params)
+            .map_err(|error| error.to_string())?
+        {
+            if number(&row, "ack_required")? != 0 {
+                messages.insert(number(&row, "id")?, number(&row, "created")?);
             }
-            after = Some(id);
-            ids.push(id);
-        }
-        if ids.is_empty() {
-            return Ok(());
-        }
-        visit(&ids)?;
-        if ids.len() < SHARED_ACK_MESSAGE_PAGE {
-            return Ok(());
         }
     }
+    Ok(messages)
 }
 
 fn shared_ack_pending_count(conn: &impl SyncQuery) -> Result<u64, String> {
-    let visible = ExplorerQuery::shared_delivery_visibility_sql();
-    let mut total = 0_u64;
-    visit_shared_ack_message_pages(conn, "m.ack_required = 1", &[], |ids| {
-        let placeholders = vec!["?"; ids.len()].join(",");
-        let params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
-        let rows = conn
-            .query_sync(
-                &format!(
-                    "SELECT COUNT(*) AS c FROM project_mailbox_deliveries d \
-                     JOIN messages m ON m.id = d.message_id \
-                     JOIN agents viewer ON viewer.project_id = d.project_id \
-                     LEFT JOIN project_mailbox_receipts pr \
-                            ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-                     WHERE d.message_id IN ({placeholders}) AND m.ack_required = 1 \
-                       AND pr.ack_ts IS NULL AND {visible}"
-                ),
-                &params,
-            )
-            .map_err(|error| error.to_string())?;
-        let [row] = rows.as_slice() else {
-            return Err("shared acknowledgement count returned no aggregate".to_string());
-        };
-        let count = row
-            .get_named::<i64>("c")
-            .map_err(|error| error.to_string())?;
-        let count = u64::try_from(count)
-            .map_err(|_| "shared acknowledgement count is negative".to_string())?;
-        total = total
-            .checked_add(count)
-            .ok_or_else(|| "shared acknowledgement count overflow".to_string())?;
-        Ok(())
+    let ids: Vec<i64> = shared_ack_messages(conn)?.into_keys().collect();
+    let mut pending = 0_u64;
+    visit_shared_receipts(conn, &ids, None, |receipt| {
+        pending += u64::from(receipt.ack_ts.is_none());
     })?;
-    Ok(total)
+    Ok(pending)
 }
 
-/// Count missing shared receipts in SQL instead of allocating one Rust row
-/// for every virtual recipient. A non-null latency bucket represents real
-/// acknowledgements and carries its exact sample multiplicity for the p50.
 fn append_shared_ack_stats(
     conn: &impl SyncQuery,
     agent_ids_sql: &str,
@@ -2109,159 +2444,133 @@ fn append_shared_ack_stats(
     stats: &mut HashMap<i64, AgentAckStats>,
     latencies: &mut HashMap<i64, Vec<u64>>,
 ) -> Result<(), String> {
-    let mut viewers = agent_ids_sql
+    let viewers = agent_ids_sql
         .split(',')
-        .map(|value| {
-            value
-                .trim()
+        .map(|id| {
+            id.trim()
                 .parse::<i64>()
-                .map_err(|error| error.to_string())
+                .map_err(|error| format!("{id}: {error}"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    viewers.sort_unstable();
-    viewers.dedup();
-    let project_rows = conn
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut messages = shared_ack_messages(conn)?;
+    messages.retain(|_, created| *created >= window_start);
+    let ids: Vec<i64> = messages.keys().copied().collect();
+    visit_shared_receipts(conn, &ids, Some(&viewers), |receipt| {
+        if let Some(&created) = messages.get(&receipt.message_id) {
+            let acked = receipt.ack_ts.unwrap_or(0);
+            count_acknowledgement(receipt.viewer_id, created, acked, stats, latencies);
+        }
+    })
+}
+
+/// A message of the health window.
+struct RecentMessage {
+    sender_id: Option<i64>,
+    created: i64,
+}
+
+/// The messages created since `window_start` that also meet `condition`.
+///
+/// They come off the index of their times, the receipts by agent, and the two
+/// meet in memory: joined in one statement each, they cost the poller 39 seconds
+/// of a full core after every change to a mailbox of 200,000 messages.
+fn read_recent_messages(
+    conn: &impl SyncQuery,
+    sender_column: &str,
+    condition: &str,
+    window_start: i64,
+) -> Result<HashMap<i64, RecentMessage>, String> {
+    // Text sorts behind every number, so dates an older version wrote as text
+    // pass the plain comparison; their exact time decides below.
+    let created = timestamp_sort_expr("created_ts");
+    let rows = conn
         .query_sync(
             &format!(
-                "SELECT DISTINCT project_id FROM agents \
-                 WHERE id IN ({agent_ids_sql}) LIMIT {}",
-                viewers.len() + 1
+                "SELECT id, {sender_column} AS sender_id, {created} AS created FROM messages \
+                 WHERE created_ts >= {window_start}{condition}"
             ),
             &[],
         )
         .map_err(|error| error.to_string())?;
-    if project_rows.len() > viewers.len() {
-        return Err("shared acknowledgement project scope exceeded its bound".to_string());
-    }
-    let projects = project_rows
-        .iter()
-        .map(|row| {
-            row.get_named::<i64>("project_id")
-                .map(|id| id.to_string())
+    let mut messages = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let number = |name| {
+            row.get_named::<i64>(name)
                 .map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if projects.is_empty() {
-        return Ok(());
-    }
-    let created_expr = timestamp_sort_expr("m.created_ts");
-    let ack_expr = timestamp_sort_expr("pr.ack_ts");
-    let delta = format!(
-        "CASE WHEN {ack_expr} > {created_expr} THEN ({ack_expr} - {created_expr}) ELSE 0 END"
-    );
-    let latency = format!("CASE WHEN {ack_expr} > 0 THEN {delta} ELSE NULL END");
-    let visible = ExplorerQuery::shared_delivery_visibility_sql();
-    let selection = format!(
-        "m.ack_required != 0 AND {created_expr} >= ? \
-         AND d.project_id IN ({})",
-        projects.join(",")
-    );
-    visit_shared_ack_message_pages(conn, &selection, &[Value::BigInt(window_start)], |ids| {
-        let messages = vec!["?"; ids.len()].join(",");
-        for viewers in viewers.chunks(SHARED_ACK_VIEWER_PAGE) {
-            let agents = vec!["?"; viewers.len()].join(",");
-            let mut params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
-            params.extend(viewers.iter().copied().map(Value::BigInt));
-            let max_rows = ids.len() * viewers.len();
-            let rows = conn
-                    .query_sync(
-                        &format!(
-                            "SELECT viewer.id AS agent_id, {latency} AS ack_latency_micros, \
-                             SUM(CASE WHEN {ack_expr} > 0 AND {delta} <= {ACK_ON_TIME_THRESHOLD_MICROS} \
-                                      THEN 1 ELSE 0 END) AS ack_on_time, \
-                             SUM(CASE WHEN {ack_expr} > 0 AND {delta} > {ACK_ON_TIME_THRESHOLD_MICROS} \
-                                      THEN 1 ELSE 0 END) AS ack_late, \
-                             SUM(CASE WHEN {ack_expr} <= 0 THEN 1 ELSE 0 END) AS ack_pending \
-                             FROM project_mailbox_deliveries d \
-                             JOIN messages m ON m.id = d.message_id \
-                             JOIN agents viewer ON viewer.project_id = d.project_id \
-                             LEFT JOIN project_mailbox_receipts pr \
-                                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-                             WHERE d.message_id IN ({messages}) AND viewer.id IN ({agents}) \
-                               AND {visible} \
-                             GROUP BY viewer.id, {latency} LIMIT {}",
-                            max_rows + 1
-                        ),
-                        &params,
-                    )
-                    .map_err(|error| error.to_string())?;
-            if rows.len() > max_rows {
-                return Err("shared acknowledgement groups exceeded their bound".to_string());
-            }
-            let mut observed = HashMap::<i64, u64>::new();
-            for row in &rows {
-                let id = row
-                    .get_named::<i64>("agent_id")
-                    .map_err(|error| error.to_string())?;
-                if viewers.binary_search(&id).is_err() {
-                    return Err("shared acknowledgement returned an unexpected viewer".to_string());
-                }
-                let count = ack_observation_counts(row)?
-                    .into_iter()
-                    .try_fold(0_u64, u64::checked_add)
-                    .ok_or_else(|| "shared acknowledgement count overflow".to_string())?;
-                let total = observed.entry(id).or_default();
-                *total = total
-                    .checked_add(count)
-                    .ok_or_else(|| "shared acknowledgement count overflow".to_string())?;
-                if *total > ids.len() as u64 {
-                    return Err("shared acknowledgement duplicated an obligation".to_string());
-                }
-            }
-            append_ack_observations(rows, stats, latencies)?;
+        };
+        let created = number("created")?;
+        if created >= window_start {
+            let sender_id = parse_raw_i64(row, "sender_id");
+            messages.insert(number("id")?, RecentMessage { sender_id, created });
         }
-        Ok(())
-    })
+    }
+    Ok(messages)
 }
 
-fn ack_observation_counts(row: &Row) -> Result<[u64; 3], String> {
-    let count = |column| {
-        let raw = row
-            .get_named::<i64>(column)
-            .map_err(|error| error.to_string())?;
-        u64::try_from(raw).map_err(|_| "acknowledgement observation is negative".to_string())
-    };
-    Ok([
-        count("ack_on_time")?,
-        count("ack_late")?,
-        count("ack_pending")?,
-    ])
+/// `(message, agent, value of the column)` of every receipt of these agents.
+fn read_receipts(
+    conn: &impl SyncQuery,
+    agent_ids_sql: &str,
+    column: &str,
+) -> Result<Vec<(i64, i64, i64)>, String> {
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT message_id, agent_id, {column} AS value FROM message_recipients \
+                 WHERE agent_id IN ({agent_ids_sql})"
+            ),
+            &[],
+        )
+        .map_err(|error| error.to_string())?;
+    rows.iter()
+        .map(|row| {
+            let number = |name| {
+                row.get_named::<i64>(name)
+                    .map_err(|error| error.to_string())
+            };
+            Ok((number("message_id")?, number("agent_id")?, number("value")?))
+        })
+        .collect()
 }
 
-fn append_ack_observations(
-    rows: Vec<Row>,
+/// Counts one message that an agent has to acknowledge. `acked` is 0 as long
+/// as it has not.
+fn count_acknowledgement(
+    agent_id: i64,
+    created: i64,
+    acked: i64,
+    stats: &mut HashMap<i64, AgentAckStats>,
+    latencies: &mut HashMap<i64, Vec<u64>>,
+) {
+    let entry = stats.entry(agent_id).or_default();
+    if acked <= 0 {
+        entry.pending_count += 1;
+        return;
+    }
+    let latency = nonnegative_i64_to_u64(acked.saturating_sub(created));
+    if latency <= nonnegative_i64_to_u64(ACK_ON_TIME_THRESHOLD_MICROS) {
+        entry.on_time_count += 1;
+    } else {
+        entry.late_count += 1;
+    }
+    latencies.entry(agent_id).or_default().push(latency);
+}
+
+fn append_direct_ack_stats(
+    conn: &impl SyncQuery,
+    agent_ids_sql: &str,
+    window_start: i64,
     stats: &mut HashMap<i64, AgentAckStats>,
     latencies: &mut HashMap<i64, Vec<u64>>,
 ) -> Result<(), String> {
-    for row in rows {
-        let agent_id = row
-            .get_named::<i64>("agent_id")
-            .map_err(|error| error.to_string())?;
-        let [on_time, late, pending] = ack_observation_counts(&row)?;
-        let entry = stats.entry(agent_id).or_default();
-        for (total, count) in [
-            (&mut entry.on_time_count, on_time),
-            (&mut entry.late_count, late),
-            (&mut entry.pending_count, pending),
-        ] {
-            *total = total
-                .checked_add(count)
-                .ok_or_else(|| "acknowledgement observation overflow".to_string())?;
-        }
-        if let Some(latency) = row
-            .get_named::<Option<i64>>("ack_latency_micros")
-            .map_err(|error| error.to_string())?
-        {
-            let samples = on_time
-                .checked_add(late)
-                .and_then(|samples| usize::try_from(samples).ok())
-                .ok_or_else(|| "acknowledgement sample count overflow".to_string())?;
-            let latency = u64::try_from(latency)
-                .map_err(|_| "acknowledgement latency is negative".to_string())?;
-            latencies
-                .entry(agent_id)
-                .or_default()
-                .extend(std::iter::repeat_n(latency, samples));
+    let messages = read_recent_messages(conn, "NULL", " AND ack_required != 0", window_start)?;
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ack_expr = timestamp_sort_expr("ack_ts");
+    for (message_id, agent_id, acked) in read_receipts(conn, agent_ids_sql, &ack_expr)? {
+        if let Some(message) = messages.get(&message_id) {
+            count_acknowledgement(agent_id, message.created, acked, stats, latencies);
         }
     }
     Ok(())
@@ -2275,44 +2584,18 @@ fn fetch_agent_ack_stats(
     if agent_ids_sql.is_empty() {
         return HashMap::new();
     }
-    let created_expr = timestamp_sort_expr("m.created_ts");
-    let ack_expr = timestamp_sort_expr("mr.ack_ts");
-    let ack_delta_expr = format!(
-        "CASE WHEN {ack_expr} > {created_expr} THEN ({ack_expr} - {created_expr}) ELSE 0 END"
-    );
-    let sql = format!(
-        "SELECT \
-            mr.agent_id AS agent_id, \
-            CASE \
-                    WHEN {ack_expr} > 0 \
-                    THEN {ack_delta_expr} \
-                    ELSE NULL END AS ack_latency_micros, \
-            CASE \
-                    WHEN {ack_expr} > 0 \
-                     AND {ack_delta_expr} <= {ACK_ON_TIME_THRESHOLD_MICROS} \
-                    THEN 1 ELSE 0 END AS ack_on_time, \
-            CASE \
-                    WHEN {ack_expr} > 0 \
-                     AND {ack_delta_expr} > {ACK_ON_TIME_THRESHOLD_MICROS} \
-                    THEN 1 ELSE 0 END AS ack_late, \
-            CASE \
-                    WHEN {ack_expr} <= 0 \
-                    THEN 1 ELSE 0 END AS ack_pending \
-         FROM message_recipients mr \
-         JOIN messages m ON m.id = mr.message_id \
-         WHERE mr.agent_id IN ({agent_ids_sql}) \
-           AND m.ack_required != 0 \
-           AND {created_expr} >= {window_start}"
-    );
     with_poller_read_snapshot(conn, || {
         let shared = ExplorerQuery::shared_mailbox_schema_available(conn)
             .map_err(|error| error.to_string())?;
-        let rows = conn
-            .query_sync(&sql, &[])
-            .map_err(|error| error.to_string())?;
         let mut stats = HashMap::new();
         let mut latencies = HashMap::new();
-        append_ack_observations(rows, &mut stats, &mut latencies)?;
+        append_direct_ack_stats(
+            conn,
+            agent_ids_sql,
+            window_start,
+            &mut stats,
+            &mut latencies,
+        )?;
         if shared {
             append_shared_ack_stats(
                 conn,
@@ -2421,15 +2704,14 @@ fn fetch_agent_reservation_stats(
 
 /// Per-recipient contact-policy outcomes over the health window.
 ///
-/// The approved links are read once and the recipient rows are grouped by
-/// (recipient, sender, policy) with no subqueries; the respected/violation
-/// classification runs in Rust. Expressing the link check as a correlated
-/// `EXISTS` over a CTE made the engine re-run the CTE for every recipient row
-/// in the 30-day window, which pegged the poller thread at a full core once
-/// the window held enough mail (br-bdo5g).
+/// The approved links, the recent messages and the receipts are read one after
+/// the other and the respected/violation classification runs in Rust. Expressing
+/// the link check as a correlated `EXISTS` over a CTE made the engine re-run the
+/// CTE for every recipient row in the 30-day window, which pegged the poller
+/// thread at a full core once the window held enough mail (br-bdo5g).
 ///
-/// Links and grouped deliveries share one read snapshot. Otherwise a commit
-/// between the queries can classify a new delivery using a revoked old link.
+/// All of them share one read snapshot. Otherwise a commit between the queries
+/// can classify a new delivery using a revoked old link.
 fn fetch_agent_contact_stats(
     conn: &impl SyncQuery,
     agent_ids_sql: &str,
@@ -2443,34 +2725,45 @@ fn fetch_agent_contact_stats(
         let Some(approved_links) = fetch_approved_contact_links(conn, now) else {
             return Ok(HashMap::new());
         };
-        conn.query_sync(&contact_policy_rows_sql(agent_ids_sql, window_start), &[])
-            .map(|rows| {
-                let mut stats: HashMap<i64, AgentContactStats> = HashMap::new();
-                for row in rows {
-                    let Some(recipient_id) = parse_raw_i64(&row, "agent_id") else {
-                        continue;
-                    };
-                    let sender_id = parse_raw_i64(&row, "sender_id");
-                    let policy = row.get_named::<String>("contact_policy").ok();
-                    let row_count =
-                        nonnegative_i64_to_u64(parse_raw_i64(&row, "row_count").unwrap_or(0));
-                    let (respected, violation) = classify_contact_policy_rows(
-                        policy.as_deref(),
-                        sender_id,
-                        recipient_id,
-                        &approved_links,
-                    );
-                    let entry = stats.entry(recipient_id).or_default();
-                    if respected {
-                        entry.respected_count += row_count;
-                    }
-                    if violation {
-                        entry.violation_count += row_count;
-                    }
-                }
-                stats
+        let mut stats: HashMap<i64, AgentContactStats> = HashMap::new();
+        let messages = read_recent_messages(conn, "sender_id", "", window_start)?;
+        if messages.is_empty() {
+            return Ok(stats);
+        }
+        let policies: HashMap<i64, Option<String>> = conn
+            .query_sync(
+                &format!("SELECT id, contact_policy FROM agents WHERE id IN ({agent_ids_sql})"),
+                &[],
+            )
+            .map_err(|error| error.to_string())?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    parse_raw_i64(row, "id")?,
+                    row.get_named("contact_policy").ok(),
+                ))
             })
-            .map_err(|error| error.to_string())
+            .collect();
+        for (message_id, recipient_id, _) in read_receipts(conn, agent_ids_sql, "0")? {
+            let (Some(message), Some(policy)) =
+                (messages.get(&message_id), policies.get(&recipient_id))
+            else {
+                continue;
+            };
+            let (respected, violation) = classify_contact_policy_rows(
+                policy.as_deref(),
+                message.sender_id,
+                recipient_id,
+                &approved_links,
+            );
+            let entry = stats.entry(recipient_id).or_default();
+            entry.respected_count += u64::from(respected);
+            entry.violation_count += u64::from(violation);
+        }
+        Ok(stats)
+    })
+    .map_err(|error| {
+        tracing::warn!(%error, "tui poller contact policy statistics unavailable");
     })
     .unwrap_or_default()
 }
@@ -2503,23 +2796,6 @@ fn fetch_approved_contact_links(conn: &impl SyncQuery, now: i64) -> Option<HashS
     Some(pairs)
 }
 
-fn contact_policy_rows_sql(agent_ids_sql: &str, window_start: i64) -> String {
-    let message_created_expr = timestamp_sort_expr("m.created_ts");
-    format!(
-        "SELECT \
-            mr.agent_id AS agent_id, \
-            m.sender_id AS sender_id, \
-            recipient.contact_policy AS contact_policy, \
-            COUNT(*) AS row_count \
-         FROM message_recipients mr \
-         JOIN messages m ON m.id = mr.message_id \
-         JOIN agents recipient ON recipient.id = mr.agent_id \
-         WHERE mr.agent_id IN ({agent_ids_sql}) \
-           AND {message_created_expr} >= {window_start} \
-         GROUP BY mr.agent_id, m.sender_id, recipient.contact_policy"
-    )
-}
-
 /// `(respected, violation)` for messages from `sender_id` to `recipient_id`
 /// under the recipient's contact policy. Mirrors SQL comparison semantics: a
 /// NULL sender matches neither the self-send nor the link rules.
@@ -2549,60 +2825,52 @@ fn fetch_projects_list(conn: &DbConn) -> Vec<ProjectSummary> {
     fetch_projects_list_with_reservation_counts(conn, None)
 }
 
+/// The projects and their counts are read one after the other: joined in one
+/// statement they cost 3 seconds after every change to a mailbox of 200,000
+/// messages, apart 0.4.
 fn fetch_projects_list_with_reservation_counts(
     conn: &DbConn,
     reservation_counts_override: Option<&HashMap<i64, u64>>,
 ) -> Vec<ProjectSummary> {
     let created_at_sort = timestamp_sort_expr("created_at");
-    let sql = format!(
-        "WITH recent_projects AS ( \
-           SELECT id, slug, human_key, created_at \
-           FROM projects \
-           ORDER BY {created_at_sort} DESC, id DESC \
-           LIMIT {MAX_PROJECTS} \
-         ), \
-         agent_counts AS ( \
-           SELECT project_id, COUNT(*) AS cnt \
-           FROM agents \
-           WHERE project_id IN (SELECT id FROM recent_projects) \
-           GROUP BY project_id \
-         ), \
-         message_counts AS ( \
-           SELECT project_id, COUNT(*) AS cnt \
-           FROM messages \
-           WHERE project_id IN (SELECT id FROM recent_projects) \
-           GROUP BY project_id \
-         ) \
-         SELECT p.id, p.slug, p.human_key, p.created_at, \
-                COALESCE(ac.cnt, 0) AS agent_count, \
-                COALESCE(mc.cnt, 0) AS message_count \
-         FROM recent_projects p \
-         LEFT JOIN agent_counts ac ON ac.project_id = p.id \
-         LEFT JOIN message_counts mc ON mc.project_id = p.id \
-         ORDER BY {created_at_sort} DESC, p.id DESC"
-    );
-    let fallback_reservation_counts = reservation_counts_override
-        .is_none()
-        .then(|| fetch_active_reservation_counts_by_project(conn, now_micros()));
-    let reservation_counts = reservation_counts_override.unwrap_or_else(|| {
-        fallback_reservation_counts
-            .as_ref()
-            .unwrap_or_else(|| unreachable!("fallback reservation counts should exist"))
-    });
-    match conn.query_sync(&sql, &[]) {
-        Ok(rows) => parse_project_summary_rows(rows, reservation_counts),
-        Err(err) => {
-            tracing::debug!(
-                error = ?err,
-                "tui_poller.fetch_projects_list aggregate query failed; falling back to minimal project rows"
-            );
-            let mut projects = fetch_projects_list_minimal(conn, reservation_counts);
-            hydrate_project_summary_counts(conn, &mut projects);
-            projects
+    let rows = match conn.query_sync(
+        &format!(
+            "SELECT id, slug, human_key, created_at FROM projects \
+             ORDER BY {created_at_sort} DESC, id DESC LIMIT {MAX_PROJECTS}"
+        ),
+        &[],
+    ) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(?error, "tui poller project list unavailable");
+            return Vec::new();
         }
+    };
+    let reservation_counts = reservation_counts_override.map_or_else(
+        || {
+            Cow::Owned(fetch_active_reservation_counts_by_project(
+                conn,
+                now_micros(),
+            ))
+        },
+        Cow::Borrowed,
+    );
+    let mut projects = parse_project_summary_rows(rows, &reservation_counts);
+    let project_ids: Vec<i64> = projects.iter().map(|project| project.id).collect();
+    let agent_counts = fetch_project_count_map(conn, "agents", &project_ids);
+    let message_counts = fetch_project_count_map(conn, "messages", &project_ids);
+    for project in &mut projects {
+        project.agent_count = agent_counts.get(&project.id).copied().unwrap_or(0);
+        project.message_count = message_counts.get(&project.id).copied().unwrap_or(0);
     }
+    projects
 }
 
+/// Rows of `table` in each of the given projects that has any.
+///
+/// The statement counts all projects and the others are dropped here. With the
+/// projects listed in the statement the engine needs 1.5 seconds and more for
+/// 200,000 messages, without them 0.4.
 pub(crate) fn fetch_project_count_map(
     conn: &DbConn,
     table: &str,
@@ -2611,17 +2879,8 @@ pub(crate) fn fetch_project_count_map(
     if project_ids.is_empty() {
         return HashMap::new();
     }
-    let ids = project_ids
-        .iter()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT project_id, COUNT(*) AS cnt \
-         FROM {table} \
-         WHERE project_id IN ({ids}) \
-         GROUP BY project_id"
-    );
+    let wanted: HashSet<i64> = project_ids.iter().copied().collect();
+    let sql = format!("SELECT project_id, COUNT(*) AS cnt FROM {table} GROUP BY project_id");
     conn.query_sync(&sql, &[])
         .ok()
         .map(|rows| {
@@ -2630,7 +2889,8 @@ pub(crate) fn fetch_project_count_map(
                     Some((
                         row.get_named::<i64>("project_id")
                             .ok()
-                            .or_else(|| row.get_as::<i64>(0).ok())?,
+                            .or_else(|| row.get_as::<i64>(0).ok())
+                            .filter(|project| wanted.contains(project))?,
                         row.get_named::<i64>("cnt")
                             .ok()
                             .or_else(|| row.get_as::<i64>(1).ok())
@@ -2641,16 +2901,6 @@ pub(crate) fn fetch_project_count_map(
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn hydrate_project_summary_counts(conn: &DbConn, projects: &mut [ProjectSummary]) {
-    let project_ids: Vec<i64> = projects.iter().map(|project| project.id).collect();
-    let agent_counts = fetch_project_count_map(conn, "agents", &project_ids);
-    let message_counts = fetch_project_count_map(conn, "messages", &project_ids);
-    for project in projects {
-        project.agent_count = agent_counts.get(&project.id).copied().unwrap_or(0);
-        project.message_count = message_counts.get(&project.id).copied().unwrap_or(0);
-    }
 }
 
 fn parse_project_summary_rows(
@@ -2696,82 +2946,6 @@ fn parse_project_summary_rows(
             })
         })
         .collect()
-}
-
-fn fetch_projects_list_minimal(
-    conn: &DbConn,
-    reservation_counts: &HashMap<i64, u64>,
-) -> Vec<ProjectSummary> {
-    let created_at_sort = timestamp_sort_expr("created_at");
-    let sql = format!(
-        "SELECT id, slug, human_key, created_at \
-         FROM projects \
-         ORDER BY {created_at_sort} DESC, id DESC \
-         LIMIT {MAX_PROJECTS}"
-    );
-    conn.query_sync(&sql, &[])
-        .ok()
-        .map(|rows| {
-            let mut projects = parse_project_summary_rows(rows, reservation_counts);
-            backfill_project_group_counts(conn, &mut projects);
-            projects
-        })
-        .unwrap_or_default()
-}
-
-fn backfill_project_group_counts(conn: &DbConn, projects: &mut [ProjectSummary]) {
-    let project_ids: Vec<i64> = projects.iter().map(|project| project.id).collect();
-    if project_ids.is_empty() {
-        return;
-    }
-
-    let agent_counts = fetch_project_group_count_map(conn, "agents", &project_ids);
-    let message_counts = fetch_project_group_count_map(conn, "messages", &project_ids);
-    for project in projects {
-        project.agent_count = agent_counts.get(&project.id).copied().unwrap_or(0);
-        project.message_count = message_counts.get(&project.id).copied().unwrap_or(0);
-    }
-}
-
-fn fetch_project_group_count_map(
-    conn: &DbConn,
-    table: &str,
-    project_ids: &[i64],
-) -> HashMap<i64, u64> {
-    if project_ids.is_empty() {
-        return HashMap::new();
-    }
-
-    let ids = project_ids
-        .iter()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT project_id, COUNT(*) AS cnt \
-         FROM {table} \
-         WHERE project_id IN ({ids}) \
-         GROUP BY project_id"
-    );
-    conn.query_sync(&sql, &[])
-        .ok()
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| {
-                    Some((
-                        row.get_named::<i64>("project_id")
-                            .ok()
-                            .or_else(|| row.get_as::<i64>(0).ok())?,
-                        row.get_named::<i64>("cnt")
-                            .ok()
-                            .or_else(|| row.get_as::<i64>(1).ok())
-                            .and_then(|count| u64::try_from(count.max(0)).ok())
-                            .unwrap_or(0),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub(crate) fn fetch_active_reservation_counts_by_project(
@@ -4202,6 +4376,317 @@ mod tests {
             open_poller_connection_state(&db_url, dir.path()).is_none(),
             "non-sqlite startup file should not produce a poller connection state"
         );
+    }
+
+    // ── Message counts ───────────────────────────────────────────────
+
+    fn mailbox_with_three_agents() -> DbConn {
+        let conn = DbConn::open_memory().expect("open");
+        create_empty_mail_schema(&conn);
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug) VALUES (1, 'alpha'), (2, 'beta');
+             INSERT INTO agents (id, project_id, name) VALUES
+                (1, 1, 'RedFox'), (2, 1, 'BlueLake'), (3, 2, 'RedFox');",
+        )
+        .expect("seed agents");
+        conn
+    }
+
+    fn add_message(conn: &DbConn, id: i64, sender: i64, recipients: &[i64]) {
+        conn.execute_raw(&format!(
+            "INSERT INTO messages (id, project_id, sender_id) VALUES ({id}, 1, {sender})"
+        ))
+        .expect("insert message");
+        for recipient in recipients {
+            conn.execute_raw(&format!(
+                "INSERT INTO message_recipients (message_id, agent_id, kind) \
+                 VALUES ({id}, {recipient}, 'to')"
+            ))
+            .expect("insert recipient");
+        }
+    }
+
+    fn message_total(conn: &DbConn) -> u64 {
+        DbStatQueryBatcher::new(conn)
+            .run_count_query("SELECT COUNT(*) AS c FROM messages", &[])
+            .expect("count messages")
+    }
+
+    /// The definition the running counts have to agree with: messages an agent
+    /// sent or received, each counted once.
+    fn counts_by_definition(conn: &DbConn) -> HashMap<i64, u64> {
+        let mut messages: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for sql in [
+            "SELECT sender_id, id FROM messages",
+            "SELECT agent_id, message_id FROM message_recipients",
+        ] {
+            for (agent, message) in query_id_pairs(conn, sql).expect("read pairs") {
+                messages.entry(agent).or_default().insert(message);
+            }
+        }
+        messages
+            .into_iter()
+            .map(|(agent, messages)| (agent, u64::try_from(messages.len()).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn running_message_counts_follow_new_restored_and_removed_messages() {
+        let conn = mailbox_with_three_agents();
+        let mut counts = RunningMessageCounts::default();
+        counts.refresh(&conn, 0, || true).expect("empty mailbox");
+        assert!(counts.complete);
+        assert!(counts.by_agent.is_empty());
+
+        // Sent, received, to oneself, and to oneself among others.
+        add_message(&conn, 10, 1, &[2]);
+        add_message(&conn, 11, 1, &[1]);
+        add_message(&conn, 12, 2, &[1, 2, 3]);
+        counts.refresh(&conn, 3, || true).expect("first messages");
+        assert_eq!(counts.by_agent, HashMap::from([(1, 3), (2, 2), (3, 1)]));
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+
+        add_message(&conn, 13, 3, &[]);
+        counts.refresh(&conn, 4, || true).expect("one more");
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+        assert!(counts.recounted.is_none(), "nothing asked for a recount");
+
+        // A repair restores a message below the highest id: only a recount
+        // finds it.
+        add_message(&conn, 5, 2, &[3]);
+        counts
+            .refresh(&conn, message_total(&conn), || true)
+            .expect("restored message");
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+        assert!(counts.recounted.is_some());
+
+        // Recounts are spaced out; the counts are exact again after the pause.
+        conn.execute_raw(
+            "DELETE FROM message_recipients WHERE message_id = 12;
+             DELETE FROM messages WHERE id = 12;",
+        )
+        .expect("remove a message");
+        let before = counts.by_agent.clone();
+        counts
+            .refresh(&conn, message_total(&conn), || true)
+            .expect("within the pause");
+        assert_eq!(counts.by_agent, before);
+        counts.recounted = Instant::now()
+            .checked_sub(MESSAGE_RECOUNT_INTERVAL)
+            .map(|at| (at, Duration::ZERO));
+        counts
+            .refresh(&conn, message_total(&conn), || true)
+            .expect("after the pause");
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+    }
+
+    #[test]
+    fn running_message_counts_cross_pages_and_stop_between_them() {
+        let conn = mailbox_with_three_agents();
+        let last = i64::try_from(MESSAGE_COUNT_PAGE).unwrap() + 3;
+        for (table, columns, others) in [
+            ("messages", "id, project_id, sender_id", "1, 1"),
+            ("message_recipients", "message_id, agent_id", "2"),
+        ] {
+            let values = (1..=last)
+                .map(|id| format!("({id}, {others})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_raw(&format!("INSERT INTO {table} ({columns}) VALUES {values}"))
+                .expect("seed two pages");
+        }
+        let total = u64::try_from(last).unwrap();
+
+        let mut steps = 0;
+        let mut counts = RunningMessageCounts::default();
+        counts
+            .refresh(&conn, total, || {
+                steps += 1;
+                steps == 1
+            })
+            .expect("first page");
+        assert!(!counts.complete);
+        assert_eq!(counts.counted, MESSAGE_COUNT_PAGE as u64);
+
+        counts.refresh(&conn, total, || true).expect("the rest");
+        assert!(counts.complete);
+        assert_eq!(counts.by_agent, HashMap::from([(1, total), (2, total)]));
+        assert!(counts.recounted.is_none());
+    }
+
+    #[test]
+    fn message_counts_carry_the_names_of_the_listed_agents() {
+        let conn = mailbox_with_three_agents();
+        add_message(&conn, 1, 3, &[1]);
+        add_message(&conn, 2, 3, &[2]);
+        let mut counts = RunningMessageCounts::default();
+        counts.refresh(&conn, 2, || true).expect("count");
+        let listed = |project: &str, name: &str| AgentSummary {
+            project: project.to_string(),
+            name: name.to_string(),
+            ..AgentSummary::default()
+        };
+        let mut named = counts
+            .of_listed_agents(
+                &conn,
+                &[listed("alpha", "RedFox"), listed("beta", "RedFox")],
+            )
+            .expect("names");
+        named.sort_by(|a, b| a.project.cmp(&b.project));
+        assert_eq!(
+            named
+                .iter()
+                .map(|count| (count.project.as_str(), count.name.as_str(), count.messages))
+                .collect::<Vec<_>>(),
+            [("alpha", "RedFox", 1), ("beta", "RedFox", 2)]
+        );
+    }
+
+    // ── The mailbox the screens share ────────────────────────────────
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn screens_get_the_polled_mailbox_and_hear_about_a_replaced_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mail.sqlite3");
+        let seed = |path: &std::path::Path, agent: &str| {
+            let conn = DbConn::open_file(path.to_string_lossy().as_ref()).expect("open");
+            create_empty_mail_schema(&conn);
+            conn.execute_raw(&format!(
+                "INSERT INTO projects (id, slug, human_key, created_at) \
+                 VALUES (1, 'alpha', '/alpha', 1);
+                 INSERT INTO agents (id, project_id, name, program, last_active_ts) \
+                 VALUES (1, 1, '{agent}', 'codex-cli', 5);
+                 INSERT INTO messages (id, project_id, sender_id) VALUES (1, 1, 1);"
+            ))
+            .expect("seed");
+            mcp_agent_mail_db::close_db_conn(conn, "shared mailbox test");
+        };
+        seed(&db_path, "GoldFox");
+        let config = Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: dir.path().join("archive"),
+            ..Config::default()
+        };
+        let state = TuiSharedState::new(&config);
+        assert!(matches!(
+            state.terminal_mailbox(),
+            crate::TerminalMailbox::Unwatched { .. }
+        ));
+
+        let mut handle = DbPoller::new(Arc::clone(&state), config.database_url)
+            .with_interval(Duration::from_millis(50))
+            .start();
+        // The poller waits for the database here, and the screens for it.
+        let waiting = state.terminal_mailbox();
+        assert!(matches!(waiting, crate::TerminalMailbox::Unreadable));
+        assert!(waiting.open("test").expect("no verdict yet").is_none());
+
+        state.mark_db_ready();
+        wait_until("the first counts", || {
+            state.agent_message_counts().is_some()
+        });
+        let first = state.terminal_mailbox();
+        assert!(first.supersedes(&waiting));
+        assert!(!state.terminal_mailbox().supersedes(&first));
+        let open = first.open("test").expect("open").expect("mailbox");
+        assert_eq!(open.sqlite_path, db_path.to_string_lossy());
+        assert!(!open.uses_archive_snapshot());
+        drop(open);
+        let counts = state.agent_message_counts().expect("counts");
+        assert_eq!(
+            (counts[0].name.as_str(), counts[0].messages),
+            ("GoldFox", 1)
+        );
+
+        // A repair moves the open file and everything beside it out of the
+        // way, lock records included, and puts its own file there.
+        let repaired = dir.path().join("repaired.sqlite3");
+        seed(&repaired, "RedStone");
+        let aside = dir.path().join("aside");
+        std::fs::create_dir(&aside).expect("aside");
+        let mut family: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().starts_with("mail.sqlite3"))
+            .collect();
+        family.sort();
+        for name in family {
+            std::fs::rename(dir.path().join(&name), aside.join(&name)).expect("move aside");
+        }
+        std::fs::rename(&repaired, &db_path).expect("replace the database");
+        wait_until("the replaced file", || {
+            state.terminal_mailbox().supersedes(&first)
+                && state
+                    .db_stats_snapshot()
+                    .is_some_and(|stats| stats.agents_list[0].name == "RedStone")
+        });
+        handle.stop();
+    }
+
+    #[test]
+    fn an_archive_that_grew_beside_a_live_file_is_noticed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mail.sqlite3");
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("schema");
+        mcp_agent_mail_db::close_db_conn(conn, "archive look test");
+        let config = Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: dir.path().join("archive"),
+            ..Config::default()
+        };
+        let state = TuiSharedState::new(&config);
+        let poller = DbPoller::new(Arc::clone(&state), config.database_url);
+        let (mut watch, mut published) = (None, None);
+        poller.renew_watch(&mut watch, &mut published);
+        assert!(!published.as_ref().expect("live file").is_rebuilt_copy());
+
+        let project = config.storage_root.join("projects/alpha");
+        let month = project.join("messages/2026/03");
+        std::fs::create_dir_all(&month).expect("folders");
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"alpha","human_key":"/alpha","created_at":0}"#,
+        )
+        .expect("project");
+        std::fs::write(
+            month.join("2026-03-22T12-00-00Z__pulled__1.md"),
+            "---json\n{\"id\": 1, \"from\": \"RedFox\", \"to\": [\"BlueLake\"], \
+             \"subject\": \"Pulled\", \"importance\": \"normal\", \
+             \"created_ts\": \"2026-03-22T12:00:00Z\"}\n---\n\nbody\n",
+        )
+        .expect("message");
+        // Not looked at again before its time.
+        poller.renew_watch(&mut watch, &mut published);
+        let look = &mut watch.as_mut().expect("watch").archive_look;
+        assert!(look.running.is_none());
+
+        look.took = Duration::ZERO;
+        look.last = Instant::now()
+            .checked_sub(ARCHIVE_LOOK_INTERVAL)
+            .expect("clock");
+        wait_until("the mail of the archive", || {
+            poller.renew_watch(&mut watch, &mut published);
+            published
+                .as_ref()
+                .is_some_and(|found| found.is_rebuilt_copy())
+        });
+        let open = state
+            .terminal_mailbox()
+            .open("test")
+            .expect("open")
+            .expect("mailbox");
+        assert!(open.uses_archive_snapshot());
+        assert_eq!(message_total(&watch.expect("watch").connection.conn), 1);
     }
 
     fn create_empty_mail_schema(conn: &DbConn) {
@@ -6313,13 +6798,30 @@ first body
     }
 
     #[test]
-    fn fetch_agents_list_returns_empty_for_no_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("test_agents_no_table.db");
-        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
-        // No tables created
-        let agents = fetch_agents_list(&conn, None);
-        assert_eq!(agents, [] as [AgentSummary; 0]);
+    fn unavailable_roster_reuses_previous_membership_and_empty_roster_clears_it() {
+        let conn = DbConn::open_memory().expect("open database");
+        let previous = DbStatSnapshot {
+            agents: 1,
+            agents_list: vec![AgentSummary {
+                project: "quiet".to_string(),
+                name: "BlueLake".to_string(),
+                program: "test".to_string(),
+                model: String::new(),
+                last_active_ts: 1,
+                health: None,
+            }],
+            ..DbStatSnapshot::default()
+        };
+        let batcher = DbStatQueryBatcher::new(&conn);
+        assert!(fetch_agents_list(&conn, None).is_none());
+        let unavailable = batcher.fetch_snapshot(Some(&previous));
+        assert_eq!(unavailable.agents_list, previous.agents_list);
+
+        create_empty_mail_schema(&conn);
+        assert_eq!(fetch_agents_list(&conn, None), Some(Vec::new()));
+        let empty = batcher.fetch_snapshot(Some(&unavailable));
+        assert_eq!(empty.agents, 0);
+        assert_eq!(empty.agents_list, Vec::<AgentSummary>::new());
     }
 
     #[test]
@@ -6392,6 +6894,7 @@ first body
             &mut snapshot,
             Some(&db_path_str),
             Some(&db_path_str),
+            true,
             &HashMap::new(),
         );
 
@@ -6683,6 +7186,26 @@ first body
     }
 
     #[test]
+    fn legacy_roster_without_activity_column_uses_identity_order() {
+        let conn = DbConn::open_memory().expect("open database");
+        conn.execute_sync(
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT)",
+            &[],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO agents (id, name) VALUES (1, 'BlueLake'), (2, 'GreenStone')",
+            &[],
+        )
+        .unwrap();
+
+        let agents = fetch_agents_list(&conn, None).expect("read legacy roster");
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].name, "GreenStone");
+        assert_eq!(agents[1].name, "BlueLake");
+    }
+
+    #[test]
     fn fetch_agents_list_ordered_by_last_active_desc() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("test_agents_order.db");
@@ -6702,7 +7225,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].name, "NewAgent");
         assert_eq!(agents[1].name, "MidAgent");
@@ -6748,7 +7271,7 @@ first body
         )
         .expect("insert deregistration");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "ActiveAgent");
     }
@@ -6772,7 +7295,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "Beta");
         assert_eq!(agents[1].name, "Alpha");
@@ -6797,7 +7320,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "FreshAgent");
         assert_eq!(agents[1].name, "LegacyAgent");
@@ -6823,7 +7346,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "[unknown-agent-7]");
         assert_eq!(agents[0].program, "");
@@ -6921,7 +7444,7 @@ first body
     }
 
     #[test]
-    fn fetch_projects_list_falls_back_to_minimal_rows_when_aggregate_query_fails() {
+    fn a_project_is_listed_with_its_agents_when_the_messages_cannot_be_counted() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("test_projects_minimal_fallback.db");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
@@ -6957,7 +7480,7 @@ first body
     }
 
     #[test]
-    fn fetch_projects_list_minimal_backfills_counts_with_group_queries() {
+    fn projects_are_counted_apart_from_projects_that_are_not_listed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("test_projects_minimal_count_backfill.db");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
@@ -6993,10 +7516,17 @@ first body
         )
         .expect("insert messages");
 
-        let projects = fetch_projects_list_minimal(&conn, &HashMap::new());
+        let projects = fetch_projects_list_with_reservation_counts(&conn, Some(&HashMap::new()));
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].agent_count, 2);
         assert_eq!(projects[0].message_count, 3);
+        // A row of a project that is not on the list is not counted for it.
+        conn.execute_sync("INSERT INTO messages (project_id) VALUES (8)", &[])
+            .expect("insert a message of another project");
+        assert_eq!(
+            fetch_project_count_map(&conn, "messages", &[7]),
+            HashMap::from([(7, 3)])
+        );
     }
 
     #[test]
@@ -7300,6 +7830,78 @@ first body
         assert_eq!(agent.p50_latency_micros, Some(1_800_000_000));
     }
 
+    /// What one joined statement says about direct acknowledgements. It is what
+    /// the poller asked before, and far too slow for a long history.
+    fn joined_ack_counts(conn: &DbConn, agent_ids_sql: &str, start: i64) -> Vec<[i64; 4]> {
+        let created = timestamp_sort_expr("m.created_ts");
+        let acked = timestamp_sort_expr("mr.ack_ts");
+        let latency = format!("CASE WHEN {acked} > {created} THEN {acked} - {created} ELSE 0 END");
+        conn.query_sync(
+            &format!(
+                "SELECT mr.agent_id AS agent_id, \
+                    SUM(CASE WHEN {acked} > 0 AND {latency} <= {ACK_ON_TIME_THRESHOLD_MICROS} \
+                        THEN 1 ELSE 0 END) AS on_time, \
+                    SUM(CASE WHEN {acked} > 0 AND {latency} > {ACK_ON_TIME_THRESHOLD_MICROS} \
+                        THEN 1 ELSE 0 END) AS late, \
+                    SUM(CASE WHEN {acked} <= 0 THEN 1 ELSE 0 END) AS pending \
+                 FROM message_recipients mr JOIN messages m ON m.id = mr.message_id \
+                 WHERE mr.agent_id IN ({agent_ids_sql}) AND m.ack_required != 0 \
+                   AND {created} >= {start} \
+                 GROUP BY mr.agent_id ORDER BY mr.agent_id"
+            ),
+            &[],
+        )
+        .expect("joined acknowledgement counts")
+        .iter()
+        .map(|row| {
+            ["agent_id", "on_time", "late", "pending"]
+                .map(|column| row.get_named::<i64>(column).expect(column))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn acknowledgements_count_as_in_one_joined_statement() {
+        let directory = tempfile::tempdir().expect("private database directory");
+        let path = directory.path().join("ack.sqlite3");
+        let conn = DbConn::open_file(path.to_str().expect("UTF-8 database path")).expect("open");
+        // Columns without a type keep what an older version stored in them.
+        conn.execute_raw(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts, ack_required INTEGER); \
+             CREATE INDEX idx_messages_created_ts ON messages(created_ts); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts); \
+             CREATE INDEX idx_mr_agent ON message_recipients(agent_id, message_id); \
+             INSERT INTO messages VALUES \
+                 (1, 1767225600000000, 1), (2, 1767225600000000, 0), \
+                 (3, '2026-01-01 00:00:00.5', 1), (4, '2020-01-01 00:00:00', 1), \
+                 (5, 1577836800000000, 1), (6, '1767225600000000', 1), \
+                 (7, 1767225599999999, 1), (8, 1767229200000000.0, 1); \
+             INSERT INTO message_recipients VALUES \
+                 (1, 1, 1767225601000000), (1, 2, 1767312000000000), (1, 3, NULL), (1, 9, NULL), \
+                 (2, 1, NULL), (3, 1, '2026-01-01T00:00:02Z'), (3, 2, 0), (4, 1, NULL), \
+                 (5, 1, NULL), (6, 1, 1767225599000000), (6, 2, NULL), (7, 1, NULL), \
+                 (8, 3, 1767229201000000), (77, 1, NULL);",
+        )
+        .expect("seed receipts of every kind");
+
+        let start = 1_767_225_600_000_000;
+        let expected = joined_ack_counts(&conn, "1,2,3,4", start);
+        assert_eq!(expected, [[1, 3, 0, 0], [2, 0, 1, 2], [3, 1, 0, 1]]);
+        let mut counts: Vec<[i64; 4]> = fetch_agent_ack_stats(&conn, "1,2,3,4", start)
+            .into_iter()
+            .map(|(agent, stats)| {
+                let count = |number: u64| i64::try_from(number).unwrap();
+                [
+                    agent,
+                    count(stats.on_time_count),
+                    count(stats.late_count),
+                    count(stats.pending_count),
+                ]
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, expected);
+    }
     fn shared_ack_stats_db() -> DbConn {
         let conn = DbConn::open_memory().expect("shared acknowledgement fixture");
         conn.execute_raw(
@@ -7312,8 +7914,8 @@ first body
              CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER, \
                  PRIMARY KEY(message_id, agent_id)); \
              CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER); \
-             CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER, \
-                 PRIMARY KEY(message_id, agent_id));",
+             CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, \
+                 read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));",
         )
         .unwrap();
         conn
@@ -7336,7 +7938,8 @@ first body
              INSERT INTO project_mailbox_deliveries VALUES \
                  (10,1),(11,1),(12,1),(13,1),(14,2),(15,1),(16,1); \
              INSERT INTO project_mailbox_receipts VALUES \
-                 (11,2,3000000),(11,3,1802001000),(12,2,NULL),(12,3,123000000),(14,2,9);",
+                 (11,2,NULL,3000000),(11,3,NULL,1802001000),(12,2,NULL,NULL), \
+                 (12,3,NULL,123000000),(14,2,NULL,9);",
         )
         .unwrap();
     }
@@ -7394,7 +7997,7 @@ first body
                 "read-only counters must preserve {table}"
             );
         }
-        conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (10,2,1000001)")
+        conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (10,2,NULL,1000001)")
             .unwrap();
         assert_eq!(batcher.fetch_ack_pending_count(), Some(4));
         assert_eq!(
@@ -7411,7 +8014,7 @@ first body
              INSERT INTO messages VALUES (1,1,1,1000000,1); \
              INSERT INTO message_recipients VALUES (1,2,0); \
              INSERT INTO project_mailbox_deliveries VALUES (1,1); \
-             INSERT INTO project_mailbox_receipts VALUES (1,3,0); \
+             INSERT INTO project_mailbox_receipts VALUES (1,3,NULL,0); \
              BEGIN;",
         )
         .unwrap();
@@ -7489,7 +8092,7 @@ first body
         let conn = shared_ack_stats_db();
         conn.execute_raw("BEGIN; INSERT INTO agents VALUES (1,1,0,NULL,'auto');")
             .unwrap();
-        let viewer_count = SHARED_ACK_VIEWER_PAGE + 1;
+        let viewer_count = 33;
         for offset in 0..viewer_count {
             let id = i64::try_from(offset + 2).unwrap();
             conn.execute_sync(
@@ -7515,10 +8118,10 @@ first body
         // A settled first page must not hide the final pending page. Identical
         // acknowledged latency buckets retain all samples in the exact p50.
         conn.execute_raw(&format!(
-            "INSERT INTO project_mailbox_receipts \
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, ack_ts) \
              SELECT d.message_id,a.id,2000000 FROM project_mailbox_deliveries d \
              JOIN agents a ON a.id <> 1 WHERE d.message_id <= {SHARED_ACK_MESSAGE_PAGE}; \
-             INSERT INTO project_mailbox_receipts VALUES ({count},2,10000000); \
+             INSERT INTO project_mailbox_receipts VALUES ({count},2,NULL,10000000); \
              COMMIT;"
         ))
         .unwrap();
@@ -8202,13 +8805,6 @@ first body
         );
     }
 
-    #[test]
-    fn contact_policy_rows_sql_has_no_subquery() {
-        let sql = contact_policy_rows_sql("1,2", 0);
-        assert!(!sql.contains("EXISTS"), "{sql}");
-        assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
-    }
-
     // GH#354: the clock is injected, but database/version probes and the
     // lifecycle-filtered projections use the actual file-backed engine.
     fn retired_poller_fixture() -> (tempfile::TempDir, PollerConnectionState) {
@@ -8259,6 +8855,46 @@ first body
             Some(DbPollSnapshotUpdate::Snapshot(snapshot)) => snapshot,
             _ => panic!("expected updated snapshot data"),
         }
+    }
+
+    #[test]
+    fn snapshot_drops_agents_as_they_retire_and_deregister() {
+        let (_dir, state) = retired_poller_fixture();
+        let conn = &state.conn;
+        conn.execute_sync("UPDATE agents SET retired_at = NULL", &[])
+            .unwrap();
+        conn.execute_sync("DELETE FROM agent_deregistrations", &[])
+            .unwrap();
+        let batcher = DbStatQueryBatcher::new(conn);
+        let before = batcher.fetch_snapshot(None);
+        assert_eq!(before.agents_list.len(), 2);
+        assert_eq!(before.agents_list[0].name, "GreenStone");
+
+        // A missing field can be recovered without replacing today's ordering.
+        conn.execute_sync(
+            "UPDATE agents SET last_active_ts = 10, program = NULL WHERE id = 1",
+            &[],
+        )
+        .unwrap();
+        let active = batcher.fetch_snapshot(Some(&before));
+        assert_eq!(active.agents_list[0].name, "BlueLake");
+        assert_eq!(active.agents_list[0].program, "test");
+
+        conn.execute_sync("UPDATE agents SET retired_at = 3 WHERE id = 1", &[])
+            .unwrap();
+        let retired = batcher.fetch_snapshot(Some(&active));
+        assert_eq!(retired.agents, 2);
+        assert_eq!(retired.agents_list.len(), 1);
+        assert_eq!(retired.agents_list[0].name, "GreenStone");
+
+        conn.execute_sync(
+            "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (2, 4)",
+            &[],
+        )
+        .unwrap();
+        let gone = batcher.fetch_snapshot(Some(&retired));
+        assert_eq!(gone.agents, 2);
+        assert_eq!(gone.agents_list, Vec::<AgentSummary>::new());
     }
 
     #[test]

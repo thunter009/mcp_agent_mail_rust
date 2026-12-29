@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 use sqlmodel_core::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::CliError;
@@ -419,115 +418,6 @@ fn navigate_workspace_root_from(start: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-const NAVIGATE_I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-const NAVIGATE_I64_MAX_F64: f64 = 9_223_372_036_854_775_807.0;
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn navigate_ts_f64_to_rfc3339(timestamp: f64) -> Option<String> {
-    if !timestamp.is_finite() {
-        return None;
-    }
-    let secs_f = timestamp.floor();
-    if !(NAVIGATE_I64_MIN_F64..=NAVIGATE_I64_MAX_F64).contains(&secs_f) {
-        return None;
-    }
-    let secs = secs_f as i64;
-    let nanos = ((timestamp - secs_f) * 1e9).clamp(0.0, 999_999_999.0) as u32;
-    chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
-}
-
-fn build_navigate_tooling_locks_data(lock_info: serde_json::Value) -> serde_json::Value {
-    let raw_locks = lock_info
-        .get("locks")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut locks: Vec<serde_json::Value> = raw_locks
-        .iter()
-        .filter_map(|lock| {
-            let path = lock.get("path").and_then(serde_json::Value::as_str)?;
-            let project_slug = path
-                .split("projects/")
-                .nth(1)
-                .and_then(|value| value.split('/').next())
-                .filter(|value| !value.is_empty())?
-                .to_string();
-            let pid = lock
-                .get("owner")
-                .and_then(|owner| owner.get("pid"))
-                .and_then(serde_json::Value::as_u64)?;
-            let acquired_ts = lock
-                .get("owner")
-                .and_then(|owner| owner.get("created_ts"))
-                .and_then(serde_json::Value::as_f64)
-                .and_then(navigate_ts_f64_to_rfc3339)
-                .unwrap_or_default();
-
-            Some(serde_json::json!({
-                "project_slug": project_slug,
-                "holder": format!("pid:{pid}"),
-                "acquired_ts": acquired_ts,
-            }))
-        })
-        .collect();
-    locks.sort_by(|left, right| {
-        let left_project = left
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let right_project = right
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let left_holder = left
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let right_holder = right
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        left_project
-            .cmp(right_project)
-            .then(left_holder.cmp(right_holder))
-    });
-
-    let total = locks.len() as u64;
-    let total_raw = raw_locks.len() as u64;
-    let metadata_missing = total_raw.saturating_sub(total);
-    let stale = locks
-        .iter()
-        .filter(|lock| {
-            lock.get("holder")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|holder| holder.strip_prefix("pid:"))
-                .and_then(|pid| pid.parse::<u32>().ok())
-                .is_some_and(|pid| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        !Path::new(&format!("/proc/{pid}")).exists()
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = pid;
-                        false
-                    }
-                })
-        })
-        .count() as u64;
-
-    serde_json::json!({
-        "locks": locks,
-        "summary": {
-            "total": total,
-            "active": total.saturating_sub(stale),
-            "stale": stale,
-            "metadata_missing": metadata_missing,
-        },
-    })
 }
 
 // ── Output format ────────────────────────────────────────────────────────────
@@ -1363,14 +1253,7 @@ pub struct TimelineEvent {
 }
 
 /// robot overview — per-project summary.
-#[derive(Debug, Clone, Serialize)]
-pub struct OverviewProject {
-    pub slug: String,
-    pub unread: usize,
-    pub urgent: usize,
-    pub ack_overdue: usize,
-    pub reservations: usize,
-}
+pub use mcp_agent_mail_db::overview::OverviewProject;
 
 /// robot thread — single message in thread rendering.
 #[derive(Debug, Serialize)]
@@ -2500,6 +2383,8 @@ struct AtcRobotExecution {
     #[serde(default)]
     status: String,
     #[serde(default)]
+    status_detail: Option<String>,
+    #[serde(default)]
     message: Option<String>,
 }
 
@@ -2640,6 +2525,8 @@ struct AtcExecutionData {
     execution_mode: String,
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    status_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
 
@@ -2663,6 +2550,7 @@ struct AtcPrivacyTotals {
     redacted_due_to_secret_rows: u64,
     legacy_unclassified_rows: u64,
     redaction_candidate_rows: u64,
+    category_d_payload_rows: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2685,8 +2573,31 @@ struct AtcPrivacyStratumData {
 struct AtcPrivacyRetentionWindow {
     artifact: &'static str,
     sqlite_ttl_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_required_after_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_discoverable_days: Option<u16>,
     git_archive: &'static str,
     enforced_by: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AtcAgeProgress {
+    last_success_ts_micros: i64,
+    cutoff_ts_micros: i64,
+    more: bool,
+    expired_total: u64,
+    summarized_total: u64,
+    compacted_total: u64,
+    held_in_pass: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AtcRetentionDebt {
+    stale_open_rows: u64,
+    open_past_terminalization: u64,
+    terminal_past_drop: u64,
+    progress: Option<AtcAgeProgress>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2719,6 +2630,7 @@ struct AtcPrivacyReportData {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     strata: Vec<AtcPrivacyStratumData>,
     retention_windows: Vec<AtcPrivacyRetentionWindow>,
+    retention_debt: Option<AtcRetentionDebt>,
     redaction_options: Vec<AtcPrivacyRedactionOption>,
     schema_classification_summary: Vec<AtcPrivacySchemaClass>,
     safety_notes: Vec<&'static str>,
@@ -4088,440 +4000,6 @@ const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 const ACK_OVERDUE_THRESHOLD_US: i64 = 30 * MICROS_PER_MINUTE;
 const ACK_SLA_VIOLATION_THRESHOLD_US: i64 = MICROS_PER_HOUR;
 
-/// Freshness budget for coalesced robot status/overview snapshots.
-///
-/// The generation stamp below is recomputed on every call and invalidates on
-/// mailbox writes that affect the dashboard (counts plus monotone max
-/// timestamps across messages, recipient read/ack touches, reservations, and
-/// the release ledger), so a generation-verified cache entry is exact on every
-/// counted dimension regardless of age. The TTL only bounds time-derived
-/// drift inside the cached payload — age strings, reservation countdowns,
-/// active-agent windows — and the residual fingerprint blind spots.
-///
-/// GH#274: the original 500ms budget made the cache useless to real pollers
-/// (seconds-to-minutes cadence): every poll paid the full 4-queries-per-
-/// project rebuild even when the fingerprint proved nothing had changed. 30s
-/// keeps counts exact while letting an idle multi-project mailbox answer
-/// `am robot overview` from cache. Override with `AM_ROBOT_SNAPSHOT_TTL_MS`.
-const ROBOT_SNAPSHOT_CACHE_TTL_DEFAULT_MS: u64 = 30_000;
-const ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 64;
-
-fn robot_snapshot_cache_ttl() -> Duration {
-    static TTL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *TTL.get_or_init(|| {
-        let ms = std::env::var("AM_ROBOT_SNAPSHOT_TTL_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .unwrap_or(ROBOT_SNAPSHOT_CACHE_TTL_DEFAULT_MS);
-        Duration::from_millis(ms)
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RobotSnapshotGeneration {
-    values: [i64; 10],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotStatusSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    project_slug: String,
-    agent_id: Option<i64>,
-    agent_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotOverviewSnapshotKey {
-    db_identity: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotInboxSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    project_slug: String,
-    agent_id: i64,
-    agent_name: String,
-    urgent_only: bool,
-    ack_overdue_only: bool,
-    unread_only: bool,
-    show_all: bool,
-    limit: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotReservationsSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    project_slug: String,
-    agent_id: Option<i64>,
-    agent_name: Option<String>,
-    show_all: bool,
-    conflicts_only: bool,
-    expiring_minutes: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotAgentsSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    active_only: bool,
-    sort_field: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotProjectsSnapshotKey {
-    db_identity: String,
-}
-
-#[derive(Debug, Clone)]
-struct RobotStatusSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    data: StatusData,
-    actions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotOverviewSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    projects: Vec<OverviewProject>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotInboxSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    result: InboxResult,
-}
-
-#[derive(Debug, Clone)]
-struct RobotReservationsSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    data: ReservationsData,
-    actions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotAgentsSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    agents: Vec<AgentRow>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotProjectsSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    projects: Vec<ProjectRow>,
-}
-
-static ROBOT_STATUS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotStatusSnapshotKey, RobotStatusSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_OVERVIEW_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotOverviewSnapshotKey, RobotOverviewSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_INBOX_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotInboxSnapshotKey, RobotInboxSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_RESERVATIONS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotReservationsSnapshotKey, RobotReservationsSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_AGENTS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotAgentsSnapshotKey, RobotAgentsSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_PROJECTS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotProjectsSnapshotKey, RobotProjectsSnapshotEntry>>,
-> = OnceLock::new();
-
-fn robot_status_snapshot_cache()
--> &'static Mutex<HashMap<RobotStatusSnapshotKey, RobotStatusSnapshotEntry>> {
-    ROBOT_STATUS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_overview_snapshot_cache()
--> &'static Mutex<HashMap<RobotOverviewSnapshotKey, RobotOverviewSnapshotEntry>> {
-    ROBOT_OVERVIEW_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_inbox_snapshot_cache()
--> &'static Mutex<HashMap<RobotInboxSnapshotKey, RobotInboxSnapshotEntry>> {
-    ROBOT_INBOX_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_reservations_snapshot_cache()
--> &'static Mutex<HashMap<RobotReservationsSnapshotKey, RobotReservationsSnapshotEntry>> {
-    ROBOT_RESERVATIONS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_agents_snapshot_cache()
--> &'static Mutex<HashMap<RobotAgentsSnapshotKey, RobotAgentsSnapshotEntry>> {
-    ROBOT_AGENTS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_projects_snapshot_cache()
--> &'static Mutex<HashMap<RobotProjectsSnapshotKey, RobotProjectsSnapshotEntry>> {
-    ROBOT_PROJECTS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_db_identity(conn: &DbConn) -> String {
-    conn.query_sync("PRAGMA database_list", &[])
-        .ok()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| row.get_named::<String>("name").ok().as_deref() == Some("main"))
-                .and_then(|row| row.get_named::<String>("file").ok())
-                .filter(|path| !path.is_empty())
-        })
-        .unwrap_or_else(|| format!("conn:{conn:p}"))
-}
-
-fn robot_snapshot_i64(row: &sqlmodel_core::Row, field: &str, label: &str) -> Result<i64, CliError> {
-    row.get_by_name(field)
-        .and_then(sqlmodel_core::Value::as_i64)
-        .ok_or_else(|| CliError::Other(format!("{label} generation missing integer {field}")))
-}
-
-#[cfg(test)]
-thread_local! {
-    static FORCE_ROBOT_SNAPSHOT_GENERATION_ERROR: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn robot_snapshot_generation_forced_error() -> bool {
-    FORCE_ROBOT_SNAPSHOT_GENERATION_ERROR.with(std::cell::Cell::get)
-}
-
-#[cfg(not(test))]
-fn robot_snapshot_generation_forced_error() -> bool {
-    false
-}
-
-#[cfg(test)]
-fn set_robot_snapshot_generation_forced_error(value: bool) {
-    FORCE_ROBOT_SNAPSHOT_GENERATION_ERROR.with(|cell| cell.set(value));
-}
-
-#[cfg(test)]
-fn clear_robot_snapshot_caches_for_tests() {
-    if let Some(cache) = ROBOT_STATUS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_OVERVIEW_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_INBOX_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_RESERVATIONS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_AGENTS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_PROJECTS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    set_robot_snapshot_generation_forced_error(false);
-}
-
-#[allow(clippy::too_many_lines)]
-fn robot_status_snapshot_generation(
-    conn: &DbConn,
-    project_id: i64,
-) -> Result<RobotSnapshotGeneration, CliError> {
-    if robot_snapshot_generation_forced_error() {
-        return Err(CliError::Other(
-            "forced robot snapshot generation failure".to_string(),
-        ));
-    }
-
-    let has_release_ledger = has_file_reservation_release_ledger(conn);
-    let has_legacy_released_ts_column = has_file_reservations_released_ts_column(conn);
-    let reservation_max_expr = if has_legacy_released_ts_column {
-        "MAX(CASE
-             WHEN COALESCE(fr.released_ts, 0) >= fr.created_ts
-              AND COALESCE(fr.released_ts, 0) >= fr.expires_ts
-             THEN COALESCE(fr.released_ts, 0)
-             WHEN fr.created_ts >= fr.expires_ts THEN fr.created_ts
-             ELSE fr.expires_ts
-         END)"
-    } else {
-        "MAX(CASE WHEN fr.created_ts >= fr.expires_ts THEN fr.created_ts ELSE fr.expires_ts END)"
-    };
-    let release_columns = if has_release_ledger {
-        ",
-         COALESCE((
-             SELECT COUNT(*)
-             FROM file_reservation_releases rr
-             JOIN file_reservations fr ON fr.id = rr.reservation_id
-             WHERE fr.project_id = ?
-         ), 0) AS release_count,
-         COALESCE((
-             SELECT MAX(rr.released_ts)
-             FROM file_reservation_releases rr
-             JOIN file_reservations fr ON fr.id = rr.reservation_id
-             WHERE fr.project_id = ?
-         ), 0) AS release_max_ts"
-            .to_string()
-    } else {
-        ", 0 AS release_count, 0 AS release_max_ts".to_string()
-    };
-    let sql = format!(
-        "SELECT
-             COALESCE((SELECT COUNT(*) FROM messages WHERE project_id = ?), 0) AS message_count,
-             COALESCE((SELECT MAX(created_ts) FROM messages WHERE project_id = ?), 0) AS message_max_ts,
-             COALESCE((
-                 SELECT COUNT(*)
-                 FROM message_recipients mr
-                 JOIN messages m ON m.id = mr.message_id
-                 WHERE m.project_id = ?
-             ), 0) AS recipient_count,
-             COALESCE((
-                 SELECT MAX(CASE
-                     WHEN COALESCE(mr.read_ts, 0) >= COALESCE(mr.ack_ts, 0)
-                     THEN COALESCE(mr.read_ts, 0)
-                     ELSE COALESCE(mr.ack_ts, 0)
-                 END)
-                 FROM message_recipients mr
-                 JOIN messages m ON m.id = mr.message_id
-                 WHERE m.project_id = ?
-             ), 0) AS recipient_max_touch_ts,
-             COALESCE((SELECT COUNT(*) FROM agents WHERE project_id = ?), 0) AS agent_count,
-             COALESCE((SELECT MAX(last_active_ts) FROM agents WHERE project_id = ?), 0) AS agent_max_active_ts,
-             COALESCE((SELECT COUNT(*) FROM file_reservations WHERE project_id = ?), 0) AS reservation_count,
-             COALESCE((SELECT {reservation_max_expr} FROM file_reservations fr WHERE fr.project_id = ?), 0) AS reservation_max_ts
-             {release_columns}"
-    );
-    let mut params = vec![
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-    ];
-    if has_release_ledger {
-        params.push(Value::BigInt(project_id));
-        params.push(Value::BigInt(project_id));
-    }
-    let rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|e| CliError::Other(format!("status snapshot generation failed: {e}")))?;
-    let row = rows
-        .first()
-        .ok_or_else(|| CliError::Other("status snapshot generation returned no rows".into()))?;
-    Ok(RobotSnapshotGeneration {
-        values: [
-            robot_snapshot_i64(row, "message_count", "status")?,
-            robot_snapshot_i64(row, "message_max_ts", "status")?,
-            robot_snapshot_i64(row, "recipient_count", "status")?,
-            robot_snapshot_i64(row, "recipient_max_touch_ts", "status")?,
-            robot_snapshot_i64(row, "agent_count", "status")?,
-            robot_snapshot_i64(row, "agent_max_active_ts", "status")?,
-            robot_snapshot_i64(row, "reservation_count", "status")?,
-            robot_snapshot_i64(row, "reservation_max_ts", "status")?,
-            robot_snapshot_i64(row, "release_count", "status")?,
-            robot_snapshot_i64(row, "release_max_ts", "status")?,
-        ],
-    })
-}
-
-fn robot_overview_snapshot_generation(conn: &DbConn) -> Result<RobotSnapshotGeneration, CliError> {
-    if robot_snapshot_generation_forced_error() {
-        return Err(CliError::Other(
-            "forced robot snapshot generation failure".to_string(),
-        ));
-    }
-
-    let has_release_ledger = has_file_reservation_release_ledger(conn);
-    let has_legacy_released_ts_column = has_file_reservations_released_ts_column(conn);
-    let reservation_max_expr = if has_legacy_released_ts_column {
-        "MAX(CASE
-             WHEN COALESCE(released_ts, 0) >= created_ts
-              AND COALESCE(released_ts, 0) >= expires_ts
-             THEN COALESCE(released_ts, 0)
-             WHEN created_ts >= expires_ts THEN created_ts
-             ELSE expires_ts
-         END)"
-    } else {
-        "MAX(CASE WHEN created_ts >= expires_ts THEN created_ts ELSE expires_ts END)"
-    };
-    let release_columns = if has_release_ledger {
-        ",
-         COALESCE((SELECT COUNT(*) FROM file_reservation_releases), 0) AS release_count,
-         COALESCE((SELECT MAX(released_ts) FROM file_reservation_releases), 0) AS release_max_ts"
-            .to_string()
-    } else {
-        ", 0 AS release_count, 0 AS release_max_ts".to_string()
-    };
-    let sql = format!(
-        "SELECT
-             COALESCE((SELECT COUNT(*) FROM projects), 0) AS project_count,
-             COALESCE((SELECT COUNT(*) FROM messages), 0) AS message_count,
-             COALESCE((SELECT MAX(created_ts) FROM messages), 0) AS message_max_ts,
-             COALESCE((SELECT COUNT(*) FROM message_recipients), 0) AS recipient_count,
-             COALESCE((
-                 SELECT MAX(CASE
-                     WHEN COALESCE(read_ts, 0) >= COALESCE(ack_ts, 0)
-                     THEN COALESCE(read_ts, 0)
-                     ELSE COALESCE(ack_ts, 0)
-                 END)
-                 FROM message_recipients
-             ), 0) AS recipient_max_touch_ts,
-             COALESCE((SELECT COUNT(*) FROM agents), 0) AS agent_count,
-             COALESCE((SELECT COUNT(*) FROM file_reservations), 0) AS reservation_count,
-             COALESCE((SELECT {reservation_max_expr} FROM file_reservations), 0) AS reservation_max_ts
-             {release_columns}"
-    );
-    let rows = conn
-        .query_sync(&sql, &[])
-        .map_err(|e| CliError::Other(format!("overview snapshot generation failed: {e}")))?;
-    let row = rows
-        .first()
-        .ok_or_else(|| CliError::Other("overview snapshot generation returned no rows".into()))?;
-    Ok(RobotSnapshotGeneration {
-        values: [
-            robot_snapshot_i64(row, "project_count", "overview")?,
-            robot_snapshot_i64(row, "message_count", "overview")?,
-            robot_snapshot_i64(row, "message_max_ts", "overview")?,
-            robot_snapshot_i64(row, "recipient_count", "overview")?,
-            robot_snapshot_i64(row, "recipient_max_touch_ts", "overview")?,
-            robot_snapshot_i64(row, "agent_count", "overview")?,
-            robot_snapshot_i64(row, "reservation_count", "overview")?,
-            robot_snapshot_i64(row, "reservation_max_ts", "overview")?,
-            robot_snapshot_i64(row, "release_count", "overview")?,
-            robot_snapshot_i64(row, "release_max_ts", "overview")?,
-        ],
-    })
-}
-
 fn micros_ago(now_us: i64, delta_us: i64) -> i64 {
     now_us.saturating_sub(delta_us)
 }
@@ -4864,8 +4342,9 @@ fn build_recovery_status_for_robot() -> Option<RecoveryStatus> {
 ///
 /// Aggregates the three durable-intent surfaces: queued acknowledgements and
 /// reservation releases (auto-replayed on the next successful call) and queued
-/// UNSENT messages (replayed via an explicit command). Best-effort: any
-/// unreadable surface is skipped rather than failing the status command.
+/// UNSENT messages (replayed via an explicit command). An unreadable surface
+/// does not fail the status command; it is listed as unresolved, because an
+/// empty queue would be a claim nobody can make.
 fn build_queued_intents_for_robot() -> Vec<QueuedIntentSummary> {
     build_queued_intents_for_config(&mcp_agent_mail_core::Config::get())
 }
@@ -4879,52 +4358,68 @@ fn build_queued_intents_for_config(
     let mut out: Vec<QueuedIntentSummary> = Vec::new();
 
     // 1. Queued acknowledgements (auto-replay on next successful ack).
-    if let Ok(acks) = di::read_queued_ack_intents(config) {
-        let path = di::log_path(config, di::ACK_INTENT_LOG_FILE)
-            .display()
-            .to_string();
-        for intent in acks {
-            out.push(QueuedIntentSummary {
-                kind: "acknowledge_message".to_string(),
-                id: intent.intent_id,
-                agent: Some(intent.agent_name.clone()),
-                summary: format!(
-                    "ack of message {} by {} queued ({})",
-                    intent.message_id, intent.agent_name, intent.failure.stage
-                ),
-                replay: "automatic on next successful acknowledge_message".to_string(),
-                discard: None,
-                path: Some(path.clone()),
-            });
+    let path = di::log_path(config, di::ACK_INTENT_LOG_FILE)
+        .display()
+        .to_string();
+    match di::read_queued_ack_intents(config) {
+        Ok(acks) => {
+            for intent in acks {
+                out.push(QueuedIntentSummary {
+                    kind: "acknowledge_message".to_string(),
+                    id: intent.intent_id,
+                    agent: Some(intent.agent_name.clone()),
+                    summary: format!(
+                        "ack of message {} by {} queued ({})",
+                        intent.message_id, intent.agent_name, intent.failure.stage
+                    ),
+                    replay: "automatic on next successful acknowledge_message".to_string(),
+                    discard: None,
+                    path: Some(path.clone()),
+                });
+            }
         }
+        Err(error) => out.push(unreadable_intent_journal(
+            "acknowledge_message",
+            path,
+            &error,
+        )),
     }
 
     // 2. Queued reservation releases (auto-replay on next successful release).
-    if let Ok(releases) = di::read_queued_release_intents(config) {
-        let path = di::log_path(config, di::RELEASE_INTENT_LOG_FILE)
-            .display()
-            .to_string();
-        for intent in releases {
-            let target = match (&intent.paths, &intent.file_reservation_ids) {
-                (Some(paths), _) if !paths.is_empty() => paths.join(", "),
-                (_, Some(ids)) if !ids.is_empty() => format!(
-                    "reservation ids {}",
-                    ids.iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                _ => "all reservations".to_string(),
-            };
-            out.push(QueuedIntentSummary {
-                kind: "release_file_reservations".to_string(),
-                id: intent.intent_id,
-                agent: Some(intent.agent_name.clone()),
-                summary: format!("release of {target} by {} queued", intent.agent_name),
-                replay: "automatic on next successful release_file_reservations".to_string(),
-                discard: None,
-                path: Some(path.clone()),
-            });
+    let path = di::log_path(config, di::RELEASE_INTENT_LOG_FILE)
+        .display()
+        .to_string();
+    match di::read_queued_release_intents(config) {
+        Ok(releases) => {
+            for intent in releases {
+                let target = match (&intent.paths, &intent.file_reservation_ids) {
+                    (Some(paths), _) if !paths.is_empty() => paths.join(", "),
+                    (_, Some(ids)) if !ids.is_empty() => format!(
+                        "reservation ids {}",
+                        ids.iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    _ => "all reservations".to_string(),
+                };
+                out.push(QueuedIntentSummary {
+                    kind: "release_file_reservations".to_string(),
+                    id: intent.intent_id,
+                    agent: Some(intent.agent_name.clone()),
+                    summary: format!("release of {target} by {} queued", intent.agent_name),
+                    replay: "automatic on next successful release_file_reservations".to_string(),
+                    discard: None,
+                    path: Some(path.clone()),
+                });
+            }
+        }
+        Err(error) => {
+            out.push(unreadable_intent_journal(
+                "release_file_reservations",
+                path,
+                &error,
+            ));
         }
     }
 
@@ -4932,6 +4427,25 @@ fn build_queued_intents_for_config(
     out.extend(scan_pending_send_intents(config));
 
     out
+}
+
+/// The entry for a journal whose replay has stopped because it cannot be read.
+fn unreadable_intent_journal(
+    kind: &str,
+    path: String,
+    error: &std::io::Error,
+) -> QueuedIntentSummary {
+    QueuedIntentSummary {
+        kind: kind.to_string(),
+        id: "unreadable-journal".to_string(),
+        agent: None,
+        summary: format!(
+            "UNREADABLE journal of queued {kind} calls, what waits in it is unknown: {error}"
+        ),
+        replay: "none until the journal can be read again".to_string(),
+        discard: None,
+        path: Some(path),
+    }
 }
 
 /// Scan `<storage_root>/pending_sends/` for UNSENT message artifacts that have
@@ -4961,8 +4475,27 @@ fn scan_pending_send_intents(config: &mcp_agent_mail_core::Config) -> Vec<Queued
         if crate::pending_send_is_consumed(&path) {
             continue;
         }
-        let Ok(artifact) = crate::load_pending_send_artifact(&path) else {
-            continue;
+        let artifact = match crate::load_pending_send_artifact(&path) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                // Nothing records what became of this message. Leaving it out
+                // would report an empty queue.
+                out.push(QueuedIntentSummary {
+                    kind: "send_message".to_string(),
+                    id: name.trim_end_matches(".json").to_string(),
+                    agent: None,
+                    summary: format!(
+                        "UNREADABLE queued message, not known to be delivered: {error}"
+                    ),
+                    replay: format!(
+                        "am mail replay-queued --artifact {}",
+                        crate::shell_quote(&path.display().to_string())
+                    ),
+                    discard: None,
+                    path: Some(path.display().to_string()),
+                });
+                continue;
+            }
         };
         if artifact.status != crate::PENDING_SEND_UNSENT_STATUS {
             continue;
@@ -5525,41 +5058,21 @@ fn build_status_with_phase(
     mark_tail_latency_phase(&mut phase, "sqlite_reservation_forecast");
 
     // 6. Top threads (3 most recently active)
-    let top_threads_rows = conn
-        .query_sync(
-            "SELECT CASE
-                        WHEN m.thread_id IS NOT NULL AND m.thread_id <> '' THEN m.thread_id
-                        ELSE CAST(m.id AS TEXT)
-                    END AS thread_id,
-                    COUNT(*) AS msg_count,
-                    MAX(created_ts) AS last_ts
-             FROM messages m
-             WHERE project_id = ?
-             GROUP BY CASE
-                        WHEN m.thread_id IS NOT NULL AND m.thread_id <> '' THEN m.thread_id
-                        ELSE CAST(m.id AS TEXT)
-                      END
-             ORDER BY last_ts DESC
-             LIMIT 3",
-            &[Value::BigInt(project_id)],
-        )
-        .map_err(|e| CliError::Other(format!("top threads query failed: {e}")))?;
-
-    let top_threads: Vec<ThreadSummary> = top_threads_rows
-        .iter()
-        .map(|r| -> Result<ThreadSummary, CliError> {
-            let thread_id: String = r.get_named("thread_id").unwrap_or_default();
-            let msg_count: i64 = r.get_named("msg_count").unwrap_or(0);
-            let last_ts: i64 = r.get_named("last_ts").unwrap_or(0);
-            let subject = load_thread_subject(conn, project_id, &thread_id, true)?
+    let top_threads: Vec<ThreadSummary> = newest_threads(conn, project_id, 3)?
+        .into_iter()
+        .map(|thread_id| -> Result<ThreadSummary, CliError> {
+            let members = load_thread_members(conn, project_id, &thread_id)?;
+            let newest = members
+                .last()
                 .ok_or_else(|| CliError::Other(format!("top thread not found: {thread_id}")))?;
-            let participants = load_thread_participants(conn, project_id, &thread_id)?.len();
-            let age_seconds = age_seconds_from_micros(now_us, last_ts);
+            let subject = load_message_subject(conn, newest.id)?;
+            let participants = load_thread_participants(conn, &members)?.len();
+            let age_seconds = age_seconds_from_micros(now_us, newest.created_ts);
             Ok(ThreadSummary {
                 id: thread_id,
                 subject,
                 participants,
-                messages: msg_count as usize,
+                messages: members.len(),
                 last_activity: format_age(age_seconds),
             })
         })
@@ -5717,7 +5230,8 @@ fn build_status_with_phase(
     Ok((data, actions))
 }
 
-fn build_status_with_snapshot_cache(
+/// Everything in one status describes the same moment.
+fn build_status_in_snapshot(
     conn: &DbConn,
     project_id: i64,
     project_slug: &str,
@@ -5725,81 +5239,9 @@ fn build_status_with_snapshot_cache(
     phase: Option<&mut TailLatencyPhaseRecorder>,
 ) -> Result<(StatusData, Vec<String>), CliError> {
     let snapshot = RobotInboxReadSnapshot::begin(conn)?;
-    let result =
-        build_status_with_snapshot_cache_in_snapshot(conn, project_id, project_slug, agent, phase)?;
+    let result = build_status_with_phase(conn, project_id, project_slug, agent, phase)?;
     snapshot.finish()?;
     Ok(result)
-}
-
-fn build_status_with_snapshot_cache_in_snapshot(
-    conn: &DbConn,
-    project_id: i64,
-    project_slug: &str,
-    agent: Option<(i64, String)>,
-    mut phase: Option<&mut TailLatencyPhaseRecorder>,
-) -> Result<(StatusData, Vec<String>), CliError> {
-    // Shared visibility and receipts can change without touching the legacy
-    // generation's direct-recipient or last-active timestamps. As for the
-    // inbox cache, only a proven direct-only project may use that generation.
-    // Failed schema observations go through the live reader, which reports
-    // the error instead of returning stale or apparently empty mail.
-    if agent.is_some()
-        && !mcp_agent_mail_db::project_mailbox::has_project_mailbox_deliveries(conn, project_id)
-            .is_ok_and(|present| !present)
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_bypass_shared_state");
-        return build_status_with_phase(conn, project_id, project_slug, agent, phase);
-    }
-
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => {
-            mark_tail_latency_phase(&mut phase, "snapshot_generation");
-            generation
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot status snapshot generation unavailable; falling back to live build"
-            );
-            mark_tail_latency_phase(&mut phase, "snapshot_cache_unavailable");
-            return build_status_with_phase(conn, project_id, project_slug, agent, phase);
-        }
-    };
-    let key = RobotStatusSnapshotKey {
-        db_identity,
-        project_id,
-        project_slug: project_slug.to_string(),
-        agent_id: agent.as_ref().map(|(id, _)| *id),
-        agent_name: agent.as_ref().map(|(_, name)| name.clone()),
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_status_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_hit");
-        return Ok((entry.data.clone(), entry.actions.clone()));
-    }
-
-    mark_tail_latency_phase(&mut phase, "snapshot_cache_miss");
-    let (data, actions) = build_status_with_phase(conn, project_id, project_slug, agent, phase)?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotStatusSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            data: data.clone(),
-            actions: actions.clone(),
-        },
-    );
-    Ok((data, actions))
 }
 
 fn status_health_from_recovery(
@@ -6032,12 +5474,41 @@ struct RobotInboxServerRequest {
     include_bodies: bool,
 }
 
+impl RobotInboxServerRequest {
+    /// Whether the requested view lists a message of this rank.
+    const fn shows(&self, bucket: i64, ack_overdue: bool) -> bool {
+        if self.urgent {
+            bucket == 1
+        } else if self.ack_overdue {
+            // Urgent unread mail ranks in bucket 1 even once its ack is overdue;
+            // `robot status` counts it as overdue and points here, so match on
+            // the overdue condition rather than the bucket.
+            ack_overdue
+        } else if self.unread && !self.all {
+            bucket <= 4 // unread, plus read mail whose ack is overdue
+        } else {
+            self.all || bucket <= 5 // include read but un-acked messages
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ServerInboxEntry {
     entry: InboxEntry,
     bucket: i64,
     ack_overdue: bool,
     created_ts: i64,
+}
+
+impl ServerInboxEntry {
+    /// The order of an inbox: most pressing first, then newest.
+    const fn rank(&self) -> (i64, std::cmp::Reverse<i64>, std::cmp::Reverse<i64>) {
+        (
+            self.bucket,
+            std::cmp::Reverse(self.created_ts),
+            std::cmp::Reverse(self.entry.id),
+        )
+    }
 }
 
 struct RobotInboxReadSnapshot<'a> {
@@ -6582,23 +6053,11 @@ fn validate_inbox_priority_snapshot(
             ack_threshold,
             request.include_bodies,
         )?;
-        let matches = if request.urgent {
-            row.bucket == 1
-        } else if request.ack_overdue {
-            row.ack_overdue
-        } else if request.all {
-            true
-        } else if request.unread {
-            row.bucket <= 4
-        } else {
-            row.bucket <= 5
-        };
-        let key = (
-            row.bucket,
-            std::cmp::Reverse(row.created_ts),
-            std::cmp::Reverse(row.entry.id),
-        );
-        if !matches || !seen.insert(row.entry.id) || previous.is_some_and(|prior| prior > key) {
+        let key = row.rank();
+        if !request.shows(row.bucket, row.ack_overdue)
+            || !seen.insert(row.entry.id)
+            || previous.is_some_and(|prior| prior > key)
+        {
             return Err(invalid_inbox_snapshot(
                 "duplicate, out-of-order or out-of-scope message",
             ));
@@ -6686,9 +6145,15 @@ fn try_build_inbox_via_server(
         // Retired agents retain direct-mail history. The ordinary directory
         // lists available recipients, so explicitly include historical
         // identities in both witnesses after negotiating this capability.
+        // Only the requested agent's identity is needed (GH #434): `agent=`
+        // narrows the roster to that name, so a project with thousands of
+        // identities cannot push either witness past the snapshot limit.
+        // A server that predates the filter ignores it and returns the whole
+        // roster, which the resolver below accepts unchanged.
         let project_uri = format!(
-            "{}&include_retired=true",
-            crate::message_read::project_resource_uri(selection)?
+            "{}&include_retired=true&agent={}",
+            crate::message_read::project_resource_uri(selection)?,
+            crate::reservation_read::encode_resource_component(request.agent_name.trim()),
         );
         let (project, descriptor) =
             crate::message_read::read_project_descriptor(&session, &project_uri, selection).await?;
@@ -6757,7 +6222,7 @@ fn render_local_inbox_result(
         )
     })?;
 
-    let result = build_inbox_with_snapshot_cache(
+    let result = build_inbox_with_phase(
         scope.conn(),
         scope.project_id,
         &scope.project_slug,
@@ -6842,135 +6307,101 @@ fn build_inbox_with_phase(
         include_bodies,
     };
 
-    // Build WHERE filter based on flags
-    let bucket_filter = if urgent_only {
-        "AND priority_bucket = 1"
-    } else if ack_overdue_only {
-        // Urgent unread mail ranks in bucket 1 even once its ack is overdue;
-        // `robot status` counts it as overdue and points here, so match on
-        // the overdue condition rather than the bucket.
-        "AND sub.ack_overdue = 1"
-    } else if show_all {
-        "" // no filter
-    } else if unread_only {
-        "AND priority_bucket <= 4" // unread, plus read mail whose ack is overdue
-    } else {
-        "AND priority_bucket <= 5" // include read but un-acked messages
-    };
-
-    let body_select = if include_bodies {
-        "m.body_md"
-    } else {
-        "'' AS body_md"
-    };
-    let sql = format!(
-        "SELECT sub.id, sub.subject, sub.topic, sub.thread_id, sub.importance, sub.ack_required,
-                sub.created_ts, sub.sender_id, sub.read_ts, sub.ack_ts, sub.body_md,
-                sub.priority_bucket, sub.ack_overdue,
-                COALESCE(a_sender.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name
-         FROM (
-             SELECT m.id, m.subject, m.topic, m.thread_id, m.importance, m.ack_required,
-                    m.created_ts, m.sender_id, mr.read_ts, mr.ack_ts, {body_select},
-                    CASE
-                        WHEN m.importance IN ('urgent','high') AND mr.read_ts IS NULL THEN 1
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL AND m.created_ts < ? THEN 2
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL AND mr.read_ts IS NULL THEN 3
-                        WHEN mr.read_ts IS NULL THEN 4
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL THEN 5
-                        ELSE 6
-                    END AS priority_bucket,
-                    CASE
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL AND m.created_ts < ? THEN 1
-                        ELSE 0
-                    END AS ack_overdue
-             FROM message_recipients mr
-             JOIN messages m ON m.id = mr.message_id
-             WHERE mr.agent_id = ? AND m.project_id = ?
-         ) sub
-         LEFT JOIN agents a_sender ON a_sender.id = sub.sender_id
-         WHERE 1=1 {bucket_filter}
-         ORDER BY sub.priority_bucket ASC, sub.created_ts DESC, sub.id DESC
-         LIMIT ?"
-    );
-
-    let rows = conn
+    // The agent's deliveries first, then their messages by id, ranked here. For
+    // a join the engine reads every delivery in the mailbox (br-nk0bk).
+    let failed = |e| CliError::Other(format!("inbox query failed: {e}"));
+    // message -> (read, acknowledged)
+    let mut deliveries: BTreeMap<i64, (Option<i64>, Option<i64>)> = BTreeMap::new();
+    for row in conn
         .query_sync(
-            &sql,
-            &[
-                Value::BigInt(ack_threshold),
-                Value::BigInt(ack_threshold),
-                Value::BigInt(agent_id),
-                Value::BigInt(project_id),
-                Value::BigInt(limit.try_into().unwrap_or(i64::MAX)),
-            ],
+            "SELECT message_id, read_ts, ack_ts FROM message_recipients \
+             WHERE agent_id = ? ORDER BY message_id",
+            &[Value::BigInt(agent_id)],
         )
-        .map_err(|e| CliError::Other(format!("inbox query failed: {e}")))?;
+        .map_err(failed)?
+    {
+        let receipt = (row.get_named("read_ts").ok(), row.get_named("ack_ts").ok());
+        deliveries.insert(row.get_named("message_id").map_err(failed)?, receipt);
+    }
+    let delivered: Vec<i64> = deliveries.keys().copied().collect();
+    let rows = query_by_ids(
+        conn,
+        "SELECT id, project_id, sender_id, subject, topic, thread_id, importance, \
+                ack_required, created_ts FROM messages WHERE id",
+        &delivered,
+    )?;
     mark_tail_latency_phase(&mut phase, "sqlite_query");
 
-    let mut projected = Vec::new();
-
+    // (sender, message)
+    let mut direct: Vec<(i64, ServerInboxEntry)> = Vec::new();
     for row in &rows {
-        let id: i64 = row.get_named("id").unwrap_or(0);
-        let bucket: i64 = row.get_named("priority_bucket").unwrap_or(7);
-        let ack_overdue = row.get_named::<i64>("ack_overdue").unwrap_or(0) == 1;
-        let sender: String = row.get_named("sender_name").unwrap_or_default();
-        let subject: String = row.get_named("subject").unwrap_or_default();
-        let topic: Option<String> = row.get_named("topic").ok();
-        let thread_id: String = row.get_named("thread_id").unwrap_or_default();
-        let thread_ref = canonical_thread_ref(id, &thread_id);
+        if row.get_named::<i64>("project_id").map_err(failed)? != project_id {
+            continue;
+        }
+        let id: i64 = row.get_named("id").map_err(failed)?;
+        let (read_ts, ack_ts) = deliveries[&id];
         let importance: String = row.get_named("importance").unwrap_or_default();
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
-        let ack_ts: Option<i64> = row.get_named("ack_ts").ok();
-        let read_ts: Option<i64> = row.get_named("read_ts").ok();
-
-        let priority_label = match bucket {
-            1 => "urgent",
-            2 => "ack-overdue",
-            3 => "ack-required",
-            4 => "unread",
-            5 => "read-unacked",
-            _ => "read",
-        };
-
-        let ack_status = if ack_required == 0 {
-            "none".to_string()
-        } else if ack_ts.is_some() {
-            "acked".to_string()
-        } else if ack_overdue {
-            "overdue".to_string()
-        } else if read_ts.is_some() {
-            "pending".to_string()
-        } else {
-            "required".to_string()
-        };
-
-        let age_seconds = age_seconds_from_micros(now_us, created_ts);
-
-        let body_md = if include_bodies {
-            row.get_named::<String>("body_md").ok()
-        } else {
-            None
-        };
-
-        projected.push(ServerInboxEntry {
-            entry: InboxEntry {
-                id,
-                priority: priority_label.to_string(),
-                from: sender,
-                subject,
-                topic,
-                thread: thread_ref,
-                age: format_age(age_seconds),
-                ack_status,
-                importance,
-                via: None,
-                body_md,
-            },
-            bucket,
-            ack_overdue,
+        let priority = inbox_priority(
+            &importance,
+            ack_required != 0,
+            read_ts,
+            ack_ts,
             created_ts,
-        });
+            ack_threshold,
+        );
+        if !request.shows(priority.bucket, priority.ack_overdue) {
+            continue;
+        }
+        let thread_id: String = row.get_named("thread_id").unwrap_or_default();
+        direct.push((
+            row.get_named("sender_id").map_err(failed)?,
+            ServerInboxEntry {
+                entry: InboxEntry {
+                    id,
+                    priority: priority.label.to_string(),
+                    from: UNKNOWN_SENDER_DISPLAY.to_string(),
+                    subject: row.get_named("subject").unwrap_or_default(),
+                    topic: row.get_named("topic").ok(),
+                    thread: canonical_thread_ref(id, &thread_id),
+                    age: format_age(age_seconds_from_micros(now_us, created_ts)),
+                    ack_status: priority.ack_status.to_string(),
+                    importance,
+                    via: None,
+                    body_md: None,
+                },
+                bucket: priority.bucket,
+                ack_overdue: priority.ack_overdue,
+                created_ts,
+            },
+        ));
+    }
+    direct.sort_by_key(|(_, row)| row.rank());
+    direct.truncate(limit);
+
+    let senders: HashSet<i64> = direct.iter().map(|&(sender, _)| sender).collect();
+    let senders: Vec<i64> = senders.into_iter().collect();
+    let mut names: HashMap<i64, String> = HashMap::with_capacity(senders.len());
+    for row in query_by_ids(conn, "SELECT id, name FROM agents WHERE id", &senders)? {
+        let name = row.get_named("name").map_err(failed)?;
+        names.insert(row.get_named("id").map_err(failed)?, name);
+    }
+    let mut bodies: HashMap<i64, String> = HashMap::new();
+    if include_bodies {
+        let shown: Vec<i64> = direct.iter().map(|(_, row)| row.entry.id).collect();
+        for row in query_by_ids(conn, "SELECT id, body_md FROM messages WHERE id", &shown)? {
+            let body = row.get_named("body_md").map_err(failed)?;
+            bodies.insert(row.get_named("id").map_err(failed)?, body);
+        }
+    }
+    let mut projected = Vec::with_capacity(direct.len());
+    for (sender, mut row) in direct {
+        if let Some(name) = names.get(&sender) {
+            row.entry.from.clone_from(name);
+        }
+        row.entry.body_md = bodies.remove(&row.entry.id);
+        projected.push(row);
     }
     projected.extend(project_inbox_candidates(
         conn,
@@ -6981,12 +6412,7 @@ fn build_inbox_with_phase(
         ack_threshold,
     )?);
     snapshot.finish()?;
-    projected.sort_by(|left, right| {
-        left.bucket
-            .cmp(&right.bucket)
-            .then_with(|| right.created_ts.cmp(&left.created_ts))
-            .then_with(|| right.entry.id.cmp(&left.entry.id))
-    });
+    projected.sort_by_key(ServerInboxEntry::rank);
     projected.truncate(limit);
     let mut overdue_ids = Vec::new();
     let entries = projected
@@ -7049,223 +6475,23 @@ fn build_inbox_with_phase(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_inbox_with_snapshot_cache(
-    conn: &DbConn,
-    project_id: i64,
-    project_slug: &str,
-    agent_id: i64,
-    agent_name: &str,
-    urgent_only: bool,
-    ack_overdue_only: bool,
-    unread_only: bool,
-    show_all: bool,
-    limit: usize,
-    include_bodies: bool,
-    mut phase: Option<&mut TailLatencyPhaseRecorder>,
-) -> Result<InboxResult, CliError> {
-    if include_bodies {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_bypass_bodies");
-        return build_inbox_with_phase(
-            conn,
-            project_id,
-            project_slug,
-            agent_id,
-            agent_name,
-            urgent_only,
-            ack_overdue_only,
-            unread_only,
-            show_all,
-            limit,
-            include_bodies,
-            phase,
-        );
-    }
-
-    // The legacy generation stamp follows direct-recipient touches only.
-    // Shared visibility also depends on lazy receipts and viewer retirement/
-    // contact policy. Probe deliveries without visibility so a retired viewer
-    // cannot receive cached formerly-visible mail. A failed schema probe also
-    // bypasses the cache and lets the authoritative live reader report it.
-    let direct_only = conn
-        .query_sync(
-            "SELECT message_id FROM project_mailbox_deliveries WHERE project_id = ? LIMIT 1",
-            &[Value::BigInt(project_id)],
-        )
-        .is_ok_and(|rows| rows.is_empty())
-        && conn
-            .query_sync(
-                "SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts LIMIT 0",
-                &[],
-            )
-            .is_ok();
-    if !direct_only {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_bypass_shared_state");
-        return build_inbox_with_phase(
-            conn,
-            project_id,
-            project_slug,
-            agent_id,
-            agent_name,
-            urgent_only,
-            ack_overdue_only,
-            unread_only,
-            show_all,
-            limit,
-            include_bodies,
-            phase,
-        );
-    }
-
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => {
-            mark_tail_latency_phase(&mut phase, "snapshot_generation");
-            generation
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot inbox snapshot generation unavailable; falling back to live build"
-            );
-            mark_tail_latency_phase(&mut phase, "snapshot_cache_unavailable");
-            return build_inbox_with_phase(
-                conn,
-                project_id,
-                project_slug,
-                agent_id,
-                agent_name,
-                urgent_only,
-                ack_overdue_only,
-                unread_only,
-                show_all,
-                limit,
-                include_bodies,
-                phase,
-            );
-        }
-    };
-    let key = RobotInboxSnapshotKey {
-        db_identity,
-        project_id,
-        project_slug: project_slug.to_string(),
-        agent_id,
-        agent_name: agent_name.to_string(),
-        urgent_only,
-        ack_overdue_only,
-        unread_only,
-        show_all,
-        limit,
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_inbox_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && entry
-            .result
-            .entries
-            .iter()
-            .all(|message| message.via.is_none())
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_hit");
-        return Ok(entry.result.clone());
-    }
-
-    mark_tail_latency_phase(&mut phase, "snapshot_cache_miss");
-    let result = build_inbox_with_phase(
-        conn,
-        project_id,
-        project_slug,
-        agent_id,
-        agent_name,
-        urgent_only,
-        ack_overdue_only,
-        unread_only,
-        show_all,
-        limit,
-        include_bodies,
-        phase,
-    )?;
-    // A shared delivery can arrive after the direct-only eligibility probe.
-    // Never store its live result under a generation that cannot track it.
-    if result.entries.iter().any(|message| message.via.is_some()) {
-        return Ok(result);
-    }
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotInboxSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            result: result.clone(),
-        },
-    );
-    Ok(result)
-}
-
+/// The primary recipients of a message or, without any, its copied ones
+/// labelled `cc:` and `bcc:`.
+///
+/// `IN` keeps the engine on the primary key. With `=` it probes an agent-led
+/// index once per agent, and joined to `agents` it reads every delivery in the
+/// mailbox (br-nk0bk).
 fn load_recipient_display_names(
     conn: &DbConn,
     message_id: i64,
     context: &'static str,
 ) -> Result<Vec<String>, CliError> {
-    let primary_rows = match conn.query_sync(
-        "SELECT CASE
-                    WHEN a.name IS NULL OR a.name = '' THEN ?1
-                    ELSE a.name
-                END AS name
-         FROM message_recipients mr
-         LEFT JOIN agents a ON a.id = mr.agent_id
-         WHERE mr.message_id = ?2 AND mr.kind = 'to'
-         ORDER BY name COLLATE NOCASE ASC, name ASC",
-        &[
-            Value::Text(UNKNOWN_RECIPIENT_DISPLAY.to_string()),
-            Value::BigInt(message_id),
-        ],
-    ) {
-        Ok(rows) => rows,
-        Err(error) if is_missing_agents_table_error(&error) => {
-            return load_recipient_placeholders_without_agents(conn, message_id, context);
-        }
-        Err(error) => {
-            return Err(CliError::Other(format!(
-                "{context} recipient to-query failed: {error}"
-            )));
-        }
-    };
-    let primary_names: Vec<String> = primary_rows
-        .iter()
-        .filter_map(|row| row.get_named::<String>("name").ok())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if !primary_names.is_empty() {
-        return Ok(primary_names);
-    }
-
-    let fallback_rows = match conn.query_sync(
+    let rows = match conn.query_sync(
         "SELECT mr.kind AS kind,
-                CASE
-                    WHEN a.name IS NULL OR a.name = '' THEN ?1
-                    ELSE a.name
-                END AS name
+                (SELECT a.name FROM agents a WHERE a.id = mr.agent_id) AS name
          FROM message_recipients mr
-         LEFT JOIN agents a ON a.id = mr.agent_id
-         WHERE mr.message_id = ?2
-         ORDER BY CASE mr.kind
-                    WHEN 'cc' THEN 0
-                    WHEN 'bcc' THEN 1
-                    ELSE 2
-                  END ASC,
-                  name COLLATE NOCASE ASC,
-                  name ASC",
-        &[
-            Value::Text(UNKNOWN_RECIPIENT_DISPLAY.to_string()),
-            Value::BigInt(message_id),
-        ],
+         WHERE mr.message_id IN (?1)",
+        &[Value::BigInt(message_id)],
     ) {
         Ok(rows) => rows,
         Err(error) if is_missing_agents_table_error(&error) => {
@@ -7273,22 +6499,37 @@ fn load_recipient_display_names(
         }
         Err(error) => {
             return Err(CliError::Other(format!(
-                "{context} recipient fallback query failed: {error}"
+                "{context} recipient query failed: {error}"
             )));
         }
     };
-    Ok(fallback_rows
+    let mut recipients: Vec<(String, String)> = rows
         .iter()
-        .filter_map(|row| {
-            let name = row.get_named::<String>("name").ok()?;
-            if name.is_empty() {
-                return None;
-            }
-            let kind = row.get_named::<String>("kind").ok().unwrap_or_default();
-            Some(match kind.as_str() {
-                "cc" | "bcc" => format!("{kind}: {name}"),
-                _ => name,
-            })
+        .map(|row| {
+            let name = row
+                .get_named::<String>("name")
+                .ok()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| UNKNOWN_RECIPIENT_DISPLAY.to_string());
+            (row.get_named("kind").unwrap_or_default(), name)
+        })
+        .collect();
+    recipients.sort_by_cached_key(|(kind, name)| {
+        let rank = match kind.as_str() {
+            "cc" => 0,
+            "bcc" => 1,
+            _ => 2,
+        };
+        (rank, name.to_ascii_lowercase(), name.clone())
+    });
+    if recipients.iter().any(|(kind, _)| kind == "to") {
+        recipients.retain(|(kind, _)| kind == "to");
+    }
+    Ok(recipients
+        .into_iter()
+        .map(|(kind, name)| match kind.as_str() {
+            "cc" | "bcc" => format!("{kind}: {name}"),
+            _ => name,
         })
         .collect())
 }
@@ -7394,6 +6635,7 @@ fn build_outbox_entries(
     limit: usize,
     include_bodies: bool,
 ) -> Result<Vec<InboxEntry>, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
     let body_select = if include_bodies {
         "m.body_md"
@@ -7422,6 +6664,7 @@ fn build_outbox_entries(
         )
         .map_err(|e| CliError::Other(format!("outbox query failed: {e}")))?;
 
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i64 = row.get_named("id").unwrap_or(0);
@@ -7432,10 +6675,15 @@ fn build_outbox_entries(
         let importance: String = row.get_named("importance").unwrap_or_default();
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
-        let acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
-        let recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
-
-        let recipient_names = load_recipient_display_names(conn, id, "outbox")?.join(", ");
+        let mut acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
+        let mut recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
+        let mut names = load_recipient_display_names(conn, id, "outbox")?;
+        if let Some(delivery) = shared.get(&id) {
+            delivery.add_address(&mut names);
+            recipient_count += delivery.recipient_count;
+            acked_count += delivery.acked_count;
+        }
+        let recipient_names = names.join(", ");
         let recipient_names = if recipient_names.is_empty() {
             "(no recipients)".to_string()
         } else {
@@ -7476,7 +6724,24 @@ fn build_outbox_entries(
         });
     }
 
+    snapshot.finish()?;
     Ok(entries)
+}
+
+fn shared_context_for_rows(
+    conn: &DbConn,
+    project_id: i64,
+    rows: &[sqlmodel_core::Row],
+) -> Result<HashMap<i64, mcp_agent_mail_db::project_mailbox::SharedRecipientSummary>, CliError> {
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(
+            row.get_named::<i64>("id")
+                .map_err(|error| CliError::Other(error.to_string()))?,
+        );
+    }
+    mcp_agent_mail_db::project_mailbox::shared_recipient_summaries(conn, project_id, &ids)
+        .map_err(|error| CliError::Other(error.to_string()))
 }
 
 // ── Thread command implementation ───────────────────────────────────────────
@@ -7546,63 +6811,62 @@ fn build_thread(
     since: Option<&str>,
     include_bodies: bool,
 ) -> Result<ThreadData, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
-    let thread_subject = load_thread_subject(conn, project_id, thread_id, false)?
+    let members = load_thread_members(conn, project_id, thread_id)?;
+    let oldest = members
+        .first()
         .ok_or_else(|| CliError::InvalidArgument(format!("thread not found: {thread_id}")))?;
-    let participants = load_thread_participants(conn, project_id, thread_id)?;
+    let thread_subject = load_message_subject(conn, oldest.id)?;
+    let participants = load_thread_participants(conn, &members)?;
 
-    let mut conditions = vec!["m.project_id = ?".to_string()];
-    let mut params: Vec<Value> = vec![Value::BigInt(project_id)];
-    append_thread_membership_condition("m", thread_id, &mut conditions, &mut params);
-
-    if let Some(since_str) = since {
-        let since_us = parse_since_micros(since_str)?;
-        conditions.push("m.created_ts > ?".to_string());
-        params.push(Value::BigInt(since_us));
-    }
-
-    let where_clause = conditions.join(" AND ");
+    let since_us = since.map(parse_since_micros).transpose()?;
+    let recent: Vec<i64> = members
+        .iter()
+        .filter(|member| since_us.is_none_or(|since_us| member.created_ts > since_us))
+        .map(|member| member.id)
+        .collect();
     // The newest `--limit` messages are shown; count the rest so a long
     // thread is not mistaken for a complete one.
-    let total: usize = conn
-        .query_sync(
-            &format!("SELECT COUNT(*) AS n FROM messages m WHERE {where_clause}"),
-            &params,
-        )
-        .map_err(|e| CliError::Other(format!("thread count query failed: {e}")))?
-        .first()
-        .and_then(|row| row.get_named::<i64>("n").ok())
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    let effective_limit = limit.unwrap_or(200);
-    params.push(Value::BigInt(
-        effective_limit.try_into().unwrap_or(i64::MAX),
-    ));
+    let omitted = recent.len().saturating_sub(limit.unwrap_or(200));
+    let shown = &recent[omitted..];
     let body_select = if include_bodies {
         "m.body_md"
     } else {
         "'' AS body_md"
     };
-    let sql = format!(
+    let select = format!(
         "SELECT m.id, m.subject, m.topic, {body_select}, m.importance, m.ack_required, m.created_ts,
-                m.sender_id,
-                COALESCE(a_sender.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name,
-                COUNT(mr.agent_id) AS recipient_count,
-                SUM(CASE WHEN mr.ack_ts IS NOT NULL THEN 1 ELSE 0 END) AS acked_count
-         FROM messages m
-         LEFT JOIN agents a_sender ON a_sender.id = m.sender_id
-         LEFT JOIN message_recipients mr ON mr.message_id = m.id
-         WHERE {where_clause}
-         GROUP BY m.id
-         ORDER BY m.created_ts DESC, m.id DESC
-         LIMIT ?"
+                COALESCE((SELECT a.name FROM agents a WHERE a.id = m.sender_id),
+                         '{UNKNOWN_SENDER_DISPLAY}') AS sender_name
+         FROM messages m WHERE m.id"
     );
-
-    let mut rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|e| CliError::Other(format!("thread query failed: {e}")))?;
-    rows.reverse();
-    let omitted = total.saturating_sub(rows.len());
+    let failed = |e| CliError::Other(format!("thread query failed: {e}"));
+    let mut rows = query_by_ids(conn, &select, shown)?;
+    let places: HashMap<i64, usize> = shown
+        .iter()
+        .enumerate()
+        .map(|(place, &id)| (id, place))
+        .collect();
+    rows.sort_by_cached_key(|row| {
+        row.get_named::<i64>("id")
+            .ok()
+            .and_then(|id| places.get(&id).copied())
+    });
+    // (recipients, acknowledged) of each message
+    let mut direct: HashMap<i64, (i64, i64)> = HashMap::with_capacity(shown.len());
+    for row in query_by_ids(
+        conn,
+        "SELECT message_id, ack_ts IS NOT NULL AS acked FROM message_recipients WHERE message_id",
+        shown,
+    )? {
+        let counts = direct
+            .entry(row.get_named("message_id").map_err(failed)?)
+            .or_default();
+        counts.0 += 1;
+        counts.1 += row.get_named::<i64>("acked").map_err(failed)?;
+    }
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
 
     let mut messages = Vec::new();
     let mut last_ts: i64 = 0;
@@ -7616,15 +6880,23 @@ fn build_thread(
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let sender: String = row.get_named("sender_name").unwrap_or_default();
-        let recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
-        let acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
+        let (recipient_count, acked_count) = direct.get(&msg_id).copied().unwrap_or_default();
 
         if created_ts > last_ts {
             last_ts = created_ts;
         }
 
         // Get recipients for this message
-        let to_names = load_recipient_display_names(conn, msg_id, "thread")?;
+        let mut to_names = load_recipient_display_names(conn, msg_id, "thread")?;
+        let (recipient_count, acked_count) = if let Some(delivery) = shared.get(&msg_id) {
+            delivery.add_address(&mut to_names);
+            (
+                recipient_count + delivery.recipient_count,
+                acked_count + delivery.acked_count,
+            )
+        } else {
+            (recipient_count, acked_count)
+        };
 
         // Check ack status
         let ack_status = if ack_required == 0 {
@@ -7661,10 +6933,11 @@ fn build_thread(
         "unknown".to_string()
     };
 
+    snapshot.finish()?;
     Ok(ThreadData {
         thread_id: thread_id.to_string(),
         subject: thread_subject,
-        message_count: total.max(messages.len()),
+        message_count: recent.len(),
         omitted_older: (omitted > 0).then_some(omitted),
         participants,
         last_activity,
@@ -7785,103 +7058,171 @@ fn build_message_from_server(
     }
 }
 
-fn append_thread_membership_condition(
-    alias: &str,
+/// A message of a thread, as [`load_thread_members`] lists it.
+struct ThreadMember {
+    id: i64,
+    sender_id: i64,
+    created_ts: i64,
+}
+
+/// The threads of a project with the newest messages, newest first.
+///
+/// Reads back from the newest message until enough threads are named. Grouping
+/// the project's messages would read every one it ever had (br-nk0bk).
+fn newest_threads(conn: &DbConn, project_id: i64, count: usize) -> Result<Vec<String>, CliError> {
+    let failed = |e| CliError::Other(format!("newest threads query failed: {e}"));
+    let mut page: usize = 64;
+    loop {
+        let rows = conn
+            .query_sync(
+                "SELECT id, COALESCE(thread_id, '') AS thread_id FROM messages \
+                 WHERE project_id = ? ORDER BY created_ts DESC, id DESC LIMIT ?",
+                &[
+                    Value::BigInt(project_id),
+                    Value::BigInt(i64::try_from(page).unwrap_or(i64::MAX)),
+                ],
+            )
+            .map_err(failed)?;
+        let mut threads = Vec::with_capacity(count);
+        for row in &rows {
+            let mut thread: String = row.get_named("thread_id").map_err(failed)?;
+            if thread.is_empty() {
+                thread = row.get_named::<i64>("id").map_err(failed)?.to_string();
+            }
+            if threads.len() < count && !threads.contains(&thread) {
+                threads.push(thread);
+            }
+        }
+        if threads.len() == count || rows.len() < page {
+            return Ok(threads);
+        }
+        // One busy thread filled the page.
+        page = page.saturating_mul(8);
+    }
+}
+
+/// List the messages of a thread, oldest first.
+///
+/// br-nk0bk: the engine reads the whole project for an `OR`, for a join, and
+/// without statistics for any filter that lets it use a project index. `+` and
+/// one `SELECT` for the root keep both reads on their own index.
+fn load_thread_members(
+    conn: &DbConn,
+    project_id: i64,
     thread_ref: &str,
-    conditions: &mut Vec<String>,
-    params: &mut Vec<Value>,
-) {
-    if let Ok(root_id) = thread_ref.parse::<i64>() {
-        conditions.push(format!("({alias}.id = ? OR {alias}.thread_id = ?)"));
+) -> Result<Vec<ThreadMember>, CliError> {
+    const SELECT: &str = "SELECT m.id AS id, m.sender_id AS sender_id, m.created_ts AS created_ts \
+         FROM messages m WHERE +m.project_id = ?1 AND";
+    let failed = |e| CliError::Other(format!("thread members query failed: {e}"));
+    let mut params = vec![
+        Value::BigInt(project_id),
+        Value::Text(thread_ref.to_string()),
+    ];
+    let root = if let Ok(root_id) = thread_ref.parse::<i64>() {
         params.push(Value::BigInt(root_id));
+        format!("UNION {SELECT} m.id = ?3")
     } else {
-        conditions.push(format!("{alias}.thread_id = ?"));
-    }
-    params.push(Value::Text(thread_ref.to_string()));
-}
-
-fn thread_scope_params(alias: &str, project_id: i64, thread_ref: &str) -> (String, Vec<Value>) {
-    let mut conditions = vec![format!("{alias}.project_id = ?")];
-    let mut params = vec![Value::BigInt(project_id)];
-    append_thread_membership_condition(alias, thread_ref, &mut conditions, &mut params);
-    (conditions.join(" AND "), params)
-}
-
-fn load_thread_subject(
-    conn: &DbConn,
-    project_id: i64,
-    thread_ref: &str,
-    newest_first: bool,
-) -> Result<Option<String>, CliError> {
-    let (thread_where, thread_params) = thread_scope_params("m", project_id, thread_ref);
-    let order_clause = if newest_first {
-        "ORDER BY m.created_ts DESC, m.id DESC"
-    } else {
-        "ORDER BY m.created_ts ASC, m.id ASC"
+        String::new()
     };
-    let rows = conn
-        .query_sync(
-            &format!(
-                "SELECT m.subject, m.created_ts, m.id
-                 FROM messages m
-                 WHERE {thread_where}
-                 {order_clause}
-                 LIMIT 1"
-            ),
-            &thread_params,
-        )
-        .map_err(|e| CliError::Other(format!("thread subject query failed: {e}")))?;
-    match rows.first() {
-        Some(row) => row
-            .get_named::<String>("subject")
-            .map(Some)
-            .map_err(|e| CliError::Other(format!("thread subject decode failed: {e}"))),
-        None => Ok(None),
-    }
-}
-
-fn load_thread_participants(
-    conn: &DbConn,
-    project_id: i64,
-    thread_ref: &str,
-) -> Result<Vec<String>, CliError> {
-    let (sender_where, mut sender_params) = thread_scope_params("m1", project_id, thread_ref);
-    let (recipient_where, mut recipient_params) = thread_scope_params("m2", project_id, thread_ref);
-    let sql = format!(
-        "SELECT name, MIN(first_ts), MIN(first_id), lower(name)
-         FROM (
-             SELECT COALESCE(a_sender.name, '{UNKNOWN_SENDER_DISPLAY}') AS name,
-                    MIN(m1.created_ts) AS first_ts,
-                    MIN(m1.id) AS first_id
-             FROM messages m1
-             LEFT JOIN agents a_sender ON a_sender.id = m1.sender_id
-             WHERE {sender_where}
-             GROUP BY a_sender.name
-             UNION ALL
-             SELECT COALESCE(NULLIF(a_rec.name, ''), '[unknown-agent-' || mr.agent_id || ']') AS name,
-                    MIN(m2.created_ts) AS first_ts,
-                    MIN(m2.id) AS first_id
-             FROM message_recipients mr
-             JOIN messages m2 ON m2.id = mr.message_id
-             LEFT JOIN agents a_rec ON a_rec.id = mr.agent_id
-             WHERE {recipient_where}
-             GROUP BY COALESCE(NULLIF(a_rec.name, ''), '[unknown-agent-' || mr.agent_id || ']')
-         ) participants
-         GROUP BY name
-         ORDER BY MIN(first_ts) ASC, MIN(first_id) ASC, lower(name) ASC, name ASC"
-    );
-    let mut params = Vec::with_capacity(sender_params.len() + recipient_params.len());
-    params.append(&mut sender_params);
-    params.append(&mut recipient_params);
-    let rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|e| CliError::Other(format!("thread participants query failed: {e}")))?;
-    rows.iter()
+    let sql = format!("{SELECT} m.thread_id = ?2 {root} ORDER BY created_ts, id");
+    conn.query_sync(&sql, &params)
+        .map_err(failed)?
+        .iter()
         .map(|row| {
-            row.get_named::<String>("name")
-                .map_err(|e| CliError::Other(format!("thread participant decode failed: {e}")))
+            Ok(ThreadMember {
+                id: row.get_named("id").map_err(failed)?,
+                sender_id: row.get_named("sender_id").map_err(failed)?,
+                created_ts: row.get_named("created_ts").map_err(failed)?,
+            })
         })
         .collect()
+}
+
+/// Run `select`, which ends with the column to match, for all of `ids`.
+fn query_by_ids(
+    conn: &DbConn,
+    select: &str,
+    ids: &[i64],
+) -> Result<Vec<sqlmodel_core::Row>, CliError> {
+    // The engine's cost of an `IN` list grows with the square of its length.
+    const IDS_PER_READ: usize = 50;
+    let mut rows = Vec::with_capacity(ids.len());
+    for ids in ids.chunks(IDS_PER_READ) {
+        let marks = vec!["?"; ids.len()].join(",");
+        let ids: Vec<Value> = ids.iter().copied().map(Value::BigInt).collect();
+        rows.extend(
+            conn.query_sync(&format!("{select} IN ({marks})"), &ids)
+                .map_err(|e| CliError::Other(format!("lookup by id failed: {e}")))?,
+        );
+    }
+    Ok(rows)
+}
+
+fn load_message_subject(conn: &DbConn, message_id: i64) -> Result<String, CliError> {
+    let rows = conn
+        .query_sync(
+            "SELECT subject FROM messages WHERE id = ?",
+            &[Value::BigInt(message_id)],
+        )
+        .map_err(|e| CliError::Other(format!("thread subject query failed: {e}")))?;
+    rows.first()
+        .ok_or_else(|| CliError::Other(format!("message #{message_id} has disappeared")))?
+        .get_named("subject")
+        .map_err(|e| CliError::Other(format!("thread subject decode failed: {e}")))
+}
+
+/// Everyone who sent or received a message of the thread, in order of first
+/// appearance.
+///
+/// The messages are read first and everything else by id. Joined in one
+/// statement, the engine reads every delivery in the mailbox (br-nk0bk).
+fn load_thread_participants(
+    conn: &DbConn,
+    members: &[ThreadMember],
+) -> Result<Vec<String>, CliError> {
+    let failed = |e| CliError::Other(format!("thread participants query failed: {e}"));
+    let mut positions = HashMap::with_capacity(members.len());
+    // (position in the thread, agent, whether as the sender)
+    let mut appearances = Vec::with_capacity(members.len());
+    for (position, member) in members.iter().enumerate() {
+        positions.insert(member.id, position);
+        appearances.push((position, member.sender_id, true));
+    }
+    let message_ids: Vec<i64> = members.iter().map(|member| member.id).collect();
+    for row in query_by_ids(
+        conn,
+        "SELECT message_id, agent_id FROM message_recipients WHERE message_id",
+        &message_ids,
+    )? {
+        let message_id = row.get_named::<i64>("message_id").map_err(failed)?;
+        let agent_id = row.get_named("agent_id").map_err(failed)?;
+        appearances.push((positions[&message_id], agent_id, false));
+    }
+
+    let agent_ids: HashSet<i64> = appearances.iter().map(|&(_, agent, _)| agent).collect();
+    let agent_ids: Vec<i64> = agent_ids.into_iter().collect();
+    let mut names: HashMap<i64, String> = HashMap::with_capacity(agent_ids.len());
+    for row in query_by_ids(conn, "SELECT id, name FROM agents WHERE id", &agent_ids)? {
+        let name = row.get_named("name").map_err(failed)?;
+        names.insert(row.get_named("id").map_err(failed)?, name);
+    }
+
+    let mut first_seen: HashMap<String, usize> = HashMap::new();
+    for (position, agent_id, sent) in appearances {
+        let name = match names.get(&agent_id) {
+            Some(name) if sent || !name.is_empty() => name.clone(),
+            None if sent => UNKNOWN_SENDER_DISPLAY.to_string(),
+            _ => format!("[unknown-agent-{agent_id}]"),
+        };
+        first_seen
+            .entry(name)
+            .and_modify(|first| *first = position.min(*first))
+            .or_insert(position);
+    }
+    let mut participants: Vec<(String, usize)> = first_seen.into_iter().collect();
+    participants
+        .sort_by_cached_key(|(name, first)| (*first, name.to_ascii_lowercase(), name.clone()));
+    Ok(participants.into_iter().map(|(name, _)| name).collect())
 }
 
 fn canonical_thread_ref(message_id: i64, thread_id: &str) -> String {
@@ -7918,6 +7259,7 @@ fn build_message(
     project_id: i64,
     message_id: i64,
 ) -> Result<MessageContext, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
 
     // Fetch the message
@@ -7955,7 +7297,12 @@ fn build_message(
     let thread_ref = canonical_thread_ref(message_id, &thread_id);
 
     // Recipients
-    let to = load_recipient_display_names(conn, message_id, "message")?;
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
+    let shared = shared.get(&message_id);
+    let mut to = load_recipient_display_names(conn, message_id, "message")?;
+    if let Some(delivery) = shared {
+        delivery.add_address(&mut to);
+    }
 
     // Ack status
     let ack_status = if ack_required == 0 {
@@ -7980,6 +7327,8 @@ fn build_message(
             .first()
             .and_then(|r2| r2.get_named::<i64>("cnt").ok())
             .unwrap_or(0);
+        let total_recipients = total_recipients + shared.map_or(0, |d| d.recipient_count);
+        let acked_count = acked_count + shared.map_or(0, |d| d.acked_count);
         if total_recipients > 0 && acked_count >= total_recipients {
             "done".to_string()
         } else if total_recipients > 0 && acked_count > 0 {
@@ -7993,33 +7342,31 @@ fn build_message(
 
     // Thread context
     let (position, total_in_thread, previous, next) = if !thread_ref.is_empty() {
-        let (thread_where, thread_params) = thread_scope_params("m", project_id, &thread_ref);
-        let thread_rows = conn
-            .query_sync(
-                &format!(
-                    "SELECT m.id, m.subject, m.created_ts,
-                            COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender
-                     FROM messages m
-                     LEFT JOIN agents a ON a.id = m.sender_id
-                     WHERE {thread_where}
-                     ORDER BY m.created_ts ASC, m.id ASC"
-                ),
-                &thread_params,
-            )
-            .map_err(|e| CliError::Other(format!("thread context query failed: {e}")))?;
-        let total = thread_rows.len().max(1);
-        let current_index = thread_rows
-            .iter()
-            .position(|thread_row| thread_row.get_named::<i64>("id").ok() == Some(message_id));
-        let position = current_index.map_or(1, |idx| idx + 1);
-        let previous = current_index
-            .and_then(|idx| idx.checked_sub(1))
-            .and_then(|idx| thread_rows.get(idx))
-            .map(format_adjacent_thread_row);
-        let next = current_index
-            .and_then(|idx| thread_rows.get(idx + 1))
-            .map(format_adjacent_thread_row);
-        (position, total, previous, next)
+        let members = load_thread_members(conn, project_id, &thread_ref)?;
+        let current = members.iter().position(|member| member.id == message_id);
+        let adjacent = |index: Option<usize>| -> Result<Option<String>, CliError> {
+            let Some(member) = index.and_then(|index| members.get(index)) else {
+                return Ok(None);
+            };
+            let rows = conn
+                .query_sync(
+                    &format!(
+                        "SELECT m.id, m.subject,
+                                COALESCE((SELECT a.name FROM agents a WHERE a.id = m.sender_id),
+                                         '{UNKNOWN_SENDER_DISPLAY}') AS sender
+                         FROM messages m WHERE m.id = ?"
+                    ),
+                    &[Value::BigInt(member.id)],
+                )
+                .map_err(|e| CliError::Other(format!("thread context query failed: {e}")))?;
+            Ok(rows.first().map(format_adjacent_thread_row))
+        };
+        (
+            current.map_or(1, |index| index + 1),
+            members.len().max(1),
+            adjacent(current.and_then(|index| index.checked_sub(1)))?,
+            adjacent(current.map(|index| index + 1))?,
+        )
     } else {
         (1, 1, None, None)
     };
@@ -8037,6 +7384,7 @@ fn build_message(
     let age_seconds = age_seconds_from_micros(now_us, created_ts);
     let created_iso = mcp_agent_mail_db::micros_to_iso(created_ts);
 
+    snapshot.finish()?;
     Ok(MessageContext {
         id: message_id,
         from: sender_name,
@@ -8142,9 +7490,9 @@ fn recipient_kind_guidance(kind: &str) -> mcp_agent_mail_db::search_planner::Zer
 /// Facet counts over one page of search hits.
 #[derive(Default)]
 struct SearchFacetCounts {
-    threads: std::collections::HashMap<String, usize>,
-    agents: std::collections::HashMap<String, usize>,
-    importance: std::collections::HashMap<String, usize>,
+    threads: BTreeMap<String, usize>,
+    agents: BTreeMap<String, usize>,
+    importance: BTreeMap<String, usize>,
 }
 
 impl SearchFacetCounts {
@@ -8156,9 +7504,9 @@ impl SearchFacetCounts {
         *self.importance.entry(importance.to_string()).or_insert(0) += 1;
     }
 
-    /// `(by_thread, by_agent, by_importance)`, each by count descending.
+    /// `(by_thread, by_agent, by_importance)`, each by count descending, then by name.
     fn into_entries(self) -> (Vec<FacetEntry>, Vec<FacetEntry>, Vec<FacetEntry>) {
-        let sorted = |counts: std::collections::HashMap<String, usize>| {
+        let sorted = |counts: BTreeMap<String, usize>| {
             let mut entries: Vec<FacetEntry> = counts
                 .into_iter()
                 .map(|(value, count)| FacetEntry { value, count })
@@ -8188,21 +7536,25 @@ fn search_hit_age(now_us: i64, created_ts: i64) -> String {
 
 fn invalid_robot_search_cursor() -> CliError {
     CliError::InvalidArgument(
-        "invalid search cursor. Use next_cursor from the same project, query, and read route."
+        "invalid search cursor. Use next_cursor from the same project, query, filters, and read route, or start again without --cursor on a current server."
             .to_string(),
     )
 }
 
-fn validate_robot_search_window(limit: usize, cursor: Option<&str>) -> Result<(), CliError> {
-    use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
+fn validate_robot_search_limit(limit: usize) -> Result<(), CliError> {
     if !(1..=1000).contains(&limit) {
         return Err(CliError::InvalidArgument(
             "search --limit must be between 1 and 1000".to_string(),
         ));
     }
+    Ok(())
+}
+
+fn validate_robot_search_window(limit: usize, cursor: Option<&str>) -> Result<(), CliError> {
+    use mcp_agent_mail_db::search_planner::MessageSearchCursorScope;
+    validate_robot_search_limit(limit)?;
     if let Some(cursor) = cursor
         && !MessageSearchCursorScope::accepts_syntax(cursor)
-        && SearchCursor::decode(cursor).is_none()
     {
         return Err(invalid_robot_search_cursor());
     }
@@ -8221,7 +7573,6 @@ fn search_via_server(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<Option<(crate::context::ResolvedProject, SearchData)>, CliError> {
-    use mcp_agent_mail_db::search_planner::MessageSearchCursorScope;
     validate_robot_search_window(limit, cursor)?;
     let recipient_kind = parse_search_recipient_kind(recipient_kind)?;
     if !selection.permits_automatic_read(config) {
@@ -8244,7 +7595,7 @@ fn search_via_server(
         arguments["importance"] = importance.into();
     }
     if let Some(since) = since.map(str::trim).filter(|value| !value.is_empty()) {
-        // The relative forms the direct path accepts, sent as an instant.
+        // Normalize the absolute timestamp forms accepted by the direct path.
         arguments["since"] =
             mcp_agent_mail_core::timestamps::micros_to_iso(parse_since_micros(since)?).into();
     }
@@ -8254,13 +7605,16 @@ fn search_via_server(
         else {
             return Ok(None);
         };
-        if cursor.is_some_and(MessageSearchCursorScope::accepts_syntax)
-            && !session.supports_search_cursor_scope()
-        {
-            return Err(CliError::InvalidArgument(
-                "the running server cannot resume this search cursor. Start again without --cursor."
-                    .to_string(),
-            ));
+        if !session.supports_search_cursor_scope() {
+            if cursor.is_some() {
+                return Err(CliError::InvalidArgument(
+                    "the running server cannot resume this search cursor. Start again without --cursor."
+                        .to_string(),
+                ));
+            }
+            // Older daemons can emit a first-page cursor this client cannot
+            // resume. Start on the private-snapshot route instead.
+            return Ok(None);
         }
         if !selection.supported_by(&session)
             || (recipient_kind.is_some() && !session.supports_search_recipient_kind())
@@ -8348,6 +7702,43 @@ fn search_data_from_server_response(
     })
 }
 
+/// Parse the request once consistently for snapshot cursor identity and search.
+/// The cursor here is an internal backend position, already scope-checked by
+/// the public command before any search or persistent-index refresh.
+fn robot_search_query(
+    project_id: i64,
+    query: &str,
+    importance_filter: Option<&str>,
+    since: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<mcp_agent_mail_db::search_planner::SearchQuery, CliError> {
+    use mcp_agent_mail_db::search_planner::{Importance, SearchCursor, SearchQuery, TimeRange};
+
+    if cursor.is_some_and(|token| SearchCursor::decode(token).is_none()) {
+        return Err(invalid_robot_search_cursor());
+    }
+    let mut search_query = SearchQuery::messages(query.trim(), project_id);
+    search_query.explain = true;
+    search_query.cursor = cursor.map(str::to_string);
+    if let Some(list) = importance_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        for imp in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(parsed) = Importance::parse(imp) else {
+                return Err(CliError::InvalidArgument(format!(
+                    "invalid importance filter: {imp}"
+                )));
+            };
+            search_query.importance.push(parsed);
+        }
+    }
+    if let Some(since) = since.map(str::trim).filter(|s| !s.is_empty()) {
+        search_query.time_range = TimeRange {
+            min_ts: Some(parse_since_micros(since)?),
+            max_ts: None,
+        };
+    }
+    Ok(search_query)
+}
+
 fn build_search(
     conn: &DbConn,
     pool: &mcp_agent_mail_db::DbPool,
@@ -8359,7 +7750,7 @@ fn build_search(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<SearchData, CliError> {
-    validate_robot_search_window(limit, cursor)?;
+    validate_robot_search_limit(limit)?;
     let raw_query = query.trim();
     if raw_query.is_empty() {
         return Ok(SearchData {
@@ -8389,31 +7780,7 @@ fn build_search(
     }
 
     let now_us = mcp_agent_mail_db::now_micros();
-    let mut search_query =
-        mcp_agent_mail_db::search_planner::SearchQuery::messages(raw_query.to_string(), project_id);
-    search_query.explain = true;
-    search_query.cursor = cursor.map(str::to_string);
-
-    // A comma-separated list, as the server-routed search accepts.
-    if let Some(list) = importance_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        for imp in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let Some(parsed) = mcp_agent_mail_db::search_planner::Importance::parse(imp) else {
-                return Err(CliError::InvalidArgument(format!(
-                    "invalid importance filter: {imp}"
-                )));
-            };
-            search_query.importance.push(parsed);
-        }
-    }
-
-    if let Some(since_str) = since.map(str::trim).filter(|s| !s.is_empty()) {
-        let since_us = parse_since_micros(since_str)?;
-        search_query.time_range = mcp_agent_mail_db::search_planner::TimeRange {
-            min_ts: Some(since_us),
-            max_ts: None,
-        };
-    }
-
+    let search_query = robot_search_query(project_id, raw_query, importance_filter, since, cursor)?;
     let recipient_kind = parse_search_recipient_kind(kind_filter)?;
     let plan_diagnostic =
         mcp_agent_mail_db::query_plan_diagnostics::search_fallback_plan_diagnostic(
@@ -10171,90 +9538,18 @@ fn build_reservations_from_records(
     ))
 }
 
-fn build_reservations_with_snapshot_cache(
-    conn: &DbConn,
-    project_id: i64,
-    project_slug: &str,
-    agent: Option<(i64, String)>,
-    show_all: bool,
-    conflicts_only: bool,
-    expiring_minutes: Option<u32>,
-) -> Result<(ReservationsData, Vec<String>), CliError> {
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => generation,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot reservations snapshot generation unavailable; falling back to live build"
-            );
-            return build_reservations(
-                conn,
-                project_id,
-                project_slug,
-                agent,
-                show_all,
-                conflicts_only,
-                expiring_minutes,
-            );
-        }
-    };
-    let key = RobotReservationsSnapshotKey {
-        db_identity,
-        project_id,
-        project_slug: project_slug.to_string(),
-        agent_id: agent.as_ref().map(|(id, _)| *id),
-        agent_name: agent.as_ref().map(|(_, name)| name.clone()),
-        show_all,
-        conflicts_only,
-        expiring_minutes,
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_reservations_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        return Ok((entry.data.clone(), entry.actions.clone()));
-    }
-
-    let (data, actions) = build_reservations(
-        conn,
-        project_id,
-        project_slug,
-        agent,
-        show_all,
-        conflicts_only,
-        expiring_minutes,
-    )?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotReservationsSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            data: data.clone(),
-            actions: actions.clone(),
-        },
-    );
-    Ok((data, actions))
-}
-
 fn resolve_server_reservation_agent(
     read: &crate::reservation_read::ServerReservationRead,
-    explicit_flag: Option<&str>,
+    selected: Option<&str>,
+    explicit: bool,
 ) -> Result<Option<String>, CliError> {
-    let Some(name) = resolved_agent_flag_or_env(explicit_flag) else {
+    let Some(name) = selected else {
         return Ok(None);
     };
     let mut matching = read
         .agent_names
         .iter()
-        .filter(|candidate| candidate.eq_ignore_ascii_case(&name));
+        .filter(|candidate| candidate.eq_ignore_ascii_case(name));
     let first = matching.next();
     if matching.next().is_some() {
         return Err(CliError::InvalidArgument(format!(
@@ -10263,7 +9558,7 @@ fn resolve_server_reservation_agent(
     }
     match first {
         Some(canonical) => Ok(Some(canonical.clone())),
-        None if explicit_flag.is_none() => Ok(None),
+        None if !explicit => Ok(None),
         None => Err(CliError::InvalidArgument(format!(
             "agent not found in server project roster: {name}"
         ))),
@@ -11065,6 +10360,151 @@ fn timeline_source_matches(filter: Option<&str>, source: &str) -> bool {
     filter.is_none_or(|filter| filter.eq_ignore_ascii_case(source))
 }
 
+fn invalid_server_timeline(detail: &str) -> CliError {
+    CliError::Other(format!(
+        "invalid server timeline: {detail}; refusing incomplete or unverified events"
+    ))
+}
+
+fn timeline_events_from_snapshot(
+    payload: serde_json::Value,
+    project: &crate::context::ResolvedProject,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<Vec<TimelineEvent>, CliError> {
+    use mcp_agent_mail_db::sync::{
+        PROJECT_TIMELINE_MAX_BYTES, PROJECT_TIMELINE_MAX_EVENTS, ProjectTimelineEventDetail,
+        ProjectTimelineSnapshot,
+    };
+    if payload.to_string().len() > PROJECT_TIMELINE_MAX_BYTES {
+        return Err(invalid_server_timeline("snapshot exceeds its byte bound"));
+    }
+    let snapshot: ProjectTimelineSnapshot = serde_json::from_value(payload)
+        .map_err(|_| invalid_server_timeline("missing or invalid snapshot fields"))?;
+    if snapshot.project.id != project.id
+        || snapshot.project.slug != project.slug
+        || snapshot.project.human_key != project.human_key
+        || snapshot.project.created_at != project.created_at
+    {
+        return Err(invalid_server_timeline("project identity mismatch"));
+    }
+    if snapshot.schema_version != 1
+        || !snapshot.complete
+        || snapshot.captured_ts <= 0
+        || snapshot.since_ts != since_ts
+        || snapshot.kind.as_deref() != kind
+        || snapshot.source.as_deref() != source
+        || snapshot.event_count != snapshot.events.len()
+        || snapshot.event_count > PROJECT_TIMELINE_MAX_EVENTS
+    {
+        return Err(invalid_server_timeline(
+            "request filters, completeness marker, or event count mismatch",
+        ));
+    }
+    let mut identities = HashSet::new();
+    let mut previous_ts = None;
+    let mut events = Vec::with_capacity(snapshot.events.len());
+    for event in snapshot.events {
+        let event_kind = event.detail.kind();
+        let released = matches!(
+            event.detail,
+            ProjectTimelineEventDetail::Reservation { released: true, .. }
+        );
+        if event.id <= 0
+            || event.project_id != project.id
+            || event.timestamp <= since_ts
+            || previous_ts.is_some_and(|previous| previous > event.timestamp)
+            || kind.is_some_and(|kind| kind != event_kind)
+            || !timeline_source_matches(source, &event.source)
+            || !identities.insert((event_kind, event.id, released))
+        {
+            return Err(invalid_server_timeline(
+                "event identity, scope, ordering, or filter mismatch",
+            ));
+        }
+        previous_ts = Some(event.timestamp);
+        let summary = match event.detail {
+            ProjectTimelineEventDetail::Message {
+                subject,
+                importance,
+            } => format!(
+                "#{} [{importance}] {}: {}",
+                event.id,
+                event.source,
+                truncate_str(&subject, 60)
+            ),
+            ProjectTimelineEventDetail::Reservation {
+                path_pattern,
+                released,
+            } => format!(
+                "{} {} {path_pattern}",
+                event.source,
+                if released { "released" } else { "reserved" }
+            ),
+            ProjectTimelineEventDetail::Agent { program } => {
+                format!("{} registered ({program})", event.source)
+            }
+        };
+        events.push(TimelineEvent {
+            seq: events.len() + 1,
+            timestamp: mcp_agent_mail_db::micros_to_iso(event.timestamp),
+            kind: event_kind.to_string(),
+            summary,
+            source: event.source,
+        });
+    }
+    Ok(events)
+}
+
+/// Use the live daemon's admitted read pool when it advertises a complete
+/// timeline contract. Unsupported/unavailable daemons keep the existing local
+/// route; failures after authority selection never trigger a second DB open.
+fn timeline_via_server(
+    config: &mcp_agent_mail_core::Config,
+    selection: &crate::message_read::ProjectSelection,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<Option<(crate::context::ResolvedProject, Vec<TimelineEvent>)>, CliError> {
+    let kind = parse_timeline_kind(kind)?;
+    let source = source.map(str::trim).filter(|source| !source.is_empty());
+    if !selection.permits_automatic_read(config) {
+        return Ok(None);
+    }
+    crate::context::run_async(async {
+        let Some(session) =
+            crate::reservation_read::ServerResourceSession::for_local_mailbox(config).await?
+        else {
+            return Ok(None);
+        };
+        if !session.supports_timeline_snapshot() || !selection.supported_by(&session) {
+            return Ok(None);
+        }
+        let (project_uri, project) =
+            crate::message_read::project_before(&session, selection).await?;
+        let encode = crate::reservation_read::encode_resource_component;
+        let mut uri = format!(
+            "resource://project/{}?timeline=true&since_ts={since_ts}",
+            encode(&project.slug)
+        );
+        if let Some(kind) = kind.as_deref() {
+            uri.push_str("&kind=");
+            uri.push_str(&encode(kind));
+        }
+        if let Some(source) = source {
+            uri.push_str("&source=");
+            uri.push_str(&encode(source));
+        }
+        let payload = session.read(&uri).await?;
+        let events =
+            timeline_events_from_snapshot(payload, &project, since_ts, kind.as_deref(), source)?;
+        crate::message_read::project_after(&session, &project_uri, selection, &project).await?;
+        session.verify_local_mailbox(config).await?;
+        Ok(Some((project, events)))
+    })
+}
+
 fn build_timeline(
     conn: &DbConn,
     project_id: i64,
@@ -11379,54 +10819,6 @@ fn build_overview(conn: &DbConn) -> Result<Vec<OverviewProject>, CliError> {
         });
     }
 
-    Ok(projects)
-}
-
-fn build_overview_with_snapshot_cache(
-    conn: &DbConn,
-    mut phase: Option<&mut TailLatencyPhaseRecorder>,
-) -> Result<Vec<OverviewProject>, CliError> {
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_overview_snapshot_generation(conn) {
-        Ok(generation) => {
-            mark_tail_latency_phase(&mut phase, "snapshot_generation");
-            generation
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot overview snapshot generation unavailable; falling back to live build"
-            );
-            mark_tail_latency_phase(&mut phase, "snapshot_cache_unavailable");
-            return build_overview(conn);
-        }
-    };
-    let key = RobotOverviewSnapshotKey { db_identity };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_overview_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_hit");
-        return Ok(entry.projects.clone());
-    }
-
-    mark_tail_latency_phase(&mut phase, "snapshot_cache_miss");
-    let projects = build_overview(conn)?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotOverviewSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            projects: projects.clone(),
-        },
-    );
     Ok(projects)
 }
 
@@ -12328,82 +11720,6 @@ fn build_agents_with_health(
         .filter(|pending| pending.row.health.is_some() || threshold.is_none())
         .map(|pending| pending.row)
         .collect())
-}
-
-fn build_agents_with_snapshot_cache(
-    conn: &DbConn,
-    project_id: i64,
-    active_only: bool,
-    sort_field: Option<&str>,
-    health_target: Option<&str>,
-    threshold: Option<AgentHealthGrade>,
-) -> Result<Vec<AgentRow>, CliError> {
-    if health_target.is_some() || threshold.is_some() || sort_field == Some("health") {
-        return build_agents_with_health(
-            conn,
-            project_id,
-            active_only,
-            sort_field,
-            health_target,
-            threshold,
-        );
-    }
-
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => generation,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot agents snapshot generation unavailable; falling back to live build"
-            );
-            return build_agents_with_health(
-                conn,
-                project_id,
-                active_only,
-                sort_field,
-                health_target,
-                threshold,
-            );
-        }
-    };
-    let key = RobotAgentsSnapshotKey {
-        db_identity,
-        project_id,
-        active_only,
-        sort_field: sort_field.map(str::to_string),
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_agents_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        return Ok(entry.agents.clone());
-    }
-
-    let agents = build_agents_with_health(
-        conn,
-        project_id,
-        active_only,
-        sort_field,
-        health_target,
-        None,
-    )?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotAgentsSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            agents: agents.clone(),
-        },
-    );
-    Ok(agents)
 }
 
 #[derive(Debug, Clone)]
@@ -13398,45 +12714,6 @@ fn build_projects(conn: &DbConn) -> Result<Vec<ProjectRow>, CliError> {
     Ok(projects)
 }
 
-fn build_projects_with_snapshot_cache(conn: &DbConn) -> Result<Vec<ProjectRow>, CliError> {
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_overview_snapshot_generation(conn) {
-        Ok(generation) => generation,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot projects snapshot generation unavailable; falling back to live build"
-            );
-            return build_projects(conn);
-        }
-    };
-    let key = RobotProjectsSnapshotKey { db_identity };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_projects_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        return Ok(entry.projects.clone());
-    }
-
-    let projects = build_projects(conn)?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotProjectsSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            projects: projects.clone(),
-        },
-    );
-    Ok(projects)
-}
-
 // ── Navigate command implementation ──────────────────────────────────────────
 
 /// Resolved navigate data - wraps whatever resource was requested.
@@ -13927,6 +13204,7 @@ fn build_navigate_server_reservations(
         &mcp_agent_mail_core::Config::from_env(),
         &project_key,
         active_only,
+        None,
     )?;
     // A URI must not silently override a conflicting explicit/environment
     // project selector. Both slug and canonical human key can name the same
@@ -14712,7 +13990,7 @@ fn build_local_atc_fallback_snapshot(
                 .experiences_open_by_stratum
                 .values()
                 .copied()
-                .sum::<u64>() as usize,
+                .fold(0_u64, u64::saturating_add) as usize,
             experiences_resolved: observability
                 .experiences_resolved_by_outcome
                 .get("resolved")
@@ -14725,6 +14003,27 @@ fn build_local_atc_fallback_snapshot(
         },
         reservation_conflicts,
     ))
+}
+
+// Treat persisted labels as untrusted even when the rollup was produced by
+// an older engine. Decode using the same enum vocabulary as the writer.
+fn atc_rollup_label(raw: &str) -> &str {
+    use mcp_agent_mail_core::{EffectKind, ExperienceSubsystem};
+    use serde::de::value::{Error, StrDeserializer};
+
+    let mut parts = raw.split(':');
+    let (Some(subsystem), Some(effect), Some("0" | "1" | "2"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return "unknown";
+    };
+    if ExperienceSubsystem::deserialize(StrDeserializer::<Error>::new(subsystem)).is_ok()
+        && EffectKind::deserialize(StrDeserializer::<Error>::new(effect)).is_ok()
+    {
+        raw
+    } else {
+        "unknown"
+    }
 }
 
 fn atc_rollup_observability_from_conn(
@@ -14760,7 +14059,10 @@ fn atc_rollup_observability_from_conn(
         let resolved = row.get_named::<i64>("resolved_count").unwrap_or(0).max(0) as u64;
         let censored = row.get_named::<i64>("censored_count").unwrap_or(0).max(0) as u64;
         let expired = row.get_named::<i64>("expired_count").unwrap_or(0).max(0) as u64;
-        let open = total.saturating_sub(resolved + censored + expired);
+        let open = total
+            .saturating_sub(resolved)
+            .saturating_sub(censored)
+            .saturating_sub(expired);
 
         observability.experiences_written_total = observability
             .experiences_written_total
@@ -14769,10 +14071,12 @@ fn atc_rollup_observability_from_conn(
         censored_total = censored_total.saturating_add(censored);
         expired_total = expired_total.saturating_add(expired);
 
-        if open > 0 && !stratum_key.is_empty() {
-            observability
+        if open > 0 {
+            let count = observability
                 .experiences_open_by_stratum
-                .insert(stratum_key, open);
+                .entry(atc_rollup_label(&stratum_key).to_owned())
+                .or_default();
+            *count = count.saturating_add(open);
         }
     }
 
@@ -14814,46 +14118,65 @@ fn atc_privacy_identifier_hash(value: &str) -> String {
 }
 
 fn atc_privacy_retention_windows() -> Vec<AtcPrivacyRetentionWindow> {
+    use mcp_agent_mail_core::atc_retention as policy;
+
     vec![
         AtcPrivacyRetentionWindow {
             artifact: "open_experience_rows",
-            sqlite_ttl_days: Some(30),
+            sqlite_ttl_days: Some(policy::OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS),
+            summary_required_after_days: None,
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "scheduled_age_sweep",
         },
         AtcPrivacyRetentionWindow {
             artifact: "resolved_experience_rows",
-            sqlite_ttl_days: Some(365),
+            sqlite_ttl_days: Some(policy::RESOLVED_EXPERIENCE_DROP_AFTER_DAYS),
+            summary_required_after_days: Some(policy::RESOLVED_EXPERIENCE_FULL_FIDELITY_DAYS),
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "witnessed_age_compaction",
         },
         AtcPrivacyRetentionWindow {
             artifact: "experience_rollups",
-            sqlite_ttl_days: Some(730),
+            sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: Some(policy::ROLLUP_LIVE_DAYS),
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "aggregate_only",
         },
         AtcPrivacyRetentionWindow {
             artifact: "evidence_ledger_entries",
-            sqlite_ttl_days: Some(30),
+            sqlite_ttl_days: None,
+            summary_required_after_days: Some(policy::EVIDENCE_LEDGER_DROP_AFTER_DAYS),
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "bounded_debug_tail",
+            enforced_by: "pending_summary_witness",
         },
         AtcPrivacyRetentionWindow {
             artifact: "transparency_cards",
-            sqlite_ttl_days: Some(365),
+            sqlite_ttl_days: None,
+            summary_required_after_days: policy::retention_rule(
+                policy::LearningArtifactKind::TransparencyCards,
+            )
+            .and_then(|rule| rule.drop_after_days),
+            minimum_discoverable_days: None,
             git_archive: "never_folded",
-            enforced_by: "batched_audit",
+            enforced_by: "pending_summary_witness",
         },
         AtcPrivacyRetentionWindow {
             artifact: "audit_summaries",
-            sqlite_ttl_days: Some(730),
+            sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: Some(policy::ARCHIVE_DISCOVERABILITY_MIN_DAYS),
             git_archive: "archived",
             enforced_by: "aggregated_only",
         },
         AtcPrivacyRetentionWindow {
             artifact: "feature_vectors",
             sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: None,
             git_archive: "never",
             enforced_by: "parent_denylist",
         },
@@ -14904,7 +14227,7 @@ fn atc_privacy_redaction_options() -> Vec<AtcPrivacyRedactionOption> {
         },
         AtcPrivacyRedactionOption {
             action: "redact_category_d_payloads",
-            target_rows: "redaction_candidate_rows",
+            target_rows: "category_d_payload_rows",
             effect: "remove Category D payload columns before wider rollout",
         },
         AtcPrivacyRedactionOption {
@@ -14932,11 +14255,13 @@ fn atc_privacy_report_unavailable() -> AtcPrivacyReportData {
             redacted_due_to_secret_rows: 0,
             legacy_unclassified_rows: 0,
             redaction_candidate_rows: 0,
+            category_d_payload_rows: 0,
         },
         privacy_classifications: std::collections::BTreeMap::new(),
         projects: Vec::new(),
         strata: Vec::new(),
         retention_windows: atc_privacy_retention_windows(),
+        retention_debt: None,
         redaction_options: atc_privacy_redaction_options(),
         schema_classification_summary: atc_privacy_schema_classification_summary(),
         safety_notes: vec![
@@ -14950,15 +14275,86 @@ fn atc_privacy_count(row: &sqlmodel_core::Row, name: &str) -> u64 {
     row.get_named::<i64>(name).unwrap_or(0).max(0) as u64
 }
 
+// Read the backlog even before the first scheduled pass. A missing cursor
+// means no committed progress, never a successful sweep with zero work.
+fn atc_retention_debt(
+    conn: &mcp_agent_mail_db::CanonicalDbConn,
+    now: i64,
+) -> Result<AtcRetentionDebt, CliError> {
+    use mcp_agent_mail_core::atc_retention as policy;
+
+    let cutoff = |days: u16| Value::BigInt(now.saturating_sub(i64::from(days) * 86_400_000_000));
+    let rows = conn
+        .query_sync(
+            "SELECT
+             COUNT(CASE WHEN state IN ('open','executed','planned','dispatched')
+                         AND created_ts <= ? THEN 1 END) AS stale,
+             COUNT(CASE WHEN state IN ('open','executed','planned','dispatched')
+                         AND created_ts <= ? THEN 1 END) AS overdue,
+             COUNT(CASE WHEN state IN ('resolved','censored','expired')
+                         AND resolved_ts <= ? THEN 1 END) AS past_drop,
+             EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                    AND name='atc_retention_progress') AS has_cursor
+             FROM atc_experiences",
+            &[
+                cutoff(policy::OPEN_EXPERIENCE_STALE_AFTER_DAYS),
+                cutoff(policy::OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS),
+                cutoff(policy::RESOLVED_EXPERIENCE_DROP_AFTER_DAYS),
+            ],
+        )
+        .map_err(|_| CliError::Other("ATC retention inventory unavailable".into()))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| CliError::Other("ATC retention inventory missing".into()))?;
+    let progress = if atc_privacy_count(row, "has_cursor") == 0 {
+        None
+    } else {
+        let stored = conn
+            .query_sync(
+                "SELECT last_success_ts, cutoff_ts, cursor_ts, expired_total,
+                        summarized_total, compacted_total, held_in_pass
+                 FROM atc_retention_progress WHERE singleton=1",
+                &[],
+            )
+            .map_err(|_| CliError::Other("ATC retention progress unavailable".into()))?;
+        let cursor = stored
+            .first()
+            .ok_or_else(|| CliError::Other("ATC retention cursor missing".into()))?;
+        let number = |key| {
+            cursor
+                .get_named::<i64>(key)
+                .map_err(|_| CliError::Other("Invalid ATC retention cursor".into()))
+        };
+        let count = |key| {
+            u64::try_from(number(key)?)
+                .map_err(|_| CliError::Other("Invalid ATC retention count".into()))
+        };
+        Some(AtcAgeProgress {
+            last_success_ts_micros: number("last_success_ts")?,
+            cutoff_ts_micros: number("cutoff_ts")?,
+            more: number("cursor_ts")? != i64::MIN,
+            expired_total: count("expired_total")?,
+            summarized_total: count("summarized_total")?,
+            compacted_total: count("compacted_total")?,
+            held_in_pass: count("held_in_pass")?,
+        })
+    };
+    Ok(AtcRetentionDebt {
+        stale_open_rows: atc_privacy_count(row, "stale"),
+        open_past_terminalization: atc_privacy_count(row, "overdue"),
+        terminal_past_drop: atc_privacy_count(row, "past_drop"),
+        progress,
+    })
+}
+
 fn atc_privacy_report_from_conn(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
 ) -> Result<AtcPrivacyReportData, CliError> {
+    // Rows of these two classes had their content checked before it was
+    // stored; any other row needs a look, whether it holds a payload or not.
     let candidate_sql = "CASE WHEN \
         contained_suspected_secret = 1 \
-        OR privacy_classification IN ('legacy_unclassified', 'redacted_due_to_secret') \
-        OR NULLIF(TRIM(COALESCE(evidence_summary, '')), '') IS NOT NULL \
-        OR NULLIF(TRIM(COALESCE(outcome_json, '')), '') IS NOT NULL \
-        OR NULLIF(TRIM(COALESCE(context_json, '')), '') IS NOT NULL \
+        OR privacy_classification NOT IN ('metadata_only', 'derived_pseudonymous') \
         THEN 1 ELSE 0 END";
 
     let totals_rows = match conn.query_sync(
@@ -14972,7 +14368,11 @@ fn atc_privacy_report_from_conn(
                 SUM(CASE WHEN contained_suspected_secret = 1 THEN 1 ELSE 0 END) AS suspected_secret_rows, \
                 SUM(CASE WHEN privacy_classification = 'redacted_due_to_secret' THEN 1 ELSE 0 END) AS redacted_due_to_secret_rows, \
                 SUM(CASE WHEN privacy_classification = 'legacy_unclassified' THEN 1 ELSE 0 END) AS legacy_unclassified_rows, \
-                SUM({candidate_sql}) AS redaction_candidate_rows \
+                SUM({candidate_sql}) AS redaction_candidate_rows, \
+                SUM(CASE WHEN TRIM(COALESCE(evidence_summary, '')) <> '' \
+                    OR TRIM(COALESCE(outcome_json, '')) <> '' \
+                    OR TRIM(COALESCE(context_json, '')) <> '' \
+                    THEN 1 ELSE 0 END) AS category_d_payload_rows \
              FROM atc_experiences"
         ),
         &[],
@@ -15002,6 +14402,7 @@ fn atc_privacy_report_from_conn(
             redacted_due_to_secret_rows: atc_privacy_count(row, "redacted_due_to_secret_rows"),
             legacy_unclassified_rows: atc_privacy_count(row, "legacy_unclassified_rows"),
             redaction_candidate_rows: atc_privacy_count(row, "redaction_candidate_rows"),
+            category_d_payload_rows: atc_privacy_count(row, "category_d_payload_rows"),
         }
     } else {
         AtcPrivacyTotals {
@@ -15014,22 +14415,24 @@ fn atc_privacy_report_from_conn(
             redacted_due_to_secret_rows: 0,
             legacy_unclassified_rows: 0,
             redaction_candidate_rows: 0,
+            category_d_payload_rows: 0,
         }
     };
 
     let classification_rows = conn
         .query_sync(
-            "SELECT privacy_classification, COUNT(*) AS row_count \
+            "SELECT CASE WHEN privacy_classification IN ('legacy_unclassified', 'metadata_only', \
+                'derived_pseudonymous', 'redacted_due_to_secret') THEN privacy_classification \
+                ELSE 'unknown' END AS class, COUNT(*) AS row_count \
              FROM atc_experiences \
-             GROUP BY privacy_classification \
-             ORDER BY privacy_classification",
+             GROUP BY class ORDER BY class",
             &[],
         )
         .map_err(|error| CliError::Other(format!("ATC privacy class query failed: {error}")))?;
     let mut privacy_classifications = std::collections::BTreeMap::new();
     for row in &classification_rows {
         let class: String = row
-            .get_named("privacy_classification")
+            .get_named("class")
             .unwrap_or_else(|_| "unknown".to_string());
         privacy_classifications.insert(class, atc_privacy_count(row, "row_count"));
     }
@@ -15066,9 +14469,12 @@ fn atc_privacy_report_from_conn(
         .query_sync(
             &format!(
                 "SELECT \
-                    COALESCE(subsystem, 'unknown') || ':' || \
-                    COALESCE(effect_kind, 'unknown') || ':' || \
-                    COALESCE(state, 'unknown') AS stratum, \
+                    CASE WHEN subsystem IN ('liveness','conflict','load_routing','synthesis','calibration') \
+                         THEN subsystem ELSE 'unknown' END || ':' || \
+                    CASE WHEN effect_kind IN ('advisory','probe','release','force_reservation', \
+                         'routing_suggestion','backpressure','no_action') THEN effect_kind ELSE 'unknown' END || ':' || \
+                    CASE WHEN state IN ('planned','dispatched','executed','failed','throttled','suppressed', \
+                         'skipped','open','resolved','censored','expired') THEN state ELSE 'unknown' END AS stratum, \
                     COUNT(*) AS total_rows, \
                     SUM(CASE WHEN contained_suspected_secret = 1 THEN 1 ELSE 0 END) AS suspected_secret_rows, \
                     SUM({candidate_sql}) AS redaction_candidate_rows \
@@ -15101,6 +14507,9 @@ fn atc_privacy_report_from_conn(
         projects,
         strata,
         retention_windows: atc_privacy_retention_windows(),
+        retention_debt: atc_retention_debt(conn, mcp_agent_mail_db::now_micros())
+            .inspect_err(|_| tracing::warn!("ATC retention inventory unavailable"))
+            .ok(),
         redaction_options: atc_privacy_redaction_options(),
         schema_classification_summary: atc_privacy_schema_classification_summary(),
         safety_notes: vec![
@@ -15281,6 +14690,7 @@ fn atc_execution_data(
             policy_id: execution.policy_id,
             execution_mode: execution.execution_mode,
             status: execution.status,
+            status_detail: execution.status_detail,
             message: execution.message,
         })
         .collect()
@@ -15374,7 +14784,7 @@ fn atc_open_total_for_filter(snapshot: &AtcRobotSnapshot, stratum_filter: Option
         .iter()
         .filter(|(stratum, _)| atc_stratum_matches(stratum, stratum_filter))
         .map(|(_, count)| *count)
-        .sum()
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn atc_summary_data(
@@ -15779,7 +15189,8 @@ fn build_navigate_tooling(
                         "locks": [],
                     })
                 });
-            let data = build_navigate_tooling_locks_data(lock_info);
+            let data =
+                serde_json::json!(mcp_agent_mail_tools::tooling_locks_from_status(&lock_info));
             ("tooling/locks".to_string(), data)
         }
         ["tooling", "capabilities", agent_name] => (
@@ -16372,7 +15783,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
 
                     let agent_name = scope.agent.as_ref().map(|(_, n)| n.clone());
                     let agent = scope.agent.clone();
-                    let (mut data, mut actions) = build_status_with_snapshot_cache(
+                    let (mut data, mut actions) = build_status_in_snapshot(
                         scope.conn(),
                         scope.project_id,
                         &scope.project_slug,
@@ -16880,10 +16291,32 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             })?;
             let (project_id, project_slug) =
                 resolve_project(read_db.conn(), args.project.as_deref())?;
-            let cursor_scope =
-                MessageSearchCursorScope::snapshot(project_id, read_db._source.reported_path());
-            // Unscoped tokens may be sent to an older live server. The local
-            // snapshot cannot continue a page from that server or another source.
+            let cursor_query = robot_search_query(
+                project_id,
+                &query,
+                importance.as_deref(),
+                since.as_deref(),
+                None,
+            )?;
+            let recipient_kind = parse_search_recipient_kind(kind.as_deref())?;
+            let snapshot_kind = match read_db._source.kind {
+                crate::CanonicalSnapshotSourceKind::LiveSqlite => "live_sqlite",
+                crate::CanonicalSnapshotSourceKind::LiveSnapshot => "live_snapshot",
+                crate::CanonicalSnapshotSourceKind::StagedFamilyCopy => "staged_family_copy",
+                crate::CanonicalSnapshotSourceKind::ArchiveSnapshot => "archive_snapshot",
+            };
+            let cursor_scope = MessageSearchCursorScope::snapshot(
+                project_id,
+                &project_slug,
+                read_db._source.reported_path(),
+                read_db.pool().storage_root(),
+                snapshot_kind,
+                &cursor_query,
+                recipient_kind.as_deref(),
+            );
+            // Bind the original mailbox and authority across snapshot recreation.
+            // A resolved slug prevents a reused legacy numeric ID from accepting
+            // another project's continuation. ID changes require a fresh search.
             let cursor = cursor
                 .as_deref()
                 .map(|token| {
@@ -16973,6 +16406,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             server,
         } => {
             let agent_flag = agent_override.as_deref().or(args.agent.as_deref());
+            let selected = resolved_agent_flag_or_env(agent_flag);
             let config = mcp_agent_mail_core::Config::from_env();
             let server_read = if server {
                 let project_key = robot_server_project_key(args.project.as_deref())?;
@@ -16980,17 +16414,23 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     &config,
                     &project_key,
                     true,
+                    selected.as_deref(),
                 )?)
             } else {
                 crate::reservation_read::try_read_local_mailbox(
                     &config,
                     &automatic_robot_project_selection(args.project.as_deref())?,
                     true,
+                    selected.as_deref(),
                 )?
             };
             let (data, actions, project_slug, read_attestation) =
                 if let Some(mut read) = server_read {
-                    let agent = resolve_server_reservation_agent(&read, agent_flag)?;
+                    let agent = resolve_server_reservation_agent(
+                        &read,
+                        selected.as_deref(),
+                        agent_flag.is_some(),
+                    )?;
                     let my_reservation_ids: HashSet<i64> = read
                         .reservations
                         .iter()
@@ -17023,7 +16463,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     let read_attestation = reservation_read_attestation(&config);
                     let scope = resolve_robot_scope(args.project.as_deref(), agent_flag)
                         .map_err(crate::reservation_server_read_error)?;
-                    let (data, actions) = build_reservations_with_snapshot_cache(
+                    let (data, actions) = build_reservations(
                         scope.conn(),
                         scope.project_id,
                         &scope.project_slug,
@@ -17335,6 +16775,21 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 )
             };
 
+            // A stopped daemon (or one predating repair inventories) cannot
+            // report earlier retirements. Check the configured archive even
+            // when SQLite and the active queue look healthy.
+            let repair_warning =
+                mcp_agent_mail_storage::commit_repair_inventory(&config.storage_root)
+                    .warning_detail();
+            if let Some(detail) = &repair_warning {
+                probes.push(HealthProbe {
+                    name: "commit_repair".into(),
+                    status: "degraded".into(),
+                    latency_ms: 0.0,
+                    detail: detail.clone(),
+                });
+            }
+
             // 2. Circuit breaker status
             let circuit_source = if server_circuits.is_some() {
                 "live server"
@@ -17629,6 +17084,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 "unhealthy"
             } else if db_file_sanity_degraded
                 || archive_db_parity_degraded
+                || repair_warning.is_some()
                 || search_index_degraded
                 || !integrity_ok
                 || !circuits_ok
@@ -17847,6 +17303,9 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     None,
                 );
             }
+            if let Some(detail) = repair_warning {
+                env = env.with_alert("warn", detail, None);
+            }
             if search_index_unhealthy {
                 env = env.with_alert(
                     "error",
@@ -17938,14 +17397,38 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             kind,
             source,
         } => {
-            let scope = resolve_robot_project_scope(args.project.as_deref())?;
-            let events = build_timeline(
-                scope.conn(),
-                scope.project_id,
-                since.as_deref(),
+            // Freeze the default 24-hour window before negotiating authority.
+            // --agent remains irrelevant: timeline is always project-scoped.
+            let since_ts = since
+                .as_deref()
+                .map(parse_since_micros)
+                .transpose()?
+                .unwrap_or_else(|| micros_ago(mcp_agent_mail_db::now_micros(), MICROS_PER_DAY));
+            let kind = parse_timeline_kind(kind.as_deref())?;
+            let source = source
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty());
+            let selection = automatic_robot_project_selection(args.project.as_deref())?;
+            let (project_slug, events) = if let Some((project, events)) = timeline_via_server(
+                &mcp_agent_mail_core::Config::get(),
+                &selection,
+                since_ts,
                 kind.as_deref(),
-                source.as_deref(),
-            )?;
+                source,
+            )? {
+                (project.slug, events)
+            } else {
+                let scope = resolve_robot_project_scope(args.project.as_deref())?;
+                let events = build_timeline(
+                    scope.conn(),
+                    scope.project_id,
+                    Some(&mcp_agent_mail_db::micros_to_iso(since_ts)),
+                    kind.as_deref(),
+                    source,
+                )?;
+                (scope.project_slug, events)
+            };
 
             #[derive(Serialize)]
             struct TimelineData {
@@ -17955,12 +17438,12 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
 
             let count = events.len();
             let mut env = RobotEnvelope::new(cmd_name, format, TimelineData { count, events });
-            env._meta.project = Some(scope.project_slug);
+            env._meta.project = Some(project_slug);
             format_output(&env, format)?
         }
         RobotSubcommand::Overview { counts } => {
             let conn = crate::open_db_sync_robot()?;
-            let projects = build_overview_with_snapshot_cache(&conn, None)?;
+            let projects = build_overview(&conn)?;
             let project_count = projects.len();
 
             if counts {
@@ -18063,7 +17546,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             if (health.is_some() || threshold.is_some()) && sort.is_none() {
                 sort = Some("health".to_string());
             }
-            let agents = build_agents_with_snapshot_cache(
+            let agents = build_agents_with_health(
                 scope.conn(),
                 scope.project_id,
                 active,
@@ -18138,7 +17621,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
         }
         RobotSubcommand::Projects => {
             let conn = crate::open_db_sync_robot()?;
-            let projects = build_projects_with_snapshot_cache(&conn)?;
+            let projects = build_projects(&conn)?;
 
             #[derive(Serialize)]
             struct ProjectsData {
@@ -18661,6 +18144,59 @@ mod tests {
         );
     }
 
+    /// A record from a newer version stops the replay of its whole journal.
+    /// The queue behind it must not read as empty.
+    #[test]
+    fn build_queued_intents_lists_a_journal_that_cannot_be_read() {
+        use mcp_agent_mail_tools::degraded_intents as di;
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = queued_intents_test_config(tmp.path());
+        di::append_ack_intent(
+            &config,
+            "/abs/project",
+            "BlueLake",
+            1234,
+            "acknowledge_message",
+            "database is locked",
+            None,
+        )
+        .expect("append ack intent");
+        assert_eq!(build_queued_intents_for_config(&config).len(), 1);
+
+        for (file, kind) in [
+            (di::ACK_INTENT_LOG_FILE, di::ACK_INTENT_KIND),
+            (di::RELEASE_INTENT_LOG_FILE, di::RELEASE_INTENT_KIND),
+        ] {
+            let mut journal = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(di::log_path(&config, file))
+                .expect("open journal");
+            writeln!(
+                journal,
+                "{}",
+                serde_json::json!({ "kind": kind, "schema_version": 999 })
+            )
+            .expect("append a record of a newer version");
+        }
+
+        let intents = build_queued_intents_for_config(&config);
+        let kinds: Vec<_> = intents.iter().map(|intent| intent.kind.as_str()).collect();
+        assert_eq!(kinds, ["acknowledge_message", "release_file_reservations"]);
+        for intent in &intents {
+            assert!(
+                intent.summary.starts_with("UNREADABLE journal")
+                    && intent.summary.contains("unsupported schema_version"),
+                "{}",
+                intent.summary
+            );
+            assert!(intent.replay.starts_with("none"), "{}", intent.replay);
+            assert!(intent.path.is_some());
+        }
+    }
+
     /// GH#305: a healthy supervised `am serve-http` owning its own mailbox is
     /// the normal state, not a recovery incident.
     #[test]
@@ -18749,6 +18285,37 @@ mod tests {
             scan_pending_send_intents(&config).is_empty(),
             "a discarded artifact must not appear as queued"
         );
+    }
+
+    /// A torn artifact proves nothing about its message, so it stays listed
+    /// beside the readable ones, marked as unknown.
+    #[test]
+    fn scan_pending_sends_lists_an_unreadable_artifact_as_unresolved() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = queued_intents_test_config(tmp.path());
+        let pending_dir = tmp.path().join("pending_sends");
+        std::fs::create_dir_all(&pending_dir).expect("mkdir");
+        let whole =
+            serde_json::to_vec(&pending_send_artifact_json("feedface", "x")).expect("serialize");
+        std::fs::write(pending_dir.join("feedface.json"), &whole).expect("write");
+        let torn = pending_dir.join("abadcafe.json");
+        std::fs::write(&torn, &whole[..whole.len() / 2]).expect("write torn artifact");
+
+        let intents = scan_pending_send_intents(&config);
+        assert_eq!(intents.len(), 2);
+        assert_eq!(intents[0].id, "abadcafe");
+        assert!(
+            intents[0].summary.starts_with("UNREADABLE queued message"),
+            "{}",
+            intents[0].summary
+        );
+        assert_eq!(intents[0].path, Some(torn.display().to_string()));
+        assert_eq!(intents[0].discard, None);
+        assert!(intents[1].summary.starts_with("UNSENT message"));
+
+        // A terminal receipt settles it like any other.
+        std::fs::write(pending_dir.join("abadcafe.sent.json"), b"{}").expect("write receipt");
+        assert_eq!(scan_pending_send_intents(&config).len(), 1);
     }
 
     /// A terminal receipt file is never itself mistaken for a queued artifact.
@@ -19811,6 +19378,7 @@ mod tests {
                 policy_id: Some("liveness-incumbent-r7".to_string()),
                 execution_mode: "shadow".to_string(),
                 status: "shadowed".to_string(),
+                status_detail: Some("executor".to_string()),
                 message: Some("Deadlock detected".to_string()),
             }],
             recent_actions: vec![
@@ -20262,8 +19830,11 @@ mod tests {
             data.executions
                 .as_ref()
                 .and_then(|executions| executions.first())
-                .map(|execution| execution.status.as_str()),
-            Some("shadowed")
+                .map(|execution| (
+                    execution.status.as_str(),
+                    execution.status_detail.as_deref()
+                )),
+            Some(("shadowed", Some("executor")))
         );
         assert_eq!(
             data.executions
@@ -20521,6 +20092,8 @@ mod tests {
                 subsystem TEXT,
                 effect_kind TEXT,
                 state TEXT,
+                created_ts INTEGER NOT NULL DEFAULT 1,
+                resolved_ts INTEGER,
                 evidence_summary TEXT,
                 outcome_json TEXT,
                 context_json TEXT,
@@ -20546,6 +20119,104 @@ mod tests {
         )
         .expect("seed atc_experiences");
         (temp_dir, conn)
+    }
+
+    #[test]
+    fn atc_privacy_report_rollup_fallback_counts_unknown_labels_without_echoing_them() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        conn.execute_raw(
+            "CREATE TABLE atc_experience_rollups(
+                stratum_key TEXT PRIMARY KEY, total_count INTEGER, resolved_count INTEGER,
+                censored_count INTEGER, expired_count INTEGER
+             );
+             INSERT INTO atc_experience_rollups VALUES
+             ('liveness:probe:0', 9, 2, 2, 1),
+             ('/private/project:probe:0', 5, 2, 0, 0),
+             ('liveness:private subject:1', 4, 0, 1, 1),
+             ('liveness:probe:0:extra', 2, 0, 0, 0),
+             ('liveness:probe:unknown', 1, 0, 0, 0),
+             ('', 3, 0, 0, 0)",
+        )
+        .unwrap();
+        let report = atc_rollup_observability_from_conn(&conn).unwrap();
+        assert_eq!(report.experiences_written_total, 24);
+        assert_eq!(report.experiences_resolved_total, 9);
+        assert_eq!(
+            report.experiences_open_by_stratum,
+            std::collections::BTreeMap::from([
+                ("liveness:probe:0".to_string(), 4),
+                ("unknown".to_string(), 11),
+            ])
+        );
+    }
+
+    #[test]
+    fn atc_privacy_report_bounds_labels_and_distinguishes_missing_progress() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        let before = atc_privacy_report_from_conn(&conn).unwrap();
+        let debt = before.retention_debt.unwrap();
+        assert_eq!(
+            (debt.stale_open_rows, debt.open_past_terminalization),
+            (1, 1)
+        );
+        assert!(debt.progress.is_none());
+        assert!(
+            conn.query_sync(
+                "SELECT 1 FROM sqlite_master WHERE name = 'atc_retention_progress'",
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+        );
+        conn.execute_raw(
+            "UPDATE atc_experiences SET subsystem='/private/repo', effect_kind='private text',
+                state='private subject', privacy_classification='private body' WHERE experience_id=1;
+             UPDATE atc_experiences SET resolved_ts=1 WHERE experience_id=2;
+             CREATE TABLE atc_retention_progress AS SELECT 1 AS singleton, 123 AS last_success_ts,
+                83 AS cutoff_ts, 45 AS cursor_ts, 4 AS expired_total, 2 AS summarized_total,
+                1 AS compacted_total, 3 AS held_in_pass;",
+        )
+        .unwrap();
+        let report = atc_privacy_report_from_conn(&conn).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("private"));
+        assert!(json.contains("unknown:unknown:unknown"));
+        assert_eq!(report.privacy_classifications["unknown"], 1);
+        let after = report.retention_debt.unwrap();
+        assert_eq!(after.terminal_past_drop, 1);
+        let progress = after.progress.unwrap();
+        assert_eq!(progress.last_success_ts_micros, 123);
+        assert!(progress.more);
+        assert_eq!(progress.held_in_pass, 3);
+        for window in report.retention_windows {
+            if matches!(window.artifact, "audit_summaries" | "experience_rollups") {
+                assert_eq!(window.minimum_discoverable_days, Some(730));
+                assert_eq!(window.sqlite_ttl_days, None);
+            }
+        }
+    }
+
+    #[test]
+    fn atc_privacy_report_asks_for_review_only_of_rows_that_were_not_checked() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        conn.execute_raw(
+            "INSERT INTO atc_experiences (experience_id, subsystem, effect_kind, state,
+                evidence_summary, context_json, privacy_classification)
+             VALUES (4, 'liveness', 'advisory', 'open', 'message_sent', '{\"message_id\":7}', 'metadata_only'),
+                    (5, 'liveness', 'advisory', 'open', 'message_sent', '{\"message_id\":8}', 'legacy_unclassified');
+             INSERT INTO atc_experiences (experience_id, state, contained_suspected_secret,
+                privacy_classification) VALUES (6, 'open', 1, 'metadata_only')",
+        )
+        .unwrap();
+
+        let totals = atc_privacy_report_from_conn(&conn).unwrap().totals;
+        assert_eq!(totals.total_rows, 6);
+        assert_eq!(totals.legacy_unclassified_rows, 2);
+        assert_eq!(
+            totals.redaction_candidate_rows, 4,
+            "rows 2, 3, 5 and 6; not the checked rows 1 and 4"
+        );
+        assert_eq!(totals.category_d_payload_rows, 3, "rows 2, 4 and 5");
     }
 
     #[test]
@@ -21251,7 +20922,7 @@ mod tests {
         assert_eq!(
             calls[1]["params"]["uri"],
             format!(
-                "{}&include_retired=true",
+                "{}&include_retired=true&agent=bluelake",
                 crate::message_read::project_resource_uri(&selection).unwrap()
             )
         );
@@ -21318,7 +20989,7 @@ mod tests {
         assert!(calls.iter().all(|call| call["method"] == "resources/read"));
         assert_eq!(
             calls[1]["params"]["uri"],
-            "resource://project/demo?format=json&include_retired=true"
+            "resource://project/demo?format=json&include_retired=true&agent=bluelake"
         );
         assert_eq!(calls[1]["params"]["uri"], calls[3]["params"]["uri"]);
         assert!(
@@ -23438,452 +23109,39 @@ mod tests {
     }
 
     #[test]
-    fn build_status_snapshot_cache_reuses_fresh_generation() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn newest_threads_are_found_behind_a_thread_that_fills_whole_pages() {
         let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
+        let busy = (0..600)
+            .map(|n| format!("({}, 1, 1, 'busy', 's', '', {})", 2000 + n, 1000 + n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute_raw(&format!(
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, created_ts)
+             VALUES (1000, 1, 1, 'old', 's', '', 10), (1001, 1, 1, NULL, 's', '', 20),
+                    (1002, 1, 1, '', 's', '', 30), (1003, 1, 1, '1001', 's', '', 40),
+                    (1004, 2, 1, 'elsewhere', 's', '', 9000), {busy}"
+        ))
+        .expect("seed one busy and four quiet threads");
 
-        let mut first_phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (first, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut first_phase),
-        )
-        .expect("first status build");
-        assert_eq!(first.unread, 1);
-
-        let mut second_phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (second, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut second_phase),
-        )
-        .expect("second status build");
-        assert_eq!(second.unread, 1);
-        let phase_names: Vec<String> = second_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
+        let newest = |count| newest_threads(&conn, 1, count).expect("read the newest threads");
+        assert_eq!(newest(1), ["thread-1"]);
+        assert_eq!(newest(2), ["thread-1", "busy"]);
+        // A message without a thread is one of its own, and a reply joins it.
+        assert_eq!(newest(4), ["thread-1", "busy", "1001", "1002"]);
+        assert_eq!(newest(9), ["thread-1", "busy", "1001", "1002", "old"]);
         assert!(
-            phase_names.iter().any(|name| name == "snapshot_cache_hit"),
-            "expected cache hit phase, got {phase_names:?}"
+            newest_threads(&conn, 3, 3)
+                .expect("read an empty project")
+                .is_empty()
         );
-        assert!(
-            !phase_names.iter().any(|name| name == "sqlite_inbox_counts"),
-            "fresh cache hits should skip the expensive status query pipeline"
-        );
-    }
 
-    #[test]
-    fn build_status_snapshot_cache_invalidates_on_mailbox_generation_change() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        build_status_with_snapshot_cache(&conn, 1, "demo", Some((2, "Reader".to_string())), None)
-            .expect("prime status cache");
-
-        let now_us = mcp_agent_mail_db::now_micros();
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, thread_id, subject, body_md, created_ts, ack_required, importance)
-             VALUES (2, 1, 1, 'thread-2', 'New subject', '', ?, 0, 'normal')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us)],
-        )
-        .expect("insert invalidating message");
-        conn.query_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
-             VALUES (2, 2, 'to', NULL, NULL)",
-            &[],
-        )
-        .expect("insert invalidating recipient");
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (status, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut phase),
-        )
-        .expect("status rebuild after invalidation");
-        assert_eq!(status.unread, 2);
-        assert_eq!(status.top_threads[0].subject, "New subject");
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
+        let (status, _) = build_status(&conn, 1, "demo", None).expect("build status");
+        let shown: Vec<(&str, usize)> = status
+            .top_threads
+            .iter()
+            .map(|thread| (thread.id.as_str(), thread.messages))
             .collect();
-        assert!(phase_names.iter().any(|name| name == "snapshot_cache_miss"));
-        assert!(phase_names.iter().any(|name| name == "sqlite_inbox_counts"));
-    }
-
-    #[test]
-    fn build_status_snapshot_cache_falls_back_when_generation_is_unavailable() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-        set_robot_snapshot_generation_forced_error(true);
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (status, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut phase),
-        )
-        .expect("status fallback build");
-        assert_eq!(status.unread, 1);
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_unavailable")
-        );
-        assert!(phase_names.iter().any(|name| name == "sqlite_inbox_counts"));
-        set_robot_snapshot_generation_forced_error(false);
-    }
-
-    #[test]
-    fn build_overview_snapshot_cache_reuses_and_invalidates_generation() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_thread_message_test_db();
-
-        let mut first_phase = TailLatencyPhaseRecorder::new("robot_overview");
-        let first = build_overview_with_snapshot_cache(&conn, Some(&mut first_phase))
-            .expect("first overview build");
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].unread, 0);
-
-        let mut hit_phase = TailLatencyPhaseRecorder::new("robot_overview");
-        let cached = build_overview_with_snapshot_cache(&conn, Some(&mut hit_phase))
-            .expect("cached overview build");
-        assert_eq!(cached[0].unread, 0);
-        let hit_phase_names: Vec<String> = hit_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            hit_phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_hit")
-        );
-
-        let now_us = mcp_agent_mail_db::now_micros();
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
-             VALUES (410, 1, 1, 'Overview invalidation', 'overview', 'urgent', 1, ?, 'body', '[]')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us)],
-        )
-        .expect("insert overview message");
-        conn.query_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
-             VALUES (410, 2, 'to', NULL, NULL)",
-            &[],
-        )
-        .expect("insert overview recipient");
-
-        let mut miss_phase = TailLatencyPhaseRecorder::new("robot_overview");
-        let updated = build_overview_with_snapshot_cache(&conn, Some(&mut miss_phase))
-            .expect("overview rebuild after invalidation");
-        assert_eq!(updated[0].unread, 1);
-        assert_eq!(updated[0].urgent, 1);
-        let miss_phase_names: Vec<String> = miss_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            miss_phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_miss")
-        );
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_reuses_metadata_polling_generation() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        let mut first_phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let first = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut first_phase),
-        )
-        .expect("first inbox build");
-        assert_eq!(first.entries.len(), 1);
-
-        let mut hit_phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let cached = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut hit_phase),
-        )
-        .expect("cached inbox build");
-        assert_eq!(
-            serde_json::to_value(&cached.entries).unwrap(),
-            serde_json::to_value(&first.entries).unwrap()
-        );
-        let phase_names: Vec<String> = hit_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(phase_names.iter().any(|name| name == "snapshot_cache_hit"));
-        assert!(
-            !phase_names.iter().any(|name| name == "sqlite_query"),
-            "fresh metadata cache hits should skip the inbox SQL query"
-        );
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_invalidates_on_message_generation_change() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        build_inbox_with_snapshot_cache(
-            &conn, 1, "demo", 2, "Reader", false, false, true, false, 20, false, None,
-        )
-        .expect("prime inbox cache");
-
-        let now_us = mcp_agent_mail_db::now_micros();
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, thread_id, subject, body_md, created_ts, ack_required, importance)
-             VALUES (2, 1, 1, 'thread-2', 'New inbox subject', '', ?, 0, 'normal')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us)],
-        )
-        .expect("insert invalidating message");
-        conn.query_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
-             VALUES (2, 2, 'to', NULL, NULL)",
-            &[],
-        )
-        .expect("insert invalidating recipient");
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let result = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut phase),
-        )
-        .expect("inbox rebuild after invalidation");
-        assert_eq!(result.entries.len(), 2);
-        assert_eq!(result.entries[0].subject, "New inbox subject");
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(phase_names.iter().any(|name| name == "snapshot_cache_miss"));
-        assert!(phase_names.iter().any(|name| name == "sqlite_query"));
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_falls_back_when_generation_is_unavailable() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-        set_robot_snapshot_generation_forced_error(true);
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let result = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut phase),
-        )
-        .expect("inbox fallback build");
-        assert_eq!(result.entries.len(), 1);
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_unavailable")
-        );
-        assert!(phase_names.iter().any(|name| name == "sqlite_query"));
-        set_robot_snapshot_generation_forced_error(false);
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_enforces_memory_cap() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        for limit in 1..=(ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES + 2) {
-            build_inbox_with_snapshot_cache(
-                &conn, 1, "demo", 2, "Reader", false, false, true, false, limit, false, None,
-            )
-            .expect("populate inbox cache");
-        }
-
-        let cache_len = robot_inbox_snapshot_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
-        assert!(cache_len > 0);
-        assert!(
-            cache_len <= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES,
-            "cache should stay bounded, found {cache_len}"
-        );
-    }
-
-    #[test]
-    fn metadata_snapshot_cache_invalidates_reservations_agents_and_projects() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (temp_dir, conn) = setup_robot_thread_message_test_db();
-        let db_path = temp_dir.path().join("robot_thread_message_test.sqlite3");
-        let now_us = mcp_agent_mail_db::now_micros();
-
-        conn.query_sync(
-            "INSERT INTO file_reservations
-             (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts)
-             VALUES (1, 1, 1, 'src/a.rs', 1, 'a', ?, ?, NULL)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 3_600_000_000),
-            ],
-        )
-        .expect("insert initial reservation");
-
-        let (initial_reservations, _) =
-            build_reservations_with_snapshot_cache(&conn, 1, "proj", None, true, false, Some(10))
-                .expect("prime reservations cache");
-        assert_eq!(initial_reservations.all_active.len(), 1);
-
-        let initial_agents = build_agents_with_snapshot_cache(&conn, 1, false, None, None, None)
-            .expect("prime agents cache");
-        assert_eq!(initial_agents.len(), 3);
-
-        let initial_projects =
-            build_projects_with_snapshot_cache(&conn).expect("prime projects cache");
-        assert_eq!(initial_projects.len(), 1);
-
-        conn.query_sync(
-            "INSERT INTO file_reservations
-             (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts)
-             VALUES (2, 1, 2, 'src/b.rs', 1, 'b', ?, ?, NULL)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 1),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 3_600_000_000),
-            ],
-        )
-        .expect("insert invalidating reservation");
-        conn.query_sync(
-            "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
-             VALUES (4, 1, 'Delta', 'codex-cli', 'gpt-5', ?, ?)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 2),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 2),
-            ],
-        )
-        .expect("insert invalidating agent");
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
-             VALUES (10, 1, 1, 'Project counter invalidation', 'proj-thread', 'normal', 0, ?, 'body', '[]')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 3)],
-        )
-        .expect("insert invalidating project message");
-
-        let (updated_reservations, _) =
-            build_reservations_with_snapshot_cache(&conn, 1, "proj", None, true, false, Some(10))
-                .expect("reservations rebuild after invalidation");
-        assert_eq!(updated_reservations.all_active.len(), 2);
-
-        let updated_agents = build_agents_with_snapshot_cache(&conn, 1, false, None, None, None)
-            .expect("agents rebuild after invalidation");
-        assert_eq!(updated_agents.len(), 4);
-
-        let fresh_conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
-            .expect("reopen project cache sqlite db");
-        let updated_projects = build_projects_with_snapshot_cache(&fresh_conn)
-            .expect("projects rebuild after invalidation");
-        assert_eq!(updated_projects.len(), 1);
-        assert_eq!(updated_projects[0].messages, 1);
+        assert_eq!(shown, [("thread-1", 1), ("busy", 600), ("1001", 2)]);
     }
 
     #[test]
@@ -24366,6 +23624,261 @@ mod tests {
         );
     }
 
+    fn with_timeline_capability(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["timeline_snapshot"] = mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.into();
+        payload
+    }
+
+    fn server_timeline_fixture() -> (serde_json::Value, serde_json::Value) {
+        let project = serde_json::json!({
+            "id":7,"slug":"registered-project","human_key":"/work/demo",
+            "created_at":"1970-01-01T00:00:01.000000Z","agents":[]
+        });
+        let snapshot = serde_json::json!({
+            "schema_version":1,"complete":true,
+            "project":{"id":7,"slug":"registered-project","human_key":"/work/demo","created_at":1_000_000},
+            "captured_ts":2_000_000,"since_ts":1_000_000,"kind":null,"source":null,"event_count":4,
+            "events":[
+                {"id":41,"project_id":7,"timestamp":1_000_010,"source":"BlueLake","detail":{"kind":"message","subject":"Deploy","importance":"high"}},
+                {"id":12,"project_id":7,"timestamp":1_000_020,"source":"RedFox","detail":{"kind":"reservation","path_pattern":"src/lib.rs","released":false}},
+                {"id":12,"project_id":7,"timestamp":1_000_030,"source":"RedFox","detail":{"kind":"reservation","path_pattern":"src/lib.rs","released":true}},
+                {"id":5,"project_id":7,"timestamp":1_000_040,"source":"GreenPine","detail":{"kind":"agent","program":"codex"}}
+            ]
+        });
+        (project, snapshot)
+    }
+
+    #[test]
+    fn robot_timeline_command_uses_daemon_without_local_files_or_agent_narrowing() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        let _lock = ROBOT_COMMAND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (project, snapshot) = server_timeline_fixture();
+        let ((result, output), requests) = with_test_server(
+            |config| {
+                vec![
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                    TestReply::Resource(project.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(project),
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                ]
+            },
+            |_| {
+                let capture = ftui_runtime::StdioCapture::install().unwrap();
+                let result = handle_robot(RobotArgs {
+                    format: Some(OutputFormat::Json),
+                    json: true,
+                    project: Some("registered-project".into()),
+                    agent: Some("UnrelatedAgent".into()),
+                    command: RobotSubcommand::Timeline {
+                        since: Some("1970-01-01T00:00:01Z".into()),
+                        kind: None,
+                        source: None,
+                    },
+                });
+                (result, capture.drain_to_string())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let payload: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(payload["count"], 4);
+        let events = payload["events"].as_array().unwrap();
+        assert_eq!(events[0]["summary"], "#41 [high] BlueLake: Deploy");
+        assert_eq!(events[1]["summary"], "RedFox reserved src/lib.rs");
+        assert_eq!(events[2]["summary"], "RedFox released src/lib.rs");
+        assert_eq!(events[3]["summary"], "GreenPine registered (codex)");
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], serde_json::json!(index + 1));
+        }
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2]["params"]["uri"],
+            "resource://project/registered-project?timeline=true&since_ts=1000000"
+        );
+    }
+
+    #[test]
+    fn robot_timeline_negotiates_capability_before_selecting_authority() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        for fault in ["missing", "future", "malformed", "auth"] {
+            let (result, requests) = with_test_server(
+                |config| {
+                    if fault == "auth" {
+                        return vec![TestReply::Raw(401, serde_json::json!({"error":"denied"}))];
+                    }
+                    let mut payload = mailbox_payload(config);
+                    match fault {
+                        "future" => payload["timeline_snapshot"] = "timeline_v2".into(),
+                        "malformed" => payload["timeline_snapshot"] = true.into(),
+                        _ => (),
+                    }
+                    vec![TestReply::Resource(payload)]
+                },
+                |config| {
+                    timeline_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        1_000_000,
+                        None,
+                        None,
+                    )
+                },
+            );
+            if matches!(fault, "missing" | "future") {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err(), "{fault} must fail closed");
+            }
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn robot_timeline_rejects_partial_changed_or_unscoped_server_results() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        for fault in [
+            "partial",
+            "count",
+            "scope",
+            "source_marker",
+            "order",
+            "duplicate",
+            "cutoff",
+            "project_changed",
+            "mailbox_changed",
+            "capability_changed",
+            "capacity",
+        ] {
+            let (project, mut snapshot) = server_timeline_fixture();
+            match fault {
+                "partial" => snapshot["complete"] = false.into(),
+                "count" => snapshot["event_count"] = 5.into(),
+                "scope" => snapshot["events"][0]["project_id"] = 8.into(),
+                "source_marker" => snapshot["source"] = "RedFox".into(),
+                "order" => snapshot["events"].as_array_mut().unwrap().swap(0, 3),
+                "duplicate" => {
+                    let last = snapshot["events"][3].clone();
+                    snapshot["events"].as_array_mut().unwrap().push(last);
+                    snapshot["event_count"] = 5.into();
+                }
+                "cutoff" => snapshot["events"][0]["timestamp"] = 1_000_000.into(),
+                _ => (),
+            }
+            let after_snapshot = matches!(
+                fault,
+                "project_changed" | "mailbox_changed" | "capability_changed"
+            );
+            let (result, requests) = with_test_server(
+                |config| {
+                    let snapshot_reply = if fault == "capacity" {
+                        TestReply::Raw(
+                            200,
+                            serde_json::json!({
+                                "jsonrpc":"2.0","error":{"code":-32602,
+                                    "message":"complete timeline exceeds its 10000-event or 4 MiB limit"}
+                            }),
+                        )
+                    } else {
+                        TestReply::Resource(snapshot)
+                    };
+                    let mut replies = vec![
+                        TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                        TestReply::Resource(project.clone()),
+                        snapshot_reply,
+                    ];
+                    if after_snapshot {
+                        let mut after = project;
+                        if fault == "project_changed" {
+                            after["human_key"] = "/work/replaced".into();
+                        }
+                        replies.push(TestReply::Resource(after));
+                        if fault != "project_changed" {
+                            let mut mailbox = with_timeline_capability(mailbox_payload(config));
+                            if fault == "mailbox_changed" {
+                                mailbox["storage_root"] = "/different/mailbox".into();
+                            } else {
+                                mailbox.as_object_mut().unwrap().remove("timeline_snapshot");
+                            }
+                            replies.push(TestReply::Resource(mailbox));
+                        }
+                    }
+                    replies
+                },
+                |config| {
+                    timeline_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        1_000_000,
+                        None,
+                        None,
+                    )
+                },
+            );
+            assert!(
+                result.is_err(),
+                "{fault} must not silently fall back or return partial data"
+            );
+            assert_eq!(
+                requests.len(),
+                if fault == "project_changed" {
+                    4
+                } else if after_snapshot {
+                    5
+                } else {
+                    3
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn robot_timeline_normalizes_kind_and_source_without_losing_release_events() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        let (project, mut snapshot) = server_timeline_fixture();
+        let events =
+            serde_json::json!([snapshot["events"][1].clone(), snapshot["events"][2].clone()]);
+        snapshot["events"] = events;
+        snapshot["event_count"] = 2.into();
+        snapshot["kind"] = "reservation".into();
+        snapshot["source"] = "redfox".into();
+        let (result, requests) = with_test_server(
+            |config| {
+                vec![
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                    TestReply::Resource(project.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(project),
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                ]
+            },
+            |config| {
+                timeline_via_server(
+                    config,
+                    &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                    1_000_000,
+                    Some(" ResERVation "),
+                    Some(" redfox "),
+                )
+            },
+        );
+        let (_, events) = result.unwrap().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.source == "RedFox"));
+        assert!(events[1].summary.contains("released"));
+        assert_eq!(
+            requests[2]["params"]["uri"],
+            "resource://project/registered-project?timeline=true&since_ts=1000000&kind=reservation&source=redfox"
+        );
+    }
+
+    fn with_search_cursor_scope(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["search_cursor_scope"] =
+            mcp_agent_mail_db::search_planner::MessageSearchCursorScope::CAPABILITY.into();
+        payload
+    }
+
     #[test]
     fn robot_search_uses_verified_server_project_and_never_opens_local_files() {
         use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
@@ -24374,7 +23887,7 @@ mod tests {
         let (result, requests) = with_test_server(
             |config| {
                 vec![
-                    TestReply::Resource(mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(mailbox_payload(config))),
                     TestReply::Resource(project.clone()),
                     TestReply::Tool(serde_json::json!({"result":[{
                         "id":7,"subject":"Deploy","importance":"high","ack_required":0,
@@ -24382,7 +23895,7 @@ mod tests {
                         "to":[],"cc":[],"body_md":"Ready to deploy","score":1.5
                     }]})),
                     TestReply::Resource(project.clone()),
-                    TestReply::Resource(mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(mailbox_payload(config))),
                 ]
             },
             |config| {
@@ -24421,7 +23934,7 @@ mod tests {
             "human_key":"/work/demo","created_at":"2026-10-28T00:00:00Z","agents":[]});
         let ((result, output), requests) = with_test_server(
             |config| {
-                let mut capability = mailbox_payload(config);
+                let mut capability = with_search_cursor_scope(mailbox_payload(config));
                 capability["search_recipient_kind"] = "delivery_v1".into();
                 vec![
                     TestReply::Resource(capability.clone()),
@@ -24475,7 +23988,7 @@ mod tests {
         for fault in ["missing", "future", "malformed", "changed"] {
             let (result, requests) = with_test_server(
                 |config| {
-                    let mut capability = mailbox_payload(config);
+                    let mut capability = with_search_cursor_scope(mailbox_payload(config));
                     match fault {
                         "future" => capability["search_recipient_kind"] = "delivery_v2".into(),
                         "malformed" => capability["search_recipient_kind"] = true.into(),
@@ -24488,7 +24001,7 @@ mod tests {
                             TestReply::Resource(project.clone()),
                             TestReply::Tool(serde_json::json!({"result":[]})),
                             TestReply::Resource(project.clone()),
-                            TestReply::Resource(mailbox_payload(config)),
+                            TestReply::Resource(with_search_cursor_scope(mailbox_payload(config))),
                         ]);
                     }
                     replies
@@ -24519,6 +24032,48 @@ mod tests {
     }
 
     #[test]
+    fn robot_search_first_page_requires_resumable_server_cursors() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+
+        for fault in ["missing", "legacy", "future", "malformed"] {
+            let (result, requests) = with_test_server(
+                |config| {
+                    let mut payload = mailbox_payload(config);
+                    match fault {
+                        "legacy" => payload["search_cursor_scope"] = "scoped_v1".into(),
+                        "future" => payload["search_cursor_scope"] = "scoped_query_v3".into(),
+                        "malformed" => payload["search_cursor_scope"] = true.into(),
+                        _ => (),
+                    }
+                    vec![TestReply::Resource(payload)]
+                },
+                |config| {
+                    search_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        "needle",
+                        None,
+                        None,
+                        None,
+                        2,
+                        None,
+                    )
+                },
+            );
+            if fault == "malformed" {
+                assert!(result.is_err(), "malformed capability must fail closed");
+            } else {
+                assert!(
+                    result.unwrap().is_none(),
+                    "{fault} daemon must use the private-snapshot route"
+                );
+            }
+            assert_eq!(requests.len(), 1, "do not dispatch an unsupported search");
+            assert_eq!(requests[0]["method"], "resources/read");
+        }
+    }
+
+    #[test]
     fn robot_search_cursor_negotiates_scope_across_server_versions() {
         use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
         use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
@@ -24526,15 +24081,22 @@ mod tests {
         let project = serde_json::json!({"id":7,"slug":"registered-project",
             "human_key":"/work/demo","created_at":"2026-10-28T00:00:00Z","agents":[]});
         let raw = SearchCursor { score: 1.5, id: 7 }.encode();
-        let scoped = MessageSearchCursorScope::live(7, Path::new("mailbox.sqlite3")).bind(&raw);
-        for (cursor, capability_before, capability_after, dispatch, succeeds) in [
-            (raw.as_str(), false, false, true, true),
-            (scoped.as_str(), false, false, false, false),
-            (scoped.as_str(), true, true, true, true),
-            (scoped.as_str(), true, false, true, false),
+        let query = robot_search_query(7, "needle", None, None, None).unwrap();
+        let scoped = MessageSearchCursorScope::live(7, Path::new("mailbox.sqlite3"), &query, None)
+            .bind(&raw);
+        let old = format!("ml1:{}", scoped.split_once(':').unwrap().1);
+        for (cursor, capability_before, capability_after, request_count, succeeds) in [
+            (raw.as_str(), false, false, 0, false),
+            (old.as_str(), false, false, 0, false),
+            (scoped.as_str(), false, false, 1, false),
+            (scoped.as_str(), true, true, 5, true),
+            (scoped.as_str(), true, false, 5, false),
         ] {
             let (result, requests) = with_test_server(
                 |config| {
+                    if request_count == 0 {
+                        return Vec::new();
+                    }
                     let mailbox = |scope| {
                         let mut payload = mailbox_payload(config);
                         if scope {
@@ -24544,7 +24106,7 @@ mod tests {
                         TestReply::Resource(payload)
                     };
                     let mut replies = vec![mailbox(capability_before)];
-                    if dispatch {
+                    if request_count == 5 {
                         replies.extend([
                             TestReply::Resource(project.clone()),
                             TestReply::Tool(serde_json::json!({"result":[]})),
@@ -24567,8 +24129,8 @@ mod tests {
                     )
                 },
             );
-            assert_eq!(requests.len(), if dispatch { 5 } else { 1 });
-            if dispatch {
+            assert_eq!(requests.len(), request_count);
+            if request_count == 5 {
                 assert_eq!(requests[2]["params"]["arguments"]["cursor"], cursor);
             }
             if succeeds {
@@ -24601,11 +24163,11 @@ mod tests {
         let (result, requests) = with_test_server(
             |config| {
                 vec![
-                    TestReply::Resource(ancestor_mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(ancestor_mailbox_payload(config))),
                     TestReply::Resource(project.clone()),
                     TestReply::Tool(serde_json::json!({"result":[]})),
                     TestReply::Resource(project.clone()),
-                    TestReply::Resource(ancestor_mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(ancestor_mailbox_payload(config))),
                 ]
             },
             |config| search_via_server(config, &selection, "deploy", None, None, None, 20, None),
@@ -24720,7 +24282,7 @@ mod tests {
             .iter()
             .map(|entry| (entry.value.as_str(), entry.count))
             .collect();
-        assert!(importance.contains(&("high", 1)) && importance.contains(&("normal", 1)));
+        assert_eq!(importance, [("high", 1), ("normal", 1)]);
 
         // An unscored response cannot report relevance nobody computed.
         assert!(
@@ -26106,23 +25668,27 @@ mod tests {
     #[test]
     fn test_build_navigate_tooling_locks_data_matches_resource_shape() {
         let current_pid = u64::from(std::process::id());
-        let data = build_navigate_tooling_locks_data(serde_json::json!({
+        let inventory = serde_json::json!({
+            "archive_root": "/tmp/projects/checkout/archive",
             "locks": [
                 {
-                    "path": "/tmp/archive/projects/proj-a/lock.json",
+                    "path": "/tmp/projects/checkout/archive/projects/proj-a/index.lock",
                     "owner": {
                         "pid": current_pid,
                         "created_ts": 1_735_689_600.5
                     }
                 },
                 {
-                    "path": "/tmp/archive/projects/proj-b/lock.json",
+                    "path": "/tmp/projects/checkout/archive/projects/proj-b/index.lock",
                     "owner": {
                         "created_ts": 1_735_689_600.0
                     }
-                }
+                },
+                {"path": "/tmp/projects/checkout/archive/recovery-state/.state.lock"},
+                {"path": "/tmp/projects/checkout/archive/projects/proj-a/build_slots/ci/.slot.lock"}
             ]
-        }));
+        });
+        let data = serde_json::json!(mcp_agent_mail_tools::tooling_locks_from_status(&inventory));
 
         let locks = data["locks"].as_array().expect("locks array");
         assert_eq!(locks.len(), 1);
@@ -26245,7 +25811,7 @@ mod tests {
              VALUES
                 (1, 1, 'BlueLake', 'codex-cli', 'gpt-5', 1000, 1000),
                 (2, 1, 'bluelake', 'codex-cli', 'gpt-5', 2000, 2000),
-                (3, 1, 'bad_name', 'codex-cli', 'gpt-5', 1500, 1500),
+                (3, 1, 'bad name', 'codex-cli', 'gpt-5', 1500, 1500),
                 (4, 2, 'SilverCove', 'codex-cli', 'gpt-5', 2500, 2500)",
             &empty,
         )
@@ -26278,7 +25844,7 @@ mod tests {
                     .expect("write pane 2");
                 mcp_agent_mail_core::write_identity(&project_key, "%3", "SilverCove")
                     .expect("write pane 3");
-                mcp_agent_mail_core::write_identity(&project_key, "%4", "bad name")
+                mcp_agent_mail_core::write_identity(&project_key, "%4", "unknown name")
                     .expect("write pane 4")
             },
         );
@@ -27440,6 +27006,37 @@ mod tests {
     }
 
     #[test]
+    fn robot_outbox_thread_and_message_share_delivery_and_ack_state() {
+        let (_dir, conn) = setup_robot_thread_message_test_db();
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,thread_id,ack_required)
+                VALUES(101,1,1,'Shared','',100,'handoff',1),
+                      (102,1,1,'Mixed','',101,'handoff',1);
+             INSERT INTO message_recipients(message_id,agent_id,kind,ack_ts) VALUES(102,2,'to',102);
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts)
+                VALUES(101,1,'to',100),(102,1,'cc',101);
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,ack_ts)
+                VALUES(101,2,110),(101,3,111),(102,2,112);
+             PRAGMA query_only=ON;",
+        ).unwrap();
+        let outbox = build_outbox_entries(&conn, 1, 1, 10, false).unwrap();
+        assert_eq!(
+            (&outbox[0].from[..], &outbox[0].ack_status[..]),
+            ("Bob, cc: project:proj", "partial (1/2)")
+        );
+        assert_eq!(
+            (&outbox[1].from[..], &outbox[1].ack_status[..]),
+            ("project:proj", "done")
+        );
+        let thread = build_thread(&conn, 1, "handoff", None, None, false).unwrap();
+        assert_eq!(thread.messages[0].to, outbox[1].from);
+        assert_eq!(thread.messages[1].ack, outbox[0].ack_status);
+        let message = build_message(&conn, 1, 102).unwrap();
+        assert_eq!(message.to, ["Bob", "cc: project:proj"]);
+        assert_eq!(message.ack_status, "partial (1/2)");
+    }
+
+    #[test]
     fn test_build_thread_partial_ack_not_marked_done() {
         let (_temp_dir, conn) = setup_robot_thread_message_test_db();
         let created_ts = mcp_agent_mail_db::now_micros();
@@ -27571,6 +27168,70 @@ mod tests {
         assert_eq!(
             thread.participants,
             vec!["Alice".to_string(), "Bob".to_string(), "Carol".to_string()]
+        );
+    }
+
+    /// br-nk0bk: recipients are read by message id, fifty at a time.
+    #[test]
+    fn thread_participants_cover_every_message_of_a_long_thread() {
+        let (_temp_dir, conn) = setup_robot_thread_message_test_db();
+        let created_ts = mcp_agent_mail_db::now_micros();
+        for position in 0..120_i64 {
+            // Alice writes to Bob; only the oldest message also goes to Carol,
+            // and only the newest to an agent whose row is gone.
+            let id = 5_000 - position;
+            conn.query_sync(
+                "INSERT INTO messages
+                 (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
+                 VALUES (?, 1, 1, 'Long', 'LONG', 'normal', 0, ?, 'body', '[]')",
+                &[
+                    sqlmodel_core::Value::BigInt(id),
+                    sqlmodel_core::Value::BigInt(created_ts + position),
+                ],
+            )
+            .expect("insert message");
+            let extra = match position {
+                0 => Some(3),
+                119 => Some(999),
+                _ => None,
+            };
+            for agent_id in [2].into_iter().chain(extra) {
+                conn.query_sync(
+                    "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (?, ?, 'to')",
+                    &[
+                        sqlmodel_core::Value::BigInt(id),
+                        sqlmodel_core::Value::BigInt(agent_id),
+                    ],
+                )
+                .expect("insert recipient");
+            }
+        }
+        // The same thread name in another project is another thread.
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (2, 'other', '/tmp/other', 0);
+             INSERT INTO messages
+                (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
+                VALUES (6000, 2, 3, 'Elsewhere', 'LONG', 'normal', 0, 1, 'body', '[]')",
+        )
+        .expect("insert another project's thread");
+        let members = |project_id, thread: &str| {
+            load_thread_members(&conn, project_id, thread).expect("members")
+        };
+        let ids: Vec<i64> = members(1, "LONG").iter().map(|m| m.id).collect();
+        assert_eq!(ids, (4_881..=5_000).rev().collect::<Vec<_>>());
+        assert_eq!(members(2, "LONG").len(), 1);
+        assert!(members(2, "5000").is_empty(), "the root is in project 1");
+        assert_eq!(
+            load_thread_participants(&conn, &members(1, "LONG")).expect("participants"),
+            ["Alice", "Bob", "Carol", "[unknown-agent-999]"]
+        );
+        assert_eq!(
+            load_thread_participants(&conn, &members(1, "5000")).expect("a root's thread"),
+            ["Alice", "Bob", "Carol"]
+        );
+        assert_eq!(
+            load_recipient_display_names(&conn, 5_000, "test").expect("recipients"),
+            ["Bob", "Carol"]
         );
     }
 
@@ -28051,11 +27712,7 @@ mod tests {
     }
 
     #[test]
-    fn robot_inbox_shared_receipts_and_policy_bypass_direct_snapshot_cache() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn robot_inbox_follows_shared_receipts_and_contact_policy() {
         let (_temp_dir, conn) = setup_robot_thread_message_test_db();
         let now = mcp_agent_mail_db::now_micros();
         conn.execute_raw(&format!(
@@ -28067,8 +27724,8 @@ mod tests {
         ))
         .expect("seed shared cache fixture");
         let fetch = |all: bool| {
-            build_inbox_with_snapshot_cache(
-                &conn, 1, "proj", 2, "Bob", false, false, !all, all, 20, false, None,
+            build_inbox(
+                &conn, 1, "proj", 2, "Bob", false, false, !all, all, 20, false,
             )
             .expect("read the current shared state")
         };
@@ -28193,11 +27850,7 @@ mod tests {
     }
 
     #[test]
-    fn robot_status_cache_observes_shared_receipts_and_viewer_visibility() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn robot_status_follows_shared_receipts_and_viewer_visibility() {
         let (_temp, conn) = setup_robot_thread_message_test_db();
         conn.execute_raw(
             "INSERT INTO messages
@@ -28206,14 +27859,9 @@ mod tests {
         )
         .unwrap();
         let read_counts = || {
-            let (status, _) = build_status_with_snapshot_cache(
-                &conn,
-                1,
-                "proj",
-                Some((2, "Bob".to_string())),
-                None,
-            )
-            .unwrap();
+            let (status, _) =
+                build_status_in_snapshot(&conn, 1, "proj", Some((2, "Bob".to_string())), None)
+                    .unwrap();
             (
                 status.unread,
                 status.urgent,
@@ -28300,9 +27948,8 @@ mod tests {
              UPDATE messages SET subject = 'Caller change before status error' WHERE id = 600;",
         )
         .unwrap();
-        let error =
-            build_status_with_snapshot_cache(&conn, 1, "proj", Some((2, "Bob".to_string())), None)
-                .expect_err("status must report missing shared receipt authority");
+        let error = build_status_in_snapshot(&conn, 1, "proj", Some((2, "Bob".to_string())), None)
+            .expect_err("status must report missing shared receipt authority");
         assert!(error.to_string().contains("project inbox counts failed"));
         assert_eq!(
             conn.query_sync("SELECT subject FROM messages WHERE id = 600", &[])
@@ -28341,11 +27988,7 @@ mod tests {
     }
 
     #[test]
-    fn robot_inbox_direct_cache_rejects_shared_rows_after_delivery_authority_changes() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn robot_inbox_drops_shared_mail_after_its_delivery_authority_changes() {
         let (_temp_dir, conn) = setup_robot_thread_message_test_db();
         conn.execute_raw(
             "INSERT INTO projects (id, slug, human_key, created_at)
@@ -28360,34 +28003,16 @@ mod tests {
         let shared = build_inbox(
             &conn, 1, "proj", 2, "Bob", false, false, true, false, 20, false,
         )
-        .expect("build the result that can arrive after the cache eligibility probe");
+        .expect("read the shared mail while it is still delivered");
         assert_eq!(shared.entries.len(), 1);
         assert_eq!(shared.entries[0].via.as_deref(), Some("project"));
         assert!(!shared.alerts.is_empty());
-        let generation = robot_status_snapshot_generation(&conn, 1).unwrap();
-        let key = RobotInboxSnapshotKey {
-            db_identity: robot_db_identity(&conn),
-            project_id: 1,
-            project_slug: "proj".to_string(),
-            agent_id: 2,
-            agent_name: "Bob".to_string(),
-            urgent_only: false,
-            ack_overdue_only: false,
-            unread_only: true,
-            show_all: false,
-            limit: 20,
-        };
 
         conn.execute_raw(
             "UPDATE project_mailbox_deliveries SET project_id = 2 WHERE message_id = 650;
              UPDATE agents SET retired_at = 42 WHERE id = 2;",
         )
         .expect("change delivery authority without deleting the retained message");
-        assert_eq!(
-            robot_status_snapshot_generation(&conn, 1).unwrap(),
-            generation,
-            "the legacy stamp does not track shared delivery or retirement changes"
-        );
         assert!(
             conn.query_sync(
                 "SELECT message_id FROM project_mailbox_deliveries WHERE project_id = 1",
@@ -28396,25 +28021,11 @@ mod tests {
             .unwrap()
             .is_empty()
         );
-        // Model the reachable post-race cache state without timing hooks:
-        // the eligibility probe saw direct-only state, then a live read saw
-        // shared mail and was stored under the same legacy generation.
-        robot_inbox_snapshot_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                key,
-                RobotInboxSnapshotEntry {
-                    generation,
-                    cached_at: Instant::now(),
-                    result: shared,
-                },
-            );
 
-        let inbox = build_inbox_with_snapshot_cache(
-            &conn, 1, "proj", 2, "Bob", false, false, true, false, 20, false, None,
+        let inbox = build_inbox(
+            &conn, 1, "proj", 2, "Bob", false, false, true, false, 20, false,
         )
-        .expect("reject shared cache authority and rebuild the live inbox");
+        .expect("read the inbox after the change");
         assert!(inbox.entries.is_empty());
         assert!(inbox.alerts.is_empty());
         assert!(inbox.actions.is_empty());
@@ -31350,7 +30961,7 @@ mod tests {
 
     #[test]
     fn robot_search_rejects_invalid_windows_before_opening_a_mailbox() {
-        use mcp_agent_mail_db::search_planner::SearchCursor;
+        use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
         for limit in [0, 1001, usize::MAX] {
             assert!(validate_robot_search_window(limit, None).is_err());
         }
@@ -31359,6 +30970,7 @@ mod tests {
             "not-a-cursor",
             "s7ff0000000000000:i1",
             "s7ff8000000000000:i1",
+            "s0000000000000000:i42",
         ] {
             assert!(validate_robot_search_window(20, Some(cursor)).is_err());
         }
@@ -31368,7 +30980,120 @@ mod tests {
                 id: 42,
             }
             .encode();
+            let query = robot_search_query(7, "needle", None, None, None).unwrap();
+            let cursor =
+                MessageSearchCursorScope::live(7, Path::new("storage.sqlite3"), &query, None)
+                    .bind(&cursor);
             assert!(validate_robot_search_window(limit, Some(&cursor)).is_ok());
+        }
+    }
+
+    #[test]
+    fn robot_snapshot_cursor_binds_normalized_request_and_original_source() {
+        use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
+
+        let source = Path::new("/mailbox/storage.sqlite3");
+        let archive = Path::new("/mailbox/archive");
+        let query = robot_search_query(
+            7,
+            "needle",
+            Some("normal,HIGH"),
+            Some("2026-01-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let position = SearchCursor { score: 1.5, id: 42 }.encode();
+        let scope = MessageSearchCursorScope::snapshot(
+            7,
+            "mail-project",
+            source,
+            archive,
+            "archive_snapshot",
+            &query,
+            Some("cc"),
+        );
+        let token = scope.bind(&position);
+        let equivalent = robot_search_query(
+            7,
+            "  needle  ",
+            Some("high,normal,high"),
+            Some("2026-01-01T01:00:00+01:00"),
+            Some(&position),
+        )
+        .unwrap();
+        assert_eq!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "mail-project",
+                source,
+                archive,
+                "archive_snapshot",
+                &equivalent,
+                Some("cc"),
+            )
+            .position(&token),
+            Some(position.as_str()),
+            "recreating a snapshot must retain its original source and request"
+        );
+        for (text, importance, since, kind) in [
+            ("different", "normal,high", "2026-01-01T00:00:00Z", "cc"),
+            ("needle", "high", "2026-01-01T00:00:00Z", "cc"),
+            ("needle", "normal,high", "2026-01-02T00:00:00Z", "cc"),
+            ("needle", "normal,high", "2026-01-01T00:00:00Z", "to"),
+        ] {
+            let changed = robot_search_query(7, text, Some(importance), Some(since), None).unwrap();
+            assert!(
+                MessageSearchCursorScope::snapshot(
+                    7,
+                    "mail-project",
+                    source,
+                    archive,
+                    "archive_snapshot",
+                    &changed,
+                    Some(kind),
+                )
+                .position(&token)
+                .is_none()
+            );
+        }
+        assert!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "mail-project",
+                Path::new("/other-mailbox/storage.sqlite3"),
+                archive,
+                "archive_snapshot",
+                &query,
+                Some("cc"),
+            )
+            .position(&token)
+            .is_none()
+        );
+        for (project_slug, storage_root, source_kind) in [
+            ("another-project", archive, "archive_snapshot"),
+            (
+                "mail-project",
+                Path::new("/another-archive"),
+                "archive_snapshot",
+            ),
+            ("mail-project", archive, "live_snapshot"),
+            ("mail-project", archive, "staged_family_copy"),
+            ("mail-project", archive, "live_sqlite"),
+        ] {
+            assert!(
+                MessageSearchCursorScope::snapshot(
+                    7,
+                    project_slug,
+                    source,
+                    storage_root,
+                    source_kind,
+                    &query,
+                    Some("cc"),
+                )
+                .position(&token)
+                .is_none(),
+                "a reused numeric ID must not hide a changed project or read authority"
+            );
         }
     }
 

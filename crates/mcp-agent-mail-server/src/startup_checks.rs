@@ -61,11 +61,15 @@ pub fn check_db_lock_status(config: &Config) -> DbLockStatus {
             use fs2::FileExt;
             // We use try_lock_exclusive() to see if we CAN take it.
             // If it's already held by another process using flock, this will fail.
-            if file.try_lock_exclusive().is_ok() {
-                let _ = file.unlock();
-                DbLockStatus::Available
-            } else {
-                DbLockStatus::Locked
+            match file.try_lock_exclusive() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    DbLockStatus::Available
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    DbLockStatus::Locked
+                }
+                Err(error) => DbLockStatus::Error(error.to_string()),
             }
         }
         Err(e) => {
@@ -81,25 +85,10 @@ pub fn check_db_lock_status(config: &Config) -> DbLockStatus {
     }
 }
 
-/// Information about a process holding a database lock.
-#[derive(Debug)]
-struct LockHolder {
-    pid: u32,
-    cmdline: String,
-    is_python: bool,
-}
-
-/// Attempt to identify the process holding an flock on the given file.
-///
-/// On Linux, reads `/proc/locks` to find FLOCK entries whose inode matches the
-/// database file, then reads `/proc/<pid>/cmdline` for the command line. Returns
-/// `None` on non-Linux platforms or if identification fails for any reason.
-fn identify_lock_holder(db_path: &std::path::Path) -> Option<LockHolder> {
-    identify_lock_holder_via_proc(db_path)
-}
-
+/// Report only the holder's PID. Its arguments may contain credentials and
+/// an interpreter name cannot establish that the process is safe to stop.
 #[cfg(target_os = "linux")]
-fn identify_lock_holder_via_proc(db_path: &std::path::Path) -> Option<LockHolder> {
+fn identify_lock_holder(db_path: &Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
 
     // Get the inode and device of the database file.
@@ -144,45 +133,15 @@ fn identify_lock_holder_via_proc(db_path: &std::path::Path) -> Option<LockHolder
         let Ok(pid) = fields[4].parse::<u32>() else {
             continue;
         };
-        // Read the command line from /proc/<pid>/cmdline.
-        let cmdline = pid_command_line(pid).unwrap_or_else(|| format!("<PID {pid}>"));
-        let is_python = cmdline
-            .split_whitespace()
-            .next()
-            .map(|argv0| {
-                let basename = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
-                basename.starts_with("python")
-            })
-            .unwrap_or(false);
-        tracing::debug!(pid, %cmdline, is_python, "identified lock holder for db file");
-        return Some(LockHolder {
-            pid,
-            cmdline,
-            is_python,
-        });
+        return Some(pid);
     }
     None
 }
 
 /// macOS/BSD fallback: use `lsof` to find the process holding the DB file.
 #[cfg(not(target_os = "linux"))]
-fn identify_lock_holder_via_proc(db_path: &std::path::Path) -> Option<LockHolder> {
-    let pids = pids_holding_file(db_path);
-    let pid = *pids.first()?;
-    let cmdline = pid_command_line(pid).unwrap_or_else(|| format!("<PID {pid}>"));
-    let is_python = cmdline
-        .split_whitespace()
-        .next()
-        .map(|argv0| {
-            let basename = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
-            basename.starts_with("python")
-        })
-        .unwrap_or(false);
-    Some(LockHolder {
-        pid,
-        cmdline,
-        is_python,
-    })
+fn identify_lock_holder(db_path: &Path) -> Option<u32> {
+    pids_holding_file(db_path).first().copied()
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -388,6 +347,8 @@ pub(crate) const HEALTH_SIGNATURE_HEADER_VALUE: &str = "1";
 enum HealthProbeStatus {
     AgentMailServer,
     OtherListener,
+    /// Something accepted the connection and then did not answer in time.
+    Silent,
     NoResponse,
 }
 
@@ -647,6 +608,19 @@ pub fn probe_agent_mail_mcp_blocking(config: &Config) -> bool {
     )
 }
 
+/// Whether the listener on `host:port` is an Agent Mail process that accepts
+/// connections but answers nothing, as a frozen server does.
+///
+/// [`check_port_status`] calls that another process, because nobody may adopt
+/// or defer to a server that does not answer. A repair has to know whose it is.
+#[must_use]
+pub fn agent_mail_listener_is_silent(host: &str, port: u16) -> bool {
+    matches!(
+        agent_mail_mcp_probe(host, port, "/mcp/"),
+        HealthProbeStatus::Silent
+    ) && is_agent_mail_by_pid(host, port)
+}
+
 #[cfg(test)]
 fn is_agent_mail_mcp_check_addrs(
     connect_host: &str,
@@ -666,19 +640,18 @@ fn agent_mail_mcp_probe_addrs(
     mcp_path: &str,
     addrs: impl IntoIterator<Item = std::net::SocketAddr>,
 ) -> HealthProbeStatus {
-    let mut saw_listener = false;
+    let mut status = HealthProbeStatus::NoResponse;
     for addr in addrs {
         match probe_agent_mail_mcp_addr(connect_host, port, mcp_path, addr) {
             HealthProbeStatus::AgentMailServer => return HealthProbeStatus::AgentMailServer,
-            HealthProbeStatus::OtherListener => saw_listener = true,
-            HealthProbeStatus::NoResponse => {}
+            HealthProbeStatus::OtherListener => status = HealthProbeStatus::OtherListener,
+            HealthProbeStatus::Silent if status == HealthProbeStatus::NoResponse => {
+                status = HealthProbeStatus::Silent;
+            }
+            HealthProbeStatus::Silent | HealthProbeStatus::NoResponse => {}
         }
     }
-    if saw_listener {
-        HealthProbeStatus::OtherListener
-    } else {
-        HealthProbeStatus::NoResponse
-    }
+    status
 }
 
 fn probe_agent_mail_mcp_addr(
@@ -713,8 +686,16 @@ fn probe_agent_mail_mcp_addr(
     );
 
     let mut stream = stream;
+    let mut silent = false;
+    let timed_out = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    };
     let result = (|| -> bool {
-        if stream.write_all(request.as_bytes()).is_err() {
+        if let Err(error) = stream.write_all(request.as_bytes()) {
+            silent = timed_out(&error);
             return false;
         }
 
@@ -722,7 +703,8 @@ fn probe_agent_mail_mcp_addr(
         // from malicious or misbehaving services listening on this port.
         let mut reader = BufReader::new((&stream).take((MAX_HEALTH_BODY_BYTES + 4096) as u64));
         let mut status_line = String::new();
-        if reader.read_line(&mut status_line).is_err() {
+        if let Err(error) = reader.read_line(&mut status_line) {
+            silent = status_line.is_empty() && timed_out(&error);
             return false;
         }
 
@@ -775,6 +757,8 @@ fn probe_agent_mail_mcp_addr(
 
     if result {
         HealthProbeStatus::AgentMailServer
+    } else if silent {
+        HealthProbeStatus::Silent
     } else {
         HealthProbeStatus::OtherListener
     }
@@ -1775,9 +1759,8 @@ impl StartupReport {
 
     /// Format a human-readable error block for terminal output.
     ///
-    /// When the primary issue is database/integrity/storage related, appends
-    /// a recovery context block showing the active recovery mode, lock owner,
-    /// next recommended action, and forensic bundle path.
+    /// Rendering must not open the process default mailbox. Only a probe
+    /// that actually attempted recovery can supply recovery diagnostics.
     #[must_use]
     pub fn format_errors(&self) -> String {
         use fmt::Write;
@@ -1809,16 +1792,6 @@ impl StartupReport {
             }
         }
 
-        // Append recovery context when the failure is durability-related.
-        if matches!(
-            primary.name,
-            "database" | "db-lock" | "integrity" | "storage"
-        ) {
-            if let Some(ctx) = format_recovery_context() {
-                let _ = write!(out, "{ctx}");
-            }
-        }
-
         out
     }
 }
@@ -1826,6 +1799,18 @@ impl StartupReport {
 /// Threshold (seconds) beyond which a held recovery lock is considered stalled
 /// for the purpose of startup error context.
 const STARTUP_RECOVERY_STALL_THRESHOLD_SECS: u64 = 300; // 5 minutes
+
+fn recovery_failure(config: &Config, problem: String, guidance: &str) -> ProbeResult {
+    let mut fix = guidance.to_owned();
+    if let Some(context) = format_recovery_context(config) {
+        fix.push_str(&context);
+    }
+    ProbeResult::Fail(ProbeFailure {
+        name: "integrity",
+        problem,
+        fix,
+    })
+}
 
 /// Build the recovery-context section appended to startup errors.
 ///
@@ -1838,7 +1823,7 @@ const STARTUP_RECOVERY_STALL_THRESHOLD_SECS: u64 = 300; // 5 minutes
 /// - Deferred-write backlog summary
 /// - Next recommended action
 /// - Most recent forensic bundle path (if any)
-fn format_recovery_context() -> Option<String> {
+fn format_recovery_context(config: &Config) -> Option<String> {
     use fmt::Write;
     use mcp_agent_mail_db::mailbox_verdict::{
         DurabilityState, VerdictOptions, compute_mailbox_verdict,
@@ -1848,7 +1833,6 @@ fn format_recovery_context() -> Option<String> {
         resolve_mailbox_sqlite_path,
     };
 
-    let config = mcp_agent_mail_core::Config::get();
     let resolved = resolve_mailbox_sqlite_path(&config.database_url).ok()?;
     let db_path = PathBuf::from(&resolved.canonical_path);
     let storage_root = &config.storage_root;
@@ -2001,37 +1985,24 @@ fn format_recovery_context() -> Option<String> {
 
     // ── Next action (enriched with stall context) ────────────────────────
     let stalled = !stall_reasons.is_empty();
-    let next_action = if stalled {
-        match durability {
-            DurabilityState::Recovering | DurabilityState::DegradedReadOnly => {
-                if recovery_lock.exists && !recovery_lock.active {
-                    "Recovery lock is stale (process exited); run `am doctor repair` to restart"
-                } else if adm.suppressed {
-                    "Recovery suppressed after repeated failures; run `am doctor repair --yes` to override"
-                } else {
-                    "Recovery appears stalled; investigate lock holder or run `am doctor repair --yes`"
-                }
-            }
-            DurabilityState::Corrupt => {
-                "Run `am doctor repair --yes` or restore from archive backup"
-            }
-            DurabilityState::Healthy => "No action required",
-        }
+    let has_owner = ownership.disposition != MailboxOwnershipDisposition::Unowned;
+    let next_action = if recovery_lock.active || has_owner {
+        "Inspect `am doctor locks` and wait for the owner to finish before making changes."
+    } else if recovery_lock.exists {
+        "Inspect the stale recovery lock with `am doctor locks`."
+    } else if adm.suppressed {
+        "Recovery paused after repeated failures. Inspect `am doctor check --json`."
+    } else if stalled {
+        "Recovery appears stalled. Inspect `am doctor locks` and the recovery logs."
     } else {
         match durability {
             DurabilityState::Healthy => "No action required",
             DurabilityState::DegradedReadOnly => {
-                if recovery_lock.active {
-                    "Recovery in progress; still within budget, no action needed yet"
-                } else {
-                    "Run `am doctor repair` to attempt automatic recovery"
-                }
+                "Inspect `am doctor check --json` before making changes."
             }
-            DurabilityState::Recovering => {
-                "Recovery in progress; wait for completion or investigate stall"
-            }
+            DurabilityState::Recovering => "Wait for recovery to finish or investigate the stall.",
             DurabilityState::Corrupt => {
-                "Run `am doctor repair --yes` or restore from archive backup"
+                "Preserve the database family and archive. Inspect `am doctor check --json`."
             }
         }
     };
@@ -2333,6 +2304,20 @@ fn probe_storage_root(config: &Config) -> ProbeResult {
         });
     }
 
+    // A privileged supervisor may be able to write through an explicitly
+    // read-only directory. Respect the operator's mode before probing it.
+    #[cfg(unix)]
+    if root
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.permissions().readonly())
+    {
+        return ProbeResult::Fail(ProbeFailure {
+            name: "storage",
+            problem: format!("Storage directory {} is read-only", root.display()),
+            fix: "Select a writable STORAGE_ROOT or review its permissions.".into(),
+        });
+    }
+
     // Check writability via a unique, create_new probe to avoid clobbering files.
     let probe_nonce = std::time::SystemTime::now() // ubs:ignore -- Nonsecret filename; create_new below refuses collisions.
         .duration_since(std::time::UNIX_EPOCH)
@@ -2546,15 +2531,29 @@ fn probe_integrity_with_cancellation(
         Ok(_) => {
             #[cfg(test)]
             record_startup_work(1);
+            // A database that lost its newest commits still opens cleanly and
+            // keeps its generation, so it would issue reservation ids again
+            // that the archive holds for other reservations. Every such
+            // reservation fails to publish, and its release then blocks all
+            // sends (GH#441). As below, a failure here does not stop startup.
+            match pool.advance_reservation_id_floor_from_archive() {
+                Ok(Some(new_floor)) => tracing::warn!(
+                    new_floor,
+                    "startup: advanced the reservation id allocator past the archive (GH#441)"
+                ),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "startup: reservation id floor check failed; continuing without advance (GH#441)"
+                ),
+            }
             // The admitted integrity check above has already proved the
             // database. Only archive drift is needed here: the full mailbox
             // verdict repeats size-proportional database sanity probes,
             // discovers owners and writes an archive writability probe whose
             // results this recovery decision never consumes.
-            let archive_drift = resolved_db_path.as_deref().map(|db_path| {
-                mcp_agent_mail_db::inspect_mailbox_archive_drift(db_path, &config.storage_root)
-            });
-            if let Some(drift) = archive_drift
+            let archive = pool.check_startup_archive();
+            if let Ok((drift, _)) = &archive
                 && drift.state == mcp_agent_mail_db::MailboxArchiveDriftState::ArchiveAhead
             {
                 tracing::warn!(
@@ -2573,7 +2572,7 @@ fn probe_integrity_with_cancellation(
             // which already produces a yellow doctor signal).
             #[cfg(test)]
             record_startup_work(2);
-            match pool.advance_message_id_floor_from_archive() {
+            match archive.map(|(_, floor)| floor) {
                 Ok(Some(new_floor)) => {
                     tracing::warn!(
                         new_floor,
@@ -2617,15 +2616,14 @@ fn probe_integrity_with_cancellation(
                 database = %db_target,
                 "database-owned startup integrity recovery failed; refusing a second recovery attempt"
             );
-            ProbeResult::Fail(ProbeFailure {
-                name: "integrity",
-                problem: format!(
+            recovery_failure(
+                config,
+                format!(
                     "Startup integrity recovery failed for {db_target}: {}",
                     classify_recovery_failure_root_cause(&err_str)
                 ),
-                fix: "Preserve the complete database family and archive. Run `am doctor repair --yes`, or inspect `am doctor reconstruct --dry-run --json` before rebuilding. If reconstruction reports unavailable read/ack, contact, or delivery-cursor state, restore a verified backup; `--allow-state-loss --yes` is an explicit operator acceptance of those losses, never an automatic retry."
-                    .into(),
-            })
+                "Preserve the complete database family and archive. Inspect `am doctor check --json` and `am doctor reconstruct --dry-run --json` before rebuilding. If reconstruction reports unavailable read/ack, contact, or delivery-cursor state, restore a verified backup. Only an operator can explicitly accept those losses.",
+            )
         }
     }
 }
@@ -3055,16 +3053,15 @@ fn attempt_probe_recovery(config: &Config) -> ProbeResult {
             );
             ProbeResult::Ok { name: "integrity" }
         }
-        Err(e) => ProbeResult::Fail(ProbeFailure {
-            name: "integrity",
-            problem: format!(
+        Err(e) => recovery_failure(
+            config,
+            format!(
                 "Automatic recovery failed for {}: {}",
                 db_path.display(),
                 classify_recovery_failure_root_cause(&e.to_string())
             ),
-            fix: "Preserve the complete database family, archive, and startup logs. Run `am doctor check --json` and inspect the reported schema/replay error before retrying. A reconciliation failure does not prove corruption and must not be worked around by deleting WAL or recovery artifacts. See docs/OPERATOR_COOKBOOK.md for pre-upgrade verification."
-                .into(),
-        }),
+            "Preserve the complete database family, archive, and startup logs. Run `am doctor check --json` and inspect the reported schema/replay error before retrying. A reconciliation failure does not prove corruption and must not be worked around by deleting WAL or recovery artifacts. See docs/OPERATOR_COOKBOOK.md for pre-upgrade verification.",
+        ),
     }
 }
 
@@ -3296,45 +3293,16 @@ fn probe_db_lock(config: &Config) -> ProbeResult {
                 return ProbeResult::Ok { name: "db-lock" }; // Should be caught by probe_database
             };
 
-            // Best-effort: try to identify the process holding the lock.
-            let holder = identify_lock_holder(&sqlite_path);
-
-            let problem = holder.as_ref().map_or_else(
-                || {
-                    format!(
-                        "DB lock probe blocked for {}: SQLite file is exclusively locked by another process",
-                        sqlite_path.display(),
-                    )
-                },
-                |h| {
-                    format!(
-                        "DB lock probe blocked for {}: SQLite file is exclusively locked by PID {} ({})",
-                        sqlite_path.display(),
-                        h.pid,
-                        h.cmdline,
-                    )
-                },
-            );
-
-            let fix = match &holder {
-                Some(h) if h.is_python => format!(
-                    "A Python process (PID {}) appears to hold the lock — this is likely a legacy Python HTTP worker. \
-                     Stop it with `kill {}`, then retry.",
-                    h.pid, h.pid,
-                ),
-                Some(h) => format!(
-                    "Stop the process holding the lock (PID {}: {}) or wait for it to release the database.",
-                    h.pid, h.cmdline,
-                ),
-                None => "Ensure no other 'am' or 'mcp-agent-mail' instances are running with the same database, \
-                         or wait for background tasks to complete."
-                    .into(),
-            };
-
+            let holder = identify_lock_holder(&sqlite_path)
+                .map_or_else(|| "another process".to_owned(), |pid| format!("PID {pid}"));
             ProbeResult::Fail(ProbeFailure {
                 name: "db-lock",
-                problem,
-                fix,
+                problem: format!(
+                    "DB lock probe blocked for {}: SQLite file is exclusively locked by {holder}",
+                    sqlite_path.display(),
+                ),
+                fix: "Inspect `am doctor locks` and wait for the current owner to release the database."
+                    .into(),
             })
         }
         DbLockStatus::Error(msg) => ProbeResult::Fail(ProbeFailure {
@@ -3343,6 +3311,22 @@ fn probe_db_lock(config: &Config) -> ProbeResult {
             fix: "Check database file permissions and path validity.".into(),
         }),
     }
+}
+
+/// Check the mailbox before CLI startup can rotate locks, migrate or repair it.
+///
+/// Stop on the first failure, before opening an invalid path or touching the
+/// archive of a locked database. The server checks again after preparation.
+///
+/// # Errors
+/// Returns the blocking database path, lock or storage finding.
+pub fn preflight_mailbox_recovery(config: &Config) -> Result<(), ProbeFailure> {
+    for probe in [probe_database, probe_db_lock, probe_storage_root] {
+        if let ProbeResult::Fail(failure) = probe(config) {
+            return Err(failure);
+        }
+    }
+    Ok(())
 }
 
 /// Run independent checks even after a failure, but do not wait for integrity
@@ -3369,10 +3353,11 @@ fn shared_runtime_startup_probes(
     results
 }
 
-/// Attribute startup wall time without changing the phase's return value or
-/// failure handling. A finish event means the call returned, not that it passed.
-/// A start with no finish also identifies a phase that stalls or panics.
-pub(crate) fn timed_startup_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+/// Log when a startup phase begins and ends, and how long it took.
+///
+/// A finish event means the call returned, not that it passed. A start with no
+/// finish also identifies a phase that stalls or panics.
+pub fn timed_startup_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
     tracing::info!(
         target: "mcp_agent_mail_server::startup",
         phase,
@@ -4504,6 +4489,80 @@ mod tests {
     }
 
     #[test]
+    fn startup_probes_distinguish_blocked_storage_and_missing_explicit_database_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("occupied");
+        std::fs::write(&blocked, b"unrelated file").unwrap();
+        let missing = dir.path().join("not-configured");
+        let database = missing.join("mail.sqlite3");
+        let mut config = Config {
+            storage_root: blocked.join("archive"),
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&database),
+            ..default_config()
+        };
+        for invalid_storage in [true, false] {
+            let report = run_stdio_startup_probes(&config);
+            let failures = report.failures();
+            assert_eq!(
+                failures.iter().any(|f| f.name == "storage"
+                    && f.problem.contains("not a directory")
+                    && f.fix.contains("STORAGE_ROOT")),
+                invalid_storage,
+                "{report:?}"
+            );
+            assert!(failures.iter().any(|f| f.name == "database"
+                && f.problem.contains("does not exist")
+                && f.fix.contains("mail.sqlite3")));
+            assert_eq!(std::fs::read(&blocked).unwrap(), b"unrelated file");
+            assert!(!missing.exists());
+            config.storage_root = dir.path().join("writable");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_probes_preserve_database_and_sidecars_in_read_only_storage() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        std::fs::create_dir(&root).unwrap();
+        let pieces = [
+            "storage.sqlite3",
+            "storage.sqlite3-wal",
+            "storage.sqlite3-shm",
+        ];
+        for piece in pieces {
+            std::fs::write(root.join(piece), piece).unwrap();
+        }
+        let config = Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                &root.join("storage.sqlite3"),
+            ),
+            storage_root: root.clone(),
+            http_host: "127.0.0.1".into(),
+            http_port: 0,
+            ..default_config()
+        };
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        for check in [run_stdio_startup_probes, run_http_startup_preflight_probes] {
+            let _ = take_startup_work_counts();
+            let report = check(&config);
+            assert!(
+                report.failures().iter().any(|failure| {
+                    failure.name == "storage" && failure.problem.contains("read-only")
+                }),
+                "{report:?}"
+            );
+            assert_eq!(take_startup_work_counts()[0], 0, "unexpected recovery");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), pieces.len());
+            for piece in pieces {
+                assert_eq!(std::fs::read(root.join(piece)).unwrap(), piece.as_bytes());
+            }
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
     fn run_stdio_startup_probes_omits_http_only_checks() {
         // These probes open the real mailbox; never touch the shared default paths.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4753,6 +4812,37 @@ mod tests {
 
         // Explicitly drop to release
         drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frozen_agent_mail_server_is_recognised_but_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmpdir = dir.path().to_string_lossy().into_owned();
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("TMPDIR", tmpdir.as_str())],
+            || {
+                // The kernel completes connections to it; nothing reads them.
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                assert!(
+                    !agent_mail_listener_is_silent("127.0.0.1", port),
+                    "a silent process that is not Agent Mail"
+                );
+
+                // The hint names this process as the port's Agent Mail server.
+                let _ = write_listener_pid_hint("127.0.0.1", port);
+                assert!(agent_mail_listener_is_silent("127.0.0.1", port));
+                let status = check_port_status("127.0.0.1", port);
+                assert!(
+                    matches!(status, PortStatus::OtherProcess { .. }),
+                    "a server that answers nothing must not be reused, got {status:?}"
+                );
+
+                drop(listener);
+                assert!(!agent_mail_listener_is_silent("127.0.0.1", port));
+            },
+        );
     }
 
     #[test]
@@ -5565,6 +5655,12 @@ mod tests {
 
     #[test]
     fn probe_integrity_refuses_archive_only_recovery_of_corrupt_db() {
+        // Recovery admission is process-wide, even for distinct fixture paths.
+        const TEST: &str =
+            "startup_checks::tests::probe_integrity_refuses_archive_only_recovery_of_corrupt_db";
+        if crate::tests::run_prepared_http_test_in_child(TEST) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("corrupt.db");
         let storage_root = dir.path().join("storage");
@@ -5648,6 +5744,11 @@ mod tests {
 
     #[test]
     fn probe_integrity_does_not_retry_database_owned_recovery_failure() {
+        const TEST: &str =
+            "startup_checks::tests::probe_integrity_does_not_retry_database_owned_recovery_failure";
+        if crate::tests::run_prepared_http_test_in_child(TEST) {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("single_recovery_attempt.db");
         std::fs::write(&db_path, b"not-a-sqlite-db").expect("write corrupt db");
@@ -6097,6 +6198,123 @@ mod tests {
         );
     }
 
+    /// GH#441: a crash or a restore took the newest rows from the database,
+    /// while the archive kept the reservations that those rows recorded.
+    #[test]
+    fn startup_does_not_reissue_reservation_ids_that_the_archive_holds() {
+        use asupersync::{Cx, Outcome};
+        use fastmcp_core::block_on;
+        use mcp_agent_mail_db::{DbPool, queries};
+        use mcp_agent_mail_storage::StorageError;
+
+        const PROJECT: &str = "/data/projects/am-reservation-reissue";
+
+        fn ok<T: fmt::Debug, E: fmt::Debug>(outcome: Outcome<T, E>) -> T {
+            match outcome {
+                Outcome::Ok(value) => value,
+                other => panic!("fixture step failed: {other:?}"),
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_for = |database: &str| {
+            let mut config = default_config();
+            config.database_url = format!("sqlite:///{}", dir.path().join(database).display());
+            config.storage_root = dir.path().join("archive");
+            config
+        };
+        let open = |config: &Config| {
+            DbPool::new(&DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..DbPoolConfig::default()
+            })
+            .expect("open pool")
+        };
+        let cx = Cx::for_testing();
+        // Reserve one path and publish it to the archive, as a tool call does.
+        let reserve = |config: &Config, agent: &str, path: &str| {
+            let pool = open(config);
+            let project = ok(block_on(queries::ensure_project(&cx, &pool, PROJECT)));
+            let project_id = project.id.expect("project id");
+            let owner = ok(block_on(queries::register_agent(
+                &cx, &pool, project_id, agent, "test", "test", None, None, None,
+            )));
+            let row = ok(block_on(queries::create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                owner.id.expect("agent id"),
+                &[path],
+                3_600,
+                true,
+                "reissue",
+            )))
+            .remove(0);
+            let archive = mcp_agent_mail_storage::ensure_archive(config, &project.slug)
+                .expect("project archive");
+            let published = mcp_agent_mail_storage::write_file_reservation_record(
+                &archive,
+                config,
+                &serde_json::json!({
+                    "id": row.id,
+                    "project": PROJECT,
+                    "agent": agent,
+                    "path_pattern": path,
+                    "exclusive": true,
+                    "reason": row.reason,
+                    "created_ts": mcp_agent_mail_db::micros_to_iso(row.created_ts),
+                    "expires_ts": mcp_agent_mail_db::micros_to_iso(row.expires_ts),
+                    "revision": row.revision,
+                    "db_generation": ok(block_on(queries::db_generation_id(&cx, &pool))),
+                }),
+            );
+            (row.id, published)
+        };
+
+        // Two copies of the database from before the reservations.
+        let live = config_for("live.sqlite3");
+        let pool = open(&live);
+        ok(block_on(queries::ensure_project(&cx, &pool, PROJECT)));
+        assert!(ok(block_on(queries::db_generation_id(&cx, &pool))).is_some());
+        drop(pool);
+        let live_path = dir.path().join("live.sqlite3");
+        let conn = mcp_agent_mail_db::DbConn::open_file(live_path.to_string_lossy().as_ref())
+            .expect("open live database");
+        conn.execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .expect("checkpoint before copying");
+        drop(conn);
+        for copy in ["unchecked.sqlite3", "restored.sqlite3"] {
+            std::fs::copy(&live_path, dir.path().join(copy)).expect("copy database");
+        }
+        for (path, id) in [("src/one.rs", 1), ("src/two.rs", 2)] {
+            let (reserved, published) = reserve(&live, "GreenLake", path);
+            assert_eq!(reserved, Some(id));
+            published.expect("publish a new reservation");
+        }
+
+        // Control: without the startup check the first id is issued again.
+        let (reissued, refused) = reserve(&config_for("unchecked.sqlite3"), "BlueLake", "src/b.rs");
+        assert_eq!(reissued, Some(1));
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::ReservationPublicationConflict { id: 1, .. })
+            ),
+            "{refused:?}"
+        );
+
+        let restored = config_for("restored.sqlite3");
+        let result = probe_integrity(&restored);
+        assert!(matches!(result, ProbeResult::Ok { .. }), "{result:?}");
+        let (reserved, published) = reserve(&restored, "BlueLake", "src/b.rs");
+        assert_eq!(reserved, Some(3), "ids 1 and 2 belong to GreenLake");
+        published.expect("the archive accepts a new id");
+    }
+
     #[test]
     fn probe_integrity_recovers_when_archive_is_ahead_of_healthy_db() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6359,6 +6577,12 @@ second body
             "locked database should identify the db-lock probe as the failing surface: {result:?}"
         );
 
+        config.storage_root = dir.path().join("untouched");
+        let refusal = preflight_mailbox_recovery(&config).unwrap_err();
+        assert_eq!(refusal.name, "db-lock");
+        assert!(refusal.fix.contains("am doctor locks"));
+        assert!(!refusal.fix.contains("kill"));
+        assert!(!config.storage_root.exists());
         file.unlock().unwrap();
     }
 
@@ -6368,17 +6592,13 @@ second body
     fn recovery_context_is_silent_when_the_database_directory_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("missing");
-        let db_url = format!("sqlite:///{}", storage.join("storage.sqlite3").display());
-        let storage_str = storage.to_string_lossy().into_owned();
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", db_url.as_str()),
-                ("STORAGE_ROOT", storage_str.as_str()),
-            ],
-            || {
-                assert_eq!(super::format_recovery_context(), None);
-            },
-        );
+        let config = Config {
+            database_url: format!("sqlite:///{}", storage.join("storage.sqlite3").display()),
+            storage_root: storage,
+            ..default_config()
+        };
+        assert_eq!(format_recovery_context(&config), None);
+        assert!(!config.storage_root.exists());
     }
 
     #[test]
@@ -6386,7 +6606,28 @@ second body
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("storage.sqlite3");
         std::fs::write(&db_path, b"not a sqlite database, just bytes").unwrap();
-        let db_url = format!("sqlite:///{}", db_path.display());
+        let config = Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: dir.path().to_owned(),
+            ..default_config()
+        };
+        let context = format_recovery_context(&config)
+            .expect("an unreadable database file still gets recovery context");
+        assert!(context.contains("Mode:"), "{context}");
+        let report = StartupReport {
+            results: vec![recovery_failure(&config, "damaged".into(), "Preserve data")],
+        };
+        let errors = report.format_errors();
+        assert!(errors.contains("Recovery context:"), "{errors}");
+        assert!(!errors.contains("repair --yes"), "{errors}");
+    }
+
+    #[test]
+    fn recovery_context_never_diagnoses_an_unrelated_mailbox_on_preflight_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let decoy = dir.path().join("storage.sqlite3");
+        std::fs::write(&decoy, b"unrelated invalid database").unwrap();
+        let db_url = format!("sqlite:///{}", decoy.display());
         let storage_str = dir.path().to_string_lossy().into_owned();
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
             &[
@@ -6394,9 +6635,24 @@ second body
                 ("STORAGE_ROOT", storage_str.as_str()),
             ],
             || {
-                let context = super::format_recovery_context()
-                    .expect("an unreadable database file still gets recovery context");
-                assert!(context.contains("Mode:"), "{context}");
+                for name in ["storage", "database", "db-lock", "integrity"] {
+                    let report = StartupReport {
+                        results: vec![ProbeResult::Fail(ProbeFailure {
+                            name,
+                            problem: "Permission denied".into(),
+                            fix: "Check permissions".into(),
+                        })],
+                    };
+                    let errors = report.format_errors();
+                    assert!(errors.contains("Check permissions"), "{errors}");
+                    assert!(!errors.contains("Recovery context:"), "{errors}");
+                    assert!(!errors.contains("corrupt"), "{errors}");
+                    assert!(!errors.contains("repair"), "{errors}");
+                }
+                assert_eq!(
+                    std::fs::read(&decoy).unwrap(),
+                    b"unrelated invalid database"
+                );
             },
         );
     }

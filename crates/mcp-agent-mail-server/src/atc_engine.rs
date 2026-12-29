@@ -1848,6 +1848,8 @@ struct ScheduledAgentReview {
 
 #[derive(Debug, Clone)]
 struct PendingLivenessFeedback {
+    /// Routing identity observed when the decision was made.
+    project_key: Option<String>,
     action: LivenessAction,
     expected_loss: f64,
     issued_at_micros: i64,
@@ -1924,7 +1926,9 @@ impl ProjectConflictGraph {
     fn patterns_overlap(left: &str, right: &str) -> bool {
         let left = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(left);
         let right = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(right);
-        left.overlaps(&right)
+        // Cleanup needs an applicable grant/release scope. A conservative
+        // possible conflict cannot justify discarding retained evidence.
+        left.overlaps_for_selection(&right)
     }
 
     fn is_wildcard_path_marker(path: &str) -> bool {
@@ -2458,6 +2462,38 @@ mod conflict_tests {
     use super::*;
 
     #[test]
+    fn grant_and_release_preserve_unrelated_cross_segment_glob_conflicts() {
+        let pattern = "src/{api/v1,api/v2}/handler.rs";
+        for grant in [true, false] {
+            let mut graph = ProjectConflictGraph::default();
+            assert_eq!(
+                graph.record_blocking_conflict("Holder", "Waiter", pattern, pattern, 1, true),
+                ConflictAdmission::Added
+            );
+            let generation = graph.generation;
+            let unrelated = ["src/private".to_string()];
+            let removed = if grant {
+                graph.clear_blocked_conflicts_for_grant("Waiter", &unrelated)
+            } else {
+                graph.clear_holder_conflicts_for_release("Holder", &unrelated)
+            };
+            assert_eq!(removed, 0);
+            assert_eq!(graph.edge_count(), 1);
+            assert_eq!(graph.generation, generation);
+
+            let matched = ["src/api/v1/handler.rs".to_string()];
+            let removed = if grant {
+                graph.clear_blocked_conflicts_for_grant("Waiter", &matched)
+            } else {
+                graph.clear_holder_conflicts_for_release("Holder", &matched)
+            };
+            assert_eq!(removed, 1);
+            assert_eq!(graph.edge_count(), 0);
+            assert_eq!(graph.generation, generation + 1);
+        }
+    }
+
+    #[test]
     fn empty_graph_no_cycles() {
         let graph = ProjectConflictGraph::default();
         let cycles = find_deadlock_cycles(&graph);
@@ -2649,7 +2685,8 @@ impl OnsState {
         // the calibrated null (85% accuracy gives E[E_1] = 1.0816, not 1).
         let lambda = self.adaptive_bet_size(alpha);
         let factor = lambda.mul_add(centered, 1.0);
-        // factor is guaranteed non-negative by the lambda bounds.
+        // The bet bounds keep factor at or above 1/2 (see adaptive_bet_size),
+        // so no single outcome can reach the absorbing zero.
         // Upper truncation preserves the supermartingale inequality while
         // preventing overflow. A positive lower floor would create evidence
         // after ruin; zero must remain absorbing. Clamp rounding at zero only.
@@ -2659,29 +2696,34 @@ impl OnsState {
         self.sum_sq += centered * centered;
     }
 
-    /// ONS adaptive bet sizing with CORRECT bounds for non-negative factors.
+    /// One-sided ONS bet sizing.
     ///
-    /// Constraint: `1 + λ(z - α) ≥ 0` for all z ∈ {0, 1}
-    ///   z=0 → λ ≤ 1/α       (upper bound)
-    ///   z=1 → λ ≥ -1/(1-α)  (lower bound)
+    /// The null is `P(error | history) <= alpha`: ATC is at least as accurate
+    /// as its target coverage. Under that composite null only a bet on errors
+    /// (`λ >= 0`) is fair, since `E[1 + λ(z - α)] = 1 + λ(p - α) <= 1` for every
+    /// `p <= α`. A negative bet would grow evidence whenever ATC does *better*
+    /// than its target, and a run of correct decisions would read as
+    /// miscalibration and push the calibration guard into safe mode, which
+    /// exists for degraded predictions (br-ntkgx).
+    ///
+    /// A correct outcome (`z = 0`) multiplies the e-value by `1 - λα`, which is
+    /// zero, the absorbing state, at `λ = 1/α`. The bet stops at half that, so
+    /// one outcome can at most halve the e-value and never ends the process.
     fn adaptive_bet_size(&self, alpha: f64) -> f64 {
         let lambda_raw = self.sum_centered / (self.sum_sq + 1.0);
-        let lambda_min = if alpha < 1.0 {
-            -1.0 / (1.0 - alpha)
-        } else {
-            -100.0
-        };
-        let lambda_max = if alpha > 0.0 { 1.0 / alpha } else { 100.0 };
-        lambda_raw.clamp(lambda_min, lambda_max)
+        let lambda_max = if alpha > 0.0 { 0.5 / alpha } else { 100.0 };
+        lambda_raw.clamp(0.0, lambda_max)
     }
 }
 
 /// E-process martingale monitor for anytime-valid miscalibration detection.
 ///
 /// Maintains a non-negative supermartingale `E_t` starting at `1.0` under `H0`
-/// ("predictions are well-calibrated"). If `E_t >= threshold` at any time,
-/// we have statistically valid evidence of miscalibration — no multiple-
-/// testing correction needed.
+/// ("predictions are at least as accurate as the target coverage", i.e. the
+/// error rate given the history is at most `1 - target_coverage`). If
+/// `E_t >= threshold` at any time, we have statistically valid evidence that
+/// ATC is erring more often than its target — no multiple-testing correction
+/// needed. Doing better than the target never counts as evidence.
 ///
 /// Also maintains per-subsystem and per-agent e-processes to PINPOINT
 /// which component is drifting.
@@ -2697,6 +2739,8 @@ pub struct EProcessMonitor {
     per_subsystem: HashMap<AtcSubsystem, OnsState>,
     /// Per-agent e-processes (each with independent ONS state).
     per_agent: HashMap<String, OnsState>,
+    /// How many times the global process has been restarted after an alarm.
+    global_restarts: u64,
 }
 
 impl EProcessMonitor {
@@ -2709,7 +2753,30 @@ impl EProcessMonitor {
             alert_threshold,
             per_subsystem: HashMap::new(),
             per_agent: HashMap::new(),
+            global_restarts: 0,
         }
+    }
+
+    /// Start the global test over once its alarm has been acted on.
+    ///
+    /// An e-value is evidence accumulated since the test began. When accuracy
+    /// recovers it shrinks only while the bet is still positive and then stops
+    /// moving, so after a real alarm it would stay above the alert line for good
+    /// and the calibration guard, which leaves safe mode only once the e-process
+    /// "has recovered", could never let ATC out. The engine therefore restarts
+    /// the global process when it alarms while safe mode is already active: a
+    /// fresh test then has to reject again to keep ATC in safe mode.
+    /// The per-subsystem and per-agent processes keep their evidence, since they
+    /// only attribute drift and gate nothing.
+    pub fn restart_global(&mut self) {
+        self.global = OnsState::new();
+        self.global_restarts = self.global_restarts.saturating_add(1);
+    }
+
+    /// How many times [`Self::restart_global`] has started the global test over.
+    #[must_use]
+    pub const fn global_restarts(&self) -> u64 {
+        self.global_restarts
     }
 
     /// Update after observing a prediction outcome.
@@ -3200,6 +3267,90 @@ mod martingale_tests {
             wrong_prediction_e_value > correct_prediction_e_value,
             "AgentA (all wrong) should have higher e-value than AgentB (all right)"
         );
+    }
+
+    #[test]
+    fn eprocess_survives_an_error_after_a_run_of_correct_outcomes() {
+        // br-ntkgx: ten correct outcomes used to drive the bet onto its exact
+        // lower bound, so the next error zeroed the e-value for good and
+        // sustained miscalibration could never be detected afterwards.
+        let mut monitor = EProcessMonitor::new(0.85, 20.0);
+        for _ in 0..10 {
+            monitor.update(true, AtcSubsystem::Liveness, Some("AgentA"));
+        }
+        monitor.update(false, AtcSubsystem::Liveness, Some("AgentA"));
+        assert!(
+            monitor.e_value() > 0.0,
+            "one error must not end the e-process"
+        );
+        for _ in 0..200 {
+            monitor.update(false, AtcSubsystem::Liveness, Some("AgentA"));
+        }
+        assert!(
+            monitor.miscalibrated(),
+            "sustained errors must still raise the alarm, e={}",
+            monitor.e_value()
+        );
+        assert!(
+            monitor
+                .drift_sources()
+                .iter()
+                .any(|(entity, _)| entity == "agent:AgentA"),
+            "the per-agent process must survive too"
+        );
+    }
+
+    #[test]
+    fn eprocess_never_alarms_on_better_than_target_accuracy() {
+        // br-ntkgx: betting on fewer errors than the target made a run of
+        // correct decisions look like miscalibration (each one multiplied the
+        // e-value by up to 1.18) and sent a well-behaved ATC into safe mode.
+        for error_every in [None, Some(50), Some(20), Some(8)] {
+            let mut monitor = EProcessMonitor::new(0.85, 20.0);
+            for i in 0..2_000_usize {
+                let correct = error_every.is_none_or(|n| i % n != 0);
+                monitor.update(correct, AtcSubsystem::Liveness, Some("Steady"));
+                assert!(
+                    !monitor.miscalibrated(),
+                    "error_every={error_every:?}: alarm at outcome {i}, e={}",
+                    monitor.e_value()
+                );
+            }
+            assert!(
+                monitor.drift_sources().is_empty(),
+                "error_every={error_every:?}: no drift to report"
+            );
+        }
+    }
+
+    #[test]
+    fn eprocess_outcome_can_at_most_halve_the_evidence() {
+        // The bet stays inside half the ruin bound for every target and every
+        // error rate, so a single outcome never reaches the absorbing zero.
+        for alpha in [0.0, 0.01, 0.15, 0.5, 0.9, 0.99, 1.0] {
+            for errors_per_100 in [0_u64, 5, 15, 40, 75, 100] {
+                let mut state = OnsState::new();
+                let mut seed: u64 = 0x9e37_79b9_7f4a_7c15 ^ errors_per_100;
+                for step in 0..5_000 {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let error = (seed >> 33) % 100 < errors_per_100;
+                    let before = state.e_value;
+                    state.update(if error { 1.0 - alpha } else { -alpha }, alpha);
+                    assert!(
+                        state.e_value > 0.0 && state.e_value.is_finite(),
+                        "alpha={alpha}, errors={errors_per_100}%, step {step}: e={}",
+                        state.e_value
+                    );
+                    assert!(
+                        state.e_value >= 0.5 * before * (1.0 - 1e-12),
+                        "alpha={alpha}, errors={errors_per_100}%, step {step}: {before} -> {}",
+                        state.e_value
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4181,6 +4332,7 @@ pub struct AtcEffectPlan {
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct AtcReleaseAuthority {
     epoch: Arc<()>,
+    project_key: Option<String>,
     last_activity_micros: i64,
 }
 
@@ -4213,6 +4365,9 @@ pub struct AtcEngine {
     /// A nonzero count permanently marks liveness coverage as incomplete;
     /// forgetting the refused identities must not restore release authority.
     agent_capacity_refusals: u64,
+    /// Prior routes' latest event for each rebound name. This rejects late observations
+    /// without treating another project's activity as evidence about the current route.
+    previous_route_activity: HashMap<String, i64>,
     /// Cached deterministic agent ordering for summary rendering.
     sorted_agent_names: Vec<String>,
     /// Whether the cached agent ordering must be rebuilt.
@@ -4418,6 +4573,7 @@ impl AtcEngine {
             liveness_core,
             conflict_core: default_conflict_core(),
             agents: HashMap::new(),
+            previous_route_activity: HashMap::new(),
             agent_capacity_refusals: 0,
             sorted_agent_names: Vec::new(),
             agent_order_dirty: false,
@@ -4953,6 +5109,10 @@ impl AtcEngine {
             .insert(
                 agent.to_string(),
                 PendingLivenessFeedback {
+                    project_key: self
+                        .agents
+                        .get(agent)
+                        .and_then(|entry| entry.project_key.clone()),
                     action,
                     expected_loss,
                     issued_at_micros,
@@ -4971,6 +5131,18 @@ impl AtcEngine {
             // superseded decision has no attributable outcome; replacing it
             // must not silently turn it into resolved learning evidence.
             self.censored_experience_count = self.censored_experience_count.saturating_add(1);
+        }
+    }
+
+    /// Starts the global e-process over when it alarms while safe mode is
+    /// already active (br-vhu2j). The alarm has nothing left to trigger then,
+    /// and its evidence never drains on its own (see
+    /// [`EProcessMonitor::restart_global`]), so leaving safe mode must wait on a
+    /// fresh test rather than on one that can no longer recover. Every path that
+    /// feeds the calibration guard calls this right after the guard's update.
+    fn restart_eprocess_alarm_in_safe_mode(&mut self) {
+        if self.calibration.is_safe_mode() && self.eprocess.miscalibrated() {
+            self.eprocess.restart_global();
         }
     }
 
@@ -5001,6 +5173,7 @@ impl AtcEngine {
         {
             self.mark_agents_dirty();
         }
+        self.restart_eprocess_alarm_in_safe_mode();
 
         if let Some(conformal_lock) = ATC_CONFORMAL.get()
             && let Ok(mut conformal) = conformal_lock.lock()
@@ -5039,25 +5212,37 @@ impl AtcEngine {
         }
     }
 
-    fn resolve_pending_feedback_on_activity(&mut self, agent: &str, timestamp_micros: i64) {
-        // Arrival time is not event time. An observation at or before the
-        // intervention cannot be evidence about that intervention's outcome.
-        if self
-            .pending_liveness_feedback
-            .get(agent)
-            .is_none_or(|pending| timestamp_micros <= pending.issued_at_micros)
+    fn resolve_pending_feedback_on_activity(
+        &mut self,
+        agent: &str,
+        project_key: Option<&str>,
+        timestamp_micros: i64,
+    ) {
+        let Some(pending) = self.pending_liveness_feedback.get(agent) else {
+            return;
+        };
+        if timestamp_micros <= pending.issued_at_micros {
+            return;
+        }
+        let expired = timestamp_micros.saturating_sub(pending.issued_at_micros)
+            >= self.liveness_feedback_window_micros();
+        if !expired
+            && project_key.is_none()
+            && pending.project_key.is_some()
+            && self
+                .agents
+                .get(agent)
+                .and_then(|entry| entry.project_key.as_deref())
+                == pending.project_key.as_deref()
         {
+            // An unscoped signal from a still-tracked name leaves the decision
+            // open for a later, attributable observation within its window.
             return;
         }
         let Some(pending) = self.pending_liveness_feedback.remove(agent) else {
             return;
         };
-        if timestamp_micros.saturating_sub(pending.issued_at_micros)
-            >= self.liveness_feedback_window_micros()
-        {
-            // Use observation time as well as the periodic sweep. Otherwise
-            // the same late activity trains or does not train depending only
-            // on whether an operator tick happened to run first.
+        if expired || pending.project_key.as_deref() != project_key {
             self.censored_experience_count = self.censored_experience_count.saturating_add(1);
             return;
         }
@@ -5109,7 +5294,30 @@ impl AtcEngine {
     }
 
     fn prune_agent_from_conflict_graphs(&mut self, agent_name: &str) {
-        let dirty_projects: Vec<String> = self.conflict_graphs.keys().cloned().collect();
+        let Some(project_key) = self.agent_project_key(agent_name) else {
+            // A bare name is not evidence about any project's reservations.
+            return;
+        };
+        // Names are only unique within a project. A liveness transition must
+        // not erase wait edges belonging to an unrelated namesake. Tool hints
+        // can use a slug while reservation observations retain the full path.
+        let dirty_projects: Vec<String> = self
+            .conflict_graphs
+            .keys()
+            .filter(|project| crate::atc_project_keys_match(project, &project_key))
+            .cloned()
+            .collect();
+        // A slug can match distinct absolute paths. It cannot select which
+        // namesake died, so retain every edge if the candidates disagree on
+        // their full project identity. Legitimate path/slug aliases still work.
+        let mut full_projects = dirty_projects
+            .iter()
+            .filter(|project| !crate::looks_like_project_slug(project));
+        if let Some(anchor) = full_projects.next()
+            && full_projects.any(|project| !crate::atc_project_keys_match(anchor, project))
+        {
+            return;
+        }
         let timestamp_micros = mcp_agent_mail_core::timestamps::now_micros();
         for project in dirty_projects {
             let removed = self
@@ -5183,6 +5391,7 @@ impl AtcEngine {
             .get(&effect.agent)
             .ok_or("release_liveness_changed")?;
         if effect.project_key.is_none()
+            || authority.project_key != effect.project_key
             || entry.project_key.as_deref() != effect.project_key.as_deref()
         {
             return Err("release_project_changed");
@@ -5488,6 +5697,66 @@ impl AtcEngine {
         from == ATC_AGENT_NAME || to.iter().any(|t| t == ATC_AGENT_NAME)
     }
 
+    /// Keep routing changes from turning another project's silence or accumulated
+    /// posterior into a release. The first explicit scope can enrich program
+    /// metadata but cannot certify earlier unscoped liveness. A changed key
+    /// also needs fresh evidence when a slug may denote more than one path.
+    fn rebind_liveness_project(
+        &mut self,
+        name: &str,
+        project_key: Option<&str>,
+        program: Option<&str>,
+    ) -> bool {
+        let Some(incoming) = project_key else {
+            return false;
+        };
+        let Some(entry) = self.agents.get_mut(name) else {
+            return false;
+        };
+        if entry.project_key.as_deref() == Some(incoming) {
+            return false;
+        }
+        let floor = self
+            .previous_route_activity
+            .entry(name.to_owned())
+            .or_default();
+        *floor = (*floor).max(entry.rhythm.last_activity_ts);
+        let program = program.or_else(|| entry.project_key.is_some().then_some("unknown-tool"));
+        if let Some(program) = program {
+            entry.program.clear();
+            entry.program.push_str(program);
+        }
+        entry.project_key = Some(incoming.to_owned());
+        entry.state = LivenessState::Alive;
+        entry.rhythm = Self::seeded_rhythm(&entry.program);
+        entry.suspect_since = 0;
+        entry.probe_sent_at = 0;
+        entry.sprt_log_lr = 0.0;
+        entry.core = self.liveness_core.clone();
+        // Both callers reschedule. Keeping schedule_version monotonic retires
+        // all old heap entries, including a return to a previously seen key.
+        self.dirty_agents.remove(name);
+        if self.pending_liveness_feedback.remove(name).is_some() {
+            self.censored_experience_count = self.censored_experience_count.saturating_add(1);
+        }
+        if let Some(lock) = ATC_THRESHOLDS.get()
+            && let Ok(mut thresholds) = lock.lock()
+            && let Some(threshold) = thresholds.get_mut(name)
+        {
+            *threshold = AdaptiveThreshold::new(self.config.suspicion_k);
+        }
+        true
+    }
+
+    fn latest_route_activity(&self, name: &str, entry: &AgentLivenessEntry) -> i64 {
+        entry.rhythm.last_activity_ts.max(
+            self.previous_route_activity
+                .get(name)
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+
     /// Register or update an agent for liveness tracking.
     ///
     /// Returns whether the identity is tracked. At capacity, existing agents
@@ -5508,19 +5777,15 @@ impl AtcEngine {
             return false;
         }
         let project_key = project_key.map(str::trim).filter(|value| !value.is_empty());
+        let rebound = self.rebind_liveness_project(name, project_key, Some(program));
         if let Some(entry) = self.agents.get_mut(name) {
             let program_changed = entry.program != program;
-            let project_changed =
-                project_key.is_some_and(|incoming| entry.project_key.as_deref() != Some(incoming));
-            if !program_changed && !project_changed {
+            if !rebound && !program_changed {
                 // Periodic durable population refreshes commonly replay an
                 // identical snapshot. Treat that as a true no-op: allocating
                 // replacement Strings and pushing another scheduler heap item
                 // every minute created needless long-running daemon churn.
                 return true;
-            }
-            if project_changed {
-                entry.project_key = project_key.map(ToOwned::to_owned);
             }
             if program_changed {
                 entry.program.clear();
@@ -5601,7 +5866,7 @@ impl AtcEngine {
         // AgentRhythm keeps its timestamp monotonic, but stale observations
         // previously still consumed feedback, changed project attribution,
         // resurrected dead agents, and churned the scheduler.
-        if timestamp_micros <= entry.rhythm.last_activity_ts {
+        if timestamp_micros <= self.latest_route_activity(agent, entry) {
             return;
         }
         if project_key.is_some_and(|key| key.len() > ATC_POPULATION_MAX_PROJECT_BYTES) {
@@ -5611,13 +5876,11 @@ impl AtcEngine {
             self.agent_capacity_refusals = self.agent_capacity_refusals.saturating_add(1);
             return;
         }
-        self.resolve_pending_feedback_on_activity(agent, timestamp_micros);
+        let project_key = project_key.map(str::trim).filter(|value| !value.is_empty());
+        self.rebind_liveness_project(agent, project_key, None);
+        self.resolve_pending_feedback_on_activity(agent, project_key, timestamp_micros);
         let mut resurrected = false;
         if let Some(entry) = self.agents.get_mut(agent) {
-            if let Some(project_key) = project_key.map(str::trim).filter(|value| !value.is_empty())
-            {
-                entry.project_key = Some(project_key.to_string());
-            }
             entry.rhythm.observe(timestamp_micros);
             // Any activity resets to Alive (resurrection)
             if entry.state != LivenessState::Alive {
@@ -6091,6 +6354,7 @@ impl AtcEngine {
                 .then(|| {
                     self.agents.get(&agent).map(|entry| AtcReleaseAuthority {
                         epoch: Arc::clone(&self.release_epoch),
+                        project_key: entry.project_key.clone(),
                         last_activity_micros: entry.rhythm.last_activity_ts,
                     })
                 })
@@ -7020,7 +7284,8 @@ mod engine_tests {
         assert_eq!(entry.program, "codex-cli");
         assert_eq!(entry.project_key.as_deref(), Some("/new"));
         assert_eq!(entry.rhythm.last_activity_ts, 6_000_000);
-        assert_eq!(engine.pending_liveness_feedback.len(), 1);
+        assert!(engine.pending_liveness_feedback.is_empty());
+        assert_eq!(engine.censored_experience_count, 1);
         assert_eq!(engine.agent_capacity_refusals, 1_000);
         assert_eq!(
             engine.current_release_guard_reason().as_deref(),
@@ -8078,6 +8343,203 @@ mod engine_tests {
     }
 
     #[test]
+    fn conflict_project_dead_agent_cleanup_preserves_namesake_cycles() {
+        let project_key = "/tmp/agent-mail-dead-conflicts";
+        let project_slug = mcp_agent_mail_core::compute_project_slug(project_key);
+        // Exercise both exact project routing and the supported slug alias.
+        for own_graph_key in [project_key, project_slug.as_str()] {
+            let mut engine = AtcEngine::new_for_testing();
+            engine.register_agent("ScopedConflictHolder", "claude-code", Some(project_key));
+            engine
+                .agents
+                .get_mut("ScopedConflictHolder")
+                .unwrap()
+                .rhythm = AgentRhythm::new(60.0);
+            for index in 0..10 {
+                engine.observe_activity(
+                    "ScopedConflictHolder",
+                    Some(project_key),
+                    index * 60_000_000,
+                );
+            }
+            let entry = engine.agents.get_mut("ScopedConflictHolder").unwrap();
+            for _ in 0..30 {
+                entry.core.update_posterior(&[
+                    (LivenessState::Alive, 0.01),
+                    (LivenessState::Flaky, 0.05),
+                    (LivenessState::Dead, 0.95),
+                ]);
+            }
+            let now = 9 * 60_000_000 + 600_000_000;
+            // These absolute paths collide under slugification but represent
+            // distinct projects. Neither namesake supplies the other's state.
+            let other_project = "/tmp/Agent-Mail-Dead-Conflicts";
+            assert_eq!(
+                project_slug,
+                mcp_agent_mail_core::compute_project_slug(other_project)
+            );
+            for project in [own_graph_key, other_project] {
+                note_test_conflict_cycle(
+                    &mut engine,
+                    project,
+                    "ScopedConflictHolder",
+                    "BlockedNamesake",
+                    now - 1,
+                );
+            }
+            assert_eq!(engine.detect_deadlocks().len(), 2);
+            assert_eq!(engine.deadlock_cycle_total, 2);
+            assert_eq!(engine.conflict_edge_count, 4);
+            let other_generation = engine.conflict_graphs[other_project].generation;
+
+            let evaluation = engine.evaluate_liveness(now);
+            assert!(evaluation.actions.iter().any(|(agent, action)| {
+                agent == "ScopedConflictHolder" && *action == LivenessAction::ReleaseReservations
+            }));
+            assert!(!engine.conflict_graphs.contains_key(own_graph_key));
+            assert!(!engine.deadlock_cache.contains_key(own_graph_key));
+            assert_eq!(
+                engine.conflict_graphs[other_project].generation,
+                other_generation
+            );
+            assert!(engine.deadlock_cache.contains_key(other_project));
+            assert!(engine.dirty_projects.is_empty());
+            assert_eq!(engine.deadlock_cycle_total, 1);
+            assert_eq!(engine.conflict_edge_count, 2);
+            let remaining = engine.detect_deadlocks();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].0, other_project);
+            assert!(
+                remaining[0].1[0]
+                    .iter()
+                    .any(|name| name == "ScopedConflictHolder")
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_project_dead_agent_cleanup_requires_project_scope() {
+        let mut engine = AtcEngine::new_for_testing();
+        engine.register_agent("UnscopedConflictHolder", "claude-code", None);
+        engine
+            .agents
+            .get_mut("UnscopedConflictHolder")
+            .unwrap()
+            .rhythm = AgentRhythm::new(60.0);
+        for index in 0..10 {
+            engine.observe_activity("UnscopedConflictHolder", None, index * 60_000_000);
+        }
+        let entry = engine.agents.get_mut("UnscopedConflictHolder").unwrap();
+        for _ in 0..30 {
+            entry.core.update_posterior(&[
+                (LivenessState::Alive, 0.01),
+                (LivenessState::Flaky, 0.05),
+                (LivenessState::Dead, 0.95),
+            ]);
+        }
+        let now = 9 * 60_000_000 + 600_000_000;
+        for project in ["first-project", "second-project"] {
+            note_test_conflict_cycle(
+                &mut engine,
+                project,
+                "UnscopedConflictHolder",
+                "BlockedNamesake",
+                now - 1,
+            );
+        }
+        let before = engine.detect_deadlocks();
+        assert_eq!(before.len(), 2);
+        assert_eq!(engine.conflict_edge_count, 4);
+
+        let evaluation = engine.evaluate_liveness(now);
+        assert!(evaluation.actions.iter().any(|(agent, action)| {
+            agent == "UnscopedConflictHolder" && *action == LivenessAction::ReleaseReservations
+        }));
+        assert_eq!(
+            engine.agent_liveness("UnscopedConflictHolder"),
+            Some(LivenessState::Dead)
+        );
+        assert_eq!(engine.conflict_graphs.len(), 2);
+        assert_eq!(engine.deadlock_cache.len(), 2);
+        assert!(engine.dirty_projects.is_empty());
+        assert_eq!(engine.deadlock_cycle_total, 2);
+        assert_eq!(engine.conflict_edge_count, 4);
+        assert_eq!(engine.detect_deadlocks(), before);
+    }
+
+    #[test]
+    fn conflict_project_dead_agent_cleanup_preserves_ambiguous_slug_cycles() {
+        let projects = [
+            "/tmp/agent-mail-ambiguous-conflicts",
+            "/tmp/Agent-Mail-Ambiguous-Conflicts",
+        ];
+        let project_slug = mcp_agent_mail_core::compute_project_slug(projects[0]);
+        assert_eq!(
+            project_slug,
+            mcp_agent_mail_core::compute_project_slug(projects[1])
+        );
+        let mut engine = AtcEngine::new_for_testing();
+        engine.register_agent(
+            "AmbiguousConflictHolder",
+            "claude-code",
+            Some(&project_slug),
+        );
+        engine
+            .agents
+            .get_mut("AmbiguousConflictHolder")
+            .unwrap()
+            .rhythm = AgentRhythm::new(60.0);
+        for index in 0..10 {
+            engine.observe_activity(
+                "AmbiguousConflictHolder",
+                Some(&project_slug),
+                index * 60_000_000,
+            );
+        }
+        let entry = engine.agents.get_mut("AmbiguousConflictHolder").unwrap();
+        for _ in 0..30 {
+            entry.core.update_posterior(&[
+                (LivenessState::Alive, 0.01),
+                (LivenessState::Flaky, 0.05),
+                (LivenessState::Dead, 0.95),
+            ]);
+        }
+        let now = 9 * 60_000_000 + 600_000_000;
+        for project in projects {
+            note_test_conflict_cycle(
+                &mut engine,
+                project,
+                "AmbiguousConflictHolder",
+                "BlockedNamesake",
+                now - 1,
+            );
+        }
+        let before = engine.detect_deadlocks();
+        assert_eq!(before.len(), 2);
+        assert_eq!(engine.conflict_edge_count, 4);
+        let generations = projects.map(|project| engine.conflict_graphs[project].generation);
+
+        let evaluation = engine.evaluate_liveness(now);
+        assert!(evaluation.actions.iter().any(|(agent, action)| {
+            agent == "AmbiguousConflictHolder" && *action == LivenessAction::ReleaseReservations
+        }));
+        assert_eq!(
+            engine.agent_liveness("AmbiguousConflictHolder"),
+            Some(LivenessState::Dead)
+        );
+        assert_eq!(engine.conflict_graphs.len(), 2);
+        assert_eq!(
+            projects.map(|project| engine.conflict_graphs[project].generation),
+            generations
+        );
+        assert_eq!(engine.deadlock_cache.len(), 2);
+        assert!(engine.dirty_projects.is_empty());
+        assert_eq!(engine.deadlock_cycle_total, 2);
+        assert_eq!(engine.conflict_edge_count, 4);
+        assert_eq!(engine.detect_deadlocks(), before);
+    }
+
+    #[test]
     fn is_self_event_filters_correctly() {
         assert!(AtcEngine::is_self_event(ATC_AGENT_NAME, &[]));
         assert!(AtcEngine::is_self_event(
@@ -8176,6 +8638,124 @@ mod engine_tests {
         assert_eq!(engine.liveness_schedule.clone().into_sorted_vec(), heap);
         assert!(engine.pending_liveness_feedback.contains_key("Phoenix"));
         assert_eq!(engine.resolved_experience_count, 0);
+    }
+
+    #[test]
+    fn activity_only_scores_feedback_from_the_issued_project() {
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = mcp_agent_mail_core::Config::default();
+        reset_global_atc_state_for_test(&config);
+        for (observed, expected_resolved) in [("/alpha", 1), ("/beta", 0)] {
+            let mut engine = AtcEngine::new_for_testing();
+            engine.register_agent("BlueFox", "codex-cli", Some("/alpha"));
+            engine.observe_activity("BlueFox", Some("/alpha"), 1_000_000);
+            engine.record_pending_liveness_feedback(
+                "BlueFox",
+                LivenessAction::Suspect,
+                2.0,
+                3_000_000,
+            );
+            engine.observe_activity("BlueFox", None, 4_000_000);
+            assert!(engine.pending_liveness_feedback.contains_key("BlueFox"));
+            engine.observe_activity("BlueFox", Some(observed), 5_000_000);
+            assert_eq!(engine.resolved_experience_count, expected_resolved);
+            assert_eq!(engine.censored_experience_count, 1 - expected_resolved);
+            assert!(engine.pending_liveness_feedback.is_empty());
+        }
+        reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
+    fn changing_project_requires_new_liveness_evidence_before_a_release() {
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = mcp_agent_mail_core::Config::default();
+        reset_global_atc_state_for_test(&config);
+        let name = "BlueFox";
+        for previous in [Some("/alpha"), None] {
+            for via_registration in [true, false] {
+                let mut engine = AtcEngine::new_for_testing();
+                engine.register_agent(name, "codex-cli", previous);
+                engine.observe_activity(name, previous, 1_000_000);
+                engine.observe_activity(name, previous, 2_000_000);
+                engine.record_pending_liveness_feedback(
+                    name,
+                    LivenessAction::Suspect,
+                    2.0,
+                    2_000_000,
+                );
+                let entry = engine.agents.get_mut(name).unwrap();
+                entry.state = LivenessState::Flaky;
+                entry.probe_sent_at = 2_000_000;
+                entry.suspect_since = 2_000_000;
+                entry.sprt_log_lr = 10.0;
+                for _ in 0..30 {
+                    entry.core.update_posterior(&[
+                        (LivenessState::Alive, 0.01),
+                        (LivenessState::Flaky, 0.05),
+                        (LivenessState::Dead, 0.95),
+                    ]);
+                }
+                assert_eq!(
+                    engine
+                        .incumbent_policy
+                        .choose_action(entry.core.posterior(), false, false)
+                        .0,
+                    LivenessAction::ReleaseReservations
+                );
+                let old_schedule = entry.schedule_version;
+                engine.mark_agents_dirty();
+
+                if via_registration {
+                    engine.register_agent(name, "claude-code", Some("/beta"));
+                    engine.mark_agents_dirty();
+                    assert_eq!(
+                        engine.evaluate_liveness(1_000_000_000).actions,
+                        Vec::<(String, LivenessAction)>::new()
+                    );
+                } else {
+                    engine.observe_activity(name, Some("/beta"), 3_000_000);
+                }
+                let entry = &engine.agents[name];
+                assert_eq!(entry.project_key.as_deref(), Some("/beta"));
+                assert_eq!(entry.state, LivenessState::Alive);
+                assert_eq!(entry.core.posterior(), engine.liveness_core.posterior());
+                assert_eq!(entry.probe_sent_at, 0);
+                assert_eq!(entry.suspect_since, 0);
+                assert!(entry.sprt_log_lr.abs() < f64::EPSILON);
+                assert_eq!(entry.rhythm.observation_count, 0);
+                assert!(entry.rhythm.recent_intervals.is_empty());
+                assert_eq!(
+                    entry.rhythm.last_activity_ts,
+                    if via_registration { 0 } else { 3_000_000 }
+                );
+                assert!(entry.schedule_version > old_schedule);
+                assert!(engine.pending_liveness_feedback.is_empty());
+                assert_eq!(engine.censored_experience_count, 1);
+                let expected_program = if via_registration {
+                    "claude-code"
+                } else if previous.is_some() {
+                    "unknown-tool"
+                } else {
+                    "codex-cli"
+                };
+                assert_eq!(entry.program, expected_program);
+
+                // Delayed events cannot reattach the old project or re-create
+                // its issued activity coordinate after a round trip.
+                engine.observe_activity(name, previous, 2_000_000);
+                assert_eq!(engine.agents[name].project_key.as_deref(), Some("/beta"));
+                engine.register_agent(name, "codex-cli", Some("/alpha"));
+                engine.observe_activity(name, Some("/alpha"), 2_000_000);
+                assert_eq!(engine.agents[name].rhythm.last_activity_ts, 0);
+                engine.observe_activity(name, Some("/alpha"), 4_000_000);
+                assert_eq!(engine.agents[name].rhythm.last_activity_ts, 4_000_000);
+            }
+        }
+        reset_global_atc_state_for_test(&config);
     }
 
     #[test]
@@ -12359,6 +12939,17 @@ pub fn atc_sync_agent_snapshot(
         program
     };
     let project_key = project_key.map(str::trim).filter(|value| !value.is_empty());
+    // A queued population row can predate a live tool call from a namesake in
+    // a different project. Keep the newer route and its program together.
+    // A bare slug can describe multiple directories and cannot prove a rebind.
+    if let Some(entry) = e.agents.get(name)
+        && last_activity_ts <= e.latest_route_activity(name, entry)
+        && let (Some(current), Some(incoming)) = (entry.project_key.as_deref(), project_key)
+        && current != incoming
+        && incoming.len() <= ATC_POPULATION_MAX_PROJECT_BYTES
+    {
+        return;
+    }
     let prior = e.agents.get(name).map(|entry| {
         (
             entry.rhythm.last_activity_ts,
@@ -13019,6 +13610,14 @@ pub fn atc_agent_last_activity(agent: &str) -> Option<i64> {
         .filter(|ts| *ts > 0)
 }
 
+#[cfg(test)]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn atc_agent_scope_and_activity_for_test(agent: &str) -> Option<(Option<String>, i64)> {
+    let engine = ATC_ENGINE.get()?.lock().ok()?;
+    let entry = engine.agents.get(agent)?;
+    Some((entry.project_key.clone(), entry.rhythm.last_activity_ts))
+}
+
 /// Record the outcome of an ATC decision for calibration feedback.
 pub fn atc_record_outcome(
     subsystem: AtcSubsystem,
@@ -13050,6 +13649,7 @@ pub fn atc_record_outcome(
         let changed = engine
             .calibration
             .update(&ep_snapshot, &cusum_snapshot, correct, now);
+        engine.restart_eprocess_alarm_in_safe_mode();
         if changed {
             let safe_mode_active = engine.calibration.is_safe_mode();
             mcp_agent_mail_core::global_metrics()
@@ -14154,6 +14754,58 @@ mod alien_enhancement_tests {
     }
 
     #[test]
+    fn queued_population_cannot_reroute_a_namesake_or_retarget_an_issued_release() {
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = mcp_agent_mail_core::Config::default();
+        reset_global_atc_state_for_test(&config);
+        let name = "BlueFox";
+        let last_active = 1_700_000_000_000_000;
+        let mut effect = planned_release_for_test(name, "/alpha", last_active);
+        for (incoming, stale) in [
+            ("/beta", last_active - 1),
+            ("/beta", last_active),
+            ("alpha", last_active),
+        ] {
+            atc_sync_agent_snapshot(name, "other-program", Some(incoming), stale);
+            let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+            assert_eq!(engine.agents[name].project_key.as_deref(), Some("/alpha"));
+            assert_eq!(engine.agents[name].program, "codex-cli");
+            assert_eq!(engine.release_effect_admission(&effect), Ok(last_active));
+        }
+
+        atc_register_agent_with_project(name, "other-program", Some("/beta"));
+        effect.project_key = Some("/beta".into());
+        let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+        assert_eq!(
+            engine.release_effect_admission(&effect),
+            Err("release_project_changed")
+        );
+        drop(engine);
+
+        // Re-registration alone cannot erase the old time boundary. A queued
+        // population snapshot cannot undo the rebind while beta has no rhythm.
+        atc_sync_agent_snapshot(name, "stale-program", Some("/alpha"), last_active);
+        {
+            let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+            assert_eq!(engine.agents[name].project_key.as_deref(), Some("/beta"));
+            assert_eq!(engine.agents[name].rhythm.last_activity_ts, 0);
+        }
+        atc_register_agent_with_project(name, "codex-cli", Some("/alpha"));
+        atc_observe_activity_with_project(name, Some("/alpha"), last_active);
+        effect.project_key = Some("/alpha".into());
+        let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+        assert_eq!(engine.agents[name].rhythm.last_activity_ts, 0);
+        assert_eq!(
+            engine.release_effect_admission(&effect),
+            Err("release_liveness_changed")
+        );
+        drop(engine);
+        reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
     fn sync_agent_snapshot_does_not_resurrect_from_stale_activity() {
         let _guard = GLOBAL_ATC_TEST_LOCK
             .lock()
@@ -14739,13 +15391,107 @@ mod alien_enhancement_tests {
         assert_eq!(engine.eprocess.per_agent.len(), 1);
         assert!(engine.eprocess.per_agent.contains_key("Tracked"));
         assert_eq!(ATC_THRESHOLDS.get().unwrap().lock().unwrap().len(), 1);
-        assert!(engine.eprocess.miscalibrated());
+        // The global process alarmed on the aggregate errors; in safe mode each
+        // alarm restarts it (br-vhu2j), so count the alarms rather than read the
+        // latest value.
+        assert!(
+            engine.eprocess.global_restarts() > 0,
+            "aggregate errors from unknown identities must still raise the alarm"
+        );
         assert!(
             engine.calibration.is_safe_mode(),
             "refused per-agent detail must not discard aggregate safety evidence"
         );
         drop(engine);
         reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
+    fn safe_mode_entered_on_an_eprocess_alarm_exits_after_recovery() {
+        // br-vhu2j: an e-value does not fall back below its line once accuracy
+        // recovers, so before the restart a real alarm kept ATC in safe mode for
+        // good. A sustained run of errors must enter safe mode and raise the
+        // alarm; a sustained run of correct outcomes must then let ATC out.
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = mcp_agent_mail_core::Config {
+            atc_enabled: true,
+            ..Default::default()
+        };
+        reset_global_atc_state_for_test(&config);
+        for _ in 0..200 {
+            atc_record_outcome(AtcSubsystem::Liveness, None, 1.0, 100.0, false);
+        }
+        {
+            let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+            assert!(engine.calibration.is_safe_mode(), "errors enter safe mode");
+            assert!(
+                engine.eprocess.global_restarts() > 0,
+                "the e-process alarmed while in safe mode"
+            );
+        }
+        for _ in 0..400 {
+            atc_record_outcome(AtcSubsystem::Liveness, None, 100.0, 1.0, true);
+        }
+        let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+        assert!(
+            !engine.calibration.is_safe_mode(),
+            "recovered accuracy must let ATC leave safe mode (e={}, cusum degraded={})",
+            engine.eprocess.e_value(),
+            engine.cusum.degradation_detected()
+        );
+        assert!(!engine.eprocess.miscalibrated());
+        drop(engine);
+        reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
+    fn liveness_feedback_alarm_in_safe_mode_restarts_and_recovers() {
+        // br-vhu2j: resolved liveness decisions reach the calibration guard
+        // through apply_liveness_feedback, not atc_record_outcome. That path must
+        // restart an alarm raised in safe mode too, or ATC never leaves it.
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut engine = AtcEngine::new_for_testing();
+        let mut t = 1_000_000_i64;
+        for _ in 0..200 {
+            t += 1_000_000;
+            engine.apply_liveness_feedback(
+                "BlueLake",
+                LivenessAction::DeclareAlive,
+                LivenessState::Dead,
+                1.0,
+                100.0,
+                false,
+                t,
+            );
+        }
+        assert!(engine.calibration.is_safe_mode(), "errors enter safe mode");
+        assert!(
+            engine.eprocess.global_restarts() > 0,
+            "the alarm raised in safe mode restarted the global test"
+        );
+        for _ in 0..400 {
+            t += 1_000_000;
+            engine.apply_liveness_feedback(
+                "BlueLake",
+                LivenessAction::DeclareAlive,
+                LivenessState::Alive,
+                1.0,
+                1.0,
+                true,
+                t,
+            );
+        }
+        assert!(
+            !engine.calibration.is_safe_mode(),
+            "recovered accuracy must let ATC leave safe mode (e={}, cusum degraded={})",
+            engine.eprocess.e_value(),
+            engine.cusum.degradation_detected()
+        );
+        assert!(!engine.eprocess.miscalibrated());
     }
 
     #[test]
@@ -14809,7 +15555,9 @@ mod alien_enhancement_tests {
         assert_eq!(status["write_mode"], "off");
         assert_eq!(status["effective_mode"], "off");
         assert_eq!(status["active"], false);
-        atc_note_reservation_granted("BlueFox", &[], false, "/second", 100);
+        // A grant is never an outcome (d06682b60), so only a release can show
+        // whether this mode recorded the observation.
+        atc_note_reservation_released("BlueFox", &[], "/second", 100);
         assert_eq!(
             atc_reservation_outcome_for_agent("BlueFox", "/second", 0),
             None
@@ -14830,16 +15578,22 @@ mod alien_enhancement_tests {
 
         config.atc_write_mode = AtcWriteMode::Live;
         crate::atc::init_global_atc(&config);
-        atc_note_reservation_granted("BlueFox", &[], false, "/second", 200);
+        atc_note_reservation_released("BlueFox", &[], "/second", 200);
         assert_eq!(
             atc_reservation_outcome_for_agent("BlueFox", "/second", 0),
-            Some(ReservationEventKind::Granted)
+            Some(ReservationEventKind::Released)
         );
         activate_kill_switch("suppress new observations").expect("stop live observation");
         atc_note_reservation_released("BlueFox", &[], "/second", 300);
         assert_eq!(
+            atc_reservation_outcome_for_agent("BlueFox", "/second", 201),
+            None,
+            "a stopped mailbox must not record the later release"
+        );
+        assert_eq!(
             atc_reservation_outcome_for_agent("BlueFox", "/second", 0),
-            Some(ReservationEventKind::Granted)
+            Some(ReservationEventKind::Released),
+            "the earlier release stays recorded"
         );
 
         config.atc_write_mode = AtcWriteMode::Shadow;
@@ -15779,8 +16533,11 @@ mod alien_enhancement_tests {
 
         let first_ts = 1_700_000_000_000_000;
         let first_effect = restarted_identity_effect(&config, first_ts);
-        let first = crate::append_atc_experience_for_effect(&pool, &first_effect)
-            .expect("append first lifetime");
+        let append = |effect: &crate::atc::AtcEffectPlan| {
+            let row = crate::build_atc_experience_row(effect);
+            crate::append_atc_experience_for_effect(&pool, effect, row)
+        };
+        let first = append(&first_effect).expect("append first lifetime");
         assert_eq!(first.state, ExperienceState::Planned);
         crate::capture_atc_execution_result(
             &pool,
@@ -15816,15 +16573,13 @@ mod alien_enhancement_tests {
         assert_eq!(first_effect.decision_id, second_effect.decision_id);
         assert_ne!(first_effect.trace_id, second_effect.trace_id);
         assert_ne!(first_effect.effect_id, second_effect.effect_id);
-        let stale_error = crate::append_atc_experience_for_effect(&pool, &first_effect)
+        let stale_error = append(&first_effect)
             .expect_err("a stale effect cannot attach to a reused decision ID");
         assert!(stale_error.contains("no longer matches"));
-        let second = crate::append_atc_experience_for_effect(&pool, &second_effect)
-            .expect("append second lifetime");
+        let second = append(&second_effect).expect("append second lifetime");
         assert_ne!(first.experience_id, second.experience_id);
         assert_eq!(second.state, ExperienceState::Planned);
-        let repeated = crate::append_atc_experience_for_effect(&pool, &second_effect)
-            .expect("repeated append is idempotent");
+        let repeated = append(&second_effect).expect("repeated append is idempotent");
         assert_eq!(repeated.experience_id, second.experience_id);
         crate::capture_atc_execution_result(
             &pool,

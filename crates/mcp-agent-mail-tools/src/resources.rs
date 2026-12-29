@@ -177,10 +177,7 @@ fn query_resource_db_inventory(
     };
     let (messages, max_message_id) = if present.contains("messages") {
         let rows = conn
-            .query_sync(
-                "SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-                &[],
-            )
+            .query_sync(mcp_agent_mail_db::pool::MESSAGE_COUNT_AND_NEWEST_SQL, &[])
             .map_err(|err| err.to_string())?;
         let Some(row) = rows.first() else {
             return Err("no rows returned from resource message inventory query".to_string());
@@ -351,7 +348,7 @@ fn open_live_resource_read_pool() -> McpResult<ResourceReadPool> {
         )));
     }
 
-    let mut pool_config = mcp_agent_mail_db::DbPoolConfig::from_env();
+    let mut pool_config = crate::tool_util::live_read_pool_config(&config);
     // Resource handlers are read surfaces. They may inspect an existing live
     // mailbox, but must not perform startup migrations or archive reconciliation.
     pool_config.database_url =
@@ -360,10 +357,6 @@ fn open_live_resource_read_pool() -> McpResult<ResourceReadPool> {
         } else {
             config.database_url
         };
-    pool_config.storage_root = Some(config.storage_root);
-    pool_config.run_migrations = false;
-    pool_config.warmup_connections = 0;
-
     // Shared across resource reads: a per-read pool leaked one live-mailbox
     // descriptor per read wherever the engine cannot reuse it (GH#333).
     mcp_agent_mail_db::get_or_create_live_query_only_pool(&pool_config)
@@ -619,7 +612,7 @@ fn workspace_root_from(start: &Path) -> Option<PathBuf> {
 }
 
 fn tool_filter_allows(config: &Config, tool_name: &str) -> bool {
-    tool_cluster(tool_name).is_none_or(|cluster| config.should_expose_tool(tool_name, cluster))
+    tool_cluster(tool_name).is_some_and(|cluster| config.should_expose_tool(tool_name, cluster))
 }
 
 /// Every caller reads mail as this agent. Apply the same session identity
@@ -873,6 +866,12 @@ pub struct EnvironmentSnapshot {
     pub search_recipient_kind: String,
     #[serde(default)]
     pub search_cursor_scope: String,
+    #[serde(default)]
+    pub timeline_snapshot: String,
+    #[serde(default)]
+    pub overview_counts: String,
+    #[serde(default)]
+    pub overview_snapshot: String,
     pub http: HttpSnapshot,
 }
 
@@ -910,6 +909,9 @@ pub fn config_environment(_ctx: &McpContext) -> McpResult<String> {
         search_recipient_kind: "delivery_v1".to_string(),
         search_cursor_scope:
             mcp_agent_mail_db::search_planner::MessageSearchCursorScope::CAPABILITY.to_string(),
+        timeline_snapshot: mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.to_string(),
+        overview_counts: mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY.to_string(),
+        overview_snapshot: mcp_agent_mail_db::overview::OVERVIEW_SNAPSHOT_CAPABILITY.to_string(),
         http: HttpSnapshot {
             host: config.http_host.clone(),
             port: config.http_port,
@@ -986,7 +988,8 @@ pub struct AgentListEntry {
     pub retired_at: Option<String>,
     pub project_id: i64,
     pub attachments_policy: String,
-    pub unread_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_count: Option<i64>,
 }
 
 /// Project reference for agents list
@@ -1007,32 +1010,57 @@ pub struct AgentsListResponse {
 /// List agents in a project.
 #[resource(
     uri = "resource://agents/{project_key}",
-    description = "List all registered agents in a project for easy agent discovery.\n\nThis is the recommended way to discover other agents working on a project.\n\nWhen to use\n-----------\n- At the start of a coding session to see who else is working on the project.\n- Before sending messages to discover available recipients.\n- To check if a specific agent is registered before attempting contact.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key (both work).\n\nReturns\n-------\ndict\n    {\n      \"project\": { \"slug\": \"...\", \"human_key\": \"...\" },\n      \"agents\": [\n        {\n          \"name\": \"BackendDev\",\n          \"program\": \"claude-code\",\n          \"model\": \"sonnet-4.5\",\n          \"task_description\": \"API development\",\n          \"inception_ts\": \"2025-10-25T...\",\n          \"last_active_ts\": \"2025-10-25T...\",\n          \"unread_count\": 3\n        },\n        ...\n      ]\n    }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r5\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://agents/backend-abc123\"}}\n```\n\nNotes\n-----\n- Agent names are NOT the same as your program name or user name.\n- Use the returned names when calling tools like whois(), request_contact(), send_message().\n- Agents in different projects cannot see each other - project isolation is enforced."
+    description = "List registered agents in a project for agent discovery.\n\nWhen to use\n-----------\n- At the start of a coding session to discover available recipients.\n- Before sending a message or requesting contact.\n- For frequent roster polling, use unread=false to skip message and receipt reads.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key (both work).\nunread : bool\n    Defaults to true. Only literal true or false is accepted. With false, unread_count is omitted from every entry; it is not reported as zero. With true, exact direct and eligible shared unread counts are computed within a bounded scan budget. If that budget is exceeded, the read fails and recommends unread=false.\n\nReturns\n-------\ndict\n    { project: { slug, human_key }, agents: [...], retired_agents: [...] }. Entries include id, name, program, model, task_description, inception_ts, last_active_ts, project_id, attachments_policy, and optional unread_count and retired_at. Canonical identities are returned completely or the read fails; no truncated roster or partial count is returned.\n\nLimits\n------\nAt most 10000 stored project profiles, 64 KiB of text per profile, 4 MiB of profile text in total, and 4 MiB of JSON. These limits also apply with unread=false. Reads observe cancellation and request deadlines between bounded database statements.\n\nExample\n-------\nresource://agents/backend-abc123?unread=false&format=json\n\nNotes\n-----\n- Agent names are NOT the same as your program name or user name.\n- Use the returned names when calling tools like whois(), request_contact(), send_message().\n- Agents in different projects cannot see each other - project isolation is enforced."
 )]
 pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<String> {
-    let (project_key, _query) = split_param_and_query(&project_key);
+    ensure_request_live(ctx)?;
+    let (project_key, query) = split_param_and_query(&project_key);
+    // Unread counts remain exact and enabled by default, but discovery-only
+    // clients can avoid all message and receipt work explicitly.
+    let with_unread = match query.get("unread").map(String::as_str) {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return Err(McpError::invalid_params("unread must be true or false")),
+    };
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let project = resolve_existing_resource_project(ctx, &pool, &project_key).await?;
 
     let project_id = project.id.unwrap_or(0);
+    ensure_request_live(ctx)?;
 
     // Read canonical identity and lifecycle together so discovery agrees with
     // recipient resolution, including imported case-variant identities.
     let agents = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::list_agent_roster(ctx.cx(), &pool, project_id).await,
+        mcp_agent_mail_db::queries::list_agent_roster_with_request_liveness(
+            ctx.cx(),
+            &pool,
+            project_id,
+            &|| ensure_request_live(ctx).is_ok(),
+        )
+        .await,
     )?;
 
     // Direct and eligible shared deliveries must agree with each agent's inbox.
-    let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
-    let unread_counts = mcp_agent_mail_db::project_mailbox::project_inbox_unread_counts_from_conn(
-        &*conn, project_id,
-    )
-    .map_err(db_error_to_mcp_error)?;
-    drop(conn);
+    ensure_request_live(ctx)?;
+    let unread_counts = if with_unread {
+        let counts = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::project_inbox_unread_counts_with_request_liveness(
+                ctx.cx(),
+                &pool,
+                project_id,
+                &|| ensure_request_live(ctx).is_ok(),
+            )
+            .await,
+        )?;
+        Some(counts)
+    } else {
+        None
+    };
 
     let mut active_agents = Vec::new();
     let mut retired_agents = Vec::new();
     for agent in agents {
+        ensure_request_live(ctx)?;
         let agent_id = agent.id.unwrap_or(0);
         let retired_at = agent.retired_at.map(micros_to_iso);
         let is_retired = retired_at.is_some();
@@ -1047,7 +1075,9 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
             retired_at,
             project_id: agent.project_id,
             attachments_policy: agent.attachments_policy,
-            unread_count: *unread_counts.get(&agent_id).unwrap_or(&0),
+            unread_count: unread_counts
+                .as_ref()
+                .map(|counts| *counts.get(&agent_id).unwrap_or(&0)),
         };
         if is_retired {
             retired_agents.push(entry);
@@ -1067,8 +1097,26 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
 
     tracing::debug!("Listing agents in project {}", project_key);
 
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+    let json = bounded_roster_json(&response)?;
+    ensure_request_live(ctx)?;
+    Ok(json)
+}
+
+fn bounded_roster_json(value: &impl Serialize) -> McpResult<String> {
+    let mut buffer = ResourceJsonBuffer {
+        bytes: Vec::new(),
+        overflow: false,
+        limit: mcp_agent_mail_db::queries::AGENT_ROSTER_MAX_BYTES,
+    };
+    if let Err(error) = serde_json::to_writer(&mut buffer, value) {
+        return Err(if buffer.overflow {
+            McpError::invalid_params("complete agent roster exceeds the 4 MiB JSON limit")
+        } else {
+            McpError::internal_error(format!("agent roster JSON error: {error}"))
+        });
+    }
+    String::from_utf8(buffer.bytes)
+        .map_err(|_| McpError::internal_error("agent roster JSON is not UTF-8"))
 }
 
 // ============================================================================
@@ -1144,9 +1192,57 @@ pub struct ToolDirectory {
     pub playbooks: Vec<Playbook>,
 }
 
+/// Place descriptive entries using the same classification as tool filtering.
+///
+/// Preserve each section's existing presentation order and append relocated
+/// entries. Refuse incomplete or duplicated documentation instead of silently
+/// advertising a partial tool inventory.
+fn place_directory_tools(clusters: &mut [ToolCluster]) -> McpResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut relocated = Vec::new();
+    for cluster in clusters.iter_mut() {
+        for tool in std::mem::take(&mut cluster.tools) {
+            let spec = crate::tool_spec(&tool.name).ok_or_else(|| {
+                McpError::internal_error(format!(
+                    "Tool directory has an unknown tool: {}",
+                    tool.name
+                ))
+            })?;
+            if !seen.insert(spec.name) {
+                return Err(McpError::internal_error(format!(
+                    "Tool directory repeats tool: {}",
+                    spec.name
+                )));
+            }
+            if spec.directory_section == cluster.name {
+                cluster.tools.push(tool);
+            } else {
+                relocated.push((spec.directory_section, tool));
+            }
+        }
+    }
+    for spec in crate::TOOL_SPECS {
+        if !seen.contains(spec.name) {
+            return Err(McpError::internal_error(format!(
+                "Tool directory is missing tool: {}",
+                spec.name
+            )));
+        }
+    }
+    for (section, tool) in relocated {
+        let cluster = clusters
+            .iter_mut()
+            .find(|cluster| cluster.name == section)
+            .ok_or_else(|| {
+                McpError::internal_error(format!("Tool directory is missing section: {section}"))
+            })?;
+        cluster.tools.push(tool);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
-fn build_tool_directory() -> ToolDirectory {
-    let config = &Config::get();
+fn build_tool_directory(config: &Config) -> McpResult<ToolDirectory> {
     let output_formats = OutputFormats {
         default: "json".to_string(),
         tool_param: "format".to_string(),
@@ -1223,7 +1319,7 @@ fn build_tool_directory() -> ToolDirectory {
                     related: vec!["create_agent_identity".to_string(), "whois".to_string()],
                     expected_frequency: "At the start of each automated work session.".to_string(),
                     required_capabilities: vec!["identity".to_string()],
-                    usage_examples: vec![ToolUsageExample { hint: "Resume persona".to_string(), sample: "register_agent(project_key='/abs/path/backend', program='codex', model='gpt5')".to_string() }],
+                    usage_examples: vec![ToolUsageExample { hint: "Register privately".to_string(), sample: "register_agent(project_key='/abs/path/backend', program='codex', model='gpt5', return_registration_token=false)".to_string() }],
                     capabilities: vec!["identity".to_string()],
                     complexity: "medium".to_string(),
                 },
@@ -1234,7 +1330,7 @@ fn build_tool_directory() -> ToolDirectory {
                     related: vec!["register_agent".to_string()],
                     expected_frequency: "When minting fresh, short-lived identities.".to_string(),
                     required_capabilities: vec!["identity".to_string()],
-                    usage_examples: vec![ToolUsageExample { hint: "New helper".to_string(), sample: "create_agent_identity(project_key='backend', name_hint='GreenCastle', program='codex', model='gpt5')".to_string() }],
+                    usage_examples: vec![ToolUsageExample { hint: "New helper".to_string(), sample: "create_agent_identity(project_key='backend', name_hint='GreenCastle', program='codex', model='gpt5', return_registration_token=false)".to_string() }],
                     capabilities: vec!["identity".to_string()],
                     complexity: "medium".to_string(),
                 },
@@ -1767,7 +1863,7 @@ fn build_tool_directory() -> ToolDirectory {
                     related: vec!["ensure_project".to_string(), "register_agent".to_string(), "file_reservation_paths".to_string(), "fetch_inbox".to_string()],
                     expected_frequency: "At the beginning of each autonomous session.".to_string(),
                     required_capabilities: vec!["file_reservations".to_string(), "identity".to_string(), "messaging".to_string(), "workflow".to_string()],
-                    usage_examples: vec![ToolUsageExample { hint: "Bootstrap".to_string(), sample: "macro_start_session(human_key='/abs/path/backend', program='codex', model='gpt5', file_reservation_paths=['src/api/*.py'])".to_string() }],
+                    usage_examples: vec![ToolUsageExample { hint: "Bootstrap".to_string(), sample: "macro_start_session(human_key='/abs/path/backend', program='codex', model='gpt5', file_reservation_paths=['src/api/*.py'], return_registration_token=false)".to_string() }],
                     capabilities: vec!["file_reservations".to_string(), "identity".to_string(), "messaging".to_string(), "workflow".to_string()],
                     complexity: "medium".to_string(),
                 },
@@ -1778,7 +1874,7 @@ fn build_tool_directory() -> ToolDirectory {
                     related: vec!["register_agent".to_string(), "summarize_thread".to_string(), "fetch_inbox".to_string()],
                     expected_frequency: "Whenever onboarding a new contributor to an active thread.".to_string(),
                     required_capabilities: vec!["messaging".to_string(), "summarization".to_string(), "workflow".to_string()],
-                    usage_examples: vec![ToolUsageExample { hint: "Join thread".to_string(), sample: "macro_prepare_thread(project_key='backend', thread_id='TKT-123', program='codex', model='gpt5', agent_name='ThreadHelper')".to_string() }],
+                    usage_examples: vec![ToolUsageExample { hint: "Join thread".to_string(), sample: "macro_prepare_thread(project_key='backend', thread_id='TKT-123', program='codex', model='gpt5', agent_name='GreenCastle', return_registration_token=false)".to_string() }],
                     capabilities: vec!["messaging".to_string(), "summarization".to_string(), "workflow".to_string()],
                     complexity: "medium".to_string(),
                 },
@@ -1808,16 +1904,22 @@ fn build_tool_directory() -> ToolDirectory {
         },
     ];
 
+    place_directory_tools(&mut clusters)?;
+
     if config.tool_filter.enabled {
         for cluster in &mut clusters {
-            cluster
-                .tools
-                .retain(|tool| tool_filter_allows(config, &tool.name));
+            cluster.tools.retain_mut(|tool| {
+                if !tool_filter_allows(config, &tool.name) {
+                    return false;
+                }
+                tool.related.retain(|name| tool_filter_allows(config, name));
+                true
+            });
         }
         clusters.retain(|cluster| !cluster.tools.is_empty());
     }
 
-    let playbooks = vec![
+    let mut playbooks = vec![
         Playbook {
             workflow: "Kick off new agent session (macro)".to_string(),
             sequence: vec![
@@ -1864,13 +1966,22 @@ fn build_tool_directory() -> ToolDirectory {
         },
     ];
 
-    ToolDirectory {
+    if config.tool_filter.enabled {
+        // Dropping individual steps could turn a workflow into unsafe advice.
+        playbooks.retain(|book| {
+            book.sequence
+                .iter()
+                .all(|name| tool_filter_allows(config, name))
+        });
+    }
+
+    Ok(ToolDirectory {
         generated_at: None,
         metrics_uri: "resource://tooling/metrics".to_string(),
         output_formats,
         clusters,
         playbooks,
-    }
+    })
 }
 
 /// Get tool directory with cluster/capability metadata.
@@ -1879,7 +1990,7 @@ fn build_tool_directory() -> ToolDirectory {
     description = "Provide a clustered view of exposed MCP tools to combat option overload.\n\nThe directory groups tools by workflow, outlines primary use cases,\nhighlights nearby alternatives, and shares starter playbooks so agents\ncan focus on the verbs relevant to their immediate task."
 )]
 pub fn tooling_directory(_ctx: &McpContext) -> McpResult<String> {
-    let directory = build_tool_directory();
+    let directory = build_tool_directory(&Config::get())?;
 
     serde_json::to_string(&directory)
         .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
@@ -2230,14 +2341,23 @@ pub fn tooling_metrics_core_query(ctx: &McpContext, query: String) -> McpResult<
     description = "Comprehensive diagnostic report with health metrics and recommendations"
 )]
 pub fn tooling_diagnostics(_ctx: &McpContext) -> McpResult<String> {
-    let tools_detail: Vec<serde_json::Value> = crate::metrics::tool_metrics_snapshot()
-        .into_iter()
-        .filter_map(|e| serde_json::to_value(e).ok())
-        .collect();
-    let slow: Vec<serde_json::Value> = crate::metrics::slow_tools()
-        .into_iter()
-        .filter_map(|e| serde_json::to_value(e).ok())
-        .collect();
+    // Read counters once so slow tools are a subset of this profile's detail
+    // rows even if another request records a call while we build the report.
+    let config = Config::get();
+    let mut tools_detail = Vec::new();
+    let mut slow = Vec::new();
+    for entry in crate::metrics::tool_metrics_snapshot() {
+        if config.tool_filter.enabled && !tool_filter_allows(&config, &entry.name) {
+            continue;
+        }
+        let is_slow = entry.is_slow();
+        let row = serde_json::to_value(entry)
+            .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))?;
+        if is_slow {
+            slow.push(row.clone());
+        }
+        tools_detail.push(row);
+    }
 
     let report = mcp_agent_mail_core::DiagnosticReport::build(tools_detail, slow);
     Ok(report.to_json())
@@ -2337,7 +2457,13 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
         tracing::warn!("Failed to collect lock status: {e}");
         serde_json::json!({"archive_root": "", "exists": false, "locks": []})
     });
+    serde_json::to_string(&tooling_locks_from_status(&lock_info))
+        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+}
 
+/// Classify the storage inventory identically for MCP and local robot navigation.
+#[must_use]
+pub fn tooling_locks_from_status(lock_info: &serde_json::Value) -> LocksResponse {
     let archive_root = lock_info
         .get("archive_root")
         .and_then(serde_json::Value::as_str);
@@ -2366,13 +2492,16 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
             // unrelated or partially-written lock files.
             let path = l.get("path").and_then(|v| v.as_str())?;
 
-            // Extract project slug from path (e.g. ".../projects/<slug>/...").
-            let project_slug = path
-                .split("projects/")
-                .nth(1)
-                .and_then(|s| s.split('/').next())
-                .filter(|s| !s.is_empty())?
-                .to_string();
+            // An ancestor of the archive may itself be named "projects".
+            let relative = Path::new(path).strip_prefix(archive_root?).ok()?;
+            let mut parts = relative.strip_prefix("projects").ok()?.components();
+            let std::path::Component::Normal(slug) = parts.next()? else {
+                return None;
+            };
+            if !matches!(parts.next()?, std::path::Component::Normal(_)) {
+                return None;
+            }
+            let project_slug = slug.to_str()?.to_owned();
 
             let pid = l
                 .get("owner")
@@ -2429,7 +2558,7 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
 
     let active = total.saturating_sub(stale);
 
-    let response = LocksResponse {
+    LocksResponse {
         locks,
         summary: LocksSummary {
             total,
@@ -2437,10 +2566,7 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
             stale,
             metadata_missing,
         },
-    };
-
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+    }
 }
 
 /// Get active archive locks (query-aware variant).
@@ -2756,6 +2882,18 @@ pub async fn projects_list(ctx: &McpContext) -> McpResult<String> {
 pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<String> {
     let params = parse_query(&query);
     let query_opts = parse_projects_list_query_options(&params)?;
+    if let Some(overview) = params.get("overview") {
+        if !matches!(overview.as_str(), "counts" | "full")
+            || params
+                .keys()
+                .any(|key| key != "overview" && key != "format")
+        {
+            return Err(McpError::invalid_params(
+                "overview must be counts or full and accepts only format=json; overview always covers the complete mailbox",
+            ));
+        }
+        return overview_resource(ctx, overview == "full").await;
+    }
 
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let rows =
@@ -2774,6 +2912,28 @@ pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<S
 
     serde_json::to_string(&projects)
         .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+}
+
+async fn overview_resource(ctx: &McpContext, full: bool) -> McpResult<String> {
+    ensure_request_live(ctx)?;
+    let pool = get_resource_db_pool(ctx.cx()).await?;
+    let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
+    let json = if full {
+        let snapshot =
+            db_outcome_to_mcp_result(mcp_agent_mail_db::overview::full_snapshot(ctx.cx(), &*conn))?;
+        // The shared collector checked escaped JSON size without allocating
+        // it. Serializing this unchanged typed snapshot cannot exceed its cap.
+        serde_json::to_string(&snapshot)
+    } else {
+        let snapshot = db_outcome_to_mcp_result(mcp_agent_mail_db::overview::counts_snapshot(
+            ctx.cx(),
+            &*conn,
+        ))?;
+        serde_json::to_string(&snapshot)
+    };
+    drop(conn);
+    ensure_request_live(ctx)?;
+    json.map_err(|error| McpError::internal_error(format!("JSON error: {error}")))
 }
 
 /// Agent entry for project detail
@@ -2947,20 +3107,95 @@ pub async fn project_details_query(
     project_details_impl(ctx, slug, parse_query(&query)).await
 }
 
+async fn project_timeline_resource(
+    ctx: &McpContext,
+    pool: &mcp_agent_mail_db::DbPool,
+    project: &mcp_agent_mail_db::models::ProjectRow,
+    since_ts: i64,
+    query: &HashMap<String, String>,
+) -> McpResult<String> {
+    ensure_request_live(ctx)?;
+    let conn = acquire_resource_conn(ctx.cx(), pool).await?;
+    let snapshot = db_outcome_to_mcp_result(mcp_agent_mail_db::sync::project_timeline_snapshot(
+        ctx.cx(),
+        &*conn,
+        project,
+        since_ts,
+        query.get("kind").map(String::as_str),
+        query.get("source").map(String::as_str),
+        &|| !ctx.is_cancelled(),
+    ))?;
+    drop(conn);
+    ensure_request_live(ctx)?;
+    let json = serde_json::to_string(&snapshot)
+        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))?;
+    if json.len() > mcp_agent_mail_db::sync::PROJECT_TIMELINE_MAX_BYTES {
+        return Err(McpError::invalid_params(
+            "complete timeline exceeds the 4 MiB JSON limit; narrow --since, --kind, or --source",
+        ));
+    }
+    Ok(json)
+}
+
+fn project_flag(query: &HashMap<String, String>, key: &str) -> McpResult<bool> {
+    match query.get(key).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(McpError::invalid_params(format!(
+            "{key} must be true or false"
+        ))),
+    }
+}
+
+fn project_timeline_since(query: &HashMap<String, String>) -> McpResult<Option<i64>> {
+    if !project_flag(query, "timeline")? {
+        return Ok(None);
+    }
+    let since = query
+        .get("since_ts")
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| {
+            McpError::invalid_params("timeline requires since_ts in integer microseconds")
+        })?;
+    let timeline_kind = query.get("kind").map(String::as_str);
+    if timeline_kind.is_some_and(|kind| !matches!(kind, "message" | "reservation" | "agent")) {
+        return Err(McpError::invalid_params(
+            "timeline kind must be message, reservation, or agent",
+        ));
+    }
+    Ok(Some(since))
+}
+
 async fn project_details_impl(
     ctx: &McpContext,
     slug: String,
     query: HashMap<String, String>,
 ) -> McpResult<String> {
-    let include_retired = match query.get("include_retired").map(String::as_str) {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => {
-            return Err(McpError::new(
-                McpErrorCode::InvalidParams,
-                "include_retired must be true or false",
+    ensure_request_live(ctx)?;
+    let timeline_since = project_timeline_since(&query)?;
+    let include_retired = project_flag(&query, "include_retired")?;
+    let identity_only = project_flag(&query, "identity_only")?;
+    if identity_only && (timeline_since.is_some() || query.contains_key("include_retired")) {
+        return Err(McpError::invalid_params(
+            "identity_only cannot be combined with timeline or include_retired",
+        ));
+    }
+    // `agent=<name>` narrows the roster to identities with that name (ASCII
+    // case-insensitive, as agent names resolve everywhere else). A reader
+    // that needs one identity then pays for one row rather than the whole
+    // directory, which on a long-lived project exceeds the 4 MiB resource
+    // snapshot limit (GH #434). The response keeps the ordinary shape.
+    let agent_filter = match query.get("agent").map(|name| name.trim()) {
+        None => None,
+        Some("") => {
+            return Err(McpError::invalid_params("agent must name an agent"));
+        }
+        Some(_) if identity_only || timeline_since.is_some() => {
+            return Err(McpError::invalid_params(
+                "agent cannot be combined with identity_only or timeline",
             ));
         }
+        Some(name) => Some(name.to_string()),
     };
     let ancestor_paths = match query.get("resolve").map(String::as_str) {
         None | Some("exact") => None,
@@ -2990,11 +3225,40 @@ async fn project_details_impl(
 
     let project_id = project.id.unwrap_or(0);
 
+    if let Some(since_ts) = timeline_since {
+        return project_timeline_resource(ctx, &pool, &project, since_ts, &query).await;
+    }
+
+    // A reservation snapshot already proves the identity of every holder.
+    // Preserve the project epoch and path witness without scanning unrelated
+    // profiles. Omitting agents distinguishes this from an empty directory.
+    if identity_only {
+        ensure_request_live(ctx)?;
+        let mut identity = serde_json::json!({
+            "identity_only": true,
+            "id": project_id,
+            "slug": project.slug,
+            "human_key": project.human_key,
+            "created_at": micros_to_iso(project.created_at),
+        });
+        if let Some(resolution) = resolution {
+            identity["resolution"] = serde_json::json!(resolution);
+        }
+        return bounded_roster_json(&identity);
+    }
+
     // Preserve canonical identity and deregistration rules in both modes.
     // Default discovery advertises active recipients; history readers can
     // explicitly request retired identities without changing their lifecycle.
+    ensure_request_live(ctx)?;
     let agents = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::list_agent_roster(ctx.cx(), &pool, project_id).await,
+        mcp_agent_mail_db::queries::list_agent_roster_with_request_liveness(
+            ctx.cx(),
+            &pool,
+            project_id,
+            &|| ensure_request_live(ctx).is_ok(),
+        )
+        .await,
     )?;
 
     let response = ProjectDetailResponse {
@@ -3006,6 +3270,11 @@ async fn project_details_impl(
         agents: agents
             .into_iter()
             .filter(|agent| include_retired || agent.retired_at.is_none())
+            .filter(|agent| {
+                agent_filter
+                    .as_deref()
+                    .is_none_or(|name| agent.name.eq_ignore_ascii_case(name))
+            })
             .map(|a| ProjectAgentEntry {
                 id: a.id.unwrap_or(0),
                 name: a.name,
@@ -3022,8 +3291,9 @@ async fn project_details_impl(
 
     tracing::debug!("Getting project details for {}", slug);
 
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+    let json = bounded_roster_json(&response)?;
+    ensure_request_live(ctx)?;
+    Ok(json)
 }
 
 /// Product with linked projects
@@ -3269,7 +3539,7 @@ fn context_snapshot_json(snapshot: &impl Serialize) -> McpResult<String> {
 /// normal resource reads keep their existing oldest-first shape and limits.
 #[resource(
     uri = "resource://thread/{thread_id}",
-    description = "List messages for a thread within a project.\n\nWhen to use\n-----------\n- Present a conversation view for a given ticket/thread key.\n- Export a thread for summarization or reporting.\n\nParameters\n----------\nthread_id : str\n    Either a string thread key or a numeric message id to seed the thread.\nproject : str\n    Project slug or human key (required).\ninclude_bodies : bool\n    Include message bodies if true (default false).\nlimit : int\n    Max number of messages to return (default 10,000).\n\nReturns\n-------\ndict\n    { project, thread_id, limit, truncated, messages: [{...}] }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/TKT-123?project=/abs/path/backend&include_bodies=true\"}}\n```\n\nNumeric seed example (message id as thread seed):\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6b\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/1234?project=/abs/path/backend\"}}\n```"
+    description = "List messages for a thread within a project.\n\nWhen to use\n-----------\n- Present a conversation view for a given ticket/thread key.\n- Export a thread for summarization or reporting.\n\nParameters\n----------\nthread_id : str\n    Either a string thread key or a numeric message id to seed the thread.\nproject : str\n    Project slug or human key (required).\ninclude_bodies : bool\n    Include message bodies if true (default false).\nlimit : int\n    Max number of messages to return (default 10,000). Selects the newest messages and returns that window in chronological order.\n\nReturns\n-------\ndict\n    { project, thread_id, limit, truncated, messages: [{...}] }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/TKT-123?project=/abs/path/backend&include_bodies=true\"}}\n```\n\nNumeric seed example (message id as thread seed):\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6b\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/1234?project=/abs/path/backend\"}}\n```"
 )]
 pub async fn thread_details(ctx: &McpContext, thread_id: String) -> McpResult<String> {
     let (thread_id_str, query) = split_param_and_query(&thread_id);
@@ -3349,7 +3619,10 @@ pub async fn thread_details(ctx: &McpContext, thread_id: String) -> McpResult<St
     )?;
     let truncated = rows.len() > limit;
     if truncated {
-        rows.truncate(limit);
+        // The query selects the newest rows, then returns them oldest-first.
+        // The extra row proves truncation and belongs before the requested
+        // window; dropping its tail would hide the newest message instead.
+        drop(rows.drain(..rows.len() - limit));
     }
 
     // Sender names are already materialized by `list_thread_messages`.
@@ -3961,46 +4234,34 @@ fn outbox_query(
 ) -> (String, Vec<mcp_agent_mail_db::sqlmodel::Value>) {
     use mcp_agent_mail_db::sqlmodel::Value;
     let body_select = if options.include_bodies {
-        "body_md"
+        "m.body_md"
     } else {
         "'' AS body_md"
     };
 
-    options.since_ts.map_or_else(
-        || {
-            (
-                format!(
-                    "SELECT id, project_id, sender_id, thread_id, topic, subject, {body_select}, \
-                 importance, ack_required, created_ts, attachments \
-                 FROM messages \
-                 WHERE project_id = ? AND sender_id = ? \
-                 ORDER BY created_ts + 0 DESC LIMIT ?"
-                ),
-                vec![
-                    Value::BigInt(options.project_id),
-                    Value::BigInt(options.agent_id),
-                    Value::BigInt(limit_i64),
-                ],
-            )
-        },
-        |ts| {
-            (
-                format!(
-                    "SELECT id, project_id, sender_id, thread_id, topic, subject, {body_select}, \
-                 importance, ack_required, created_ts, attachments \
-                 FROM messages \
-                 WHERE project_id = ? AND sender_id = ? AND created_ts > ? \
-                 ORDER BY created_ts + 0 DESC LIMIT ?"
-                ),
-                vec![
-                    Value::BigInt(options.project_id),
-                    Value::BigInt(options.agent_id),
-                    Value::BigInt(ts),
-                    Value::BigInt(limit_i64),
-                ],
-            )
-        },
-    )
+    // Cross-project mail lives in its destination project while retaining
+    // the sender's identity. Scope by that identity's home project, not the
+    // message's destination, so an agent can still read its own sent mail.
+    // The sender is looked up by key: joined, with this ORDER BY, the pinned
+    // engine reads every message in the mailbox (br-nk0bk).
+    let mut sql = format!(
+        "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, {body_select}, \
+                m.importance, m.ack_required, m.created_ts, m.attachments \
+         FROM messages m \
+         WHERE (SELECT sender.project_id FROM agents sender WHERE sender.id = m.sender_id) = ? \
+           AND m.sender_id = ?"
+    );
+    let mut params = vec![
+        Value::BigInt(options.project_id),
+        Value::BigInt(options.agent_id),
+    ];
+    if let Some(since_ts) = options.since_ts {
+        sql.push_str(" AND m.created_ts > ?");
+        params.push(Value::BigInt(since_ts));
+    }
+    sql.push_str(" ORDER BY m.created_ts + 0 DESC, m.id DESC LIMIT ?");
+    params.push(Value::BigInt(limit_i64));
+    (sql, params)
 }
 
 fn split_outbox_recipient_lists(
@@ -4084,21 +4345,34 @@ async fn load_outbox_messages(
     mcp_agent_mail_db::record_query(&sql, mcp_agent_mail_db::elapsed_us(start));
     let rows = rows.map_err(|e| resource_sync_db_error_to_mcp_error(e.to_string()))?;
 
-    // Cap at 200 to bound per-message direct-recipient lookups;
-    // shared addresses are fetched once below.
+    // Cap at 200 to bound per-message direct-recipient lookups. Shared
+    // addresses are validated against each message's actual destination,
+    // which can differ from the sender's home project.
     let capped_rows: Vec<_> = rows.into_iter().take(200).collect();
-    let message_ids: Vec<i64> = capped_rows
-        .iter()
-        .map(|row| row.get_as(0).map_err(|error| error.to_string()))
-        .collect::<Result<_, _>>()
-        .map_err(resource_sync_db_error_to_mcp_error)?;
-    let mut project_recipients =
-        mcp_agent_mail_db::project_mailbox::project_mailbox_recipients_from_conn(
-            &*conn,
-            options.project_id,
-            &message_ids,
-        )
-        .map_err(db_error_to_mcp_error)?;
+    let mut project_messages: HashMap<i64, Vec<i64>> = HashMap::new();
+    for row in &capped_rows {
+        let message_id = row
+            .get_as(0)
+            .map_err(|error| resource_sync_db_error_to_mcp_error(error.to_string()))?;
+        let project_id = row
+            .get_as(1)
+            .map_err(|error| resource_sync_db_error_to_mcp_error(error.to_string()))?;
+        project_messages
+            .entry(project_id)
+            .or_default()
+            .push(message_id);
+    }
+    let mut project_recipients = HashMap::new();
+    for (project_id, message_ids) in project_messages {
+        project_recipients.extend(
+            mcp_agent_mail_db::project_mailbox::project_mailbox_recipients_from_conn(
+                &*conn,
+                project_id,
+                &message_ids,
+            )
+            .map_err(db_error_to_mcp_error)?,
+        );
+    }
     let mut messages: Vec<OutboxMessageEntry> = Vec::with_capacity(capped_rows.len());
     for row in capped_rows {
         let id: i64 = row.get_as(0).unwrap_or(0);
@@ -4312,7 +4586,7 @@ fn mailbox_full_messages(
 /// Get combined inbox/outbox for an agent.
 #[resource(
     uri = "resource://mailbox/{agent}",
-    description = "List recent messages in an agent's mailbox with commit metadata fields. When archive commit data is unavailable, the `commit.summary` explicitly says so.\n\nReturns\n-------\ndict\n    { project, agent, count, messages: [{ id, subject, from, created_ts, importance, ack_required, kind, commit: {hexsha, summary} | null }] }"
+    description = "List recent received and sent messages for an agent, including its cross-project sends, with commit metadata fields. The project query identifies the agent's home project; each message retains its destination project_id. When archive commit data is unavailable, the `commit.summary` explicitly says so.\n\nReturns\n-------\ndict\n    { project, agent, count, messages: [{ id, subject, from, created_ts, importance, ack_required, kind, commit: {hexsha, summary} | null }] }"
 )]
 pub async fn mailbox(ctx: &McpContext, agent: String) -> McpResult<String> {
     let pool = get_resource_db_pool(ctx.cx()).await?;
@@ -4339,7 +4613,7 @@ pub async fn mailbox(ctx: &McpContext, agent: String) -> McpResult<String> {
 /// Get mailbox with recent commits for an agent.
 #[resource(
     uri = "resource://mailbox-with-commits/{agent}",
-    description = "List recent messages in an agent's mailbox with commit metadata fields, including explicit unavailable markers when no archive commit data is resolved."
+    description = "List recent received and sent messages for an agent, including its cross-project sends, with commit metadata fields. The project query identifies the agent's home project; each message retains its destination project_id. Includes explicit unavailable markers when no archive commit data is resolved."
 )]
 pub async fn mailbox_with_commits(ctx: &McpContext, agent: String) -> McpResult<String> {
     let pool = get_resource_db_pool(ctx.cx()).await?;
@@ -4396,7 +4670,7 @@ pub struct OutboxResponse {
 /// Get outbox for an agent.
 #[resource(
     uri = "resource://outbox/{agent}",
-    description = "List messages sent by the agent with commit metadata fields. When archive commit data is unavailable, the response marks that explicitly instead of fabricating values."
+    description = "List messages sent by the agent with commit metadata fields, including cross-project deliveries. The project query identifies the agent's home project; each message's project_id identifies its destination. When archive commit data is unavailable, the response marks that explicitly instead of fabricating values."
 )]
 pub async fn outbox(ctx: &McpContext, agent: String) -> McpResult<String> {
     let (agent_name, query) = split_param_and_query(&agent);
@@ -4699,50 +4973,44 @@ pub async fn views_acks_stale(ctx: &McpContext, agent: String) -> McpResult<Stri
         .id
         .unwrap_or(0);
 
-    // Fetch unacked ack-required messages (over-fetch, then filter by age).
-    // Use 20x multiplier to reduce the chance of missing qualifying rows
-    // when only a small fraction of unacked messages are stale enough.
-    let unacked_rows = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::fetch_unacked_for_agent(
-            ctx.cx(),
-            &pool,
-            project_id,
-            agent_id,
-            limit.saturating_mul(20),
-        )
-        .await,
-    )?;
-
     let now_us = mcp_agent_mail_db::now_micros();
     let ttl_us = i64::try_from(ttl_seconds)
         .unwrap_or(i64::MAX)
         .saturating_mul(1_000_000);
+    let cutoff_us = now_us.saturating_sub(ttl_us);
+
+    // Apply age and the requested oldest-first limit in the database without
+    // loading bodies that this metadata-only resource never returns.
+    let unacked_rows = db_outcome_to_mcp_result(
+        mcp_agent_mail_db::queries::fetch_unacked_for_agent_metadata_before(
+            ctx.cx(),
+            &pool,
+            project_id,
+            agent_id,
+            cutoff_us,
+            limit,
+        )
+        .await,
+    )?;
 
     let mut messages = Vec::with_capacity(unacked_rows.len());
     for row in unacked_rows {
-        let age_us = now_us.saturating_sub(row.message.created_ts);
-        if age_us >= ttl_us {
-            let age_seconds = age_us / 1_000_000;
-            let msg = &row.message;
-            messages.push(StaleAckMessageEntry {
-                id: msg.id.unwrap_or(0),
-                project_id: msg.project_id,
-                sender_id: msg.sender_id,
-                thread_id: msg.thread_id.clone(),
-                topic: msg.topic.clone(),
-                subject: msg.subject.clone(),
-                importance: msg.importance.clone(),
-                ack_required: true,
-                created_ts: Some(micros_to_iso(msg.created_ts)),
-                attachments: parse_attachment_metadata(&msg.attachments),
-                kind: row.kind.clone(),
-                read_at: row.read_ts.map(mcp_agent_mail_db::micros_to_iso),
-                age_seconds,
-            });
-            if messages.len() >= limit {
-                break;
-            }
-        }
+        let msg = &row.message;
+        messages.push(StaleAckMessageEntry {
+            id: msg.id.unwrap_or(0),
+            project_id: msg.project_id,
+            sender_id: msg.sender_id,
+            thread_id: msg.thread_id.clone(),
+            topic: msg.topic.clone(),
+            subject: msg.subject.clone(),
+            importance: msg.importance.clone(),
+            ack_required: true,
+            created_ts: Some(micros_to_iso(msg.created_ts)),
+            attachments: parse_attachment_metadata(&msg.attachments),
+            kind: row.kind.clone(),
+            read_at: row.read_ts.map(mcp_agent_mail_db::micros_to_iso),
+            age_seconds: now_us.saturating_sub(msg.created_ts) / 1_000_000,
+        });
     }
 
     let count = messages.len();
@@ -4803,41 +5071,37 @@ pub async fn views_ack_overdue(ctx: &McpContext, agent: String) -> McpResult<Str
             .saturating_mul(1_000_000),
     );
 
-    // Fetch unacked ack-required messages (over-fetch, then filter by cutoff).
-    // Use 20x multiplier to reduce the chance of missing qualifying rows.
+    // Apply the cutoff before the shared/direct oldest-first limit. These
+    // views need metadata only, so large bodies never enter the result rows.
     let unacked_rows = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::fetch_unacked_for_agent(
+        mcp_agent_mail_db::queries::fetch_unacked_for_agent_metadata_before(
             ctx.cx(),
             &pool,
             project_id,
             agent_id,
-            limit.saturating_mul(20),
+            cutoff_us,
+            limit,
         )
         .await,
     )?;
 
     let mut messages = Vec::with_capacity(unacked_rows.len());
     for row in unacked_rows {
-        if row.message.created_ts <= cutoff_us {
-            let msg = &row.message;
-            messages.push(ViewMessageEntry {
-                id: msg.id.unwrap_or(0),
-                project_id: msg.project_id,
-                sender_id: msg.sender_id,
-                thread_id: msg.thread_id.clone(),
-                topic: msg.topic.clone(),
-                subject: msg.subject.clone(),
-                importance: msg.importance.clone(),
-                ack_required: true,
-                created_ts: Some(micros_to_iso(msg.created_ts)),
-                attachments: parse_attachment_metadata(&msg.attachments),
-                from: None,
-                kind: row.kind.clone(),
-            });
-            if messages.len() >= limit {
-                break;
-            }
-        }
+        let msg = &row.message;
+        messages.push(ViewMessageEntry {
+            id: msg.id.unwrap_or(0),
+            project_id: msg.project_id,
+            sender_id: msg.sender_id,
+            thread_id: msg.thread_id.clone(),
+            topic: msg.topic.clone(),
+            subject: msg.subject.clone(),
+            importance: msg.importance.clone(),
+            ack_required: true,
+            created_ts: Some(micros_to_iso(msg.created_ts)),
+            attachments: parse_attachment_metadata(&msg.attachments),
+            from: None,
+            kind: row.kind.clone(),
+        });
     }
 
     let count = messages.len();
@@ -7343,12 +7607,14 @@ fn reservation_row_is_active_at(
 /// zero-based `offset`; independent ordinary pages are not a snapshot.
 /// `snapshot_pages=true` instead materializes one bounded database snapshot,
 /// then serves immutable pages through authenticated requests for five minutes.
+/// Both snapshot modes include only the holders of returned reservations,
+/// including retired holders, rather than the project's unrelated identities.
 /// Ordinary activity hints share a 1,000-commit / 100 ms cooperative budget.
 /// Unresolved Git activity is null and cannot establish staleness.
 #[allow(clippy::too_many_lines)]
 #[resource(
     uri = "resource://file_reservations/{slug}",
-    description = "List file_reservations for a project, optionally filtering to active-only.\n\nWhy this exists\n---------------\n- File reservations communicate edit intent and reduce collisions across agents.\n- Surfacing them helps humans review ongoing work and resolve contention.\n\nParameters\n----------\nslug : str\n    Project slug or human key.\nactive_only : bool\n    If true (default), returns only unreleased, unexpired reservations.\nsnapshot : bool\n    If true, returns the complete bounded reservation set and project/holder identities from one database read snapshot. Retired holders remain resolvable. Does not accept limit or offset. Refuses more than 10000 reservations or holder identities, or more than 4 MiB JSON.\nsnapshot_pages : bool\n    If true, captures one immutable database snapshot of at most 100000 reservations or holder identities and 64 MiB, including repeated page metadata. Pages contain at most 250 rows and 4 MiB JSON. All pages are prepared before the first is returned. Does not accept snapshot or limit. One oversized row or holder roster is rejected.\nsnapshot_token, offset : str, int\n    Continue snapshot_pages=true with its opaque token and exact next_offset. Keep active_only and project unchanged. Every request is authenticated. Tokens expire five minutes after publication without renewal; server restart or mailbox replacement invalidates them. Unknown/expired tokens and invalid page boundaries are errors; restart from page zero rather than combining reads.\nsnapshot_release : bool\n    If true, releases cached pages after a completed or abandoned read; reservation rows are unchanged. Requires snapshot_pages=true and snapshot_token, and forbids offset, limit and snapshot. Only literal true or false is accepted. Every release is authenticated and an existing token must match the mailbox, project and active_only scope. Unknown, expired or already released tokens acknowledge released=false.\nlimit, offset : int\n    Pagination for ordinary reads; each page is capped at 250 rows. Independent pages are not a consistent snapshot.\n\nReturns\n-------\nWithout either snapshot mode: list[dict], each with { id, agent, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts } and activity hints. Activity enrichment shares a 100 ms cooperative budget and scans at most 1000 Git commits per page. last_git_activity_ts is a recent touch found within the configured activity grace period, not an exhaustive last-touch lookup. It is null when no recent touch was established. If filesystem or Git evidence is incomplete, stale_reasons includes filesystem_activity_unknown or git_activity_unknown and stale remains false. Cancelled or abandoned reads stop enrichment at its next checkpoint.\nWith snapshot=true: { schema_version: 1, complete: true, project, agents, active_only, captured_ts, count, reservations }. Each reservation also includes project_id and agent_id. Activity hints are omitted.\nWith snapshot_pages=true: { schema_version: 1, consistency: materialized_snapshot, supports_release: true, snapshot_token, project, agents, active_only, captured_ts, total_count, offset, count, next_offset, reservations }. Ordering is ascending (created_ts, id). next_offset is null only on the final page, including an empty history. A partial page can have a continuation. Individual pages never claim complete=true; verify all pages and total_count before treating their union as the complete captured database snapshot. captured_ts marks capture start; it is not an exact historical query timestamp. Concurrent grants, releases, renewals and deletions do not change a captured snapshot.\nWith snapshot_release=true: { schema_version: 1, snapshot_token, released }. Pages remain repeatable until explicit release or expiry. Only request release when the first validated page advertises supports_release=true; older servers may omit that capability.\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r4\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://file_reservations/backend-abc123?snapshot=true&active_only=true&format=json\"}}\n```\n\nFor large histories, start with snapshot_pages=true&active_only=false&format=json, then repeat that request with snapshot_token and the returned next_offset. After completion, release the token with snapshot_pages=true&active_only=false&snapshot_token=<token>&snapshot_release=true. Ordinary historical pages remain available with active_only=false&limit=250&offset=0, without snapshot guarantees."
+    description = "List file_reservations for a project, optionally filtering to active-only.\n\nWhy this exists\n---------------\n- File reservations communicate edit intent and reduce collisions across agents.\n- Surfacing them helps humans review ongoing work and resolve contention.\n\nParameters\n----------\nslug : str\n    Project slug or human key.\nactive_only : bool\n    If true (default), returns only unreleased, unexpired reservations.\nsnapshot : bool\n    If true, returns the complete bounded reservation set and project/holder identities from one database read snapshot. In both snapshot modes, agents contains only distinct holders of returned reservations, including retired holders; it is not a project roster. Does not accept limit or offset. Refuses more than 10000 reservations or holder identities, or more than 4 MiB JSON.\nsnapshot_pages : bool\n    If true, captures one immutable database snapshot of at most 100000 reservations or holder identities and 64 MiB, including repeated page metadata. Pages contain at most 250 rows and 4 MiB JSON. All pages are prepared before the first is returned. Does not accept snapshot or limit. One oversized row or holder roster is rejected.\nsnapshot_token, offset : str, int\n    Continue snapshot_pages=true with its opaque token and exact next_offset. Keep active_only and project unchanged. Every request is authenticated. Tokens expire five minutes after publication without renewal; server restart or mailbox replacement invalidates them. Unknown/expired tokens and invalid page boundaries are errors; restart from page zero rather than combining reads.\nsnapshot_release : bool\n    If true, releases cached pages after a completed or abandoned read; reservation rows are unchanged. Requires snapshot_pages=true and snapshot_token, and forbids offset, limit and snapshot. Only literal true or false is accepted. Every release is authenticated and an existing token must match the mailbox, project and active_only scope. Unknown, expired or already released tokens acknowledge released=false.\nlimit, offset : int\n    Pagination for ordinary reads; each page is capped at 250 rows. Independent pages are not a consistent snapshot.\n\nReturns\n-------\nWithout either snapshot mode: list[dict], each with { id, agent, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts } and activity hints. Activity enrichment shares a 100 ms cooperative budget and scans at most 1000 Git commits per page. last_git_activity_ts is a recent touch found within the configured activity grace period, not an exhaustive last-touch lookup. It is null when no recent touch was established. If filesystem or Git evidence is incomplete, stale_reasons includes filesystem_activity_unknown or git_activity_unknown and stale remains false. Cancelled or abandoned reads stop enrichment at its next checkpoint.\nWith snapshot=true: { schema_version: 1, complete: true, project, agents, active_only, captured_ts, count, reservations }. Each reservation also includes project_id and agent_id. Activity hints are omitted.\nWith snapshot_pages=true: { schema_version: 1, consistency: materialized_snapshot, supports_release: true, snapshot_token, project, agents, active_only, captured_ts, total_count, offset, count, next_offset, reservations }. Ordering is ascending (created_ts, id). next_offset is null only on the final page, including an empty history. A partial page can have a continuation. Individual pages never claim complete=true; verify all pages and total_count before treating their union as the complete captured database snapshot. captured_ts marks capture start; it is not an exact historical query timestamp. Concurrent grants, releases, renewals and deletions do not change a captured snapshot.\nWith snapshot_release=true: { schema_version: 1, snapshot_token, released }. Pages remain repeatable until explicit release or expiry. Only request release when the first validated page advertises supports_release=true; older servers may omit that capability.\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r4\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://file_reservations/backend-abc123?snapshot=true&active_only=true&format=json\"}}\n```\n\nFor large histories, start with snapshot_pages=true&active_only=false&format=json, then repeat that request with snapshot_token and the returned next_offset. After completion, release the token with snapshot_pages=true&active_only=false&snapshot_token=<token>&snapshot_release=true. Ordinary historical pages remain available with active_only=false&limit=250&offset=0, without snapshot guarantees."
 )]
 pub async fn file_reservations(ctx: &McpContext, slug: String) -> McpResult<String> {
     let (slug_str, query) = split_param_and_query(&slug);
@@ -7987,19 +8253,18 @@ struct ReservationSnapshotWireRow<'a> {
 /// Bound JSON escaping while it is serialized. A raw string that fits the DB
 /// budget can expand sixfold on the wire; rejecting only after `to_string`
 /// would allocate that expansion before enforcing the response budget.
-struct ReservationJsonBuffer {
+struct ResourceJsonBuffer {
     bytes: Vec<u8>,
     overflow: bool,
+    limit: usize,
 }
 
-impl std::io::Write for ReservationJsonBuffer {
+impl std::io::Write for ResourceJsonBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len().saturating_add(bytes.len())
-            > mcp_agent_mail_db::queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES
-        {
+        if self.bytes.len().saturating_add(bytes.len()) > self.limit {
             self.overflow = true;
             return Err(std::io::Error::other(
-                "reservation JSON response limit exceeded",
+                "resource JSON response limit exceeded",
             ));
         }
         self.bytes.extend_from_slice(bytes);
@@ -8012,9 +8277,10 @@ impl std::io::Write for ReservationJsonBuffer {
 }
 
 fn bounded_reservation_json(value: &impl Serialize) -> McpResult<String> {
-    let mut buffer = ReservationJsonBuffer {
+    let mut buffer = ResourceJsonBuffer {
         bytes: Vec::new(),
         overflow: false,
+        limit: mcp_agent_mail_db::queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES,
     };
     if let Err(error) = serde_json::to_writer(&mut buffer, value) {
         return Err(if buffer.overflow {
@@ -9196,6 +9462,47 @@ mod resource_shape_tests {
         get_db_pool().expect("db pool").clone()
     }
 
+    #[test]
+    fn live_read_pool_shares_four_lazy_readers_across_tools_and_resources() {
+        with_serialized_resources_env(
+            &[
+                ("DATABASE_POOL_SIZE", "auto"),
+                ("DATABASE_MAX_OVERFLOW", ""),
+            ],
+            || {
+                run_async(|cx| async move {
+                    let writer = seed_pool();
+                    let _project = ensure_project(&cx, &writer, "/live-readers").await;
+                    let tool = crate::tool_util::get_live_read_db_pool().unwrap();
+                    let resource = open_live_resource_read_pool().unwrap();
+                    let expected = mcp_agent_mail_db::get_or_create_live_query_only_pool(
+                        &mcp_agent_mail_db::DbPoolConfig {
+                            min_connections: 0,
+                            max_connections: 4,
+                            run_migrations: false,
+                            warmup_connections: 0,
+                            ..mcp_agent_mail_db::DbPoolConfig::from_env()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(tool.engine_identity_key(), expected.engine_identity_key());
+                    assert_eq!(tool.engine_identity_key(), resource.engine_identity_key());
+                    assert_ne!(tool.engine_identity_key(), writer.engine_identity_key());
+                    assert_eq!(resource.pool_stats().total_connections, 0);
+
+                    let mut readers = Vec::new();
+                    for _ in 0..4 {
+                        readers.push(acquire_resource_conn(&cx, &resource).await.unwrap());
+                    }
+                    assert_eq!(tool.pool_stats().active_connections, 4);
+                    drop(readers);
+                    let _reused = acquire_resource_conn(&cx, &tool).await.unwrap();
+                    assert_eq!(resource.pool_stats().connections_created, 4);
+                });
+            },
+        );
+    }
+
     fn agent_mail_resource_router() -> fastmcp_server::Router {
         let mut router = fastmcp_server::Router::new();
         router.add_resource(InboxResource);
@@ -9249,6 +9556,338 @@ mod resource_shape_tests {
             "last_active_ts": agents[0].get_named::<i64>("last_active_ts").unwrap(),
             "retired_at": agents[0].get_named::<Option<i64>>("retired_at").unwrap(),
         })
+    }
+
+    async fn read_mailbox_resource(
+        router: &fastmcp_server::Router,
+        ctx: &McpContext,
+        state: fastmcp_core::SessionState,
+        uri: String,
+    ) -> Value {
+        let response = router
+            .handle_resources_read(
+                ctx,
+                &fastmcp_protocol::ReadResourceParams { uri, meta: None },
+                state,
+                None,
+                None,
+            )
+            .await
+            .expect("read actual mailbox resource");
+        let response = serde_json::to_value(response).unwrap();
+        parse_json(response["contents"][0]["text"].as_str().unwrap())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sent_mail_resources_keep_cross_project_deliveries_and_replies() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        with_serialized_resources_env(
+            &[
+                ("DATABASE_POOL_SIZE", "1"),
+                ("DATABASE_MAX_OVERFLOW", "0"),
+                ("CONTACT_ENFORCEMENT_ENABLED", "0"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "false"),
+            ],
+            || {
+                run_async(|cx| async move {
+                    let pool = seed_pool();
+                    let home = ensure_project(&cx, &pool, "/outbox-source").await;
+                    let target = ensure_project(&cx, &pool, "/outbox-target").await;
+                    let home_id = home.id.unwrap();
+                    let target_id = target.id.unwrap();
+                    let sender = register_agent(&cx, &pool, home_id, "BlueLake").await;
+                    let colleague = register_agent(&cx, &pool, home_id, "GrayPine").await;
+                    let recipient = register_agent(&cx, &pool, target_id, "RedPeak").await;
+                    let namesake = register_agent(&cx, &pool, target_id, "BlueLake").await;
+                    for (from, to) in [(&sender, &recipient), (&recipient, &sender)] {
+                        queries::request_contact(
+                            &cx,
+                            &pool,
+                            from.project_id,
+                            from.id.unwrap(),
+                            to.project_id,
+                            to.id.unwrap(),
+                            "outbox route",
+                            3600,
+                        )
+                        .await
+                        .into_result()
+                        .expect("request real cross-project contact");
+                        queries::respond_contact(
+                            &cx,
+                            &pool,
+                            from.project_id,
+                            from.id.unwrap(),
+                            to.project_id,
+                            to.id.unwrap(),
+                            true,
+                            3600,
+                        )
+                        .await
+                        .into_result()
+                        .expect("approve real cross-project contact");
+                    }
+                    let sender_state = fastmcp_core::SessionState::new();
+                    let sender_ctx = McpContext::with_state(cx.clone(), 1, sender_state.clone());
+                    crate::session_identity::bind(&sender_ctx, &sender);
+                    let recipient_state = fastmcp_core::SessionState::new();
+                    let recipient_ctx =
+                        McpContext::with_state(cx.clone(), 2, recipient_state.clone());
+                    crate::session_identity::bind(&recipient_ctx, &recipient);
+                    let sent = parse_json(
+                        &crate::messaging::send_message(
+                            &sender_ctx,
+                            home.human_key.clone(),
+                            sender.name.clone(),
+                            vec![format!("{}@{}", recipient.name, target.slug)],
+                            "Cross-project sent mail".to_string(),
+                            "remote body".to_string(),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("real cross-project send"),
+                    );
+                    let sent_id = sent["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+                    assert_eq!(sent["deliveries"][0]["payload"]["project_id"], target_id);
+                    let reply = parse_json(
+                        &crate::messaging::reply_message(
+                            &recipient_ctx,
+                            target.human_key.clone(),
+                            sent_id,
+                            recipient.name.clone(),
+                            "return body".to_string(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("real reply routes to the original sender's project"),
+                    );
+                    let reply_id = reply["id"].as_i64().unwrap();
+                    assert_eq!(reply["project_id"], home_id);
+                    let shared_address = format!("project:{}", home.slug);
+                    let local = parse_json(
+                        &crate::messaging::send_message(
+                            &sender_ctx,
+                            home.human_key.clone(),
+                            sender.name.clone(),
+                            vec![colleague.name.clone(), shared_address.clone()],
+                            "Local shared mail".to_string(),
+                            "local body".to_string(),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("local direct and shared delivery"),
+                    );
+                    let local_id = local["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+
+                    // Neither another local sender nor a same-name sender in
+                    // another project belongs to this agent's sent history.
+                    for agent in [&colleague, &namesake] {
+                        create_message(
+                            &cx,
+                            &pool,
+                            agent.project_id,
+                            agent.id.unwrap(),
+                            agent.id.unwrap(),
+                            "Someone else's message",
+                            "not this outbox",
+                            "outbox-isolation",
+                            false,
+                        )
+                        .await;
+                    }
+                    let timestamp = mcp_agent_mail_db::now_micros();
+                    {
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("fixture writer");
+                        for (id, created_ts) in [
+                            (sent_id, timestamp),
+                            (local_id, timestamp),
+                            (reply_id, timestamp + 1),
+                        ] {
+                            conn.execute_sync(
+                                "UPDATE messages SET created_ts = ? WHERE id = ?",
+                                &[SqlValue::BigInt(created_ts), SqlValue::BigInt(id)],
+                            )
+                            .expect("deterministic outbox and mailbox order");
+                        }
+                    }
+                    let sender_before =
+                        inbox_read_only_witness(&cx, &pool, sender.id.unwrap()).await;
+                    let recipient_before =
+                        inbox_read_only_witness(&cx, &pool, recipient.id.unwrap()).await;
+                    let router = agent_mail_resource_router();
+                    let since = micros_to_iso(timestamp - 1).replace('+', "%2B");
+                    for include_bodies in [false, true] {
+                        let outbox = read_mailbox_resource(
+                            &router,
+                            &sender_ctx,
+                            sender_state.clone(),
+                            format!(
+                                "resource://outbox/{}?project={}&since_ts={since}&include_bodies={include_bodies}",
+                                sender.name, home.slug
+                            ),
+                        )
+                        .await;
+                        assert_eq!(outbox["project"], home.human_key);
+                        assert_eq!(outbox["agent"], sender.name);
+                        assert_eq!(outbox["count"], 2);
+                        let messages = outbox["messages"].as_array().unwrap();
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .map(|message| message["id"].as_i64().unwrap())
+                                .collect::<Vec<_>>(),
+                            vec![local_id, sent_id]
+                        );
+                        assert_eq!(messages[0]["project_id"], home_id);
+                        assert_eq!(
+                            messages[0]["to"],
+                            serde_json::json!([colleague.name, shared_address])
+                        );
+                        assert_eq!(messages[1]["project_id"], target_id);
+                        assert_eq!(messages[1]["to"], serde_json::json!([recipient.name]));
+                        for (message, body) in messages.iter().zip(["local body", "remote body"]) {
+                            assert_eq!(message["sender_id"], sender.id.unwrap());
+                            assert_eq!(message["bcc"], serde_json::json!([]));
+                            assert_eq!(message["body_md"], if include_bodies { body } else { "" });
+                        }
+                    }
+                    let latest = read_mailbox_resource(
+                        &router,
+                        &sender_ctx,
+                        sender_state.clone(),
+                        format!(
+                            "resource://outbox/{}?project={}&limit=1",
+                            sender.name, home.slug
+                        ),
+                    )
+                    .await;
+                    assert_eq!(latest["messages"][0]["id"], local_id);
+                    let after_all = micros_to_iso(timestamp).replace('+', "%2B");
+                    let empty = read_mailbox_resource(
+                        &router,
+                        &sender_ctx,
+                        sender_state.clone(),
+                        format!(
+                            "resource://outbox/{}?project={}&since_ts={after_all}",
+                            sender.name, home.slug
+                        ),
+                    )
+                    .await;
+                    assert_eq!(empty["count"], 0);
+                    let reply_outbox = read_mailbox_resource(
+                        &router,
+                        &recipient_ctx,
+                        recipient_state,
+                        format!(
+                            "resource://outbox/{}?project={}",
+                            recipient.name, target.slug
+                        ),
+                    )
+                    .await;
+                    assert_eq!(reply_outbox["count"], 1);
+                    assert_eq!(reply_outbox["messages"][0]["id"], reply_id);
+                    assert_eq!(reply_outbox["messages"][0]["project_id"], home_id);
+                    assert_eq!(
+                        reply_outbox["messages"][0]["sender_id"],
+                        recipient.id.unwrap()
+                    );
+
+                    for resource in ["mailbox", "mailbox-with-commits"] {
+                        let mailbox = read_mailbox_resource(
+                            &router,
+                            &sender_ctx,
+                            sender_state.clone(),
+                            format!(
+                                "resource://{resource}/{}?project={}",
+                                sender.name, home.slug
+                            ),
+                        )
+                        .await;
+                        let messages = mailbox["messages"].as_array().unwrap();
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .map(|message| message["id"].as_i64().unwrap())
+                                .collect::<Vec<_>>(),
+                            vec![reply_id, local_id, sent_id],
+                            "{resource} must include the same cross-project sent history"
+                        );
+                        assert_eq!(messages[2]["project_id"], target_id);
+                        assert_eq!(messages[2]["kind"], "outbox");
+                    }
+                    let mismatch = load_outbox_messages(
+                        &sender_ctx,
+                        &pool,
+                        OutboxLoadOptions {
+                            project_id: target_id,
+                            agent_id: sender.id.unwrap(),
+                            agent_name: &sender.name,
+                            limit: 20,
+                            include_bodies: true,
+                            since_ts: None,
+                        },
+                    )
+                    .await
+                    .expect("mismatched home identity is never a wider outbox");
+                    assert!(mismatch.is_empty());
+                    assert!(
+                        outbox(
+                            &sender_ctx,
+                            format!("{}?project={}", colleague.name, home.slug)
+                        )
+                        .await
+                        .is_err(),
+                        "the bound session cannot borrow another local sender's history"
+                    );
+                    assert_eq!(
+                        inbox_read_only_witness(&cx, &pool, sender.id.unwrap()).await,
+                        sender_before
+                    );
+                    assert_eq!(
+                        inbox_read_only_witness(&cx, &pool, recipient.id.unwrap()).await,
+                        recipient_before
+                    );
+                });
+            },
+        );
     }
 
     #[test]
@@ -9309,7 +9948,7 @@ mod resource_shape_tests {
                     let before = inbox_read_only_witness(&cx, &pool, reader_id).await;
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, project_id, sender_id, &sender.name);
+                    crate::session_identity::bind(&ctx, &sender);
                     let mut router = fastmcp_server::Router::new();
                     router.add_resource(AgentsListResource);
                     router.add_resource(OutboxResource);
@@ -9392,6 +10031,155 @@ mod resource_shape_tests {
                     );
                 });
             },
+        );
+    }
+
+    #[test]
+    fn agents_resource_unread_opt_out_does_not_read_receipts() {
+        with_serialized_resources_env(
+            &[("DATABASE_POOL_SIZE", "1"), ("DATABASE_MAX_OVERFLOW", "0")],
+            || {
+                run_async(|cx| async move {
+                    let pool = seed_pool();
+                    let project = ensure_project(&cx, &pool, "/roster-only-resource").await;
+                    let project_id = project.id.unwrap();
+                    register_agent(&cx, &pool, project_id, "BlueLake").await;
+                    let retired = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                    queries::set_agent_retired_at(
+                        &cx,
+                        &pool,
+                        retired.id.unwrap(),
+                        Some(mcp_agent_mail_db::now_micros()),
+                    )
+                    .await
+                    .into_result()
+                    .expect("retire historical identity");
+                    let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                    conn.execute_raw(
+                        "ALTER TABLE message_recipients RENAME TO retained_direct_receipts;
+                         ALTER TABLE project_mailbox_receipts RENAME TO retained_shared_receipts;",
+                    )
+                    .expect("make any receipt read fail");
+                    drop(conn);
+
+                    let state = fastmcp_core::SessionState::new();
+                    let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                    let mut resource_router = fastmcp_server::Router::new();
+                    resource_router.add_resource(AgentsListResource);
+                    let response = resource_router
+                        .handle_resources_read(
+                            &ctx,
+                            &fastmcp_protocol::ReadResourceParams {
+                                uri: format!(
+                                    "resource://agents/{}?unread=false&format=json",
+                                    project.slug
+                                ),
+                                meta: None,
+                            },
+                            state,
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("roster-only read must not depend on receipt tables");
+                    let response = serde_json::to_value(response).unwrap();
+                    let roster = parse_json(response["contents"][0]["text"].as_str().unwrap());
+                    assert_eq!(roster["agents"].as_array().unwrap().len(), 1);
+                    assert_eq!(roster["retired_agents"].as_array().unwrap().len(), 1);
+                    for group in ["agents", "retired_agents"] {
+                        assert!(
+                            roster[group]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|entry| entry.get("unread_count").is_none()),
+                            "omitted counts must not be represented as zero: {group}"
+                        );
+                    }
+                    assert!(
+                        agents_list(&ctx, project.slug.clone()).await.is_err(),
+                        "default exact counts must report unreadable receipt authority"
+                    );
+
+                    let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                    conn.execute_raw(
+                        "ALTER TABLE retained_direct_receipts RENAME TO message_recipients;
+                         ALTER TABLE retained_shared_receipts RENAME TO project_mailbox_receipts;",
+                    )
+                    .expect("restore receipt authority");
+                    drop(conn);
+                    let restored = parse_json(
+                        &agents_list(&ctx, project.slug)
+                            .await
+                            .expect("a failed count cannot poison the next read lease"),
+                    );
+                    for group in ["agents", "retired_agents"] {
+                        assert_eq!(restored[group][0]["unread_count"], 0);
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn agents_resource_rejects_invalid_unread_before_database_access() {
+        run_async(|cx| async move {
+            let ctx = McpContext::new(cx, 1);
+            for value in ["", "0", "1", "FALSE", "yes"] {
+                let error = agents_list(&ctx, format!("missing-project?unread={value}"))
+                    .await
+                    .expect_err("unread must be an explicit boolean");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.to_string().contains("unread must be true or false"));
+            }
+        });
+    }
+
+    #[test]
+    fn roster_resources_reject_cancelled_and_expired_requests_before_database_access() {
+        run_async(|cx| async move {
+            for expired in [false, true] {
+                let ctx = McpContext::new(cx.clone(), 1);
+                let sibling = McpContext::new(cx.clone(), 2);
+                if expired {
+                    drop(ctx.clone().with_budget_ceiling(
+                        asupersync::Budget::new().with_deadline(asupersync::Time::ZERO),
+                    ));
+                } else {
+                    ctx.request_cancellation().cancel();
+                }
+                for result in [
+                    agents_list(&ctx, "missing-project?unread=false".to_string()).await,
+                    project_details(&ctx, "missing-project".to_string()).await,
+                ] {
+                    assert_eq!(
+                        result.expect_err("ended roster request").code,
+                        McpErrorCode::RequestCancelled
+                    );
+                }
+                assert!(ensure_request_live(&sibling).is_ok());
+                assert!(!cx.is_cancel_requested());
+            }
+        });
+    }
+
+    #[test]
+    fn roster_json_limits_include_escaping_without_retaining_oversized_output() {
+        let limit = mcp_agent_mail_db::queries::AGENT_ROSTER_MAX_BYTES;
+        let exact = "x".repeat(limit - 2);
+        assert_eq!(bounded_roster_json(&exact).unwrap().len(), limit);
+        let escaped = "\0".repeat(limit / 6 + 1);
+        let mut buffer = ResourceJsonBuffer {
+            bytes: Vec::new(),
+            overflow: false,
+            limit,
+        };
+        assert!(serde_json::to_writer(&mut buffer, &escaped).is_err());
+        assert!(buffer.overflow);
+        assert!(buffer.bytes.len() <= limit);
+        assert_eq!(
+            bounded_roster_json(&escaped).unwrap_err().code,
+            McpErrorCode::InvalidParams
         );
     }
 
@@ -9540,8 +10328,24 @@ mod resource_shape_tests {
                     }
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, project_id, agent_id, &agent.name);
+                    crate::session_identity::bind(&ctx, &agent);
                     let router = agent_mail_resource_router();
+                    // Backdating inception above changes the identity proof.
+                    // The original registration must fail even with the same
+                    // name and numeric ID, then the stored identity must work.
+                    let stored = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                        .await
+                        .into_result()
+                        .expect("read the backdated registration");
+                    assert_eq!(stored.inception_ts, inception_ts);
+                    let refusal =
+                        crate::session_identity::authorize_actor(&ctx, &stored, false, "read mail")
+                            .expect_err("original registration is no longer current");
+                    assert_eq!(
+                        crate::tool_error_code(&refusal),
+                        Some("SESSION_IDENTITY_MISMATCH")
+                    );
+                    crate::session_identity::bind(&ctx, &stored);
                     for include_bodies in [false, true] {
                         let response = router.handle_resources_read(
                             &ctx,
@@ -9703,6 +10507,86 @@ mod resource_shape_tests {
     }
 
     #[test]
+    fn project_roster_agent_filter_returns_only_the_named_identity_gh434() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project = ensure_project(&cx, &pool, "/agent-filtered-roster").await;
+                let project_id = project.id.unwrap();
+                let wanted = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let retired = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                match queries::set_agent_retired_at(
+                    &cx,
+                    &pool,
+                    retired.id.unwrap(),
+                    Some(mcp_agent_mail_db::now_micros()),
+                )
+                .await
+                {
+                    Outcome::Ok(_) => {}
+                    other => panic!("retirement fixture failed: {other:?}"),
+                }
+                let ctx = McpContext::new(cx.clone(), 1);
+                let read = |query: &str| project_details(&ctx, format!("{}?{query}", project.slug));
+                let names = |text: String| -> Vec<String> {
+                    parse_json(&text)["agents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["name"].as_str().unwrap().to_string())
+                        .collect()
+                };
+
+                // Case-insensitive, and the row is the full ordinary entry.
+                let text = read("format=json&agent=bluelake").await.unwrap();
+                let value = parse_json(&text);
+                assert_eq!(value["id"], project_id);
+                assert_eq!(value["slug"], project.slug.as_str());
+                let rows = value["agents"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["name"], "BlueLake");
+                assert_eq!(rows[0]["id"], wanted.id.unwrap());
+                assert_eq!(rows[0]["project_id"], project_id);
+                assert!(rows[0].get("registration_token").is_none());
+
+                // Retired identities still need the explicit opt-in.
+                assert_eq!(
+                    names(read("format=json&agent=GreenCastle").await.unwrap()),
+                    Vec::<String>::new()
+                );
+                assert_eq!(
+                    names(
+                        read("format=json&include_retired=true&agent=%20greencastle%20")
+                            .await
+                            .unwrap()
+                    ),
+                    ["GreenCastle"]
+                );
+                // An unknown name is an empty roster, not the full one.
+                assert_eq!(
+                    names(read("format=json&agent=NoSuchAgent").await.unwrap()),
+                    Vec::<String>::new()
+                );
+                // Without the filter the whole active roster is returned.
+                let mut all = names(read("format=json").await.unwrap());
+                all.sort();
+                assert_eq!(all, ["BlueLake", "RedPeak"]);
+
+                for query in [
+                    "format=json&agent=",
+                    "format=json&agent=%20",
+                    "agent=BlueLake&identity_only=true",
+                    "agent=BlueLake&timeline=true&since_ts=0",
+                ] {
+                    let error = read(query).await.expect_err(query);
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{query}: {error}");
+                }
+            });
+        });
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn retired_inbox_history_requires_explicit_roster_opt_in_without_reactivation() {
         with_serialized_resources_env(
@@ -9765,7 +10649,7 @@ mod resource_shape_tests {
                     assert_eq!(before["retired_at"], retired_at);
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, project_id, agent_id, &agent.name);
+                    crate::session_identity::bind(&ctx, &agent);
                     let mut router = agent_mail_resource_router();
                     router.add_resource(ProjectDetailsResource);
                     for (query, included) in [
@@ -9895,7 +10779,7 @@ mod resource_shape_tests {
 
                         let state = fastmcp_core::SessionState::new();
                         let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                        crate::session_identity::bind(&ctx, project_id, own.id.unwrap(), &own.name);
+                        crate::session_identity::bind(&ctx, &own);
                         let unbound = fastmcp_core::SessionState::new();
                         let unbound_ctx = McpContext::with_state(cx, 2, unbound.clone());
                         let router = agent_mail_resource_router();
@@ -9965,14 +10849,16 @@ mod resource_shape_tests {
                 let own = register_agent(&cx, &pool, project_id, "BlueLake").await;
                 let own_id = own.id.unwrap();
                 let read_pool = get_resource_db_pool(&cx).await.unwrap();
-                let cached = queries::get_agent_by_id(&cx, &read_pool, own_id)
+                // Stable pools retain agent rows. One-use live resource
+                // wrappers bypass the cache (GH#417). Exercise both paths.
+                let cached = queries::get_agent_by_id(&cx, &pool, own_id)
                     .await
                     .into_result()
                     .unwrap();
                 assert_eq!(cached.name, "BlueLake");
                 let state = fastmcp_core::SessionState::new();
                 let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                crate::session_identity::bind(&ctx, project_id, own_id, &own.name);
+                crate::session_identity::bind(&ctx, &own);
                 let writer = acquire_resource_conn(&cx, &pool).await.unwrap();
                 writer
                     .execute_sync(
@@ -9984,7 +10870,7 @@ mod resource_shape_tests {
                     )
                     .expect("rename without invalidating the stale cache");
                 drop(writer);
-                let cached = queries::get_agent_by_id(&cx, &read_pool, own_id)
+                let cached = queries::get_agent_by_id(&cx, &pool, own_id)
                     .await
                     .into_result()
                     .unwrap();
@@ -9992,6 +10878,18 @@ mod resource_shape_tests {
                     cached.name, "BlueLake",
                     "the negative must exercise a genuinely stale cache entry"
                 );
+                let error = resolve_resource_agent(&ctx, &pool, project_id, "RedPeak")
+                    .await
+                    .expect_err("cached BlueLake cannot authorize RedPeak on a stable pool");
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+                let live = queries::get_agent_by_id(&cx, &read_pool, own_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(live.name, "RedPeak");
                 let router = agent_mail_resource_router();
                 for path in AGENT_MAIL_RESOURCE_PATHS {
                     let error = router
@@ -10080,6 +10978,30 @@ mod resource_shape_tests {
                 assert_eq!(parent["id"], 101);
                 assert_eq!(parent["resolution"]["requested_path"], requested_key);
                 assert_eq!(parent["resolution"]["kind"], "nearest_ancestor");
+                let identity = parse_json(
+                    &project_details_query(
+                        &ctx,
+                        requested_key.clone(),
+                        format!("{query}&identity_only=true"),
+                    )
+                    .await
+                    .expect("project identity without a directory"),
+                );
+                assert_eq!(identity["identity_only"], true);
+                assert!(identity.get("agents").is_none());
+                for field in ["id", "slug", "human_key", "created_at", "resolution"] {
+                    assert_eq!(identity[field], parent[field], "{field}");
+                }
+                for invalid in [
+                    "identity_only=1",
+                    "identity_only=true&include_retired=true",
+                    "identity_only=true&timeline=true&since_ts=0",
+                ] {
+                    let error = project_details_query(&ctx, "parent".into(), invalid.into())
+                        .await
+                        .expect_err("ambiguous project projection");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                }
 
                 insert_resource_project(&cx, &pool, 104, "nested", &nested_key).await;
                 let nearest = parse_json(
@@ -10424,6 +11346,270 @@ mod resource_shape_tests {
             thread_value["messages"][0]["body_md"],
             "Hello from integration test."
         );
+    }
+
+    async fn seed_complete_overview(cx: &Cx, pool: &DbPool) {
+        let conn = acquire_resource_conn(cx, pool)
+            .await
+            .expect("overview fixture writer");
+        conn.execute_sync("PRAGMA foreign_keys = OFF", &[]).unwrap();
+        conn.execute_sync("BEGIN IMMEDIATE", &[]).unwrap();
+        for id in 1..=501 {
+            conn.execute_sync(
+                &format!(
+                    "INSERT INTO projects(id,slug,human_key,created_at) \
+                          VALUES({id},'overview-{id}','/overview-{id}',0)"
+                ),
+                &[],
+            )
+            .unwrap();
+        }
+        for sql in [
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (1,1,'BlueLake','test','test',0,0),(2,1,'RedPeak','test','test',0,0), \
+             (3,1,'GreenStone','test','test',0,0),(4,702,'OrphanAgent','test','test',0,0)",
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,importance,ack_required,created_ts) VALUES \
+             (1,1,1,'Mixed delivery','','urgent',1,1),(2,703,1,'Orphan message','','normal',0,1)",
+            "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,delivered_ts) VALUES(1,1,1)",
+            "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts) VALUES(1,3,1)",
+            "INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,created_ts,expires_ts) VALUES \
+             (1,704,1,'active',0,9223372036854775807),(2,705,1,'released',0,9223372036854775807), \
+             (3,706,1,'expired',0,1)",
+            "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(2,0)",
+        ] {
+            conn.execute_sync(sql, &[]).expect(sql);
+        }
+        conn.execute_sync("COMMIT", &[]).unwrap();
+        conn.execute_sync("PRAGMA foreign_keys = ON", &[]).unwrap();
+    }
+
+    #[test]
+    fn overview_counts_resource_is_complete_fresh_and_read_only() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                seed_complete_overview(&cx, &pool).await;
+                let before = inbox_read_only_witness(&cx, &pool, 3).await;
+                let state = fastmcp_core::SessionState::new();
+                let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                let mut router = fastmcp_server::Router::new();
+                router.add_resource(ProjectsListResource);
+                router.add_resource(ProjectsListQueryResource);
+                let snapshot = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state.clone(),
+                    "resource://projects?overview=counts".into(),
+                )
+                .await;
+                assert_eq!(snapshot["schema_version"], 1);
+                assert_eq!(snapshot["complete"], true);
+                assert!(snapshot["captured_ts"].as_i64().unwrap() > 0);
+                assert_eq!(
+                    snapshot["counts"],
+                    serde_json::json!({
+                        "project_count":504,"unread":1,"urgent":1,"ack_overdue":2
+                    })
+                );
+                assert_eq!(inbox_read_only_witness(&cx, &pool, 3).await, before);
+                let ordinary = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state.clone(),
+                    "resource://projects".into(),
+                )
+                .await;
+                assert_eq!(ordinary.as_array().unwrap().len(), 500);
+                let environment = parse_json(&config_environment(&ctx).unwrap());
+                assert_eq!(
+                    environment["overview_counts"],
+                    mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY
+                );
+
+                let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                conn.execute_sync("UPDATE message_recipients SET read_ts=1,ack_ts=1", &[])
+                    .unwrap();
+                drop(conn);
+                let fresh = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state,
+                    "resource://projects?overview=counts&format=json".into(),
+                )
+                .await;
+                assert_eq!(
+                    fresh["counts"],
+                    serde_json::json!({
+                        "project_count":504,"unread":0,"urgent":0,"ack_overdue":1
+                    })
+                );
+                assert_eq!(inbox_read_only_witness(&cx, &pool, 3).await, before);
+            });
+        });
+    }
+
+    #[test]
+    fn full_overview_resource_preserves_every_project_and_full_reservation_counts() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                seed_complete_overview(&cx, &pool).await;
+                let before = inbox_read_only_witness(&cx, &pool, 3).await;
+                let state = fastmcp_core::SessionState::new();
+                let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                let mut router = fastmcp_server::Router::new();
+                router.add_resource(ProjectsListQueryResource);
+                let payload = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state,
+                    "resource://projects?overview=full&format=json".into(),
+                )
+                .await;
+                let snapshot: mcp_agent_mail_db::overview::OverviewSnapshot =
+                    serde_json::from_value(payload).unwrap();
+                snapshot.validate().unwrap();
+                assert_eq!(snapshot.project_count, 504);
+                let by_id: HashMap<_, _> = snapshot
+                    .projects
+                    .iter()
+                    .map(|row| (row.project_id, &row.summary))
+                    .collect();
+                assert_eq!(
+                    (by_id[&1].unread, by_id[&1].urgent, by_id[&1].ack_overdue),
+                    (1, 1, 2)
+                );
+                assert_eq!(by_id[&704].reservations, 1);
+                assert!(by_id.contains_key(&501));
+                assert!(by_id.contains_key(&702));
+                assert!(by_id.contains_key(&703));
+                assert!(!by_id.contains_key(&705));
+                assert!(!by_id.contains_key(&706));
+                let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                let cold = mcp_agent_mail_db::overview::build(&*conn).unwrap();
+                drop(conn);
+                assert_eq!(
+                    snapshot
+                        .projects
+                        .into_iter()
+                        .map(|row| row.summary)
+                        .collect::<Vec<_>>(),
+                    cold
+                );
+                assert_eq!(inbox_read_only_witness(&cx, &pool, 3).await, before);
+                let environment = parse_json(&config_environment(&ctx).unwrap());
+                assert_eq!(
+                    environment["overview_snapshot"],
+                    mcp_agent_mail_db::overview::OVERVIEW_SNAPSHOT_CAPABILITY
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn overview_rejects_partial_scope_and_cancelled_requests() {
+        run_async(|cx| async move {
+            let ctx = McpContext::new(cx.clone(), 1);
+            for query in [
+                "overview=partial",
+                "overview=counts&limit=1",
+                "overview=counts&contains=alpha",
+                "overview=counts&project=alpha",
+                "overview=counts&format=xml",
+                "overview=full&limit=1",
+                "overview=full&contains=alpha",
+                "overview=full&project=alpha",
+                "overview=full&format=xml",
+            ] {
+                let error = projects_list_query(&ctx, query.into()).await.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{query}");
+            }
+            cx.set_cancel_requested(true);
+            for query in ["overview=counts", "overview=full"] {
+                let error = projects_list_query(&ctx, query.into()).await.unwrap_err();
+                assert_eq!(error.code, McpError::request_cancelled().code);
+            }
+        });
+    }
+
+    #[test]
+    fn project_timeline_resource_uses_complete_filtered_snapshot() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project_key = format!("/tmp/resources-timeline-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.unwrap();
+                let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let recipient = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let message = create_message(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    recipient.id.unwrap(),
+                    "Timeline subject",
+                    "Message bodies do not belong in the timeline.",
+                    "timeline-thread",
+                    false,
+                )
+                .await;
+                let ctx = McpContext::new(cx, 1);
+                let snapshot = parse_json(
+                    &project_details_query(
+                        &ctx,
+                        project.slug.clone(),
+                        "timeline=true&since_ts=0&kind=message&source=bluelake".into(),
+                    )
+                    .await
+                    .expect("complete timeline resource"),
+                );
+                assert_eq!(snapshot["schema_version"], 1);
+                assert_eq!(snapshot["complete"], true);
+                assert_eq!(snapshot["project"]["id"], project_id);
+                assert_eq!(snapshot["event_count"], 1);
+                assert_eq!(snapshot["kind"], "message");
+                assert_eq!(snapshot["source"], "bluelake");
+                assert_eq!(snapshot["events"][0]["id"], message.id.unwrap());
+                assert_eq!(snapshot["events"][0]["timestamp"], message.created_ts);
+                assert_eq!(snapshot["events"][0]["source"], "BlueLake");
+                assert_eq!(
+                    snapshot["events"][0]["detail"]["subject"],
+                    "Timeline subject"
+                );
+                assert!(
+                    !snapshot
+                        .to_string()
+                        .contains("Message bodies do not belong")
+                );
+
+                let ordinary = parse_json(
+                    &project_details(&ctx, project.slug.clone())
+                        .await
+                        .expect("ordinary project descriptor"),
+                );
+                assert_eq!(ordinary["id"], project_id);
+                assert_eq!(ordinary["agents"].as_array().unwrap().len(), 2);
+                assert!(ordinary.get("complete").is_none());
+                let environment = parse_json(&config_environment(&ctx).unwrap());
+                assert_eq!(
+                    environment["timeline_snapshot"],
+                    mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY
+                );
+                for query in [
+                    "timeline=maybe",
+                    "timeline=true",
+                    "timeline=true&since_ts=bad",
+                    "timeline=true&since_ts=0&kind=mail",
+                ] {
+                    let error = project_details_query(&ctx, project.slug.clone(), query.into())
+                        .await
+                        .expect_err("malformed timeline options must fail before a read");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                }
+            });
+        });
     }
 
     #[test]
@@ -11644,6 +12830,189 @@ mod resource_shape_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn acknowledgement_views_project_metadata_without_decoding_bodies() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project_key = format!("/tmp/resources-ack-metadata-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.unwrap();
+                let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let viewer = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let large_body = "x".repeat(192 * 1024);
+                let direct = create_message(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    viewer.id.unwrap(),
+                    "Direct acknowledgement",
+                    &large_body,
+                    "ack-metadata",
+                    true,
+                )
+                .await;
+                let shared = queries::create_message_with_recipients_topic(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    "Shared acknowledgement",
+                    &large_body,
+                    None,
+                    None,
+                    None,
+                    "high",
+                    true,
+                    "[]",
+                    &[],
+                    Some("to"),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                let fresh = create_message(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    viewer.id.unwrap(),
+                    "Recent acknowledgement",
+                    &large_body,
+                    "ack-metadata",
+                    true,
+                )
+                .await;
+                let direct_id = direct.id.unwrap();
+                let shared_id = shared.id.unwrap();
+                let now_us = mcp_agent_mail_db::now_micros();
+                let read_us = now_us - 60_000_000;
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE agents SET inception_ts = 0 WHERE project_id = ?",
+                    &[mcp_agent_mail_db::sqlmodel::Value::BigInt(project_id)],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "UPDATE messages SET created_ts = ? WHERE id IN (?, ?)",
+                    &[
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(now_us - 120_000_000),
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(direct_id),
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(shared_id),
+                    ],
+                )
+                .unwrap();
+                // Keep the not-yet-due control independent of slow test hosts.
+                conn.execute_sync(
+                    "UPDATE messages SET created_ts = ? WHERE id = ?",
+                    &[
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(now_us + 3_600_000_000),
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(fresh.id.unwrap()),
+                    ],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "UPDATE message_recipients SET read_ts = ? WHERE message_id = ? AND agent_id = ?",
+                    &[
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(read_us),
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(direct_id),
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(viewer.id.unwrap()),
+                    ],
+                )
+                .unwrap();
+                drop(conn);
+
+                let full = queries::fetch_unacked_for_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    viewer.id.unwrap(),
+                    10,
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert_eq!(full.len(), 3);
+                assert!(full.iter().all(|row| row.message.body_md == large_body));
+
+                // A body that cannot be decoded as text makes accidental full
+                // projection observable. Both metadata views must still read
+                // direct and shared headers; selecting then clearing bodies
+                // after decoding is not sufficient.
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE messages SET body_md = X'fffe' WHERE id IN (?, ?)",
+                    &[
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(direct_id),
+                        mcp_agent_mail_db::sqlmodel::Value::BigInt(shared_id),
+                    ],
+                )
+                .unwrap();
+                drop(conn);
+                assert!(matches!(
+                    queries::fetch_unacked_for_agent(
+                        &cx,
+                        &pool,
+                        project_id,
+                        viewer.id.unwrap(),
+                        10,
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ));
+
+                let ctx = McpContext::new(cx.clone(), 1);
+                for limit in [1, 2, 10] {
+                    let stale = parse_json(
+                        &views_acks_stale(
+                            &ctx,
+                            format!("RedPeak?project={project_key}&ttl_seconds=60&limit={limit}"),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    let overdue = parse_json(
+                        &views_ack_overdue(
+                            &ctx,
+                            format!("RedPeak?project={project_key}&ttl_minutes=1&limit={limit}"),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    let expected: Vec<_> = [direct_id, shared_id].into_iter().take(limit).collect();
+                    for value in [&stale, &overdue] {
+                        let messages = value["messages"].as_array().unwrap();
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .map(|message| message["id"].as_i64().unwrap())
+                                .collect::<Vec<_>>(),
+                            expected
+                        );
+                        assert!(
+                            messages
+                                .iter()
+                                .all(|message| message.get("body_md").is_none())
+                        );
+                        assert!(
+                            messages
+                                .iter()
+                                .all(|message| message["id"] != fresh.id.unwrap())
+                        );
+                        assert_eq!(messages[0]["kind"], "to");
+                        if messages.len() == 2 {
+                            assert_eq!(messages[1]["kind"], "project");
+                        }
+                    }
+                    assert_eq!(stale["messages"][0]["read_at"], micros_to_iso(read_us));
+                    assert!(stale["messages"][0]["age_seconds"].as_i64().unwrap() >= 120);
+                }
+            });
+        });
+    }
+
+    #[test]
     fn resources_surface_malformed_message_metadata() {
         with_serialized_resources(|| {
             run_async(|cx| async move {
@@ -12081,6 +13450,152 @@ mod resource_shape_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn thread_resource_keeps_newest_named_and_numeric_windows() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project = ensure_project(&cx, &pool, "/resource-thread-window").await;
+                let other = ensure_project(&cx, &pool, "/resource-thread-window-other").await;
+                let project_id = project.id.unwrap();
+                let other_id = other.id.unwrap();
+                let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let reader = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let other_sender = register_agent(&cx, &pool, other_id, "BlueLake").await;
+                let other_reader = register_agent(&cx, &pool, other_id, "RedPeak").await;
+                let ctx = McpContext::new(cx.clone(), 1);
+
+                for named in [true, false] {
+                    let named_key = named.then_some("resource-window-thread");
+                    let root = queries::create_message_with_recipients(
+                        &cx,
+                        &pool,
+                        project_id,
+                        sender.id.unwrap(),
+                        "Thread root",
+                        "root body",
+                        named_key,
+                        "normal",
+                        false,
+                        "[]",
+                        &[(reader.id.unwrap(), "to")],
+                    )
+                    .await
+                    .into_result()
+                    .expect("real thread root");
+                    let root_id = root.id.unwrap();
+                    let thread_key = named_key.map_or_else(|| root_id.to_string(), str::to_string);
+                    let mut ids = vec![root_id];
+                    for body in ["first reply", "latest reply"] {
+                        ids.push(
+                            create_message(
+                                &cx,
+                                &pool,
+                                project_id,
+                                sender.id.unwrap(),
+                                reader.id.unwrap(),
+                                body,
+                                body,
+                                &thread_key,
+                                false,
+                            )
+                            .await
+                            .id
+                            .unwrap(),
+                        );
+                    }
+                    let foreign = create_message(
+                        &cx,
+                        &pool,
+                        other_id,
+                        other_sender.id.unwrap(),
+                        other_reader.id.unwrap(),
+                        "Foreign thread",
+                        "foreign body",
+                        &thread_key,
+                        false,
+                    )
+                    .await;
+                    {
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("fixture writer");
+                        for (id, timestamp) in [
+                            (ids[0], 1_000_000),
+                            (ids[1], 2_000_000),
+                            (ids[2], 2_000_000),
+                            (foreign.id.unwrap(), 3_000_000),
+                        ] {
+                            conn.execute_sync(
+                                "UPDATE messages SET created_ts = ? WHERE id = ?",
+                                &[SqlValue::BigInt(timestamp), SqlValue::BigInt(id)],
+                            )
+                            .expect("deterministic thread order, including a timestamp tie");
+                        }
+                    }
+                    let mut keys = vec![thread_key];
+                    if named {
+                        // A numeric seed inside a named thread expands to that
+                        // same conversation, with the same newest window.
+                        keys.push(root_id.to_string());
+                    }
+                    let expectations = [
+                        (1, vec![ids[2]], true),
+                        (2, vec![ids[1], ids[2]], true),
+                        (3, ids.clone(), false),
+                        (4, ids.clone(), false),
+                    ];
+                    for key in keys {
+                        for include_bodies in [false, true] {
+                            for (limit, expected_ids, truncated) in &expectations {
+                                let response = parse_json(
+                                    &thread_details(
+                                        &ctx,
+                                        format!(
+                                            "{key}?project={}&limit={limit}&include_bodies={include_bodies}",
+                                            project.slug
+                                        ),
+                                    )
+                                    .await
+                                    .expect("bounded thread resource"),
+                                );
+                                assert_eq!(response["project"], project.human_key);
+                                assert_eq!(response["truncated"], *truncated);
+                                let messages = response["messages"].as_array().unwrap();
+                                let actual_ids = messages
+                                    .iter()
+                                    .map(|message| message["id"].as_i64().unwrap())
+                                    .collect::<Vec<_>>();
+                                assert_eq!(
+                                    &actual_ids, expected_ids,
+                                    "thread {key}, limit {limit}, bodies {include_bodies}"
+                                );
+                                for message in messages {
+                                    assert_eq!(message["project_id"], project_id);
+                                    if include_bodies {
+                                        let index =
+                                            ids.iter().position(|id| message["id"] == *id).unwrap();
+                                        assert_eq!(
+                                            message["body_md"],
+                                            ["root body", "first reply", "latest reply"][index]
+                                        );
+                                    } else {
+                                        assert!(message.get("body_md").is_none());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
     fn thread_details_respects_include_bodies_toggle() {
         with_serialized_resources(|| {
             run_async(|cx| async move {
@@ -12154,6 +13669,193 @@ mod resource_shape_tests {
         )});
         assert!(context_snapshot_json(&payload).is_err());
         assert!(context_snapshot_json(&serde_json::json!({"complete":true})).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn file_reservation_snapshots_ignore_unrelated_project_identities() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project =
+                    ensure_project(&cx, &pool, "/resources-reservation-holder-snapshot").await;
+                let project_id = project.id.unwrap();
+                let names = [
+                    "BlueLake",
+                    "RedPeak",
+                    "GreenStone",
+                    "GoldRiver",
+                    "GrayPine",
+                    "SilverLake",
+                ];
+                let mut agent_ids = Vec::with_capacity(names.len());
+                for name in names {
+                    agent_ids.push(
+                        register_agent(&cx, &pool, project_id, name)
+                            .await
+                            .id
+                            .unwrap(),
+                    );
+                }
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("seed connection");
+                let project_params = [SqlValue::BigInt(project_id)];
+                conn.execute_raw("BEGIN").expect("begin fixture");
+                // A retired identity still owns an active hold. Other holders
+                // own an expired, a legacy-released, and a sidecar-released hold.
+                conn.execute_sync(
+                    "UPDATE agents SET retired_at = 2 WHERE id = ?",
+                    &[SqlValue::BigInt(agent_ids[1])],
+                )
+                .expect("retire holder without altering its hold");
+                let active_until = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+                for (index, agent_id) in agent_ids[..5].iter().enumerate() {
+                    let id = i64::try_from(index + 1).unwrap();
+                    conn.execute_sync(
+                        "INSERT INTO file_reservations \
+                         (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                         VALUES (?, ?, ?, ?, 1, 'GH#423', 1000000, ?)",
+                        &[
+                            SqlValue::BigInt(id),
+                            SqlValue::BigInt(project_id),
+                            SqlValue::BigInt(*agent_id),
+                            SqlValue::Text(format!("src/{id}.rs")),
+                            SqlValue::BigInt(if index == 2 { 2_000_000 } else { active_until }),
+                        ],
+                    )
+                    .expect("seed hold");
+                }
+                conn.execute_raw(
+                    "UPDATE file_reservations SET released_ts = 3000000 WHERE id = 4; \
+                     INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (5, 3000000)",
+                )
+                .expect("seed both release representations");
+                conn.execute_sync(
+                    "INSERT INTO agents \
+                     (project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                     VALUES (?, 'UnusedIdentity', 'test', 'test', 1, 1, 2)",
+                    &project_params,
+                )
+                .expect("seed unrelated retired identity");
+                for generation in 0..13 {
+                    conn.execute_sync(
+                        &format!(
+                            "INSERT INTO agents \
+                             (project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                             SELECT project_id, name || '-{generation}', 'test', 'test', 1, 1, 2 \
+                             FROM agents WHERE project_id = ? AND name LIKE 'UnusedIdentity%'"
+                        ),
+                        &project_params,
+                    )
+                    .expect("grow unrelated retired roster");
+                }
+                conn.execute_sync(
+                    "INSERT INTO agents \
+                     (project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                     SELECT project_id, name || '-tail', 'test', 'test', 1, 1, 2 \
+                     FROM agents WHERE project_id = ? AND name LIKE 'UnusedIdentity%' \
+                     ORDER BY id LIMIT 1809",
+                    &project_params,
+                )
+                .expect("reach 10001 unrelated identities");
+                conn.execute_raw("COMMIT").expect("commit fixture");
+                let count = conn
+                    .query_sync(
+                        "SELECT COUNT(*) AS count FROM agents WHERE project_id = ?",
+                        &project_params,
+                    )
+                    .expect("fixture roster count")[0]
+                    .get_named::<i64>("count")
+                    .unwrap();
+                assert_eq!(count, 10_007);
+                drop(conn);
+
+                let holders: Vec<_> = names[..5]
+                    .iter()
+                    .zip(&agent_ids)
+                    .map(|(name, id)| {
+                        serde_json::json!({"id": id, "project_id": project_id, "name": name})
+                    })
+                    .collect();
+                let ctx = McpContext::new(cx.clone(), 1);
+                for released in [false, true] {
+                    if released {
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("release connection");
+                        conn.execute_raw(
+                            "INSERT INTO file_reservation_releases (reservation_id, released_ts) \
+                             VALUES (1, 3000000), (2, 3000000)",
+                        )
+                        .expect("release remaining active holds");
+                    }
+                    for active_only in [true, false] {
+                        let expected_count = if active_only {
+                            if released { 0 } else { 2 }
+                        } else {
+                            5
+                        };
+                        for mode in ["snapshot", "snapshot_pages"] {
+                            let response = file_reservations(
+                                &ctx,
+                                format!(
+                                    "{}?{mode}=true&active_only={active_only}&format=json",
+                                    project.slug
+                                ),
+                            )
+                            .await
+                            .expect("a large unrelated roster cannot reject reservation reads");
+                            assert!(response.len() <= queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES);
+                            let snapshot = parse_json(&response);
+                            if mode == "snapshot_pages" {
+                                let token = snapshot["snapshot_token"].as_str().unwrap();
+                                let release = file_reservations(
+                                    &ctx,
+                                    format!(
+                                        "{}?snapshot_pages=true&active_only={active_only}&snapshot_token={token}&snapshot_release=true",
+                                        project.slug
+                                    ),
+                                )
+                                .await
+                                .expect("release captured pages");
+                                assert_eq!(parse_json(&release)["released"], true);
+                                assert_eq!(snapshot["total_count"], expected_count);
+                                assert_eq!(snapshot["consistency"], "materialized_snapshot");
+                                assert!(snapshot["next_offset"].is_null());
+                            } else {
+                                assert_eq!(snapshot["complete"], true);
+                            }
+                            assert_eq!(snapshot["active_only"], active_only);
+                            assert_eq!(snapshot["count"], expected_count);
+                            assert_eq!(
+                                snapshot["agents"],
+                                serde_json::json!(&holders[..expected_count])
+                            );
+                            let rows = snapshot["reservations"].as_array().unwrap();
+                            assert_eq!(rows.len(), expected_count);
+                            for (index, row) in rows.iter().enumerate() {
+                                assert_eq!(row["id"], index + 1);
+                                assert_eq!(row["project_id"], project_id);
+                                assert_eq!(row["agent_id"], agent_ids[index]);
+                                assert_eq!(row["agent"], names[index]);
+                                if index >= 3 || (released && index < 2) {
+                                    assert_eq!(row["released_ts"], micros_to_iso(3_000_000));
+                                } else {
+                                    assert!(row["released_ts"].is_null());
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
     }
 
     #[test]
@@ -12809,7 +14511,9 @@ mod resource_shape_tests {
 
     #[test]
     fn tooling_directory_marks_read_receipt_tools_as_write_capability() {
-        let directory = build_tool_directory();
+        let mut config = Config::default();
+        config.tool_filter.enabled = false;
+        let directory = build_tool_directory(&config).expect("complete tool directory");
         let find_tool = |name: &str| {
             directory
                 .clusters
@@ -12835,6 +14539,87 @@ mod resource_shape_tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn minimal_directory_retains_only_complete_workflows_and_available_links() {
+        let config = Config {
+            tool_filter: mcp_agent_mail_core::config::ToolFilterSettings {
+                enabled: true,
+                profile: "minimal".to_string(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let directory = build_tool_directory(&config).expect("filtered directory");
+        assert_eq!(directory.playbooks.len(), 1);
+        assert_eq!(
+            directory.playbooks[0].sequence,
+            [
+                "health_check",
+                "ensure_project",
+                "register_agent",
+                "fetch_inbox"
+            ]
+        );
+        let ensure = directory
+            .clusters
+            .iter()
+            .flat_map(|cluster| &cluster.tools)
+            .find(|tool| tool.name == "ensure_project")
+            .expect("ensure_project in minimal profile");
+        assert_eq!(ensure.related, ["register_agent"]);
+        assert!(!tool_filter_allows(&config, "unregistered_tool"));
+    }
+
+    #[test]
+    fn tooling_directory_uses_canonical_sections_and_rejects_incomplete_guidance() {
+        let config = Config::default();
+        let directory = build_tool_directory(&config).expect("complete tool directory");
+        let identity = directory
+            .clusters
+            .iter()
+            .find(|cluster| cluster.name == "Identity & Directory")
+            .expect("identity section");
+        let contacts = directory
+            .clusters
+            .iter()
+            .find(|cluster| cluster.name == "Contact Governance")
+            .expect("contact section");
+        assert_eq!(identity.tools.len(), 11);
+        assert_eq!(contacts.tools.len(), 4);
+        assert!(
+            contacts
+                .tools
+                .iter()
+                .any(|tool| tool.name == "set_contact_policy")
+        );
+        for cluster in &directory.clusters {
+            for tool in &cluster.tools {
+                assert_eq!(
+                    crate::tool_spec(&tool.name).unwrap().directory_section,
+                    cluster.name,
+                    "{}",
+                    tool.name
+                );
+            }
+        }
+
+        let mut missing = directory.clusters.clone();
+        for cluster in &mut missing {
+            cluster
+                .tools
+                .retain(|tool| tool.name != "rotate_agent_token");
+        }
+        let error = place_directory_tools(&mut missing).expect_err("missing guidance must fail");
+        assert!(error.message.contains("rotate_agent_token"));
+
+        let mut duplicated = directory.clusters;
+        let duplicate = duplicated[0].tools[0].clone();
+        duplicated[0].tools.push(duplicate);
+        let error =
+            place_directory_tools(&mut duplicated).expect_err("duplicate guidance must fail");
+        assert!(error.message.contains("repeats tool"));
     }
 
     #[test]
@@ -12914,7 +14699,12 @@ mod resource_shape_tests {
                     .expect_err("an incomplete authoritative archive must not appear empty");
                 let data = error.data.as_ref().expect("structured database error");
                 assert_eq!(data["error"]["type"], "DATABASE_ERROR");
-                assert!(error.message.contains("read-only sqlite source not found"));
+                assert!(
+                    data["error"]["data"]["error_detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("read-only sqlite source not found")),
+                    "{data}"
+                );
                 assert!(
                     !db_path.exists(),
                     "resource read must not create the live DB"

@@ -19,7 +19,7 @@ use ftui::layout::Rect;
 use ftui::text::{Line, Span, Text};
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
-use ftui::widgets::borders::BorderType;
+use ftui::widgets::borders::{BorderType, Borders};
 use ftui::widgets::paragraph::Paragraph;
 use ftui::{Event, Frame, KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind, Style};
 use ftui_extras::image::{
@@ -55,7 +55,8 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    PendingOperatorTask, SearchDebounce, SelectionState, operator_reason, operator_result,
+    operator_task, operator_tool_context,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -65,9 +66,6 @@ use crate::tui_screens::{
 /// Number of results per page.
 const PAGE_SIZE: usize = 50;
 const MESSAGES_PRESET_SCREEN_ID: &str = "messages";
-
-/// Debounce delay in ticks. Zero means immediate search-as-you-type.
-const DEBOUNCE_TICKS: u8 = 0;
 
 /// Max results to cache.
 const MAX_RESULTS: usize = 1000;
@@ -361,6 +359,10 @@ fn is_system_message_subject(subject: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+/// Columns a message list keeps for the subject before anything else but the
+/// markers and the sender.
+const MIN_SUBJECT_WIDTH: usize = 20;
+
 impl RenderItem for MessageEntry {
     fn render(&self, area: Rect, frame: &mut Frame, selected: bool, _skip_rows: u16) {
         self.render_row(
@@ -380,6 +382,10 @@ impl RenderItem for MessageEntry {
 }
 
 impl MessageEntry {
+    fn conversation_key(&self) -> String {
+        mcp_agent_mail_db::queries::canonical_thread_id(self.id, Some(&self.thread_id))
+    }
+
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn render_row(
         &self,
@@ -476,7 +482,7 @@ impl MessageEntry {
         };
 
         // Compact timestamp (HH:MM:SS from ISO string)
-        let time_short: String = if self.timestamp_iso.len() >= 19 {
+        let mut time_short: String = if self.timestamp_iso.len() >= 19 {
             self.timestamp_iso[11..19].to_string()
         } else {
             self.timestamp_iso.clone()
@@ -489,33 +495,47 @@ impl MessageEntry {
         let sender_style = Style::default().fg(tp.text_secondary).bg(row_bg);
 
         // Project badge (only in Global mode)
-        let project_badge = if self.show_project && !self.project_slug.is_empty() {
-            let slug_end = char_index_to_byte_offset(&self.project_slug, 8);
-            let slug = &self.project_slug[..slug_end];
-            format!("[{slug:>8}] ")
+        let mut project_badge = if self.show_project && !self.project_slug.is_empty() {
+            format!("[{:>8}] ", super::end_of_name(&self.project_slug, 8))
         } else {
             String::new()
         };
         let moving_badge = if keyboard_marked { " [MOVING]" } else { "" };
+        let mut id_cell = format!("{id_str:>6} ");
 
-        // Calculate how much space remains for subject
-        // Format: marker + badge(2) + ack(1) + space + id(6) + space + time(8) + space + sender(<=12) + space + project + subject
+        // Format: marker + badge(2) + ack(1) + space + id(6) + space + time(8) + space + sender(12) + space + project + subject
         let fixed_len = ftui::text::display_width(marker)
             + batch_marker.chars().count()
             + 1 // spacer
             + 2  // badge
             + 1  // ack
             + 1  // space
-            + id_str.len().max(6)
+            + 1  // space after the time
+            + sender.chars().count().max(12)
             + 1  // space
-            + 8  // time
-            + 1  // space
-            + sender.chars().count()
-            + 1  // space
-            + project_badge.chars().count()
             + moving_badge.chars().count();
-        let remaining = inner_w.saturating_sub(fixed_len);
-        let subj = truncate_str(&self.subject, remaining);
+        let room = |project: &str, time: &str, id: &str| {
+            inner_w.saturating_sub(
+                fixed_len
+                    + ftui::text::display_width(project)
+                    + time.chars().count()
+                    + id.chars().count(),
+            )
+        };
+        // A short line gives up what the pane beside the list says as well,
+        // so that a list of messages never goes without their subjects.
+        if room(&project_badge, &time_short, &id_cell) < MIN_SUBJECT_WIDTH {
+            project_badge.clear();
+        }
+        if room(&project_badge, &time_short, &id_cell) < MIN_SUBJECT_WIDTH
+            && time_short.is_char_boundary(5)
+        {
+            time_short.truncate(5);
+        }
+        if room(&project_badge, &time_short, &id_cell) < MIN_SUBJECT_WIDTH {
+            id_cell.clear();
+        }
+        let subj = truncate_str(&self.subject, room(&project_badge, &time_short, &id_cell));
 
         let project_style = Style::default()
             .fg(tp.status_accent)
@@ -528,8 +548,7 @@ impl MessageEntry {
             Span::styled(format!("{badge:>2}"), badge_style),
             Span::styled(ack_badge, ack_style),
             Span::styled(" ", Style::default().fg(tp.text_primary).bg(row_bg)),
-            Span::styled(format!("{id_str:>6}"), id_style),
-            Span::styled(" ", Style::default().fg(tp.text_primary).bg(row_bg)),
+            Span::styled(id_cell, id_style),
             Span::styled(time_short, time_style),
             Span::styled(" ", Style::default().fg(tp.text_primary).bg(row_bg)),
             Span::styled(format!("{sender:<12}"), sender_style),
@@ -615,8 +634,9 @@ struct MessageRenderRow<'a> {
 
 #[derive(Clone, Copy)]
 struct MessageDropVisual<'a> {
-    source_thread_id: &'a str,
+    source_project_slug: &'a str,
     hovered_thread_id: Option<&'a str>,
+    hovered_project_slug: Option<&'a str>,
     invalid_hover: bool,
 }
 
@@ -740,6 +760,7 @@ struct ActiveMessageDrag {
     cursor_x: u16,
     cursor_y: u16,
     hovered_thread_id: Option<String>,
+    hovered_project_slug: Option<String>,
     hovered_is_valid: bool,
     invalid_hover: bool,
 }
@@ -1010,7 +1031,7 @@ impl ComposeFormState {
             submit_feedback: None,
         };
         if let Some(to) = prefill_to {
-            form.to_input.set_value(&to);
+            fill_input(&mut form.to_input, &to);
         }
         form.update_focus();
         form.refresh_suggestions();
@@ -1135,7 +1156,7 @@ impl ComposeFormState {
         } else {
             format!("{base}, {selected}")
         };
-        input.set_value(&next);
+        fill_input(input, &next);
         self.refresh_suggestions();
         true
     }
@@ -1205,7 +1226,6 @@ struct MessageDetailRenderCache {
     body_hash: u64,
     theme_key: &'static str,
     rendered: Text<'static>,
-    estimated_lines: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1241,8 +1261,8 @@ pub struct MessageBrowserScreen {
     last_search: String,
     /// Preset filter the current `results` were fetched under.
     last_filter: MessageFilter,
-    /// Ticks remaining before executing a search after input changes.
-    debounce_remaining: u8,
+    /// Monotonic deadline for coalescing search input.
+    search_debounce: SearchDebounce,
     /// Whether we need to re-query.
     search_dirty: bool,
     /// Lazy-opened DB connection for message queries.
@@ -1251,7 +1271,11 @@ pub struct MessageBrowserScreen {
     /// Operator tools use the process config, which must name this same source.
     mailbox_source: Option<(String, PathBuf)>,
     /// Holds the temp snapshot directory alive when this screen binds to an archive snapshot.
-    _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
+    _db_snapshot_dir: Option<std::sync::Arc<crate::SnapshotDirGuard>>,
+    /// The opened database file and, for a rebuilt copy, the one it stands in for.
+    search_paths: Option<(String, Option<String>)>,
+    /// Where the mailbox was last opened, or tried to be.
+    tried_source: Option<crate::TerminalMailbox>,
     /// Whether we attempted to open the DB connection.
     db_conn_attempted: bool,
     /// Total result count (may be more than `results.len()`).
@@ -1308,6 +1332,10 @@ pub struct MessageBrowserScreen {
     results_generation: usize,
     /// Results generation when `focused_synthetic` was last built.
     focused_sync_results_gen: usize,
+    /// Message a followed link named, and the search it was opened in: kept in
+    /// the list, although it may be older than the rest, until the operator
+    /// searches for something else.
+    linked_message: Option<(i64, (String, usize, InboxMode))>,
     /// Active preset dialog mode (save/load/none).
     preset_dialog_mode: PresetDialogMode,
     /// Save dialog field focus.
@@ -1347,11 +1375,13 @@ impl MessageBrowserScreen {
             selected_message_ids: SelectionState::new(),
             last_search: String::new(),
             last_filter: MessageFilter::NONE,
-            debounce_remaining: 0,
+            search_debounce: SearchDebounce::default(),
             search_dirty: true, // Initial load
             db_conn: None,
             mailbox_source: None,
             _db_snapshot_dir: None,
+            search_paths: None,
+            tried_source: None,
             db_conn_attempted: false,
             total_results: 0,
             last_refresh: None,
@@ -1377,6 +1407,7 @@ impl MessageBrowserScreen {
             focused_sync_cursor: usize::MAX,
             results_generation: 0,
             focused_sync_results_gen: usize::MAX,
+            linked_message: None,
             filter_presets_path,
             filter_presets,
             preset_dialog_mode: PresetDialogMode::None,
@@ -1399,27 +1430,76 @@ impl MessageBrowserScreen {
         Self::build(None)
     }
 
+    #[cfg(test)]
     fn bind_observability_db(
         &mut self,
         database_url: &str,
         storage_root: &std::path::Path,
         context: &str,
     ) {
+        self.bind_mailbox(
+            &crate::TerminalMailbox::Unwatched {
+                database_url: database_url.to_string(),
+                storage_root: storage_root.to_path_buf(),
+            },
+            context,
+        );
+    }
+
+    fn bind_mailbox(&mut self, source: &crate::TerminalMailbox, context: &str) {
         // A failed rebind may leave earlier rows visible. It must not relabel
         // their numeric IDs as belonging to the attempted mailbox.
         self.mailbox_source = None;
-        match crate::open_observability_sync_db_connection(database_url, storage_root, context) {
+        self.search_paths = None;
+        match source.open(context) {
             Ok(Some(db)) => {
-                let (conn, _, snapshot_dir) = db.into_parts();
+                let primary = db.archive_primary_path.clone();
+                let (conn, path, snapshot_dir) = db.into_parts();
                 self.db_conn = Some(conn);
                 self._db_snapshot_dir = snapshot_dir;
-                self.mailbox_source = Some((database_url.to_string(), storage_root.to_path_buf()));
+                self.search_paths = Some((path, primary));
+                self.mailbox_source = source
+                    .location()
+                    .map(|(url, root)| (url.to_string(), root.to_path_buf()));
             }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(error = %error, context, "messages screen db bind failed");
             }
         }
+    }
+
+    /// Open the mailbox for a dialog that has no shared state at hand. Where a
+    /// poller examines it, that is waited for instead of doing it here.
+    fn bind_mailbox_for_dialog(&mut self, context: &str) {
+        let watched = self
+            .tried_source
+            .clone()
+            .filter(|source| !source.is_unwatched());
+        let source = watched.unwrap_or_else(|| {
+            let config = mcp_agent_mail_core::Config::from_env();
+            crate::TerminalMailbox::Unwatched {
+                database_url: config.database_url,
+                storage_root: config.storage_root,
+            }
+        });
+        self.bind_mailbox(&source, context);
+        self.db_conn_attempted = true;
+    }
+
+    /// The pool for searching the mailbox whose rows are shown.
+    fn search_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
+        if let (Some((path, primary)), Some((_, storage_root))) =
+            (&self.search_paths, &self.mailbox_source)
+        {
+            return super::observed_query_pool(
+                path,
+                Some(storage_root.clone()),
+                primary.as_deref(),
+            );
+        }
+        mcp_agent_mail_db::create_pool(&DbPoolConfig::from_env())
+            .map_err(|error| format!("failed to initialize DB pool: {error}"))
     }
 
     fn update_urgent_pulse(&self, tick_count: u64) {
@@ -1545,25 +1625,25 @@ impl MessageBrowserScreen {
         self.compose_form = Some(form);
     }
 
-    fn open_compose_modal(&mut self, state: Option<&TuiSharedState>, prefill_to: Option<String>) {
+    /// `project` is the one to write in; without one, that of the selected or
+    /// the newest message.
+    fn open_compose_modal(
+        &mut self,
+        state: Option<&TuiSharedState>,
+        project: Option<String>,
+        prefill_to: Option<String>,
+    ) {
         if self.db_conn.is_none() {
             if let Some(state) = state {
                 self.ensure_db_conn(state);
             } else {
-                let config = mcp_agent_mail_core::Config::from_env();
-                self.bind_observability_db(
-                    &config.database_url,
-                    &config.storage_root,
-                    "messages compose modal",
-                );
-                self.db_conn_attempted = true;
+                self.bind_mailbox_for_dialog("messages compose modal");
             }
         }
-        let project_slug = if let Some(project_slug) = self.compose_project_slug_from_context() {
-            project_slug
-        } else if let Some(project_slug) = self.latest_project_slug() {
-            project_slug
-        } else {
+        let project_slug = project
+            .or_else(|| self.compose_project_slug_from_context())
+            .or_else(|| self.latest_project_slug());
+        let Some(project_slug) = project_slug else {
             if self.db_conn.is_none() {
                 self.db_conn_attempted = false;
                 self.open_compose_error_form(
@@ -1612,13 +1692,7 @@ impl MessageBrowserScreen {
                 return;
             }
         }
-        let config = mcp_agent_mail_core::Config::from_env();
-        self.bind_observability_db(
-            &config.database_url,
-            &config.storage_root,
-            "messages modal context",
-        );
-        self.db_conn_attempted = true;
+        self.bind_mailbox_for_dialog("messages modal context");
     }
 
     fn runtime_config_from_state(state: Option<&TuiSharedState>) -> mcp_agent_mail_core::Config {
@@ -1641,19 +1715,7 @@ impl MessageBrowserScreen {
             return Err("Database connection unavailable".to_string());
         };
         let show_project = self.inbox_mode.is_global();
-        let params = [Value::BigInt(message_id)];
-        let rows = query_raw_message_rows(
-            conn,
-            "SELECT id, subject, topic, body_md, thread_id, importance, ack_required, \
-             created_ts, sender_id, project_id, recipients_json \
-             FROM messages \
-             WHERE id = ? \
-             LIMIT 1",
-            &params,
-        );
-        message_entries_from_rows(conn, rows, show_project)
-            .into_iter()
-            .next()
+        message_entry_by_id(conn, message_id, show_project)
             .ok_or_else(|| format!("Message #{message_id} not found"))
     }
 
@@ -1824,7 +1886,7 @@ impl MessageBrowserScreen {
                     None,
                     None, // idempotency_key
                 ))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| operator_reason(&error))?;
                 let to_summary = if payload.to.is_empty() {
                     if let Some(first) = payload.cc.first() {
                         if payload.cc.len() == 1 {
@@ -1921,7 +1983,8 @@ impl MessageBrowserScreen {
                         };
                         result.map_err(|err| {
                             format!(
-                                "#{id} for {agent}: {err} ({receipts} receipt(s) already recorded)"
+                                "#{id} for {agent}: {} ({receipts} receipt(s) already recorded)",
+                                operator_reason(&err)
                             )
                         })?;
                         receipts += 1;
@@ -2055,7 +2118,7 @@ impl MessageBrowserScreen {
                     None, // sender_token
                     None, // idempotency_key
                 ))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| operator_reason(&error))?;
                 let thread = context.thread_id.as_deref().unwrap_or("derived");
                 let ack = if ack_required == Some(true) {
                     "required"
@@ -2270,7 +2333,7 @@ impl MessageBrowserScreen {
         if changed {
             // Trigger a re-query with the new mode.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
         }
     }
 
@@ -2311,9 +2374,9 @@ impl MessageBrowserScreen {
         let idx = index % QUERY_PRESETS.len();
         self.preset_index = idx;
         let preset = &QUERY_PRESETS[idx];
-        self.search_input.set_value(preset.query);
+        fill_input(&mut self.search_input, preset.query);
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn preset_names(&self) -> Vec<String> {
@@ -2377,8 +2440,8 @@ impl MessageBrowserScreen {
     }
 
     fn apply_preset_values(&mut self, values: &BTreeMap<String, String>) {
-        let query = values.get("query").cloned().unwrap_or_default();
-        self.search_input.set_value(&query);
+        let query = values.get("query").map_or("", String::as_str);
+        fill_input(&mut self.search_input, query);
         if let Some(raw_index) = values
             .get("preset_index")
             .and_then(|raw| raw.parse::<usize>().ok())
@@ -2425,7 +2488,7 @@ impl MessageBrowserScreen {
         }
 
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn apply_named_preset(&mut self, name: &str) -> bool {
@@ -2536,69 +2599,32 @@ impl MessageBrowserScreen {
     }
 
     fn set_cursor_from_results_click(&mut self, y: u16) {
-        if self.results.is_empty() {
-            return;
-        }
-        let area = self.last_results_area.get();
-        let list_height = area.height.saturating_sub(2) as usize;
-        if list_height == 0 {
-            return;
-        }
-        let inner_top = area.y.saturating_add(1);
-        if y < inner_top {
-            return;
-        }
-        let row = usize::from(y.saturating_sub(inner_top));
-        if row >= list_height {
-            return;
-        }
-        let start = self.list_state.borrow().scroll_offset();
-        let idx = start.saturating_add(row);
-        if idx < self.results.len() {
+        if let Some(idx) = self.result_index_at_y(y) {
             self.cursor = idx;
             self.detail_scroll.set(0);
         }
     }
 
+    /// The result drawn in screen row `y`.
     fn result_index_at_y(&self, y: u16) -> Option<usize> {
-        if self.results.is_empty() {
+        let area = super::below_title_line(self.last_results_area.get());
+        if y < area.y || y >= area.bottom() {
             return None;
         }
-        let area = self.last_results_area.get();
-        let list_height = area.height.saturating_sub(2) as usize;
-        if list_height == 0 {
-            return None;
-        }
-        let inner_top = area.y.saturating_add(1);
-        if y < inner_top {
-            return None;
-        }
-        let row = usize::from(y.saturating_sub(inner_top));
-        if row >= list_height {
-            return None;
-        }
-        let start = self.list_state.borrow().scroll_offset();
-        let idx = start.saturating_add(row);
+        let idx = self.list_state.borrow().scroll_offset() + usize::from(y - area.y);
         (idx < self.results.len()).then_some(idx)
-    }
-
-    fn thread_id_for_result_index(&self, idx: usize) -> Option<String> {
-        self.results.get(idx).and_then(|entry| {
-            if entry.thread_id.is_empty() {
-                None
-            } else {
-                Some(entry.thread_id.clone())
-            }
-        })
     }
 
     fn begin_pending_message_drag_for_result(&mut self, idx: usize, mouse_x: u16, mouse_y: u16) {
         let Some(entry) = self.results.get(idx) else {
             return;
         };
+        if entry.id <= 0 || entry.project_slug.is_empty() {
+            return;
+        }
         self.message_drag = MessageDragState::Pending(PendingMessageDrag {
             message_id: entry.id,
-            source_thread_id: entry.thread_id.clone(),
+            source_thread_id: entry.conversation_key(),
             source_project_slug: entry.project_slug.clone(),
             subject: entry.subject.clone(),
             started_at: Instant::now(),
@@ -2622,6 +2648,7 @@ impl MessageBrowserScreen {
             cursor_x: pending.cursor_x,
             cursor_y: pending.cursor_y,
             hovered_thread_id: None,
+            hovered_project_slug: None,
             hovered_is_valid: false,
             invalid_hover: true,
         });
@@ -2646,19 +2673,22 @@ impl MessageBrowserScreen {
 
     fn update_active_message_drag(&mut self, state: &TuiSharedState, cursor_x: u16, cursor_y: u16) {
         self.promote_pending_message_drag_if_due(state);
-        let hovered_thread_id = if point_in_rect(self.last_results_area.get(), cursor_x, cursor_y) {
+        let hovered = if point_in_rect(self.last_results_area.get(), cursor_x, cursor_y) {
             self.result_index_at_y(cursor_y)
-                .and_then(|idx| self.thread_id_for_result_index(idx))
+                .and_then(|idx| self.results.get(idx))
+                .filter(|entry| entry.id > 0)
+                .map(|entry| (entry.conversation_key(), entry.project_slug.clone()))
         } else {
             None
         };
         if let MessageDragState::Active(active) = &mut self.message_drag {
             active.cursor_x = cursor_x;
             active.cursor_y = cursor_y;
-            active.hovered_thread_id.clone_from(&hovered_thread_id);
-            active.hovered_is_valid = hovered_thread_id
-                .as_deref()
-                .is_some_and(|tid| tid != active.source_thread_id);
+            active.hovered_thread_id = hovered.as_ref().map(|(thread, _)| thread.clone());
+            active.hovered_project_slug = hovered.as_ref().map(|(_, project)| project.clone());
+            active.hovered_is_valid = hovered.as_ref().is_some_and(|(_, project)| {
+                !project.is_empty() && project == &active.source_project_slug
+            });
             active.invalid_hover = !active.hovered_is_valid;
             self.publish_active_drag_snapshot(state);
         }
@@ -2675,19 +2705,21 @@ impl MessageBrowserScreen {
                 active.hovered_thread_id.as_deref().map_or_else(
                     || Cmd::None,
                     |target_thread_id| {
-                        if !target_thread_id.is_empty()
-                            && target_thread_id != active.source_thread_id
-                        {
-                            let op = format!(
-                                "rethread_message:{}:{target_thread_id}",
-                                active.message_id
-                            );
-                            Cmd::msg(MailScreenMsg::ActionExecute(
-                                op,
-                                active.source_thread_id.clone(),
-                            ))
-                        } else {
+                        if target_thread_id.is_empty() {
                             Cmd::None
+                        } else {
+                            Cmd::msg(MailScreenMsg::RethreadMessage(
+                                mcp_agent_mail_db::sync::MessageThreadMove {
+                                    message_id: active.message_id,
+                                    source_project_slug: active.source_project_slug.clone(),
+                                    source_thread_id: active.source_thread_id.clone(),
+                                    target_project_slug: active
+                                        .hovered_project_slug
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    target_thread_id: target_thread_id.to_string(),
+                                },
+                            ))
                         }
                     },
                 )
@@ -2709,6 +2741,25 @@ impl MessageBrowserScreen {
         let mut ids = self.selected_message_ids.selected_items();
         ids.sort_unstable();
         ids
+    }
+
+    /// Show new results. The cursor stays on its message, not on its row: new
+    /// mail comes in above it, and the next key may answer or acknowledge.
+    fn replace_results(&mut self, results: Vec<MessageEntry>) {
+        let same = self
+            .results
+            .get(self.cursor)
+            .filter(|entry| entry.id > 0)
+            .and_then(|entry| results.iter().position(|other| other.id == entry.id));
+        if let Some(row) = same {
+            self.cursor = row;
+        } else {
+            self.cursor = self.cursor.min(results.len().saturating_sub(1));
+            self.detail_scroll.set(0);
+        }
+        self.results = results;
+        self.results_generation = self.results_generation.wrapping_add(1);
+        self.prune_selection_to_visible();
     }
 
     fn prune_selection_to_visible(&mut self) {
@@ -2746,13 +2797,13 @@ impl MessageBrowserScreen {
         let Some(entry) = self.selected_result_entry() else {
             return;
         };
-        if entry.thread_id.is_empty() {
+        if entry.id <= 0 || entry.project_slug.is_empty() {
             return;
         }
         state.set_keyboard_move_snapshot(Some(KeyboardMoveSnapshot {
             message_id: entry.id,
             subject: entry.subject.clone(),
-            source_thread_id: entry.thread_id.clone(),
+            source_thread_id: entry.conversation_key(),
             source_project_slug: entry.project_slug.clone(),
         }));
     }
@@ -2764,20 +2815,24 @@ impl MessageBrowserScreen {
         let Some(marker) = state.keyboard_move_snapshot() else {
             return Cmd::None;
         };
-        let Some(target_thread_id) = self
-            .selected_result_entry()
-            .map(|entry| entry.thread_id.as_str())
-            .filter(|thread_id| !thread_id.is_empty())
-        else {
+        let Some(target) = self.selected_result_entry().filter(|entry| entry.id > 0) else {
             return Cmd::None;
         };
-        if target_thread_id == marker.source_thread_id {
+        let target_thread_id = target.conversation_key();
+        if target.project_slug.is_empty() || target.project_slug != marker.source_project_slug {
             return Cmd::None;
         }
 
-        let op = format!("rethread_message:{}:{target_thread_id}", marker.message_id);
         state.clear_keyboard_move_snapshot();
-        Cmd::msg(MailScreenMsg::ActionExecute(op, marker.source_thread_id))
+        Cmd::msg(MailScreenMsg::RethreadMessage(
+            mcp_agent_mail_db::sync::MessageThreadMove {
+                message_id: marker.message_id,
+                source_project_slug: marker.source_project_slug,
+                source_thread_id: marker.source_thread_id,
+                target_project_slug: target.project_slug.clone(),
+                target_thread_id,
+            },
+        ))
     }
 
     const fn detail_visible(&self) -> bool {
@@ -2793,106 +2848,44 @@ impl MessageBrowserScreen {
         Rect::new(search.x, search.y, search.width.max(content.width), height)
     }
 
-    fn detail_content_wrap_width(area: Rect) -> usize {
-        if area.width == 0 {
-            return 80;
+    /// The rows of `entry`'s JSON tree while the detail panel shows that tree.
+    fn json_tree_rows(
+        &self,
+        entry: &MessageEntry,
+    ) -> Option<Vec<crate::tui_markdown::JsonTreeRow>> {
+        if self.detail_view_mode.get() != DetailViewMode::JsonTree {
+            return None;
         }
-        let inner_width = area.width.saturating_sub(2);
-        let width_with_scrollbar = if inner_width > 6 {
-            inner_width.saturating_sub(1)
-        } else {
-            inner_width
-        };
-        let content_width = if width_with_scrollbar > 2 {
-            width_with_scrollbar.saturating_sub(2)
-        } else {
-            width_with_scrollbar
-        };
-        usize::from(content_width.max(1))
+        let mut tree = self.json_tree_state.borrow_mut();
+        if !tree.sync_body(&entry.body_md) {
+            return None;
+        }
+        tree.clamp_cursor();
+        Some(tree.rows())
     }
 
-    /// Rough estimate of lines in the detail panel for a message entry.
+    /// How many lines of the detail panel do not fit below its first screenful.
     fn detail_max_scroll(&self) -> usize {
         let Some(entry) = self.results.get(self.cursor) else {
             return 0;
         };
         let area = self.last_detail_area.get();
-        // Fallback viewport for pre-render calls (unit tests or early key events).
-        let visible_height = if area.height <= 2 {
-            8
+        // Before the first drawing (unit tests, a very early key) assume a small panel.
+        let area = if area.is_empty() {
+            Rect::new(0, 0, 80, 8)
         } else {
-            usize::from(area.height.saturating_sub(2))
+            area
         };
-        let content_width = Self::detail_content_wrap_width(area);
-        let total_lines = if self.detail_view_mode.get() == DetailViewMode::JsonTree {
-            let tree_snapshot = {
-                let mut tree = self.json_tree_state.borrow_mut();
-                if tree.sync_body(&entry.body_md) {
-                    tree.clamp_cursor();
-                    Some((tree.rows(), tree.cursor()))
-                } else {
-                    None
-                }
-            };
-
-            if let Some((rows, cursor)) = tree_snapshot {
-                let mut combined_lines: Vec<Line<'static>> = vec![
-                    Line::raw(format!("From:    {}", entry.from_agent)),
-                    Line::raw(format!("To:      {}", entry.to_agents)),
-                    Line::raw(format!("Subject: {}", entry.subject)),
-                ];
-                if let Some(topic) = entry.topic.as_deref() {
-                    combined_lines.push(Line::raw(format!("Topic:   {topic}")));
-                }
-                if !entry.thread_id.is_empty() {
-                    combined_lines.push(Line::raw(format!("Thread:  {}", entry.thread_id)));
-                }
-                combined_lines.push(Line::raw(format!("Project: {}", entry.project_slug)));
-                combined_lines.push(Line::raw(format!("Time:    {}", entry.timestamp_iso)));
-                combined_lines.push(Line::raw(format!("Import.: {}", entry.importance)));
-                if entry.ack_required {
-                    combined_lines.push(Line::raw("Ack:     required".to_string()));
-                }
-                if entry.id >= 0 {
-                    combined_lines.push(Line::raw(format!("ID:      #{}", entry.id)));
-                }
-                combined_lines.push(Line::raw(String::new()));
-                combined_lines.push(Line::raw("--- JSON Tree ---".to_string()));
-
-                let tp = crate::tui_theme::TuiThemePalette::current();
-                let selected_style = Style::default().fg(tp.selection_indicator).bold();
-                let marker_style = Style::default().fg(tp.text_disabled);
-                for (idx, row) in rows.iter().enumerate() {
-                    let selected = idx == cursor;
-                    let mut spans: Vec<Span<'static>> = Vec::new();
-                    spans.push(Span::styled(
-                        if selected {
-                            "▸ ".to_string()
-                        } else {
-                            "  ".to_string()
-                        },
-                        if selected {
-                            selected_style
-                        } else {
-                            marker_style
-                        },
-                    ));
-                    spans.extend(row.line.spans().iter().cloned());
-                    combined_lines.push(Line::from_spans(spans));
-                }
-
-                estimate_wrapped_line_count(&combined_lines, content_width)
-            } else {
-                let width_for_estimate =
-                    u16::try_from(content_width.saturating_add(2)).unwrap_or(u16::MAX);
-                estimate_message_detail_lines(entry, width_for_estimate)
-            }
-        } else {
-            let width_for_estimate =
-                u16::try_from(content_width.saturating_add(2)).unwrap_or(u16::MAX);
-            estimate_message_detail_lines(entry, width_for_estimate)
-        };
-        total_lines.saturating_sub(visible_height)
+        let text_area = detail_panel_layout(area).0;
+        let rows = self.json_tree_rows(entry);
+        let cursor = self.json_tree_state.borrow().cursor();
+        let (lines, _) = message_detail_lines(
+            entry,
+            text_area.width,
+            &self.detail_cache,
+            rows.as_deref().map(|rows| (rows, cursor)),
+        );
+        lines.len().saturating_sub(usize::from(text_area.height))
     }
 
     fn scroll_detail_by(&self, delta: isize) {
@@ -2927,32 +2920,6 @@ impl MessageBrowserScreen {
                 self.detail_view_mode.set(DetailViewMode::Markdown);
                 self.detail_scroll.set(0);
             }
-        }
-    }
-
-    fn sync_json_tree_scroll(&self, row_count: usize) {
-        let area = self.last_detail_area.get();
-        let visible_rows = usize::from(area.height.saturating_sub(4)).max(1);
-        if row_count <= visible_rows {
-            self.detail_scroll.set(0);
-            return;
-        }
-        let cursor = self.json_tree_state.borrow().cursor();
-        if cursor < self.detail_scroll.get() {
-            self.detail_scroll.set(cursor);
-        } else if cursor >= self.detail_scroll.get().saturating_add(visible_rows) {
-            self.detail_scroll.set(
-                cursor
-                    .saturating_add(1)
-                    .saturating_sub(visible_rows)
-                    .min(row_count.saturating_sub(visible_rows)),
-            );
-        } else {
-            self.detail_scroll.set(
-                self.detail_scroll
-                    .get()
-                    .min(row_count.saturating_sub(visible_rows)),
-            );
         }
     }
 
@@ -3021,7 +2988,6 @@ impl MessageBrowserScreen {
 
         if handled && self.detail_view_mode.get() == DetailViewMode::JsonTree {
             self.json_tree_state.borrow_mut().clamp_cursor();
-            self.sync_json_tree_scroll(self.json_tree_state.borrow().rows().len());
         }
         handled
     }
@@ -3031,18 +2997,28 @@ impl MessageBrowserScreen {
         &QUERY_PRESETS[self.preset_index]
     }
 
-    /// Ensure we have a DB connection, opening one if needed.
+    /// Ensure we have a DB connection, opening one if needed, and again when
+    /// the poller found the mailbox or opened it anew.
     fn ensure_db_conn(&mut self, state: &TuiSharedState) {
-        if self.db_conn.is_some() || self.db_conn_attempted {
+        let source = state.terminal_mailbox();
+        let earlier = self.tried_source.as_ref();
+        let outdated = earlier.is_some_and(|earlier| source.supersedes(earlier));
+        if !outdated && (self.db_conn.is_some() || self.db_conn_attempted) {
             return;
         }
+        if outdated && !earlier.is_some_and(|earlier| source.is_same_mailbox(earlier)) {
+            self.db_conn = None;
+            self._db_snapshot_dir = None;
+        }
         self.db_conn_attempted = true;
-        let cfg = state.config_snapshot();
-        self.bind_observability_db(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "messages screen",
-        );
+        self.bind_mailbox(&source, "messages screen");
+        if self.mailbox_source.is_none() && !source.is_unwatched() {
+            // What was open before no longer is the mailbox. Without a
+            // connection the screen tries again every few seconds.
+            self.db_conn = None;
+            self._db_snapshot_dir = None;
+        }
+        self.tried_source = Some(source);
     }
 
     fn can_preserve_previous_results_for_live_fallback(
@@ -3082,6 +3058,14 @@ impl MessageBrowserScreen {
         }
         merged.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_micros));
         merged
+    }
+
+    fn search_scope(&self) -> (String, usize, InboxMode) {
+        (
+            self.search_input.value().trim().to_string(),
+            self.preset_index,
+            self.inbox_mode.clone(),
+        )
     }
 
     /// Execute a search query against the database, merging live event results.
@@ -3144,9 +3128,7 @@ impl MessageBrowserScreen {
             }
             self.search_method = SearchMethod::Live;
 
-            self.results = results;
-            self.results_generation = self.results_generation.wrapping_add(1);
-            self.prune_selection_to_visible();
+            self.replace_results(results);
             self.total_results = if preserve_previous {
                 previous_total
                     .saturating_sub(hidden)
@@ -3155,12 +3137,6 @@ impl MessageBrowserScreen {
                 self.results.len()
             };
 
-            if self.results.is_empty() {
-                self.cursor = 0;
-            } else {
-                self.cursor = self.cursor.min(self.results.len() - 1);
-            }
-            self.detail_scroll.set(0);
             self.search_dirty = false;
             // Avoid hot-looping failed open attempts on every tick.
             self.db_conn_attempted = false;
@@ -3176,6 +3152,7 @@ impl MessageBrowserScreen {
             self.last_search.clone_from(&query);
             let (r, t, m) = search_messages_unified(
                 conn,
+                self.search_pool(),
                 &query,
                 MAX_RESULTS,
                 project_filter,
@@ -3184,6 +3161,14 @@ impl MessageBrowserScreen {
             );
             (r, t, m)
         };
+        let linked = self
+            .linked_message
+            .as_ref()
+            .filter(|(_, scope)| *scope == self.search_scope())
+            .and_then(|(id, _)| message_entry_by_id(conn, *id, show_project));
+        if linked.is_none() {
+            self.linked_message = None;
+        }
         self.search_method = method;
         self.last_filter = filter;
 
@@ -3252,19 +3237,16 @@ impl MessageBrowserScreen {
             });
         }
         self.hidden_system_count = hidden;
-
-        self.results = results;
-        self.results_generation = self.results_generation.wrapping_add(1);
-        self.prune_selection_to_visible();
-        self.total_results = total.saturating_add(live_added).saturating_sub(hidden);
-
-        // Clamp cursor
-        if self.results.is_empty() {
-            self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.min(self.results.len() - 1);
+        if let Some(linked) = linked
+            && results.iter().all(|entry| entry.id != linked.id)
+        {
+            let newer = |entry: &MessageEntry| entry.timestamp_micros > linked.timestamp_micros;
+            let row = results.partition_point(newer);
+            results.insert(row, linked);
         }
-        self.detail_scroll.set(0);
+
+        self.replace_results(results);
+        self.total_results = total.saturating_add(live_added).saturating_sub(hidden);
         self.search_dirty = false;
 
         // Emit truthfulness diagnostic (br-2k3qx.2.2 / A2)
@@ -3523,7 +3505,7 @@ impl MailScreen for MessageBrowserScreen {
                     KeyCode::Enter => {
                         // Execute search immediately and switch to results
                         self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.search_debounce.clear();
                         self.focus = Focus::ResultList;
                         self.search_input.set_focused(false);
                         return Cmd::None;
@@ -3538,7 +3520,7 @@ impl MailScreen for MessageBrowserScreen {
                         self.search_input.handle_event(event);
                         if self.search_input.value() != before {
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                         }
                         return Cmd::None;
                     }
@@ -3590,7 +3572,7 @@ impl MailScreen for MessageBrowserScreen {
                         KeyCode::Char('s') if !key.modifiers.contains(Modifiers::CTRL) => {
                             self.show_system_messages = !self.show_system_messages;
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             return Cmd::None;
                         }
                         // Page navigation
@@ -3663,7 +3645,7 @@ impl MailScreen for MessageBrowserScreen {
                         }
                         // Compose message modal
                         KeyCode::Char('c') if !key.modifiers.contains(Modifiers::CTRL) => {
-                            self.open_compose_modal(Some(state), None);
+                            self.open_compose_modal(Some(state), None, None);
                             return Cmd::None;
                         }
                         // Quick reply modal
@@ -3692,7 +3674,7 @@ impl MailScreen for MessageBrowserScreen {
                         KeyCode::Char('X') => {
                             self.search_input.clear();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             self.preset_index = 0;
                         }
                         _ => {}
@@ -3707,39 +3689,47 @@ impl MailScreen for MessageBrowserScreen {
     fn tick(&mut self, tick_count: u64, state: &TuiSharedState) {
         self.update_urgent_pulse(tick_count);
         self.promote_pending_message_drag_if_due(state);
+        // The poller found the mailbox, or opened it anew.
+        if self
+            .tried_source
+            .as_ref()
+            .is_some_and(|earlier| state.terminal_mailbox().is_new_since(earlier))
+        {
+            self.search_dirty = true;
+        }
         // Debounce search execution
-        if self.search_dirty {
-            if self.debounce_remaining > 0 {
-                self.debounce_remaining -= 1;
-            } else {
-                self.execute_search(state);
-            }
+        if self.search_dirty && self.search_debounce.is_ready() {
+            self.execute_search(state);
         }
 
-        if self.search_method == SearchMethod::Live {
+        if !self.search_dirty && self.search_method == SearchMethod::Live {
             let should_retry_db = self.last_refresh.is_none_or(|t| t.elapsed().as_secs() >= 5);
             if should_retry_db {
                 self.db_conn_attempted = false;
                 self.search_dirty = true;
-                self.debounce_remaining = 0;
+                self.search_debounce.clear();
             }
         }
 
         // Periodic refresh for empty-query mode (every 5 seconds),
         // but only when underlying data has actually changed.
-        if self.search_input.value().is_empty() {
+        if !self.search_dirty && self.search_input.value().is_empty() {
             let should_refresh = self.last_refresh.is_none_or(|t| t.elapsed().as_secs() >= 5);
             if should_refresh {
                 let current_gen = state.data_generation();
                 let dirty = super::dirty_since(&self.last_data_gen, &current_gen);
                 if dirty.any() {
                     self.search_dirty = true;
-                    self.debounce_remaining = 0;
+                    self.search_debounce.clear();
                 }
                 self.last_data_gen = current_gen;
             }
         }
         self.sync_focused_event();
+    }
+
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.search_dirty && self.search_debounce.prefers_fast_tick()
     }
 
     fn handle_action(&mut self, operation: &str, _context: &str) -> Cmd<MailScreenMsg> {
@@ -3762,13 +3752,19 @@ impl MailScreen for MessageBrowserScreen {
         operation: &str,
         result: &Result<OperatorTaskResult, String>,
     ) {
+        if operation.starts_with("rethread_message:") {
+            // A publication error can follow a committed database move.
+            self.search_dirty = true;
+            self.search_debounce.clear();
+            return;
+        }
         if let Some((kind @ ("compose" | "quick_reply"), request_id)) = operation.split_once(':')
             && let Ok(request_id) = request_id.parse::<u64>()
         {
             // A failed send can still have committed mailbox state. Refresh
             // results on either outcome, even if its original form was closed.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
             if kind == "compose" {
                 let Some(form) = self.compose_form.as_mut().filter(|form| {
                     form.pending
@@ -3811,7 +3807,7 @@ impl MailScreen for MessageBrowserScreen {
             // A failed later recipient does not undo earlier writes. Refresh
             // on either outcome, including when this screen is inactive.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
         }
     }
 
@@ -3820,15 +3816,24 @@ impl MailScreen for MessageBrowserScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let (target, project) = target.scope();
         match target {
             DeepLinkTarget::MessageById(id) => {
                 // Find message by ID and move cursor to it
-                if let Some(pos) = self.results.iter().position(|m| m.id == *id) {
-                    self.cursor = pos;
-                    self.detail_scroll.set(0);
-                    self.focus = Focus::ResultList;
-                    self.search_input.set_focused(false);
-                }
+                let Some(pos) = self.results.iter().position(|m| m.id == *id) else {
+                    // Not read yet, hidden by the search or older than the list.
+                    self.search_input.clear();
+                    self.preset_index = 0;
+                    self.linked_message = Some((*id, self.search_scope()));
+                    self.search_dirty = true;
+                    self.search_debounce.clear();
+                    self.db_conn_attempted = false;
+                    return false;
+                };
+                self.cursor = pos;
+                self.detail_scroll.set(0);
+                self.focus = Focus::ResultList;
+                self.search_input.set_focused(false);
                 true
             }
             DeepLinkTarget::ComposeToAgent(agent_name) => {
@@ -3837,7 +3842,7 @@ impl MailScreen for MessageBrowserScreen {
                 } else {
                     Some(agent_name.clone())
                 };
-                self.open_compose_modal(None, prefill);
+                self.open_compose_modal(None, project.map(str::to_string), prefill);
                 true
             }
             DeepLinkTarget::ReplyToMessage(message_id) => {
@@ -3853,7 +3858,6 @@ impl MailScreen for MessageBrowserScreen {
         if area.height < 3 || area.width < 12 {
             let tp = crate::tui_theme::TuiThemePalette::current();
             Block::default()
-                .title("Messages")
                 .border_type(BorderType::Rounded)
                 .border_style(crate::tui_theme::text_meta(&tp))
                 .render(area, frame);
@@ -4025,8 +4029,9 @@ impl MailScreen for MessageBrowserScreen {
         let results_focused = matches!(self.focus, Focus::ResultList);
         let drop_visual = match &self.message_drag {
             MessageDragState::Active(active) => Some(MessageDropVisual {
-                source_thread_id: active.source_thread_id.as_str(),
+                source_project_slug: active.source_project_slug.as_str(),
                 hovered_thread_id: active.hovered_thread_id.as_deref(),
+                hovered_project_slug: active.hovered_project_slug.as_deref(),
                 invalid_hover: active.invalid_hover,
             }),
             _ => None,
@@ -4049,33 +4054,21 @@ impl MailScreen for MessageBrowserScreen {
         drop(list_state);
 
         if let Some(detail_area) = detail_area {
-            let mut json_rows: Option<Vec<crate::tui_markdown::JsonTreeRow>> = None;
-            if self.detail_view_mode.get() == DetailViewMode::JsonTree {
-                if let Some(entry) = self.results.get(self.cursor) {
-                    if self.json_tree_state.borrow_mut().sync_body(&entry.body_md) {
-                        self.json_tree_state.borrow_mut().clamp_cursor();
-                        let rows = self.json_tree_state.borrow().rows();
-                        self.sync_json_tree_scroll(rows.len());
-                        json_rows = Some(rows);
-                    } else {
-                        self.detail_view_mode.set(DetailViewMode::Markdown);
-                        self.detail_scroll.set(0);
-                    }
-                } else {
-                    self.detail_view_mode.set(DetailViewMode::Markdown);
-                    self.detail_scroll.set(0);
-                }
+            let entry = self.results.get(self.cursor);
+            let json_rows = entry.and_then(|entry| self.json_tree_rows(entry));
+            if json_rows.is_none() && self.detail_view_mode.get() == DetailViewMode::JsonTree {
+                self.detail_view_mode.set(DetailViewMode::Markdown);
+                self.detail_scroll.set(0);
             }
+            let json_cursor = self.json_tree_state.borrow().cursor();
             render_detail_panel(
                 frame,
                 detail_area,
-                self.results.get(self.cursor),
-                self.detail_scroll.get(),
+                entry,
+                &self.detail_scroll,
                 !matches!(self.focus, Focus::SearchBar),
                 &self.detail_cache,
-                self.detail_view_mode.get(),
-                json_rows.as_deref(),
-                self.json_tree_state.borrow().cursor(),
+                json_rows.as_deref().map(|rows| (rows, json_cursor)),
             );
         }
 
@@ -4223,13 +4216,10 @@ impl MailScreen for MessageBrowserScreen {
         let mut actions = if selected_ids.len() > 1 {
             messages_batch_actions(selected_ids.len())
         } else {
-            let thread_id = if message.thread_id.is_empty() {
-                None
-            } else {
-                Some(message.thread_id.as_str())
-            };
-
-            messages_actions(message.id, thread_id, &message.from_agent)
+            let sender = super::scoped_name(&message.from_agent, &message.project_slug);
+            let thread_id = (!message.thread_id.is_empty())
+                .then(|| super::scoped_name(&message.thread_id, &message.project_slug));
+            messages_actions(message.id, thread_id.as_deref(), &sender)
         };
 
         if selected_ids.len() <= 1 && self.detail_view_mode.get() == DetailViewMode::JsonTree {
@@ -4330,6 +4320,21 @@ fn message_scope_where(
     Some((clause, params))
 }
 
+fn message_entry_by_id(conn: &DbConn, message_id: i64, show_project: bool) -> Option<MessageEntry> {
+    let rows = query_raw_message_rows(
+        conn,
+        "SELECT id, subject, topic, body_md, thread_id, importance, ack_required, \
+         created_ts, sender_id, project_id, recipients_json \
+         FROM messages \
+         WHERE id = ? \
+         LIMIT 1",
+        &[Value::BigInt(message_id)],
+    );
+    message_entries_from_rows(conn, rows, show_project)
+        .into_iter()
+        .next()
+}
+
 fn fetch_recent_messages(
     conn: &DbConn,
     limit: usize,
@@ -4361,6 +4366,7 @@ fn fetch_recent_messages(
 /// Otherwise, search across all projects (Global mode).
 fn search_messages_unified(
     conn: &DbConn,
+    pool: Result<mcp_agent_mail_db::DbPool, String>,
     query: &str,
     limit: usize,
     project_filter: Option<&str>,
@@ -4384,7 +4390,8 @@ fn search_messages_unified(
     // Messages screen expects newest-first ordering when scanning inbox content.
     search_query.ranking = mcp_agent_mail_db::search_planner::RankingMode::Recency;
 
-    let response = match run_message_search_via_service(&search_query) {
+    let response = match pool.and_then(|pool| run_message_search_via_service(&pool, &search_query))
+    {
         Ok(resp) => resp,
         Err(err) => {
             tracing::warn!("messages screen unified search failed: {err}");
@@ -4430,14 +4437,12 @@ fn search_messages_unified(
 }
 
 fn run_message_search_via_service(
+    pool: &mcp_agent_mail_db::DbPool,
     query: &mcp_agent_mail_db::search_planner::SearchQuery,
 ) -> Result<mcp_agent_mail_db::search_planner::SearchResponse, String> {
-    let pool_cfg = DbPoolConfig::from_env();
-    let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
-        .map_err(|e| format!("failed to initialize DB pool: {e}"))?;
     let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
     match block_on(mcp_agent_mail_db::search_service::execute_search_simple(
-        &cx, &pool, query,
+        &cx, pool, query,
     )) {
         asupersync::Outcome::Ok(resp) => Ok(resp),
         asupersync::Outcome::Err(e) => Err(e.to_string()),
@@ -4513,7 +4518,7 @@ fn ensure_synthetic_project_row(
     }
 }
 
-fn project_slugs_by_id(
+pub(super) fn project_slugs_by_id(
     conn: &DbConn,
     project_ids: &[i64],
 ) -> std::collections::HashMap<i64, String> {
@@ -4606,55 +4611,18 @@ pub(super) fn shared_message_addresses(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        // Nearly every message has none. By key, no table is read whole.
+        let mut grouped = std::collections::HashMap::new();
         for chunk in ids.chunks(MESSAGE_DELIVERY_LOOKUP_BATCH) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT d.message_id, d.project_id, p.slug AS project_slug \
-                         FROM project_mailbox_deliveries d \
-                         JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
-                         LEFT JOIN projects p ON p.id = d.project_id \
-                         WHERE d.message_id IN ({placeholders})"
-                    ),
-                    &params,
-                )
-                .map_err(|error| format!("Shared message addresses: {error}"))?;
-            for row in rows {
-                let id = row
-                    .get_named::<i64>("message_id")
-                    .map_err(|error| format!("Shared message identity: {error}"))?;
-                let project_id = row
-                    .get_named::<i64>("project_id")
-                    .map_err(|error| format!("Shared message project: {error}"))?;
-                let slug = row
-                    .get_named::<Option<String>>("project_slug")
-                    .map_err(|error| format!("Shared message project name: {error}"))?
-                    .filter(|slug| !slug.trim().is_empty())
-                    .unwrap_or_else(|| unknown_project_label(project_id));
-                let address = mcp_agent_mail_db::project_mailbox::project_mailbox_address(&slug);
-                if chunk.binary_search(&id).is_err() || addresses.insert(id, address).is_some() {
-                    return Err("Shared message lookup returned an unexpected identity".to_string());
-                }
-            }
+            super::explorer::deliveries::append_shared_addresses(conn, chunk, &mut grouped)?;
         }
+        addresses.extend(
+            grouped
+                .into_iter()
+                .filter_map(|(id, mut addresses): (_, Vec<_>)| Some((id, addresses.pop()?))),
+        );
         Ok(addresses)
     })
-}
-
-/// An operator considers a shared message unread when an eligible viewer has
-/// not read it. `m` is the caller's message row. Direct delivery wins inside the
-/// canonical predicate, even when a stale shared receipt says otherwise.
-pub(super) fn shared_message_unread_sql() -> String {
-    let visible = ExplorerQuery::shared_delivery_visibility_sql();
-    format!(
-        "EXISTS (SELECT 1 FROM project_mailbox_deliveries d \
-         JOIN agents viewer ON viewer.project_id = d.project_id \
-         LEFT JOIN project_mailbox_receipts pr \
-                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-         WHERE d.message_id = m.id AND pr.read_ts IS NULL AND {visible})"
-    )
 }
 
 struct MessageReceiptTargets {
@@ -4699,32 +4667,47 @@ fn message_receipt_targets(
             "message #{message_id} has no authoritative project key"
         ));
     }
-    let mut rows = conn
+    // The agents by key: joined, their table would be read whole.
+    let mut agent_ids = conn
         .query_sync(
-            "SELECT direct.agent_id, a.name AS agent_name, a.project_id AS agent_project_id \
-             FROM message_recipients direct LEFT JOIN agents a ON a.id = direct.agent_id \
-             WHERE direct.message_id = ? ORDER BY direct.agent_id",
+            "SELECT agent_id FROM message_recipients WHERE message_id = ? ORDER BY agent_id",
             &[Value::BigInt(message_id)],
         )
+        .and_then(|rows| {
+            rows.iter()
+                .map(|row| row.get_named::<i64>("agent_id").map(Value::BigInt))
+                .collect::<Result<Vec<_>, _>>()
+        })
         .map_err(|error| format!("Cannot read message #{message_id} recipients: {error}"))?;
+    agent_ids.dedup();
     if shared {
-        let visible = ExplorerQuery::shared_delivery_visibility_sql();
-        rows.extend(
-            conn.query_sync(
-                &format!(
-                    "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
-                     viewer.project_id AS agent_project_id \
-                     FROM project_mailbox_deliveries d JOIN messages m ON m.id = d.message_id \
-                     JOIN agents viewer ON viewer.project_id = d.project_id \
-                     WHERE d.message_id = ? AND d.project_id = ? AND {visible} \
-                     ORDER BY viewer.id"
-                ),
-                &[Value::BigInt(message_id), Value::BigInt(project_id)],
-            )
-            .map_err(|error| {
-                format!("Cannot read message #{message_id} shared viewers: {error}")
-            })?,
+        agent_ids.extend(
+            super::explorer::deliveries::shared_receipts(conn, &[message_id], None)
+                .map_err(|error| {
+                    format!("Cannot read message #{message_id} shared viewers: {error}")
+                })?
+                .iter()
+                .map(|receipt| Value::BigInt(receipt.viewer_id)),
         );
+    }
+    let mut rows = Vec::with_capacity(agent_ids.len());
+    for chunk in agent_ids.chunks(MESSAGE_DELIVERY_LOOKUP_BATCH) {
+        let binds = vec!["?"; chunk.len()].join(", ");
+        let agents = conn
+            .query_sync(
+                &format!(
+                    "SELECT id AS agent_id, name AS agent_name, project_id AS agent_project_id \
+                     FROM agents WHERE id IN ({binds})"
+                ),
+                chunk,
+            )
+            .map_err(|error| format!("Cannot read message #{message_id} recipients: {error}"))?;
+        if agents.len() != chunk.len() {
+            return Err(format!(
+                "message #{message_id} has a recipient that is no longer registered"
+            ));
+        }
+        rows.extend(agents);
     }
     let mut recipients = BTreeMap::new();
     let mut names = HashSet::new();
@@ -4780,43 +4763,43 @@ fn recipient_names_by_message(
 
     let placeholders = vec!["?"; dedup.len()].join(", ");
     let sql = format!(
-        "SELECT mr.message_id, mr.agent_id AS raw_agent_id, a.name AS agent_name \
-         FROM message_recipients mr \
-         LEFT JOIN agents a ON a.id = mr.agent_id \
-         WHERE mr.message_id IN ({placeholders}) \
-         ORDER BY mr.message_id ASC, \
-         CASE mr.kind WHEN 'to' THEN 0 WHEN 'cc' THEN 1 WHEN 'bcc' THEN 2 ELSE 3 END ASC, \
-         mr.agent_id ASC"
+        "SELECT message_id, agent_id, kind \
+         FROM message_recipients \
+         WHERE message_id IN ({placeholders})"
     );
     let params: Vec<Value> = dedup.into_iter().map(Value::BigInt).collect();
-    let mut names: std::collections::HashMap<i64, String> = conn
+    let mut deliveries: Vec<(i64, u8, i64)> = conn
         .query_sync(&sql, &params)
-        .ok()
-        .map(|rows| {
-            let mut grouped: std::collections::HashMap<i64, Vec<String>> =
-                std::collections::HashMap::new();
-            for row in rows {
-                let Ok(message_id) = row.get_named::<i64>("message_id") else {
-                    continue;
-                };
-                let agent_id = row.get_named::<i64>("raw_agent_id").unwrap_or(0);
-                let agent_name = row
-                    .get_named::<String>("agent_name")
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
-                let names = grouped.entry(message_id).or_default();
-                if !names.iter().any(|existing| existing == &agent_name) {
-                    names.push(agent_name);
-                }
-            }
-            grouped
-                .into_iter()
-                .map(|(message_id, names)| (message_id, names.join(", ")))
-                .collect()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            let kind = match row.get_named::<String>("kind").as_deref() {
+                Ok("to") => 0,
+                Ok("cc") => 1,
+                Ok("bcc") => 2,
+                _ => 3,
+            };
+            let agent_id = row.get_named("agent_id").unwrap_or(0);
+            Some((row.get_named("message_id").ok()?, kind, agent_id))
         })
-        .unwrap_or_default();
+        .collect();
+    // Sorted here: beside an ORDER BY the engine reads the whole table.
+    deliveries.sort_unstable();
+    let agent_ids: Vec<i64> = deliveries.iter().map(|(_, _, agent)| *agent).collect();
+    let agent_names = agent_names_by_id(conn, &agent_ids);
+    let mut grouped: std::collections::HashMap<i64, Vec<&str>> = std::collections::HashMap::new();
+    for (message_id, _, agent_id) in &deliveries {
+        let recipients = grouped.entry(*message_id).or_default();
+        if let Some(name) = agent_names.get(agent_id)
+            && !recipients.contains(&name.as_str())
+        {
+            recipients.push(name);
+        }
+    }
+    let mut names: std::collections::HashMap<i64, String> = grouped
+        .into_iter()
+        .map(|(message_id, names)| (message_id, names.join(", ")))
+        .collect();
     match shared_message_addresses(conn, message_ids) {
         Ok(addresses) => {
             for (id, address) in addresses {
@@ -4929,7 +4912,10 @@ fn message_entries_from_rows(
         .collect()
 }
 
-fn agent_names_by_id(conn: &DbConn, agent_ids: &[i64]) -> std::collections::HashMap<i64, String> {
+pub(super) fn agent_names_by_id(
+    conn: &DbConn,
+    agent_ids: &[i64],
+) -> std::collections::HashMap<i64, String> {
     if agent_ids.is_empty() {
         return std::collections::HashMap::new();
     }
@@ -5066,6 +5052,7 @@ fn render_search_bar(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::lerp_color(
             crate::tui_theme::focus_border_color(&tp, focused),
@@ -5138,10 +5125,8 @@ fn render_results_list(
         format!("Results ({})", results.len())
     };
     let tp = crate::tui_theme::TuiThemePalette::current();
-    let hovered_valid_drop = drop_visual.is_some_and(|drag| {
-        drag.hovered_thread_id
-            .is_some_and(|tid| tid != drag.source_thread_id)
-    });
+    let hovered_valid_drop =
+        drop_visual.is_some_and(|drag| !drag.invalid_hover && drag.hovered_thread_id.is_some());
     let border_color = if drop_visual.is_some_and(|drag| drag.invalid_hover) {
         tp.severity_warn
     } else if hovered_valid_drop {
@@ -5151,6 +5136,7 @@ fn render_results_list(
     };
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(
@@ -5184,9 +5170,12 @@ fn render_results_list(
             entry,
             shimmer_progress: shimmer_progresses[idx],
             drop_zone: drop_visual.map_or(MessageDropZoneState::None, |drag| {
-                let thread_id = (!entry.thread_id.is_empty()).then_some(entry.thread_id.as_str());
-                let hovered_here = drag.hovered_thread_id == thread_id;
-                let valid = thread_id.is_some_and(|tid| tid != drag.source_thread_id);
+                let thread_id = entry.conversation_key();
+                let hovered_here = drag.hovered_thread_id == Some(thread_id.as_str())
+                    && drag.hovered_project_slug == Some(entry.project_slug.as_str());
+                let valid = entry.id > 0
+                    && !entry.project_slug.is_empty()
+                    && entry.project_slug == drag.source_project_slug;
                 if hovered_here {
                     if valid {
                         MessageDropZoneState::HoveredValid
@@ -5453,80 +5442,58 @@ fn build_inline_image_block_with_hints(
     lines.join("\n")
 }
 
-/// Render the detail panel for the selected message.
-#[allow(clippy::cast_possible_truncation)]
-/// Estimate how many lines the detail panel needs for a message entry.
-fn estimate_message_detail_lines(entry: &MessageEntry, width: u16) -> usize {
-    // Header lines: From, To, Subject, Project, Time, Importance = 6
-    let mut count: usize = 6;
-    if !entry.thread_id.is_empty() {
-        count += 1; // Thread line
+/// Appends `line` to `out` in pieces no wider than `width`; a longer word is broken as well.
+pub(super) fn push_wrapped<'a>(out: &mut Vec<Line<'a>>, line: &Line<'a>, width: u16) {
+    let width = usize::from(width.max(1));
+    if line.width() <= width {
+        out.push(line.clone());
+    } else {
+        out.extend(line.wrap(width, ftui::text::WrapMode::WordChar));
     }
-    if entry.ack_required {
-        count += 1; // Ack line
-    }
-    if entry.id >= 0 {
-        count += 1; // ID line
-    }
-    count += 2; // Blank separator + "--- Body ---"
-
-    // Body lines: approximate wrapping
-    let avail_width = usize::from(width.saturating_sub(2)).max(1); // -2 for borders/padding
-    let body_lines = entry
-        .body_md
-        .lines()
-        .map(|line| {
-            let len = ftui::text::display_width(line);
-            if len == 0 {
-                1
-            } else {
-                len.div_ceil(avail_width)
-            }
-        })
-        .sum::<usize>()
-        .max(1);
-
-    count += body_lines;
-
-    // Markdown image references may expand into additional inline preview rows.
-    // Over-estimate to avoid clamping scroll too early.
-    count += collect_markdown_image_refs(&entry.body_md)
-        .len()
-        .saturating_mul(12);
-    count
 }
 
-fn estimate_wrapped_line_count(lines: &[Line<'_>], width: usize) -> usize {
-    let wrap_width = width.max(1);
-    lines
-        .iter()
-        .map(|line| {
-            let len = line.width();
-            if len == 0 {
-                1
-            } else {
-                len.div_ceil(wrap_width)
-            }
-        })
-        .sum::<usize>()
-        .max(1)
+/// The scroll position next to `scroll` at which a panel of `visible` lines shows its selected line `marked`. On the
+/// `first` row of a tree the lines above it show again.
+pub(super) const fn scroll_to_show(
+    scroll: usize,
+    marked: usize,
+    first: bool,
+    visible: usize,
+) -> usize {
+    if first && marked < visible {
+        0
+    } else if marked < scroll {
+        marked
+    } else if marked >= scroll.saturating_add(visible) {
+        marked.saturating_add(1).saturating_sub(visible)
+    } else {
+        scroll
+    }
+}
+
+/// One row of a JSON tree as a detail panel shows it, with a marker in front of the selected one.
+pub(super) fn json_tree_line(
+    row: &crate::tui_markdown::JsonTreeRow,
+    selected: bool,
+) -> Line<'static> {
+    let tp = crate::tui_theme::TuiThemePalette::current();
+    let marker = if selected {
+        Span::styled("▸ ", Style::default().fg(tp.selection_indicator).bold())
+    } else {
+        Span::styled("  ", Style::default().fg(tp.text_disabled))
+    };
+    Line::from_spans(std::iter::once(marker).chain(row.line.spans().iter().cloned()))
 }
 
 fn wrap_markdown_for_message_panel<'a>(text: &Text<'a>, width: u16) -> Text<'a> {
-    let width = usize::from(width.max(1));
     let mut out = Vec::new();
     for line in text.lines() {
-        let plain = line.to_plain_text();
-        if is_rendered_markdown_table_line(&plain) {
+        if is_rendered_markdown_table_line(&line.to_plain_text()) {
             // Preserve table geometry; wrapped tables become visually broken.
             out.push(line.clone());
-            continue;
+        } else {
+            push_wrapped(&mut out, line, width);
         }
-        if line.width() <= width {
-            out.push(line.clone());
-            continue;
-        }
-        out.extend(line.wrap(width, ftui::text::WrapMode::Word));
     }
     Text::from_lines(out)
 }
@@ -5589,19 +5556,137 @@ fn live_message_event_matches_query(
         || contains_case_insensitive(body_md, query_lower)
 }
 
-#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-#[allow(clippy::too_many_arguments)]
+/// Where the detail panel draws its text, and where its scrollbar.
+fn detail_panel_layout(area: Rect) -> (Rect, Option<Rect>) {
+    let inner = super::below_title_line(area);
+    let (text, scrollbar) = if inner.width > 6 {
+        let width = inner.width - 1;
+        (
+            Rect::new(inner.x, inner.y, width, inner.height),
+            Some(Rect::new(inner.x + width, inner.y, 1, inner.height)),
+        )
+    } else {
+        (inner, None)
+    };
+    if text.width > 2 {
+        let padded = Rect::new(text.x + 1, text.y, text.width - 2, text.height);
+        (padded, scrollbar)
+    } else {
+        (text, scrollbar)
+    }
+}
+
+/// The lines of the detail panel for `msg`, wrapped to `width`, and which of them is the selected row of the JSON tree.
+///
+/// Drawing and scrolling both count these lines: an estimate that comes out too low makes the end of a message
+/// unreachable.
+fn message_detail_lines(
+    msg: &MessageEntry,
+    width: u16,
+    cache: &RefCell<Option<MessageDetailRenderCache>>,
+    json: Option<(&[crate::tui_markdown::JsonTreeRow], usize)>,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut header = vec![
+        format!("From:    {}", msg.from_agent),
+        format!("To:      {}", msg.to_agents),
+        format!("Subject: {}", msg.subject),
+    ];
+    if let Some(topic) = msg.topic.as_deref() {
+        header.push(format!("Topic:   {topic}"));
+    }
+    if !msg.thread_id.is_empty() {
+        header.push(format!("Thread:  {}", msg.thread_id));
+    }
+    header.push(format!("Project: {}", msg.project_slug));
+    header.push(format!("Time:    {}", msg.timestamp_iso));
+    header.push(format!("Import.: {}", msg.importance));
+    if msg.ack_required {
+        header.push("Ack:     required".to_string());
+    }
+    if msg.id >= 0 {
+        header.push(format!("ID:      #{}", msg.id));
+    }
+    header.push(String::new()); // Blank separator
+    header.push(if json.is_some() {
+        "--- JSON Tree ---".to_string()
+    } else {
+        "--- Body ---".to_string()
+    });
+    let mut lines = Vec::new();
+    for line in header {
+        push_wrapped(&mut lines, &Line::raw(line), width);
+    }
+
+    let mut marked = None;
+    if let Some((rows, cursor)) = json {
+        for (idx, row) in rows.iter().enumerate() {
+            if idx == cursor {
+                marked = Some(lines.len());
+            }
+            push_wrapped(&mut lines, &json_tree_line(row, idx == cursor), width);
+        }
+        return (lines, marked);
+    }
+
+    let body_hash = stable_hash(msg.body_md.as_bytes());
+    let theme_key = crate::tui_theme::current_theme_env_value();
+    let mut cached = cache.borrow_mut();
+    if !cached.as_ref().is_some_and(|hit| {
+        hit.message_id == msg.id
+            && hit.width == width
+            && hit.body_hash == body_hash
+            && hit.theme_key == theme_key
+    }) {
+        let mut body_md = msg.body_md.clone();
+        let image_block = build_inline_image_block(&msg.body_md, width);
+        if !image_block.is_empty() {
+            body_md.push_str("\n\n");
+            body_md.push_str(&image_block);
+        }
+        let md_theme = crate::tui_theme::markdown_theme();
+        let rendered = crate::tui_markdown::render_message_body(&body_md, &md_theme)
+            .map_or_else(Text::default, |text| {
+                wrap_markdown_for_message_panel(&text, width)
+            });
+        *cached = Some(MessageDetailRenderCache {
+            message_id: msg.id,
+            width,
+            body_hash,
+            theme_key,
+            rendered,
+        });
+    }
+    if let Some(hit) = cached.as_ref() {
+        lines.extend(hit.rendered.lines().iter().cloned());
+    }
+    (lines, marked)
+}
+
+/// Draws the detail panel and leaves `scroll` where the panel really stands.
 fn render_detail_panel(
     frame: &mut Frame<'_>,
     area: Rect,
     entry: Option<&MessageEntry>,
-    scroll: usize,
+    scroll: &Cell<usize>,
     focused: bool,
     cache: &RefCell<Option<MessageDetailRenderCache>>,
-    detail_view_mode: DetailViewMode,
-    json_rows: Option<&[crate::tui_markdown::JsonTreeRow]>,
-    json_cursor: usize,
+    json: Option<(&[crate::tui_markdown::JsonTreeRow], usize)>,
 ) {
+    let (text_area, scrollbar_area) = detail_panel_layout(area);
+    let visible = usize::from(text_area.height);
+    let (lines, marked) = entry.map_or_else(Default::default, |msg| {
+        message_detail_lines(msg, text_area.width, cache, json)
+    });
+    let max_scroll = lines.len().saturating_sub(visible);
+    let selects_first = json.is_some_and(|(_, cursor)| cursor == 0);
+    let position = marked
+        .map_or_else(
+            || scroll.get(),
+            |line| scroll_to_show(scroll.get(), line, selects_first, visible),
+        )
+        .min(max_scroll);
+    scroll.set(position);
+
     let detail_title = entry.map_or_else(
         || "Detail".to_string(),
         |msg| {
@@ -5610,22 +5695,10 @@ fn render_detail_panel(
                 "high" => "!",
                 _ => "\u{00b7}",
             };
-            if detail_view_mode == DetailViewMode::JsonTree {
+            if json.is_some() {
                 format!("Detail {importance} | JSON Tree")
             } else {
-                let viewport = usize::from(area.height.saturating_sub(2)).max(1);
-                let width = if area.width == 0 { 80 } else { area.width };
-                let total = cache
-                    .borrow()
-                    .as_ref()
-                    .filter(|c| c.message_id == msg.id && c.width == width)
-                    .map_or_else(
-                        || estimate_message_detail_lines(msg, width),
-                        |c| c.estimated_lines,
-                    );
-                let max_scroll = total.saturating_sub(viewport);
-                let clamped = scroll.min(max_scroll);
-                format!("Detail {importance} [{clamped}/{max_scroll}]")
+                format!("Detail {importance} [{position}/{max_scroll}]")
             }
         },
     );
@@ -5648,6 +5721,7 @@ fn render_detail_panel(
     };
     let block = Block::default()
         .title(&detail_title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(
@@ -5655,175 +5729,24 @@ fn render_detail_panel(
                 .fg(tp.text_primary)
                 .bg(crate::tui_theme::lerp_color(tp.panel_bg, accent, 0.08)),
         );
-    let inner = block.inner(area);
     block.render(area, frame);
-
-    if inner.height == 0 || inner.width == 0 {
+    if text_area.is_empty() {
+        return;
+    }
+    if entry.is_none() {
+        Paragraph::new("Select a message to view details.").render(text_area, frame);
         return;
     }
 
-    let (content_inner, scrollbar_area) = if inner.width > 6 {
-        (
-            Rect::new(
-                inner.x,
-                inner.y,
-                inner.width.saturating_sub(1),
-                inner.height,
-            ),
-            Some(Rect::new(
-                inner.x + inner.width.saturating_sub(1),
-                inner.y,
-                1,
-                inner.height,
-            )),
-        )
-    } else {
-        (inner, None)
-    };
-    let content_inner = if content_inner.width > 2 {
-        Rect::new(
-            content_inner.x.saturating_add(1),
-            content_inner.y,
-            content_inner.width.saturating_sub(2),
-            content_inner.height,
-        )
-    } else {
-        content_inner
-    };
-
-    let Some(msg) = entry else {
-        let p = Paragraph::new("Select a message to view details.");
-        p.render(content_inner, frame);
-        return;
-    };
-
-    // Build detail text
-    let mut lines = Vec::new();
-    lines.push(format!("From:    {}", msg.from_agent));
-    lines.push(format!("To:      {}", msg.to_agents));
-    lines.push(format!("Subject: {}", msg.subject));
-    if let Some(topic) = msg.topic.as_deref() {
-        lines.push(format!("Topic:   {topic}"));
-    }
-    if !msg.thread_id.is_empty() {
-        lines.push(format!("Thread:  {}", msg.thread_id));
-    }
-    lines.push(format!("Project: {}", msg.project_slug));
-    lines.push(format!("Time:    {}", msg.timestamp_iso));
-    lines.push(format!("Import.: {}", msg.importance));
-    if msg.ack_required {
-        lines.push("Ack:     required".to_string());
-    }
-    if msg.id >= 0 {
-        lines.push(format!("ID:      #{}", msg.id));
-    }
-    lines.push(String::new()); // Blank separator
-    let show_json_tree = detail_view_mode == DetailViewMode::JsonTree && json_rows.is_some();
-    lines.push(if show_json_tree {
-        "--- JSON Tree ---".to_string()
-    } else {
-        "--- Body ---".to_string()
-    });
-
-    // Combine header and body into one Text for unified scrolling
-    let mut combined_lines: Vec<Line<'static>> = Vec::new();
-    for line in lines {
-        combined_lines.push(Line::raw(line));
-    }
-
-    let total_estimated = if show_json_tree {
-        let tp = crate::tui_theme::TuiThemePalette::current();
-        if let Some(rows) = json_rows {
-            let selected_style = Style::default().fg(tp.selection_indicator).bold();
-            let marker_style = Style::default().fg(tp.text_disabled);
-            for (idx, row) in rows.iter().enumerate() {
-                let mut spans: Vec<Span<'static>> = Vec::new();
-                let selected = idx == json_cursor;
-                spans.push(Span::styled(
-                    if selected {
-                        "▸ ".to_string()
-                    } else {
-                        "  ".to_string()
-                    },
-                    if selected {
-                        selected_style
-                    } else {
-                        marker_style
-                    },
-                ));
-                spans.extend(row.line.spans().iter().cloned());
-                combined_lines.push(Line::from_spans(spans));
-            }
-        }
-        estimate_wrapped_line_count(&combined_lines, usize::from(content_inner.width))
-    } else {
-        let (body_text, est_lines) = {
-            let width = content_inner.width;
-            let body_hash = stable_hash(msg.body_md.as_bytes());
-            let theme_key = crate::tui_theme::current_theme_env_value();
-            let mut cached = cache.borrow_mut();
-
-            #[allow(clippy::option_if_let_else)]
-            if let Some(hit) = cached.as_ref().filter(|c| {
-                c.message_id == msg.id
-                    && c.width == width
-                    && c.body_hash == body_hash
-                    && c.theme_key == theme_key
-            }) {
-                (hit.rendered.clone(), hit.estimated_lines)
-            } else {
-                let mut body_md = msg.body_md.clone();
-                let image_block = build_inline_image_block(&msg.body_md, width);
-                if !image_block.is_empty() {
-                    body_md.push_str("\n\n");
-                    body_md.push_str(&image_block);
-                }
-                let md_theme = crate::tui_theme::markdown_theme();
-                let rendered = crate::tui_markdown::render_message_body(&body_md, &md_theme)
-                    .map_or_else(Text::default, |text| {
-                        wrap_markdown_for_message_panel(&text, width)
-                    });
-                let estimated_lines = estimate_message_detail_lines(msg, width);
-                *cached = Some(MessageDetailRenderCache {
-                    message_id: msg.id,
-                    width,
-                    body_hash,
-                    theme_key,
-                    rendered: rendered.clone(),
-                    estimated_lines,
-                });
-                (rendered, estimated_lines)
-            }
-        };
-
-        for line in body_text.lines() {
-            combined_lines.push(line.clone());
-        }
-
-        est_lines
-    };
-
-    let combined_text = Text::from_lines(combined_lines);
-
-    // Apply scroll using Paragraph's internal wrapping support
-    let visible_height = usize::from(content_inner.height);
-    let max_scroll = total_estimated.saturating_sub(visible_height);
-    let clamped_scroll = scroll.min(max_scroll);
-
-    Paragraph::new(combined_text)
-        .wrap(ftui::text::WrapMode::None)
-        .scroll((clamped_scroll as u16, 0))
-        .render(content_inner, frame);
+    let total = lines.len();
+    Paragraph::new(Text::from_lines(
+        lines.into_iter().skip(position).take(visible),
+    ))
+    .wrap(ftui::text::WrapMode::None)
+    .render(text_area, frame);
 
     if let Some(bar_area) = scrollbar_area {
-        render_vertical_scrollbar(
-            frame,
-            bar_area,
-            clamped_scroll,
-            visible_height,
-            total_estimated,
-            focused,
-        );
+        render_vertical_scrollbar(frame, bar_area, position, visible, total, focused);
     }
 }
 
@@ -5941,6 +5864,7 @@ fn render_save_preset_dialog(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Save Message Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -5985,6 +5909,7 @@ fn render_load_preset_dialog(frame: &mut Frame<'_>, area: Rect, names: &[String]
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Load Message Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -6043,10 +5968,9 @@ fn render_compose_modal(frame: &mut Frame<'_>, area: Rect, form: &ComposeFormSta
         .render(area, frame);
 
     let modal = compose_modal_rect(area);
-
-    let modal_title = format!("Compose Message · project {}", form.project_slug);
     let block = Block::default()
-        .title(&modal_title)
+        .title("New Message")
+        .borders(super::title_line(modal))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.selection_indicator));
     let inner = block.inner(modal);
@@ -6063,7 +5987,7 @@ fn render_compose_modal(frame: &mut Frame<'_>, area: Rect, form: &ComposeFormSta
         inner,
         &mut cursor_y,
         bottom,
-        "To*",
+        &format!("To* · project {}", form.project_slug),
         matches!(form.focus, ComposeField::To),
         &tp,
     );
@@ -6287,6 +6211,7 @@ fn render_quick_reply_modal(frame: &mut Frame<'_>, area: Rect, form: &QuickReply
     let modal_title = format!("Quick Reply · message #{}", form.context.message_id);
     let block = Block::default()
         .title(&modal_title)
+        .borders(super::title_line(modal))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.selection_indicator));
     let inner = block.inner(modal);
@@ -6482,6 +6407,13 @@ fn runtime_telemetry_line(state: &TuiSharedState) -> String {
 // ──────────────────────────────────────────────────────────────────────
 // Utility helpers
 // ──────────────────────────────────────────────────────────────────────
+
+/// Replace a field's text and leave the caret after it, ready to continue.
+/// `TextInput::set_value` keeps the old caret, so typing would land inside.
+fn fill_input(input: &mut TextInput, text: &str) {
+    input.clear();
+    input.insert_text(text);
+}
 
 fn split_recipient_prefix(input: &str) -> (usize, String) {
     let start = input.rfind(',').map_or(0, |idx| idx + 1);
@@ -6793,6 +6725,62 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
+    #[test]
+    fn messages_leave_a_replaced_mailbox_and_try_the_new_one_again() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut screen = MessageBrowserScreen::new();
+        mailbox.tick_until(&mut screen, "the messages", |screen| {
+            screen.results.len() == 3
+        });
+        mailbox.take_away();
+        mailbox.publish();
+        mailbox.tick_until(&mut screen, "the failed open", |screen| {
+            screen.db_conn.is_none()
+        });
+        assert_eq!(screen.results.len(), 3, "the rows stay until then");
+
+        mailbox.bring_back();
+        screen.last_refresh = None;
+        mailbox.tick_until(&mut screen, "the mailbox", |screen| {
+            screen.db_conn.is_some()
+        });
+        assert_eq!(screen.results.len(), 3);
+    }
+
+    #[test]
+    fn messages_wait_for_the_poller_and_search_the_mailbox_it_found() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let found = mailbox.state.terminal_mailbox();
+        mailbox
+            .state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Unreadable));
+        let mut screen = MessageBrowserScreen::new();
+        screen.tick(0, &mailbox.state);
+        assert!(screen.db_conn.is_none(), "the poller has not found it yet");
+
+        mailbox.state.publish_observed_mailbox(Some(found));
+        mailbox.tick_until(&mut screen, "the messages", |screen| {
+            screen.results.iter().any(|entry| entry.id == 3)
+        });
+        assert!(screen.db_conn.is_some());
+
+        // A rebuilt copy stands in for the live database: its rows are shown,
+        // so its rows are searched.
+        let copy = tempdir().expect("copy folder");
+        let copied = copy.path().join("copy.sqlite3");
+        std::fs::copy(mailbox.database_path(), &copied).expect("copy the mailbox");
+        let snapshot = std::sync::Arc::new(crate::SnapshotDirGuard { path: copy.keep() });
+        mailbox.publish_copy(&copied, snapshot);
+        mailbox.tick_until(&mut screen, "the copy", |screen| {
+            screen
+                .search_paths
+                .as_ref()
+                .is_some_and(|(path, _)| Path::new(path) == copied)
+        });
+        let pool = screen.search_pool().expect("search pool");
+        assert_eq!(Path::new(pool.sqlite_path()), copied);
+    }
+
     fn test_message_entry(id: i64, thread_id: &str, subject: &str) -> MessageEntry {
         MessageEntry {
             id,
@@ -6981,16 +6969,17 @@ first body
             "compose sender should be created in the live configured db, not only the archive snapshot"
         );
 
-        let profile_path = storage_root
-            .join("projects")
-            .join("ahead-project")
-            .join("agents")
-            .join(COMPOSE_SENDER_NAME)
-            .join("profile.json");
-        assert!(
-            profile_path.exists(),
-            "compose sender profile should be mirrored into the archive"
-        );
+        mcp_agent_mail_storage::flush_async_commits();
+        let relative = Path::new("projects/ahead-project/agents/HumanOverseer/profile.json");
+        let bytes = std::fs::read(storage_root.join(relative)).expect("mirrored profile");
+        let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(profile["name"], COMPOSE_SENDER_NAME);
+        assert_eq!(profile["program"], "am-tui");
+        assert!(profile.get("registration_token").is_none());
+        let repo = git2::Repository::open(&storage_root).expect("restored archive repository");
+        let head = repo.head().unwrap().peel_to_tree().unwrap();
+        let oid = head.get_path(relative).expect("committed profile").id();
+        assert_eq!(repo.find_blob(oid).unwrap().content(), bytes);
     }
 
     #[test]
@@ -7032,6 +7021,7 @@ first body
         )
         .expect("ensure compose sender");
 
+        mcp_agent_mail_storage::flush_async_commits();
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
             .query_sync(
@@ -8026,28 +8016,94 @@ first body
     }
 
     #[test]
-    fn set_cursor_from_results_click_ignores_bottom_border_row() {
-        let mut screen = MessageBrowserScreen::new();
-        screen.results = (0..20)
-            .map(|idx| test_message_entry(idx, "thread-a", "Subject"))
-            .collect();
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
-        screen.cursor = 0;
+    fn panes_and_windows_say_what_they_are() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height) in [(80, 22), (120, 38)] {
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_dirty = false;
+            screen.results = (1..=3)
+                .map(|id| test_message_entry(id, "thread-a", "subject"))
+                .collect();
+            screen.total_results = 3;
+            let shows = |screen: &MessageBrowserScreen, wanted: &str| {
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                let text = buffer_to_text(&frame.buffer);
+                assert!(text.contains(wanted), "{width}x{height}, {wanted}:\n{text}");
+            };
 
-        // Bottom border row in the bordered list area should be ignored.
-        screen.set_cursor_from_results_click(13);
-        assert_eq!(screen.cursor, 0);
+            shows(&screen, "Results (3)");
+            shows(&screen, "Detail ·");
+            screen.focus = Focus::SearchBar;
+            shows(&screen, "Search (3 results) [EDITING]");
+            screen.focus = Focus::ResultList;
+            shows(&screen, "Search (3 results)");
+
+            screen.preset_dialog_mode = PresetDialogMode::Save;
+            shows(&screen, "╭Save Message Preset─");
+            screen.preset_dialog_mode = PresetDialogMode::Load;
+            shows(&screen, "╭Load Message Preset─");
+            screen.preset_dialog_mode = PresetDialogMode::None;
+
+            let entry = screen.results[0].clone();
+            screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+            shows(&screen, "Quick Reply · message #1");
+            screen.quick_reply_form = None;
+            screen.compose_form = Some(ComposeFormState::new(
+                "alpha".to_string(),
+                None,
+                vec!["BlueLake".to_string()],
+            ));
+            shows(&screen, "New Message");
+        }
     }
 
     #[test]
-    fn result_index_at_y_ignores_bottom_border_row() {
-        let mut screen = MessageBrowserScreen::new();
-        screen.results = (0..20)
-            .map(|idx| test_message_entry(idx, "thread-a", "Subject"))
-            .collect();
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+    fn a_click_selects_the_message_drawn_under_the_mouse() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height) in [(200, 58), (120, 38), (80, 22), (40, 8)] {
+            for count in [3, 90] {
+                let mut screen = MessageBrowserScreen::new();
+                screen.search_dirty = false;
+                screen.results = (0..count)
+                    .map(|id| test_message_entry(id, "thread-a", &format!("@{id} subject")))
+                    .collect();
+                // A long list has scrolled.
+                screen.cursor = screen.results.len() * 8 / 9;
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                let text = buffer_to_text(&frame.buffer);
 
-        assert_eq!(screen.result_index_at_y(13), None);
+                let list = screen.last_results_area.get();
+                let mut hits = 0;
+                for y in list.y..list.bottom() {
+                    let row: String = text
+                        .lines()
+                        .nth(usize::from(y))
+                        .unwrap_or_default()
+                        .chars()
+                        .skip(usize::from(list.x))
+                        .take(usize::from(list.width))
+                        .collect();
+                    let hit: Option<usize> = row
+                        .split_once('@')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .and_then(|number| number.parse().ok());
+                    screen.cursor = usize::MAX;
+                    let click = mouse_event(MouseEventKind::Down(MouseButton::Left), list.x, y);
+                    let _ = screen.update(&click, &state);
+                    assert_eq!(
+                        screen.cursor,
+                        hit.unwrap_or(usize::MAX),
+                        "{width}x{height} row {y}:\n{text}"
+                    );
+                    hits += usize::from(hit.is_some());
+                }
+                assert!(hits >= 2, "{width}x{height} shows {hits} messages:\n{text}");
+            }
+        }
     }
 
     #[test]
@@ -8056,9 +8112,9 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         assert!(matches!(screen.message_drag, MessageDragState::Pending(_)));
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
@@ -8081,9 +8137,9 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8106,9 +8162,9 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8135,42 +8191,9 @@ first body
             test_message_entry(10, "thread-a", "Subject A"),
             test_message_entry(11, "thread-b", "Subject B"),
         ];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
-        let _ = screen.update(&down, &state);
-        if let MessageDragState::Pending(pending) = &mut screen.message_drag {
-            let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
-            pending.started_at = Instant::now()
-                .checked_sub(hold_plus)
-                .unwrap_or_else(Instant::now);
-        }
-
-        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 6);
-        let _ = screen.update(&drag, &state);
-        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 6);
-        let cmd = screen.update(&up, &state);
-
-        match cmd {
-            Cmd::Msg(MailScreenMsg::ActionExecute(op, ctx)) => {
-                assert_eq!(op, "rethread_message:10:thread-b");
-                assert_eq!(ctx, "thread-a");
-            }
-            _ => panic!("expected ActionExecute command"),
-        }
-        assert!(state.message_drag_snapshot().is_none());
-        assert!(matches!(screen.message_drag, MessageDragState::Idle));
-    }
-
-    #[test]
-    fn mouse_drop_on_same_thread_is_noop() {
-        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
-        let mut screen = MessageBrowserScreen::new();
-        screen.search_dirty = false;
-        screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
-
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8183,7 +8206,46 @@ first body
         let _ = screen.update(&drag, &state);
         let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 5);
         let cmd = screen.update(&up, &state);
-        assert!(matches!(cmd, Cmd::None));
+
+        match cmd {
+            Cmd::Msg(MailScreenMsg::RethreadMessage(request)) => {
+                assert_eq!(request.message_id, 10);
+                assert_eq!(request.source_thread_id, "thread-a");
+                assert_eq!(request.target_thread_id, "thread-b");
+                assert_eq!(request.source_project_slug, "proj");
+                assert_eq!(request.target_project_slug, "proj");
+            }
+            _ => panic!("expected scoped rethread command"),
+        }
+        assert!(state.message_drag_snapshot().is_none());
+        assert!(matches!(screen.message_drag, MessageDragState::Idle));
+    }
+
+    #[test]
+    fn mouse_drop_on_same_thread_dispatches_idempotent_publication_retry() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
+
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
+        let _ = screen.update(&down, &state);
+        if let MessageDragState::Pending(pending) = &mut screen.message_drag {
+            let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
+            pending.started_at = Instant::now()
+                .checked_sub(hold_plus)
+                .unwrap_or_else(Instant::now);
+        }
+
+        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 4);
+        let _ = screen.update(&drag, &state);
+        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 4);
+        let cmd = screen.update(&up, &state);
+        assert!(
+            matches!(cmd, Cmd::Msg(MailScreenMsg::RethreadMessage(request))
+            if request.message_id == 10 && request.source_thread_id == request.target_thread_id)
+        );
         assert!(state.message_drag_snapshot().is_none());
         assert!(matches!(screen.message_drag, MessageDragState::Idle));
     }
@@ -8258,17 +8320,20 @@ first body
 
         let cmd = screen.update(&ctrl_key(KeyCode::Char('v')), &state);
         match cmd {
-            Cmd::Msg(MailScreenMsg::ActionExecute(op, ctx)) => {
-                assert_eq!(op, "rethread_message:10:thread-b");
-                assert_eq!(ctx, "thread-a");
+            Cmd::Msg(MailScreenMsg::RethreadMessage(request)) => {
+                assert_eq!(request.message_id, 10);
+                assert_eq!(request.source_thread_id, "thread-a");
+                assert_eq!(request.target_thread_id, "thread-b");
+                assert_eq!(request.source_project_slug, "proj");
+                assert_eq!(request.target_project_slug, "proj");
             }
-            _ => panic!("expected ActionExecute command"),
+            _ => panic!("expected scoped rethread command"),
         }
         assert!(state.keyboard_move_snapshot().is_none());
     }
 
     #[test]
-    fn ctrl_v_same_thread_is_noop_and_preserves_marker() {
+    fn ctrl_v_same_thread_dispatches_idempotent_publication_retry() {
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
@@ -8282,12 +8347,79 @@ first body
         }));
 
         let cmd = screen.update(&ctrl_key(KeyCode::Char('v')), &state);
-        assert!(matches!(cmd, Cmd::None));
-        let marker = state
-            .keyboard_move_snapshot()
-            .expect("keyboard move marker should remain");
-        assert_eq!(marker.message_id, 10);
-        assert_eq!(marker.source_thread_id, "thread-a");
+        assert!(
+            matches!(cmd, Cmd::Msg(MailScreenMsg::RethreadMessage(request))
+            if request.message_id == 10 && request.source_thread_id == request.target_thread_id)
+        );
+        assert!(state.keyboard_move_snapshot().is_none());
+    }
+
+    #[test]
+    fn ctrl_v_other_project_is_noop_and_preserves_marker() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        let mut target = test_message_entry(11, "thread-b", "Subject B");
+        target.project_slug = "other-project".to_string();
+        screen.results = vec![target];
+        state.set_keyboard_move_snapshot(Some(KeyboardMoveSnapshot {
+            message_id: 10,
+            subject: "Subject A".to_string(),
+            source_thread_id: "thread-a".to_string(),
+            source_project_slug: "proj".to_string(),
+        }));
+        assert!(matches!(
+            screen.update(&ctrl_key(KeyCode::Char('v')), &state),
+            Cmd::None
+        ));
+        assert_eq!(state.keyboard_move_snapshot().unwrap().message_id, 10);
+    }
+
+    #[test]
+    fn keyboard_move_uses_canonical_root_and_preserves_exact_destination_key() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        screen.results = vec![
+            test_message_entry(10, "", "Standalone message"),
+            test_message_entry(11, "  target:007  ", "Destination"),
+        ];
+        screen.update(&ctrl_key(KeyCode::Char('x')), &state);
+        assert_eq!(
+            state.keyboard_move_snapshot().unwrap().source_thread_id,
+            "10"
+        );
+        screen.cursor = 1;
+        let Cmd::Msg(MailScreenMsg::RethreadMessage(request)) =
+            screen.update(&ctrl_key(KeyCode::Char('v')), &state)
+        else {
+            panic!("standalone messages must be movable");
+        };
+        assert_eq!(request.source_thread_id, "10");
+        assert_eq!(request.target_thread_id, "  target:007  ");
+    }
+
+    #[test]
+    fn mouse_drop_other_project_is_invalid_even_with_different_thread_key() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        let mut target = test_message_entry(11, "thread-b", "Subject B");
+        target.project_slug = "other-project".to_string();
+        screen.results = vec![test_message_entry(10, "thread-a", "Subject A"), target];
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
+        screen.begin_pending_message_drag_for_result(0, 2, 4);
+        if let MessageDragState::Pending(pending) = &mut screen.message_drag {
+            pending.started_at = Instant::now()
+                .checked_sub(MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1))
+                .unwrap();
+        }
+        screen.update_active_message_drag(&state, 2, 5);
+        let snapshot = state.message_drag_snapshot().unwrap();
+        assert!(snapshot.invalid_hover);
+        assert!(!snapshot.hovered_is_valid);
+        assert!(matches!(screen.finish_message_drag(&state), Cmd::None));
+        assert!(state.message_drag_snapshot().is_none());
     }
 
     #[test]
@@ -8425,29 +8557,156 @@ first body
         assert!(block.contains("[sixel detected; using ASCII fallback preview"));
     }
 
-    #[test]
-    fn estimate_message_detail_lines_adds_image_headroom() {
-        let msg = MessageEntry {
-            id: -1,
-            subject: "Image detail".to_string(),
-            topic: None,
-            from_agent: "A".to_string(),
-            to_agents: "B".to_string(),
-            project_slug: "p".to_string(),
-            thread_id: String::new(),
-            timestamp_iso: "2026-02-06T12:00:00Z".to_string(),
-            timestamp_micros: 0,
-            body_md: "hello\n![img](./missing.png)".to_string(),
-            importance: "normal".to_string(),
-            ack_required: false,
-            show_project: false,
-        };
-        let baseline = 6 + 2 + msg.body_md.lines().count().max(1);
-        let estimate = estimate_message_detail_lines(&msg, 80);
-        assert!(
-            estimate >= baseline + 12,
-            "expected image headroom in estimate, baseline={baseline}, estimate={estimate}"
+    /// The rows of `area` in a drawn frame, without the blanks.
+    fn drawn_rows(frame: &Frame<'_>, area: Rect) -> Vec<String> {
+        buffer_to_text(&frame.buffer)
+            .lines()
+            .skip(usize::from(area.y))
+            .take(usize::from(area.height))
+            .map(|line| {
+                let row: String = line
+                    .chars()
+                    .skip(usize::from(area.x))
+                    .take(usize::from(area.width))
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                // The scroll bar ends every row.
+                row.trim_end_matches(['│', '█']).to_string()
+            })
+            .collect()
+    }
+
+    fn long_message() -> MessageEntry {
+        let mut msg = test_message_entry(7, "thread-a", "");
+        msg.subject = format!("{}SUBJECT-END", "a long subject ".repeat(8));
+        msg.to_agents = (0..12)
+            .map(|n| format!("GreenCastle{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        msg.body_md = format!(
+            "{}BODY-END\n\n![img](./missing.png)\n\nsee /data/projects/{}PATH-END and\n\nLAST",
+            "word ".repeat(300),
+            "folder/".repeat(20)
         );
+        msg
+    }
+
+    #[test]
+    fn every_line_of_a_message_can_be_scrolled_to() {
+        let msg = long_message();
+        for (width, height) in [(28, 12), (40, 20), (90, 40)] {
+            let area = Rect::new(3, 0, width, height);
+            let text_area = detail_panel_layout(area).0;
+            let visible = usize::from(text_area.height);
+            let cache = RefCell::new(None);
+            let (lines, marked) = message_detail_lines(&msg, text_area.width, &cache, None);
+            assert_eq!(marked, None);
+            for line in &lines {
+                assert!(line.width() <= usize::from(text_area.width), "{line:?}");
+            }
+
+            // Page by page through the panel; the last page overlaps the one before.
+            let mut seen = Vec::new();
+            for start in (0..lines.len()).step_by(visible) {
+                let scroll = Cell::new(start);
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(100, 40, &mut pool);
+                render_detail_panel(&mut frame, area, Some(&msg), &scroll, true, &cache, None);
+                seen.extend(
+                    drawn_rows(&frame, text_area)
+                        .into_iter()
+                        .skip(start - scroll.get()),
+                );
+            }
+            let seen = seen.concat();
+            for expected in [
+                msg.subject.as_str(),
+                msg.to_agents.as_str(),
+                "word word BODY-END",
+                "[Image unavailable: ./missing.png]",
+                "folder/folder/PATH-END",
+                "LAST",
+            ] {
+                let expected: String = expected.split_whitespace().collect();
+                assert!(
+                    seen.contains(&expected),
+                    "{width}x{height}: {expected}\n{seen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_scroll_keys_reach_the_end_of_a_long_message() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height) in [(80, 22), (120, 38), (160, 48)] {
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_dirty = false;
+            screen.results = vec![long_message()];
+            let picture = |screen: &MessageBrowserScreen| {
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                drawn_rows(&frame, screen.last_detail_area.get()).concat()
+            };
+            assert!(!picture(&screen).contains("LAST"), "{width}x{height}");
+            for _ in 0..300 {
+                let _ = screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('J'))), &state);
+            }
+            assert!(picture(&screen).contains("LAST"), "{width}x{height}");
+            let last = screen.detail_scroll.get();
+            assert_eq!(last, screen.detail_max_scroll());
+            let _ = screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('K'))), &state);
+            assert_eq!(screen.detail_scroll.get(), last - 1);
+        }
+    }
+
+    #[test]
+    fn the_selected_json_row_is_always_on_screen() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height) in [(80, 22), (120, 38), (160, 48)] {
+            let mut msg = test_message_entry(7, "thread-a", "numbers");
+            msg.body_md = serde_json::to_string(
+                &(0..40)
+                    .map(|n| (format!("key{n:02}"), n))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .expect("numbers");
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_dirty = false;
+            screen.results = vec![msg];
+            let picture = |screen: &MessageBrowserScreen| {
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                drawn_rows(&frame, screen.last_detail_area.get())
+            };
+            picture(&screen);
+            let _ = screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('J'))), &state);
+            let steps = std::iter::repeat_n('j', 42).chain(std::iter::repeat_n('k', 42));
+            for key in steps {
+                let _ = screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char(key))), &state);
+                let rows = picture(&screen);
+                let marked: Vec<_> = rows.iter().filter(|row| row.starts_with('▸')).collect();
+                let tree = screen.json_tree_state.borrow();
+                let selected: String = tree.rows()[tree.cursor()]
+                    .line
+                    .to_plain_text()
+                    .split_whitespace()
+                    .collect();
+                assert_eq!(
+                    marked,
+                    [&format!("▸{selected}")],
+                    "{width}x{height} row {}: {rows:#?}",
+                    tree.cursor()
+                );
+            }
+            let rows = picture(&screen);
+            assert!(
+                rows[0].contains("Detail") && rows[1].starts_with("From:"),
+                "on the first row the header shows again, below the title: {rows:#?}"
+            );
+        }
     }
 
     #[test]
@@ -8645,6 +8904,51 @@ first body
     }
 
     #[test]
+    fn every_list_width_shows_the_subject_and_tells_projects_apart() {
+        let entry = |id, project: &str| MessageEntry {
+            id,
+            subject: "please review the parser".to_string(),
+            topic: None,
+            from_agent: "BlueLake".to_string(),
+            to_agents: "GreenStone".to_string(),
+            project_slug: project.to_string(),
+            thread_id: format!("thread-{id}"),
+            timestamp_iso: "2026-02-06T12:34:56Z".to_string(),
+            timestamp_micros: 0,
+            body_md: String::new(),
+            importance: "normal".to_string(),
+            ack_required: false,
+            show_project: true,
+        };
+        let entries = [
+            entry(41, "data-projects-beads-rust"),
+            entry(42, "data-projects-frankentui"),
+        ];
+        // The list beside the message on screens of 80, 100, 120 and 160 columns.
+        for (width, shown) in [
+            (48, vec!["12:34 "]),
+            (60, vec!["12:34:56", "#41"]),
+            (72, vec!["12:34:56", "#41", "[…ds-rust]", "[…nkentui]"]),
+            (96, vec!["12:34:56", "#41", "[…ds-rust]", "[…nkentui]"]),
+        ] {
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = Frame::new(width, 2, &mut pool);
+            for (y, entry) in (0..).zip(&entries) {
+                entry.render(Rect::new(0, y, width, 1), &mut frame, false, 0);
+            }
+            let text = ftui_harness::buffer_to_text(&frame.buffer);
+            assert_eq!(
+                text.matches("please review").count(),
+                2,
+                "at {width}:\n{text}"
+            );
+            for part in shown.into_iter().chain(["BlueLake"]) {
+                assert!(text.contains(part), "{part} at {width}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
     fn render_detail_no_message_no_panic() {
         let mut pool = ftui::GraphemePool::new();
         let mut frame = Frame::new(80, 24, &mut pool);
@@ -8653,19 +8957,11 @@ first body
             &mut frame,
             Rect::new(40, 0, 40, 20),
             None,
-            0,
+            &Cell::new(0),
             true,
             &cache,
-            DetailViewMode::Markdown,
             None,
-            0,
         );
-    }
-
-    #[test]
-    fn estimate_wrapped_line_count_accounts_for_soft_wrap() {
-        let lines = vec![Line::raw("123456789"), Line::raw("x")];
-        assert_eq!(estimate_wrapped_line_count(&lines, 4), 4);
     }
 
     #[test]
@@ -8693,12 +8989,10 @@ first body
             &mut frame,
             Rect::new(40, 0, 40, 20),
             Some(&msg),
-            0,
+            &Cell::new(0),
             true,
             &cache,
-            DetailViewMode::Markdown,
             None,
-            0,
         );
         let text = buffer_to_text(&frame.buffer);
         assert!(
@@ -8734,12 +9028,10 @@ first body
             &mut frame,
             Rect::new(40, 0, 40, 20),
             Some(&msg),
-            10,
+            &Cell::new(10),
             true,
             &cache,
-            DetailViewMode::Markdown,
             None,
-            0,
         );
     }
 
@@ -8767,12 +9059,10 @@ first body
             &mut frame,
             Rect::new(40, 0, 40, 20),
             Some(&msg),
-            0,
+            &Cell::new(0),
             true,
             &cache,
-            DetailViewMode::Markdown,
             None,
-            0,
         );
     }
 
@@ -8906,7 +9196,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.focus = Focus::SearchBar;
         screen.search_input.set_focused(true);
-        screen.debounce_remaining = 5;
+        screen.search_debounce.defer_for(Duration::from_secs(5));
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
 
         let enter = Event::Key(ftui::KeyEvent::new(KeyCode::Enter));
@@ -8914,7 +9204,70 @@ first body
 
         assert!(matches!(screen.focus, Focus::ResultList));
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
+    }
+
+    #[test]
+    fn typed_message_search_coalesces_input_and_returns_to_idle_after_results() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        assert!(state.push_event(MailEvent::message_received(
+            101,
+            "BlueLake",
+            vec!["RedFox".to_string()],
+            "needle in the inbox",
+            "thread-1",
+            "project",
+            "body",
+        )));
+        let mut screen = MessageBrowserScreen::new();
+        screen.focus = Focus::SearchBar;
+        screen.search_input.set_focused(true);
+        screen.search_dirty = false;
+        // Exercise the actual live-event search, with no database admission.
+        screen.db_conn_attempted = true;
+        assert!(!screen.prefers_fast_tick(&state));
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('n'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
+        screen.tick(100_000, &state);
+        assert!(screen.results.is_empty());
+        assert_eq!(screen.last_search, "");
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('e'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now());
+        screen.tick(100_001, &state);
+        assert_eq!(screen.last_search, "ne");
+        assert_eq!(screen.results.len(), 1);
+        assert_eq!(screen.results[0].id, 101);
+        assert!(!screen.search_dirty);
+        assert!(!screen.prefers_fast_tick(&state));
+        let generation = screen.results_generation;
+        screen.tick(100_002, &state);
+        assert_eq!(screen.results_generation, generation);
+    }
+
+    #[test]
+    fn background_message_refresh_preserves_pending_input_deadline() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (query, method) in [("needle", SearchMethod::Live), ("", SearchMethod::None)] {
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_input.set_value(query);
+            screen.search_method = method;
+            screen.search_dirty = true;
+            screen.db_conn_attempted = true;
+            screen.last_refresh = None;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            screen.search_debounce.deadline = Some(deadline);
+
+            screen.tick(1, &state);
+
+            assert!(screen.search_dirty);
+            assert!(screen.db_conn_attempted);
+            assert_eq!(screen.search_debounce.deadline, Some(deadline));
+            assert!(screen.results.is_empty());
+        }
     }
 
     // ── Deep-link routing ───────────────────────────────────────────
@@ -8990,10 +9343,102 @@ first body
     }
 
     #[test]
+    fn a_followed_link_selects_its_message_even_when_it_is_older_than_the_list() {
+        let conn = DbConn::open_memory().expect("open memory sqlite");
+        for sql in [
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT)",
+            "INSERT INTO projects (id, slug) VALUES (7, 'proj')",
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, subject TEXT, topic TEXT, body_md TEXT,
+                thread_id TEXT, importance TEXT, ack_required INTEGER, created_ts INTEGER,
+                sender_id INTEGER, project_id INTEGER, recipients_json TEXT
+            )",
+        ] {
+            conn.execute_raw(sql).expect("create mailbox");
+        }
+        for id in 1..=PAGE_SIZE + 10 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, subject, body_md, thread_id, importance, \
+                 ack_required, created_ts, sender_id, project_id, recipients_json) \
+                 VALUES ({id}, 'subject {id}', 'b', 't', 'normal', 0, {id}, 1, 7, \
+                 '{{\"to\":[],\"cc\":[],\"bcc\":[]}}')"
+            ))
+            .expect("seed message");
+        }
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.db_conn = Some(conn);
+        let selected = |screen: &MessageBrowserScreen| screen.results[screen.cursor].id;
+
+        // Nothing is read yet, and message 3 is older than the newest page. The
+        // app asks, ticks the screen and asks again.
+        for id in [55, 3] {
+            let link = DeepLinkTarget::MessageById(id);
+            assert!(!screen.receive_deep_link(&link), "{id}");
+            screen.tick(0, &state);
+            assert!(screen.receive_deep_link(&link), "{id}");
+            assert_eq!(selected(&screen), id);
+            // It stays when the list is read again.
+            screen.execute_search(&state);
+            assert_eq!(selected(&screen), id);
+            screen.results.clear();
+            screen.cursor = 0;
+        }
+
+        // A message that does not exist is not found, and is forgotten.
+        let link = DeepLinkTarget::MessageById(999);
+        assert!(!screen.receive_deep_link(&link));
+        screen.tick(0, &state);
+        assert!(!screen.receive_deep_link(&link));
+        screen.execute_search(&state);
+        assert!(screen.linked_message.is_none());
+        assert_eq!(screen.results.len(), PAGE_SIZE);
+    }
+
+    #[test]
     fn receive_deep_link_unknown_is_ignored() {
         let mut screen = MessageBrowserScreen::new();
         let handled = screen.receive_deep_link(&DeepLinkTarget::ThreadById("x".to_string()));
         assert!(!handled);
+    }
+
+    #[test]
+    fn a_link_opens_the_form_in_the_project_of_its_agent() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut screen = MessageBrowserScreen::new();
+        mailbox.tick_until(&mut screen, "the messages", |screen| {
+            !screen.results.is_empty()
+        });
+        for (row, name, project, agents) in [
+            // The newest message is of the station, the oldest of the harbour.
+            (
+                0,
+                "BlueLake@harbour",
+                "harbour",
+                vec!["BlueLake", "GoldFox"],
+            ),
+            (2, "RedStone@station", "station", vec!["RedStone"]),
+            (2, "BlueLake", "harbour", vec!["BlueLake", "GoldFox"]),
+        ] {
+            screen.cursor = row;
+            let link = DeepLinkTarget::scoped(DeepLinkTarget::ComposeToAgent, name);
+            assert!(screen.receive_deep_link(&link));
+            let form = screen.compose_form.take().expect("compose form");
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = Frame::new(80, 24, &mut pool);
+            render_compose_modal(&mut frame, Rect::new(0, 0, 80, 24), &form);
+            let drawn = ftui_harness::buffer_to_text(&frame.buffer);
+            assert!(
+                drawn.contains(&format!("To* · project {project}")),
+                "{drawn}"
+            );
+            assert_eq!(form.project_slug, project, "{name}");
+            let mut available = form.available_agents.clone();
+            available.sort_unstable();
+            assert_eq!(available, agents);
+            assert_eq!(form.to_input.value(), name.split('@').next().unwrap());
+        }
     }
 
     #[test]
@@ -9166,9 +9611,9 @@ first body
         let mut screen = MessageBrowserScreen::new();
         let (stale_dir, _stale_config, stale_conn) = compose_lifecycle_fixture();
         screen.db_conn = Some(stale_conn);
-        screen._db_snapshot_dir = Some(crate::SnapshotDirGuard {
+        screen._db_snapshot_dir = Some(std::sync::Arc::new(crate::SnapshotDirGuard {
             path: stale_dir.keep(),
-        });
+        }));
         let mut form = ComposeFormState::new(
             "proj".into(),
             Some("BlueLake".into()),
@@ -9543,6 +9988,71 @@ first body
         .unwrap()
     }
 
+    fn assert_no_compose_sender(conn: &DbConn) {
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM agents WHERE name = ? COLLATE NOCASE",
+                &[Value::Text(COMPOSE_SENDER_NAME.to_string())],
+            )
+            .unwrap();
+        assert!(rows.is_empty(), "failed publication left an active sender");
+    }
+
+    #[test]
+    fn ensure_compose_sender_refuses_invalid_git_metadata_before_insert() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let git = config.storage_root.join(".git");
+        std::fs::write(&git, b"invalid metadata\n").unwrap();
+        let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+        assert!(error.contains("prepare compose sender archive"), "{error}");
+        assert_eq!(std::fs::read(git).unwrap(), b"invalid metadata\n");
+        assert_no_compose_sender(&conn);
+    }
+
+    #[test]
+    fn ensure_compose_sender_cannot_bypass_archived_deregistration_on_retry() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let repo = git2::Repository::init(&config.storage_root).unwrap();
+        let relative = Path::new("projects/proj/agents/HumanOverseer/profile.json");
+        let bytes = br#"{"name":"HumanOverseer","deregistered_at":"2026-01-01T00:00:00Z"}"#;
+        commit_compose_profile_fixture(&repo, relative, bytes);
+        for _ in 0..2 {
+            let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+            assert!(error.contains("permanent deregistration"), "{error}");
+            assert_no_compose_sender(&conn);
+            assert_eq!(
+                std::fs::read(config.storage_root.join(relative)).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_compose_sender_rolls_back_busy_publication_and_retries_cleanly() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let archive = mcp_agent_mail_storage::ensure_archive(&config, "proj").unwrap();
+        let mut lock = mcp_agent_mail_storage::FileLock::new(archive.lock_path);
+        lock.acquire().unwrap();
+        let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+        assert!(error.contains("Cannot publish compose sender"), "{error}");
+        assert_no_compose_sender(&conn);
+        lock.release().unwrap();
+        MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap();
+        mcp_agent_mail_storage::flush_async_commits();
+        assert!(
+            archive
+                .root
+                .join("agents/HumanOverseer/profile.json")
+                .is_file()
+        );
+        assert_eq!(
+            conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn compose_sender_heartbeat_preserves_committed_profile_and_refuses_inactive_identity() {
         let (_dir, config, conn) = compose_lifecycle_fixture();
@@ -9799,7 +10309,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.db_conn = Some(conn);
 
-        screen.open_compose_modal(None, None);
+        screen.open_compose_modal(None, None, None);
 
         let form = screen.compose_form.expect("compose form");
         assert_eq!(form.project_slug, "[unknown-project-77]");
@@ -9813,7 +10323,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.db_conn_attempted = true;
 
-        screen.open_compose_modal(Some(&state), None);
+        screen.open_compose_modal(Some(&state), None, None);
 
         let form = screen.compose_form.expect("compose form");
         assert_eq!(
@@ -9900,7 +10410,7 @@ first body
         assert_eq!(screen.preset_index, 4);
         assert_eq!(screen.search_input.value(), "error");
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
     }
 
     #[test]
@@ -10074,7 +10584,7 @@ first body
         assert_eq!(screen.search_input.value(), "urgent ack");
         assert_eq!(screen.preset_index, 3);
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
         match &screen.inbox_mode {
             InboxMode::Local(project) => assert_eq!(project, "proj-alpha"),
             InboxMode::Global => panic!("expected local mode from preset"),
@@ -10144,6 +10654,29 @@ first body
         let _ = SearchMethod::Live;
         let _ = SearchMethod::Recent;
         let _ = SearchMethod::Unified;
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_message_when_new_mail_arrives() {
+        let mail = |ids: &[i64]| -> Vec<MessageEntry> {
+            ids.iter()
+                .map(|&id| test_message_entry(id, "thread", "Subject"))
+                .collect()
+        };
+        let mut screen = MessageBrowserScreen::new();
+        screen.replace_results(mail(&[9, 8, 7]));
+        screen.cursor = 1;
+        screen.detail_scroll.set(4);
+        screen.replace_results(mail(&[11, 10, 9, 8, 7]));
+        assert_eq!(screen.results[screen.cursor].id, 8);
+        assert_eq!(screen.detail_scroll.get(), 4, "still reading it");
+
+        // Without that message the cursor stays inside the list.
+        screen.replace_results(mail(&[11, 10]));
+        assert_eq!(screen.cursor, 1);
+        assert_eq!(screen.detail_scroll.get(), 0);
+        screen.replace_results(Vec::new());
+        assert_eq!(screen.cursor, 0);
     }
 
     #[test]
@@ -10370,6 +10903,10 @@ first body
         assert_ne!(form.suggestions, [] as [String; 0]);
         assert!(form.apply_suggestion());
         assert_eq!(form.to_input.value(), "BlueLake");
+        // The next keystroke continues after the accepted name.
+        form.to_input
+            .handle_event(&Event::Key(ftui::KeyEvent::new(KeyCode::Char(','))));
+        assert_eq!(form.to_input.value(), "BlueLake,");
     }
 
     // ── truncate_str UTF-8 safety ────────────────────────────────────
@@ -10731,7 +11268,7 @@ first body
         screen.tick(1, &state);
 
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
         assert!(!screen.db_conn_attempted);
     }
 
@@ -11474,9 +12011,9 @@ first body
                 "recovered receipt source test",
             );
             let snapshot = tempfile::tempdir().expect("receipt snapshot provenance");
-            screen._db_snapshot_dir = Some(crate::SnapshotDirGuard {
+            screen._db_snapshot_dir = Some(std::sync::Arc::new(crate::SnapshotDirGuard {
                 path: snapshot.keep(),
-            });
+            }));
             let (status, _, text) =
                 complete_message_action(&mut screen, &format!("acknowledge:{id}"));
             assert_eq!(status, "error", "{text}");

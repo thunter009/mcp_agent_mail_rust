@@ -10,7 +10,9 @@
 mod archive;
 mod archive_batch_write_schema;
 mod atc_retention_soak;
+mod embedded_mailbox;
 mod fsync_matrix;
+mod host_authority_fencing;
 mod libgit2_index_race_immunity;
 mod stress_pipeline;
 mod stress_pipeline_known_bad_git;

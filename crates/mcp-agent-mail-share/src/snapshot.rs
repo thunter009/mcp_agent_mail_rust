@@ -1438,8 +1438,8 @@ pub struct SnapshotOptions<'a> {
     pub purpose: SnapshotPurpose,
     /// Existing caller-owned directory outside snapshot staging and published
     /// payloads. Unique metadata-only children are retained with mode 0700 on
-    /// Unix. `None` uses the process temp root only if outside the snapshot
-    /// directory; its lifetime remains controlled by that root's owner.
+    /// Unix. `None` uses the directory that holds the snapshot directory; its
+    /// lifetime remains controlled by that directory's owner.
     /// Retirement uses same-filesystem rename and propagates cross-device
     /// errors; it never substitutes copy-and-delete.
     pub namespace_retention_root: Option<&'a Path>,
@@ -1690,7 +1690,7 @@ fn create_full_archive_snapshot(
         match source_profile {
             SnapshotSourceProfile::Runtime => {
                 open_guarded_read_only_franken_existing_file(&source, "full archive snapshot")
-                    .map(GuardedReadOnlyConn::Franken)
+                    .map(GuardedReadOnlyConn::franken)
             }
             SnapshotSourceProfile::CanonicalExport => {
                 open_guarded_read_only_canonical_sqlite_file(&source, "full archive snapshot")
@@ -1836,6 +1836,7 @@ fn full_archive_context(path: &Path) -> Result<SnapshotContext, ShareError> {
         // No viewer index was built. Any existing runtime FTS schema is still
         // preserved verbatim as part of the full database image.
         fts_enabled: false,
+        attachment_sources: crate::bundle::AttachmentSources::new(),
     })
 }
 
@@ -1855,7 +1856,10 @@ fn finish_snapshot_context(
     let all_project_paths = if project_filters.is_empty() {
         Vec::new()
     } else {
-        crate::scope::project_paths_before_scope(snapshot_path)?
+        crate::scope::snapshot_projects(snapshot_path)?
+            .into_iter()
+            .map(|project| (project.slug, project.human_key))
+            .collect()
     };
     let mut scope = crate::apply_project_scope(snapshot_path, project_filters)?;
     phase_observer(SnapshotPhaseEvent::Finished(SnapshotPhase::Filter));
@@ -1869,8 +1873,12 @@ fn finish_snapshot_context(
         scrub_summary.secrets_replaced += removed;
         clear_published_archive_metadata(snapshot_path)?;
     }
+    let mut attachment_sources = crate::bundle::AttachmentSources::new();
     if !matches!(scrub_preset, crate::ScrubPreset::Archive) {
-        crate::scrub::redact_scope_project_human_keys(&mut scope);
+        crate::scrub::publish_scope_projects(snapshot_path, &mut scope)?;
+        if purpose == SnapshotPurpose::Publish {
+            attachment_sources = crate::bundle::publish_attachment_paths(snapshot_path)?;
+        }
     }
     phase_observer(SnapshotPhaseEvent::Finished(SnapshotPhase::Scrub));
     phase_observer(SnapshotPhaseEvent::Started(SnapshotPhase::Finalize));
@@ -1903,6 +1911,7 @@ fn finish_snapshot_context(
         scope,
         scrub_summary,
         fts_enabled,
+        attachment_sources,
     })
 }
 
@@ -1948,6 +1957,9 @@ pub struct SnapshotContext {
     pub scope: crate::scope::ProjectScopeResult,
     pub scrub_summary: crate::scrub::ScrubSummary,
     pub fts_enabled: bool,
+    /// The files behind attachments whose path in the snapshot was shortened
+    /// for publication. They are never written to the snapshot or the bundle.
+    pub attachment_sources: crate::bundle::AttachmentSources,
 }
 
 #[cfg(test)]
@@ -5232,14 +5244,18 @@ mod tests {
              created_ts TEXT DEFAULT '', updated_ts TEXT DEFAULT '', expires_ts TEXT)",
         )
         .unwrap();
-        conn.execute_raw("INSERT INTO projects VALUES (1, 'myproj', '/test/proj', '')")
-            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects VALUES \
+             (1, 'home-alice-clients-myproj', '/home/alice/clients/myproj', '')",
+        )
+        .unwrap();
         conn.execute_raw(
             "INSERT INTO agents VALUES (1, 1, 'Alice', 'claude-code', 'opus', 'testing', '', '', 'auto', 'auto')",
         ).unwrap();
         conn.execute_raw(
-            "INSERT INTO messages VALUES (1, 1, 1, 'T1', 'Hello', 'Body text with api_key=SECRET123', \
-             'normal', 0, '2026-01-01', '[{\"type\":\"file\",\"path\":\"test.txt\",\"media_type\":\"text/plain\"}]')",
+            "INSERT INTO messages VALUES (1, 1, 1, 'T1', 'Hello', \
+             'Body text for home-alice-clients-myproj with api_key=SECRET123', 'normal', 0, '2026-01-01', \
+             '[{\"type\":\"file\",\"path\":\"projects/home-alice-clients-myproj/attachments/test.txt\",\"media_type\":\"text/plain\",\"metadata\":{\"path\":\"projects/home-alice-clients-myproj/draft.txt\"}}]')",
         ).unwrap();
         conn.execute_raw("INSERT INTO message_recipients VALUES (1, 1, 'to', NULL, NULL)")
             .unwrap();
@@ -5247,8 +5263,9 @@ mod tests {
 
         // Create an attachment file
         let storage = dir.path().join("storage");
-        std::fs::create_dir_all(&storage).unwrap();
-        std::fs::write(storage.join("test.txt"), b"attachment content").unwrap();
+        let attachments = storage.join("projects/home-alice-clients-myproj/attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::write(attachments.join("test.txt"), b"attachment content").unwrap();
 
         let snapshot = dir.path().join("snapshot.sqlite3");
         let context = create_snapshot_context(
@@ -5266,6 +5283,14 @@ mod tests {
             "[project path redacted: myproj]"
         );
         assert!(context.scrub_summary.secrets_replaced >= 0);
+        // Static pages are rendered from this file, and a bundle ships it with
+        // its unused bytes. The bundle below still finds the attachment.
+        let bytes = std::fs::read(&snapshot).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("home-alice"));
+        assert_eq!(
+            context.attachment_sources.get(&(1, 0)).map(String::as_str),
+            Some("projects/home-alice-clients-myproj/attachments/test.txt")
+        );
 
         let output = dir.path().join("bundle");
         let export = crate::export_bundle_from_snapshot_context(
@@ -5296,6 +5321,33 @@ mod tests {
         assert!(output.join("index.html").exists());
         assert!(output.join("_headers").exists());
         assert!(output.join(".nojekyll").exists());
+
+        // No file or file name spells out the project's parent directories.
+        let mut unread = vec![output.clone()];
+        let mut files = 0;
+        while let Some(path) = unread.pop() {
+            assert!(
+                !path
+                    .strip_prefix(&output)
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("alice")
+            );
+            if path.is_dir() {
+                unread.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+                continue;
+            }
+            files += 1;
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("home-alice"), "{}", path.display());
+            assert!(!text.contains("home/alice"), "{}", path.display());
+        }
+        assert!(files > 10, "{files} files read");
 
         // 13. Verify manifest.json is valid JSON with sorted keys
         let manifest_text = std::fs::read_to_string(output.join("manifest.json")).unwrap();

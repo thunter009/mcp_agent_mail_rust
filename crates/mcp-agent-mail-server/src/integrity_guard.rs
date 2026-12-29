@@ -847,11 +847,22 @@ fn run_automatic_backup(
     storage_root: &Path,
     schedule: &mut AutomaticBackupSchedule,
 ) -> bool {
+    run_automatic_backup_under(
+        pool,
+        PeriodicBackupPolicy::new(
+            storage_root,
+            crate::backup_rotation::resolved_keep_per_kind(),
+        ),
+        schedule,
+    )
+}
+
+fn run_automatic_backup_under(
+    pool: &DbPool,
+    retention: PeriodicBackupPolicy<'_>,
+    schedule: &mut AutomaticBackupSchedule,
+) -> bool {
     let primary = Path::new(pool.sqlite_path());
-    let retention = PeriodicBackupPolicy::new(
-        storage_root,
-        crate::backup_rotation::resolved_keep_per_kind(),
-    );
     run_admitted_backup_with(
         primary,
         schedule,
@@ -1209,15 +1220,55 @@ where
     }
     // Non-Unix platforms retain the existing admission path; memory-backed
     // fixtures never create a journal or a control path on disk.
-    run_automatic_backup_with(schedule, clock, |kind| {
-        backup_budget::with_admission(primary, |admission| {
-            if let Some(policy) = retention {
-                prepare_periodic_publication(primary, policy, admission)
-                    .map_err(|error| error.to_string())?;
+    run_automatic_backup_attempt_with(schedule, clock, |kind| match backup_budget::with_admission(
+        primary,
+        |admission| {
+            if let Some(policy) = retention
+                && let Err(error) = prepare_periodic_publication(primary, policy, admission)
+            {
+                return if crate::backup_rotation::rotation_work_deferred(&error) {
+                    Ok(AutomaticBackupAttempt::RetentionDeferred(error.to_string()))
+                } else {
+                    Err(error.to_string())
+                };
             }
-            produce(kind, &mut || Ok(()), admission)
-        })
+            produce(kind, &mut || Ok(()), admission).map(|published| {
+                if published {
+                    AutomaticBackupAttempt::Published
+                } else {
+                    AutomaticBackupAttempt::Skipped
+                }
+            })
+        },
+    ) {
+        Ok(attempt) => attempt,
+        Err(error) => AutomaticBackupAttempt::Failed(error),
     })
+}
+
+enum AutomaticBackupAttempt {
+    Published,
+    Skipped,
+    RetentionDeferred(String),
+    Failed(String),
+}
+
+impl AutomaticBackupAttempt {
+    const fn completion(&self) -> BackupCompletion {
+        match self {
+            Self::Published => BackupCompletion::Published,
+            Self::Skipped => BackupCompletion::Skipped,
+            Self::RetentionDeferred(_) => BackupCompletion::RetentionDeferred,
+            Self::Failed(_) => BackupCompletion::Failed,
+        }
+    }
+}
+
+#[cfg(unix)]
+enum PeriodicPreparation {
+    Ready { repair_required: bool },
+    RetentionDeferred(String),
+    Failed(String),
 }
 
 /// Complete one admitted attempt while its caller retains parent admission.
@@ -1240,71 +1291,96 @@ where
     ) -> Result<bool, String>,
     C: Fn() -> Instant,
 {
-    let ready = admission.revalidate_for(primary).map_err(|error| error.to_string()).and_then(|()| retention.map_or(Ok(false), |policy| {
-        match prepare_periodic_publication(primary, policy, Some(admission)) {
-            Ok(()) => lease
-                .clear_retention_repair_after_admission()
-                .map(|()| false)
-                .map_err(|error| error.to_string()),
-            Err(error)
-                if crate::backup_rotation::periodic_reclamation_enabled()
-                    && crate::backup_rotation::periodic_publication_budget_exhausted(&error) =>
-            {
-                if lease.retention_repair_spent() {
-                    tracing::warn!(
-                        path = %primary.display(),
-                        %error,
-                        "automatic backups have stopped: retention cannot delete enough old backups to make room, so no new backup is taken until it can; existing backups are kept"
-                    );
+    let preparation = match admission.revalidate_for(primary) {
+        Err(error) => PeriodicPreparation::Failed(error.to_string()),
+        Ok(()) => retention.map_or(
+            PeriodicPreparation::Ready {
+                repair_required: false,
+            },
+            |policy| match prepare_periodic_publication(primary, policy, Some(admission)) {
+                Ok(()) => match lease.clear_retention_repair_after_admission() {
+                    Ok(()) => PeriodicPreparation::Ready {
+                        repair_required: false,
+                    },
+                    Err(error) => PeriodicPreparation::Failed(error.to_string()),
+                },
+                Err(error)
+                    if crate::backup_rotation::periodic_reclamation_enabled()
+                        && crate::backup_rotation::periodic_publication_budget_exhausted(
+                            &error,
+                        ) =>
+                {
+                    if lease.retention_repair_spent() {
+                        tracing::warn!(
+                            path = %primary.display(),
+                            %error,
+                            "automatic backups have stopped: retention cannot delete enough old backups to make room, so no new backup is taken until it can; existing backups are kept"
+                        );
+                    }
+                    match lease.prepare_retention_repair() {
+                        Ok(()) => {
+                            tracing::warn!(
+                                path = %primary.display(),
+                                %error,
+                                "automatic retention is over budget; one verified repair export may reserve the durable allowance after snapshot admission and live verification"
+                            );
+                            PeriodicPreparation::Ready {
+                                repair_required: true,
+                            }
+                        }
+                        Err(error) => PeriodicPreparation::Failed(error.to_string()),
+                    }
                 }
-                lease
-                    .prepare_retention_repair()
-                    .map_err(|error| error.to_string())?;
-                tracing::warn!(
-                    path = %primary.display(),
-                    %error,
-                    "automatic retention is over budget; one verified repair export may reserve the durable allowance after snapshot admission and live verification"
-                );
-                Ok(true)
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }));
+                Err(error) if crate::backup_rotation::rotation_work_deferred(&error) => {
+                    PeriodicPreparation::RetentionDeferred(error.to_string())
+                }
+                Err(error) => PeriodicPreparation::Failed(error.to_string()),
+            },
+        ),
+    };
     if lease.kind() == BackupKind::Verified {
         schedule.request_verified();
     }
-    run_automatic_backup_with(schedule, &clock, |kind| {
-        let result = ready.and_then(|repair_required| {
-            let mut called = false;
-            produce(
-                kind,
-                &mut || {
-                    if called {
-                        return Err("automatic export admission was already consumed".to_string());
-                    }
-                    called = true;
-                    admission
-                        .revalidate_for(primary)
-                        .map_err(|error| error.to_string())?;
-                    if repair_required {
-                        lease
-                            .reserve_retention_repair()
+    run_automatic_backup_attempt_with(schedule, &clock, |kind| {
+        let attempt = match preparation {
+            PeriodicPreparation::Ready { repair_required } => {
+                let mut called = false;
+                match produce(
+                    kind,
+                    &mut || {
+                        if called {
+                            return Err(
+                                "automatic export admission was already consumed".to_string()
+                            );
+                        }
+                        called = true;
+                        admission
+                            .revalidate_for(primary)
                             .map_err(|error| error.to_string())?;
-                    }
-                    Ok(())
-                },
-                Some(admission),
-            )
-        });
+                        if repair_required {
+                            lease
+                                .reserve_retention_repair()
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(())
+                    },
+                    Some(admission),
+                ) {
+                    Ok(true) => AutomaticBackupAttempt::Published,
+                    Ok(false) => AutomaticBackupAttempt::Skipped,
+                    Err(error) => AutomaticBackupAttempt::Failed(error),
+                }
+            }
+            PeriodicPreparation::RetentionDeferred(detail) => {
+                AutomaticBackupAttempt::RetentionDeferred(detail)
+            }
+            PeriodicPreparation::Failed(error) => AutomaticBackupAttempt::Failed(error),
+        };
         // Replenish the repair allowance only at the next attempt's ordinary
         // admission above. Post-producer cleanup may have completed an unlink
         // but failed its durability check: a smaller inventory does not erase
         // that receipt, and completion alone must not replenish the allowance.
-        let completion = match &result {
-            Ok(true) => BackupCompletion::Published,
-            Ok(false) => BackupCompletion::Skipped,
-            Err(_) => BackupCompletion::Failed,
-        };
+        let completion = attempt.completion();
         if let Err(error) = lease.finish(completion) {
             // A torn update retains the preceding synced intent. Keep the
             // producer's actual result and its fresh-verification requirement.
@@ -1313,7 +1389,7 @@ where
                 "integrity guard: automatic backup completion journal update failed; subsequent admission remains conservative"
             );
         }
-        result
+        attempt
     })
 }
 
@@ -1330,6 +1406,22 @@ where
     F: FnOnce(BackupKind) -> Result<bool, String>,
     C: Fn() -> Instant,
 {
+    run_automatic_backup_attempt_with(schedule, clock, |kind| match produce(kind) {
+        Ok(true) => AutomaticBackupAttempt::Published,
+        Ok(false) => AutomaticBackupAttempt::Skipped,
+        Err(error) => AutomaticBackupAttempt::Failed(error),
+    })
+}
+
+fn run_automatic_backup_attempt_with<F, C>(
+    schedule: &mut AutomaticBackupSchedule,
+    clock: C,
+    produce: F,
+) -> bool
+where
+    F: FnOnce(BackupKind) -> AutomaticBackupAttempt,
+    C: Fn() -> Instant,
+{
     let Some(kind) = schedule.next_attempt(clock()) else {
         tracing::debug!(
             retry_after_secs = schedule.retry_remaining(clock()).as_secs(),
@@ -1338,30 +1430,33 @@ where
         );
         return true;
     };
-    let result = produce(kind);
-    let completion = match &result {
-        Ok(true) => BackupCompletion::Published,
-        Ok(false) => BackupCompletion::Skipped,
-        Err(_) => BackupCompletion::Failed,
-    };
+    let attempt = produce(kind);
+    let completion = attempt.completion();
     let completed_at = clock();
     schedule.complete(kind, completion, completed_at);
-    match result {
-        Err(error) => tracing::warn!(
+    match attempt {
+        AutomaticBackupAttempt::Failed(error) => tracing::warn!(
             ?kind,
             %error,
             consecutive_failures = schedule.consecutive_failures(),
             retry_after_secs = schedule.retry_remaining(completed_at).as_secs(),
             "integrity guard: automatic backup failed; preserving evidence and backing off both backup routes"
         ),
-        Ok(false) if kind == BackupKind::Verified => {
+        AutomaticBackupAttempt::RetentionDeferred(detail) => tracing::info!(
+            ?kind,
+            %detail,
+            consecutive_failures = schedule.consecutive_failures(),
+            retry_after_secs = schedule.retry_remaining(completed_at).as_secs(),
+            "integrity guard: automatic backup deferred while bounded retention completes; retrying on short bounded pacing"
+        ),
+        AutomaticBackupAttempt::Skipped if kind == BackupKind::Verified => {
             tracing::warn!(
                 retry_after_secs = schedule.retry_remaining(completed_at).as_secs(),
                 "integrity guard: verified snapshot was not published; retaining pending request and requiring fresh full evidence"
             );
             return false;
         }
-        Ok(_) => {}
+        AutomaticBackupAttempt::Published | AutomaticBackupAttempt::Skipped => {}
     }
     true
 }
@@ -1459,6 +1554,41 @@ fn maintenance_task_due(interval_secs: u64, last: Option<Instant>, now: Instant)
     last.map_or(true, |last| {
         now.saturating_duration_since(last) >= Duration::from_secs(interval_secs)
     })
+}
+
+fn run_atc_age_maintenance(pool: &DbPool) {
+    let started = Instant::now();
+    let metrics = mcp_agent_mail_core::global_metrics();
+    let result =
+        mcp_agent_mail_db::atc_queries::sweep_experience_age(pool, mcp_agent_mail_db::now_micros());
+    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    metrics.db.maintenance_duration_us.record(elapsed);
+    let Ok(report) = result else {
+        metrics.db.maintenance_failures_total.inc();
+        metrics.atc.record_derivation_error("retention_age");
+        metrics.atc.record_sweep("retention_age_failed", elapsed, 0);
+        tracing::warn!("ATC age sweep failed; retrying on the next maintenance interval");
+        return;
+    };
+    metrics
+        .atc
+        .record_sweep("retention_age", elapsed, report.expired);
+    if report.held > 0 {
+        tracing::warn!(
+            held = report.held,
+            "ATC age sweep retained rows without a verifiable summary"
+        );
+    }
+    if report != mcp_agent_mail_db::atc_queries::ExperienceAgeSweep::default() {
+        tracing::info!(
+            expired = report.expired,
+            summarized = report.summarized,
+            compacted = report.compacted,
+            stale_open = report.stale_open,
+            more = report.more,
+            "ATC age sweep committed"
+        );
+    }
 }
 
 /// Run one maintenance op, timing it and recording per-op metrics.
@@ -1570,18 +1700,15 @@ fn run_db_maintenance_cycle(
         *last_vacuum = Some(now);
     }
 
-    // br-bvq1x.11.6: enforce the hard ATC experience-ledger row ceiling so the
-    // raw `atc_experiences` table cannot grow unbounded (the ts2 killer: 859K
-    // rows / 3.36 GB corrupted SQLite). Reuses the shared maintenance duration /
-    // failure metrics; evictions are logged at info so operators see the bound
-    // working. Open rows and rollups are preserved by the eviction itself.
-    if config.atc_experience_max_rows > 0
-        && maintenance_task_due(
-            config.atc_retention_sweep_interval_secs,
-            *last_atc_retention,
-            now,
-        )
-    {
+    // Age applies even below the cap or with the count limit disabled.
+    // Separate transactions ensure a failed age pass cannot disable the
+    // emergency ceiling (or vice versa).
+    if maintenance_task_due(
+        config.atc_retention_sweep_interval_secs,
+        *last_atc_retention,
+        now,
+    ) {
+        run_atc_age_maintenance(pool);
         let started = Instant::now();
         match mcp_agent_mail_db::atc_queries::enforce_experience_row_ceiling(
             pool,
@@ -1595,7 +1722,7 @@ fn run_db_maintenance_cycle(
                         evicted,
                         max_rows = config.atc_experience_max_rows,
                         elapsed_us,
-                        "atc experience-ceiling sweep evicted oldest terminal rows"
+                        "ATC experience ceiling evicted rows"
                     );
                 }
             }
@@ -1782,6 +1909,19 @@ fn handle_integrity_error_with_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lower-case hex of a digest: sha2 0.11 output does not implement
+    /// `LowerHex`.
+    #[cfg(target_os = "linux")]
+    fn lower_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes
+            .iter()
+            .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
 
     fn exercise_startup_skip(maintenance: bool) {
         // The actual worker, integrity evidence and maintenance counters are
@@ -2174,6 +2314,18 @@ mod tests {
         assert_eq!(schedule.next_attempt(now), Some(BackupKind::Proactive));
     }
 
+    /// The default policy, but with time to finish a whole pass. Every deletion
+    /// looks for readers in all processes, so how far a pass gets in its usual
+    /// second depends on the machine.
+    #[cfg(unix)]
+    const fn unhurried(root: &Path) -> PeriodicBackupPolicy<'_> {
+        PeriodicBackupPolicy {
+            storage_root: root,
+            keep: 3,
+            rotation_budget: Duration::from_secs(3600),
+        }
+    }
+
     #[cfg(unix)]
     fn isolated_default_retention_child() -> bool {
         const CHILD: &str = "AM_TEST_DEFAULT_RETENTION_CHILD";
@@ -2200,6 +2352,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
         false
     }
 
@@ -2621,7 +2774,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(schedule.consecutive_failures(), 1);
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(
+            schedule.retry_remaining(now),
+            schedule::BACKUP_RETENTION_DEFERRED_RETRY
+        );
         assert_eq!(
             crate::backup_rotation::inspect_storage_backups(&primary)
                 .unwrap()
@@ -3044,7 +3201,11 @@ mod tests {
             }
             let slot_before = std::fs::metadata(&slot).unwrap().ino();
             let mut schedule = AutomaticBackupSchedule::default();
-            assert!(run_automatic_backup(&pool, &root, &mut schedule));
+            assert!(run_automatic_backup_under(
+                &pool,
+                unhurried(&root),
+                &mut schedule
+            ));
             assert_eq!(schedule.consecutive_failures(), 0);
             assert_ne!(
                 std::fs::metadata(&slot).unwrap().ino(),
@@ -3091,9 +3252,9 @@ mod tests {
             .as_secs();
         let mut schedule = AutomaticBackupSchedule::default();
         let capture = WarnCapture::default();
-        let mut stopped_lines = Vec::new();
+        let (mut seen, mut finished, mut stopped) = (0, 0_usize, 0);
         tracing::subscriber::with_default(capture.clone(), || {
-            for hour in 0..3_u64 {
+            for hour in 0..48_u64 {
                 let now = start + Duration::from_secs(hour * 3600);
                 let requested = schedule.next_attempt(now).expect("this attempt is due");
                 backup_budget::with_admission(&primary, |admission| {
@@ -3118,19 +3279,29 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-                stopped_lines.push(
-                    capture
-                        .0
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|line| line.contains("automatic backups have stopped"))
-                        .count(),
-                );
+                let lines = capture.0.lock().unwrap().clone();
+                // A slow disk can use up a pass's second before it has checked
+                // every image. Such a pass continues next time and has nothing
+                // to report yet.
+                let deferred = lines[seen..].iter().any(|line| {
+                    line.contains("before automatic publication")
+                        && line.contains("work_deferred=true")
+                });
+                seen = lines.len();
+                finished += usize::from(!deferred);
+                stopped = lines
+                    .iter()
+                    .filter(|line| line.contains("automatic backups have stopped"))
+                    .count();
+                // The first finished pass takes the repair export. Every one
+                // after it must say that backups have stopped.
+                assert_eq!(stopped, finished.saturating_sub(1), "{lines:?}");
+                if stopped == 2 {
+                    break;
+                }
             }
         });
-        // The repair export takes hour 0. Each hour after it says so again.
-        assert_eq!(stopped_lines, [0, 1, 2], "{:?}", capture.0.lock().unwrap());
+        assert_eq!(stopped, 2, "{:?}", capture.0.lock().unwrap());
     }
 
     #[cfg(unix)]
@@ -3356,7 +3527,7 @@ mod tests {
             let reader = std::fs::File::open(root.join("mail.sqlite3.bak.authority.lock")).unwrap();
             fs2::FileExt::try_lock_shared(&reader).unwrap();
             let mut reader = Some(reader);
-            let policy = PeriodicBackupPolicy::new(&root, 3);
+            let policy = unhurried(&root);
             let start = Instant::now();
             let mut schedule = AutomaticBackupSchedule::default();
             schedule.request_verified();
@@ -3484,6 +3655,17 @@ mod tests {
                 Some(backup.as_path()),
                 "an over-budget proactive request must publish one real verified repair"
             );
+            // Every removal looks for readers in all processes, so a pass can
+            // reach its time limit first. It then has to be continued.
+            if crate::backup_rotation::admit_periodic_publication(&root, &primary, 3).is_err() {
+                assert!(
+                    next_rotation_continuation(&primary).is_some(),
+                    "retention that ran out of time must continue in the background"
+                );
+                let report = unhurried(&root).rotate(&primary, None).unwrap();
+                assert!(report.evicted() > 0, "{report:?}");
+                assert!(!report.work_deferred(), "{report:?}");
+            }
             crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
                 .expect("the repair must reclaim enough history for normal publication");
             assert!(
@@ -3566,7 +3748,11 @@ mod tests {
         );
 
         let mut schedule = AutomaticBackupSchedule::default();
-        assert!(run_automatic_backup(&pool, &root, &mut schedule));
+        assert!(run_automatic_backup_under(
+            &pool,
+            unhurried(&root),
+            &mut schedule
+        ));
         assert_eq!(schedule.consecutive_failures(), 0);
         assert_eq!(
             snapshot_metadata_state(&primary).unwrap(),
@@ -3724,7 +3910,7 @@ mod tests {
                 (authority, std::fs::File::open(&backup).unwrap())
             };
             let reader = (!reader_arrives_during_producer).then(acquire_reader);
-            let policy = PeriodicBackupPolicy::new(&root, 3);
+            let policy = unhurried(&root);
             let wall_now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -3819,7 +4005,8 @@ mod tests {
         let (primary, pool) = retention_mailbox(&root);
         let live = std::fs::read(&primary).unwrap();
         let backup = mcp_agent_mail_db::snapshot::snapshot_bak_path(&primary);
-        let policy = PeriodicBackupPolicy::new(&root, 3);
+        // Every pass below has to finish, also on a busy machine.
+        let policy = unhurried(&root);
         let start = Instant::now();
         let wall_start = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3955,7 +4142,17 @@ mod tests {
                     ("AM_BACKUP_KEEP_COUNT", "3"),
                     ("AM_BACKUP_ROTATION_DELETE", "0"),
                 ],
-                || run_automatic_backup(&pool, &storage_root, &mut schedule),
+                || {
+                    // Fifty images may not fit into the usual second of a busy machine.
+                    let policy = PeriodicBackupPolicy {
+                        rotation_budget: Duration::from_secs(3600),
+                        ..PeriodicBackupPolicy::new(
+                            &storage_root,
+                            crate::backup_rotation::resolved_keep_per_kind(),
+                        )
+                    };
+                    run_automatic_backup_under(&pool, policy, &mut schedule)
+                },
             );
             assert!(published);
             let backup = mcp_agent_mail_db::snapshot::snapshot_bak_path(&primary);
@@ -5456,6 +5653,73 @@ mod tests {
     }
 
     #[test]
+    fn age_sweep_uses_sidecar_and_cadence_even_without_row_ceiling() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mailbox.sqlite3");
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+            storage_root: Some(directory.path().join("archive")),
+            min_connections: 0,
+            warmup_connections: 0,
+            run_migrations: false,
+            ..DbPoolConfig::default()
+        })
+        .unwrap();
+        let sidecar = pool.atc_sqlite_path().unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(sidecar.as_str()).unwrap();
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(
+                mcp_agent_mail_db::schema::migrate_atc_runtime_canonical_followup(
+                    &asupersync::Cx::for_testing(),
+                    &conn,
+                ),
+            )
+            .into_result()
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO atc_experiences
+             (experience_id,decision_id,effect_id,trace_id,claim_id,evidence_id,
+              state,subsystem,effect_kind,created_ts)
+             VALUES(1,1,1,'t','c','e','open','liveness','probe',1)",
+        )
+        .unwrap();
+        let state = || {
+            conn.query_sync("SELECT state FROM atc_experiences", &[])
+                .unwrap()[0]
+                .get_as::<String>(0)
+                .unwrap()
+        };
+        let mut config = Config {
+            db_maintenance_enabled: true,
+            db_checkpoint_interval_secs: 0,
+            db_analyze_interval_secs: 0,
+            db_vacuum_interval_secs: 0,
+            db_journal_size_limit_bytes: 0,
+            doctor_retention_enabled: false,
+            atc_experience_max_rows: 0,
+            atc_retention_sweep_interval_secs: 0,
+            ..Config::default()
+        };
+        let now = Instant::now();
+        let tick = |config: &Config, last: &mut Option<Instant>| {
+            run_db_maintenance_cycle(
+                &pool, config, &path, now, &mut None, &mut None, &mut None, last, &mut None,
+            );
+        };
+        let mut last = None;
+        tick(&config, &mut last);
+        assert_eq!(last, None);
+        assert_eq!(state(), "open");
+        config.atc_retention_sweep_interval_secs = 60;
+        tick(&config, &mut last);
+        assert_eq!(last, Some(now));
+        assert_eq!(state(), "expired");
+        assert!(!path.exists(), "ATC maintenance opened the primary mailbox");
+    }
+
+    #[test]
     fn run_db_maintenance_cycle_advances_due_tasks_and_backs_off() {
         let config = Config {
             db_maintenance_enabled: true,
@@ -5519,5 +5783,541 @@ mod tests {
             before,
             "fresh cursors must not re-run within the interval"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh425_deferred_rotation_uses_short_retry_pacing_and_publishes_after_drain() {
+        use mcp_agent_mail_db::snapshot::{record_snapshot_metadata, snapshot_bak_path};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (primary, pool) = retention_mailbox(&root);
+        let backup = snapshot_bak_path(&primary);
+        std::fs::copy(&primary, &backup).unwrap();
+        record_snapshot_metadata(&primary, 2_000_000_000_000_000).unwrap();
+        for day in 1..=6 {
+            std::fs::copy(
+                &primary,
+                root.join(format!("mail.sqlite3.bak.200001{day:02}_000000")),
+            )
+            .unwrap();
+        }
+        let policy = PeriodicBackupPolicy {
+            rotation_budget: Duration::from_secs(3600),
+            ..PeriodicBackupPolicy::new(&root, 3)
+        };
+        let expired = PeriodicBackupPolicy {
+            rotation_budget: Duration::ZERO,
+            ..policy
+        };
+        let mut now = Instant::now();
+        let mut schedule = AutomaticBackupSchedule::default();
+
+        // Repeated ordinary deferred-rotation passes must stay on short bounded
+        // pacing instead of escalating into multi-hour export-failure backoff.
+        for _ in 0..5 {
+            let wall_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs();
+            backup_budget::with_admission(&primary, |admission| {
+                let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                    &primary,
+                    BackupKind::Proactive,
+                    wall_now,
+                )
+                .unwrap()
+                .expect("short deferred pacing must admit the next bounded pass");
+                assert!(!lease.retention_repair_spent());
+                assert!(run_with_backup_lease(
+                    &primary,
+                    &mut schedule,
+                    || now,
+                    Some(expired),
+                    admission.unwrap(),
+                    lease,
+                    |_, _, _| panic!("deferred rotation must not publish or reserve repair"),
+                ));
+                Ok(())
+            })
+            .unwrap();
+            let finished_wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert_eq!(schedule.consecutive_failures(), 0);
+            assert_eq!(
+                schedule.retry_remaining(now),
+                schedule::BACKUP_RETENTION_DEFERRED_RETRY
+            );
+            assert!(
+                backup_journal::AutomaticBackupLease::try_begin_at(
+                    &primary,
+                    BackupKind::Proactive,
+                    finished_wall + schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs() - 2,
+                )
+                .unwrap()
+                .is_none()
+            );
+            now += schedule::BACKUP_RETENTION_DEFERRED_RETRY;
+        }
+
+        // Once retention has time budget, the very next pass at +60s reclaims
+        // the superseded generations and publishes cleanly.
+        let published = std::cell::Cell::new(0);
+        let ready_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs()
+            + 2;
+        backup_budget::with_admission(&primary, |admission| {
+            let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                &primary,
+                BackupKind::Proactive,
+                ready_wall,
+            )
+            .unwrap()
+            .expect("retry after short deferred pacing must be admitted");
+            assert!(!lease.retention_repair_spent());
+            assert!(run_with_backup_lease(
+                &primary,
+                &mut schedule,
+                || now,
+                Some(policy),
+                admission.unwrap(),
+                lease,
+                |kind, before_export, admission| {
+                    published.set(published.get() + 1);
+                    publish_automatic_backup(&pool, policy, kind, before_export, admission)
+                },
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(published.get(), 1);
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(schedule.retry_remaining(now), Duration::ZERO);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn commit_retention_messages(primary: &Path) {
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(primary.to_str().unwrap()).unwrap();
+        conn.execute_raw(
+            "BEGIN;
+             INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'retention', '/retention-linux-fixture', 1);
+             INSERT INTO agents
+                 (id, project_id, name, program, model, task_description,
+                  inception_ts, last_active_ts, attachments_policy, contact_policy,
+                  reaper_exempt, registration_token)
+                 VALUES (1, 1, 'BlueLake', 'test', 'test', '', 1, 1, 'auto', 'auto', 0, NULL);
+             INSERT INTO messages
+                 (id, project_id, sender_id, subject, body_md, importance,
+                  ack_required, created_ts, recipients_json, attachments)
+                 VALUES (17, 1, 1, 'first', 'alpha', 'normal', 0, 1, '{}', '[]'),
+                        (83, 1, 1, 'last', 'omega', 'normal', 0, 2, '{}', '[]');
+             COMMIT;",
+        )
+        .unwrap();
+        conn.query_sync("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_retention_restore(backup: &Path) {
+        use sha2::{Digest as _, Sha256};
+
+        // Restore only the published image, without the pool, WAL or sidecars.
+        let restore = backup.with_file_name("restored.sqlite3");
+        std::fs::copy(backup, &restore).unwrap();
+        let age = backup
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        let digest = Sha256::digest(std::fs::read(&restore).unwrap());
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(restore.to_str().unwrap()).unwrap();
+        let integrity = conn.query_sync("PRAGMA integrity_check", &[]).unwrap();
+        assert_eq!(integrity.len(), 1);
+        assert_eq!(integrity[0].get_as::<String>(0).unwrap(), "ok");
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+        let messages = conn
+            .query_sync("SELECT id, body_md FROM messages ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get_as::<i64>(0).unwrap(),
+                    row.get_as::<String>(1).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [(17, "alpha".to_owned()), (83, "omega".to_owned())]
+        );
+        let digest = lower_hex(&digest);
+        eprintln!("gh425 restore sha256={digest} age={age:?} integrity=ok ids=[17,83]");
+    }
+
+    #[cfg(target_os = "linux")]
+    struct RetentionWorkload(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RetentionWorkload {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RetentionWorkload {
+        fn start(root: &Path, readers: &[PathBuf]) -> Self {
+            use std::process::{Command, Stdio};
+
+            const WORKLOAD: &str = r"
+import ctypes, mmap, os, sys, threading
+ready_path = sys.argv[1]
+paths = sys.argv[2:]
+fds = [os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC) for _ in range(550)]
+stop = threading.Event()
+count = 2 if paths else 256
+barrier = threading.Barrier(count)
+threads = []
+if paths:
+    # Only a worker retains the even-indexed images. In the leader, close
+    # each original and reuse its descriptor number for an unrelated inode.
+    private = threading.Event()
+    held = [os.open(path, os.O_RDONLY) for path in paths[::2]]
+    def worker():
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.unshare(0x400) != 0:
+            os._exit(1)
+        private.set()
+        barrier.wait()
+        stop.wait()
+        for fd in held:
+            if os.pread(fd, 6, 0) != b'SQLite':
+                os._exit(2)
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    threads.append(t)
+    assert private.wait(10)
+    for fd in held:
+        os.dup2(fds[0], fd)
+    # Map the odd-indexed images after unshare, then close every descriptor,
+    # including any duplicate that Python's mmap implementation created.
+    mappings = []
+    for path in paths[1::2]:
+        with open(path, 'rb') as fh:
+            mappings.append(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))
+    for entry in os.listdir('/proc/thread-self/fd'):
+        fd = int(entry)
+        try:
+            target = os.readlink('/proc/thread-self/fd/' + entry)
+        except FileNotFoundError:
+            continue
+        if target in paths[1::2]:
+            os.close(fd)
+for _ in range(count - 1 - len(threads)):
+    t = threading.Thread(target=lambda: (barrier.wait(), stop.wait()), daemon=True)
+    t.start()
+    threads.append(t)
+barrier.wait()
+assert len(os.listdir('/proc/self/task')) == count
+assert len(os.listdir('/proc/self/fd')) >= 550
+with open(ready_path + '.tmp', 'w', encoding='utf-8') as out:
+    out.write('ready\n')
+os.replace(ready_path + '.tmp', ready_path)
+assert sys.stdin.readline().strip() == 'release'
+if paths:
+    assert all(mapping[:6] == b'SQLite' for mapping in mappings)
+stop.set()
+for t in threads:
+    t.join()
+for fd in fds:
+    os.close(fd)
+";
+            let ready = root.join("gh425-workload-ready");
+            // ubs:ignore -- Fixed test-only Python workload; paths passed via argv.
+            let mut workload = Self(
+                Command::new("python3")
+                    .args(["-u", "-c", WORKLOAD])
+                    .arg(&ready)
+                    .args(readers)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ready.exists() {
+                assert_eq!(workload.0.try_wait().unwrap(), None, "workload failed");
+                assert!(Instant::now() < deadline, "workload readiness timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            workload
+        }
+
+        fn release(mut self) {
+            use std::io::Write as _;
+            writeln!(self.0.stdin.take().unwrap(), "release").unwrap();
+            let status = self.0.wait().unwrap();
+            assert!(status.success(), "workload exited with {status}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retry_retention_after_release(
+        pool: &DbPool,
+        policy: PeriodicBackupPolicy<'_>,
+        schedule: &mut AutomaticBackupSchedule,
+        mut now: Instant,
+    ) {
+        let primary = Path::new(pool.sqlite_path());
+        let failures = schedule.consecutive_failures();
+        let delay = match failures {
+            0 => schedule::BACKUP_RETENTION_DEFERRED_RETRY,
+            1 => schedule::BACKUP_RETRY_INITIAL,
+            _ => panic!("unexpected failure debt after one reader refusal"),
+        };
+        for pass in 1..=8 {
+            // Advance only the scheduler and journal clocks. Each pass still
+            // has the production rotation deadline, real scans and real I/O.
+            assert_eq!(schedule.retry_remaining(now), delay);
+            let just_before = now + delay.saturating_sub(Duration::from_secs(1));
+            now += delay;
+            assert_eq!(schedule.next_attempt(just_before), None);
+            assert_eq!(schedule.next_attempt(now), Some(BackupKind::Verified));
+            let due = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + delay.as_secs();
+            eprintln!(
+                "gh425 retry pass={pass} wall={due} delay={delay:?} failures={failures} budget={:?}",
+                policy.rotation_budget
+            );
+            let mut published = false;
+            backup_budget::with_admission(primary, |admission| {
+                let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                    primary,
+                    BackupKind::Verified,
+                    due,
+                )
+                .unwrap()
+                .expect("durable backoff should admit the scheduled retry");
+                assert!(lease.retention_repair_spent());
+                assert!(run_with_backup_lease(
+                    primary,
+                    schedule,
+                    || now,
+                    Some(policy),
+                    admission.unwrap(),
+                    lease,
+                    |kind, before_export, admission| {
+                        assert_eq!(kind, BackupKind::Verified);
+                        let result =
+                            publish_automatic_backup(pool, policy, kind, before_export, admission);
+                        published = matches!(result, Ok(true));
+                        result
+                    },
+                ));
+                Ok(())
+            })
+            .unwrap();
+            if published {
+                assert_eq!(schedule.consecutive_failures(), 0);
+                assert_eq!(schedule.retry_remaining(now), Duration::ZERO);
+                return;
+            }
+            assert_eq!(schedule.consecutive_failures(), failures);
+        }
+        panic!("released readers still blocked publication after eight scheduled retries");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_full_retention_waits_for_private_and_mapped_readers_then_resumes() {
+        use mcp_agent_mail_db::snapshot::{snapshot_bak_path, snapshot_meta_path};
+        use sha2::{Digest as _, Sha256};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (primary, pool) = retention_mailbox(&root);
+        let policy = PeriodicBackupPolicy::new(&root, 3);
+        let held = (1..=8)
+            .map(|day| {
+                let path = root.join(format!("mail.sqlite3.bak.200001{day:02}_000000"));
+                std::fs::copy(&primary, &path).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let hash = |path: &Path| Sha256::digest(std::fs::read(path).unwrap());
+        let seed = hash(&primary);
+        let workload = RetentionWorkload::start(&root, &held);
+        let mut schedule = AutomaticBackupSchedule::default();
+        // A saturated mailbox without a verified pin is allowed one repair.
+        // Spend it through the real exporter before testing refusal.
+        assert!(run_automatic_backup(&pool, &root, &mut schedule));
+        assert_eq!(schedule.consecutive_failures(), 0);
+        let backup = snapshot_bak_path(&primary);
+        let metadata = snapshot_meta_path(&primary);
+        let prior = (hash(&backup), hash(&metadata));
+        commit_retention_messages(&primary);
+        schedule.request_verified();
+
+        // Classify both reader types independently of the background deadline.
+        let report = crate::backup_rotation::rotate_storage_backups(&root, &primary, 3).unwrap();
+        assert_eq!(report.deleted, 0, "{report:?}");
+        for (index, reason) in [(0, "active file reader"), (1, "active memory mapping")] {
+            assert!(
+                report.failures.iter().any(|failure| {
+                    failure.source == held[index] && failure.error.contains(reason)
+                }),
+                "{report:?}"
+            );
+        }
+        let error = crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
+            .expect_err("reader-held backups still occupy the periodic budget");
+        assert!(crate::backup_rotation::periodic_publication_budget_exhausted(&error));
+        let now = Instant::now();
+        assert!(run_admitted_backup_with(
+            &primary,
+            &mut schedule,
+            || now,
+            Some(policy),
+            |_, _, _| panic!("a second over-budget export must not start"),
+        ));
+        assert_eq!((hash(&backup), hash(&metadata)), prior);
+        for path in &held {
+            assert_eq!(hash(path), seed);
+        }
+        let seed = lower_hex(&seed);
+        eprintln!(
+            "gh425 held sha256={seed} readers=private-fd,mmap refusals={} retry={:?}",
+            report.failures.len(),
+            schedule.retry_remaining(now)
+        );
+        workload.release();
+        retry_retention_after_release(&pool, policy, &mut schedule, now);
+        assert_retention_restore(&backup);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_large_shared_table_workload_still_reclaims_and_publishes_automatic_backup() {
+        use mcp_agent_mail_db::snapshot::{record_snapshot_metadata, snapshot_bak_path};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (primary, pool) = retention_mailbox(&root);
+        let backup = snapshot_bak_path(&primary);
+        std::fs::copy(&primary, &backup).unwrap();
+        record_snapshot_metadata(&primary, 2_000_000_000_000_000).unwrap();
+        for day in 1..=6 {
+            std::fs::copy(
+                &primary,
+                root.join(format!("mail.sqlite3.bak.200001{day:02}_000000")),
+            )
+            .unwrap();
+        }
+        let budget_err = crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
+            .expect_err("fixture must start over periodic publication budget");
+        assert!(crate::backup_rotation::periodic_publication_budget_exhausted(&budget_err));
+        commit_retention_messages(&primary);
+        let workload = RetentionWorkload::start(&root, &[]);
+
+        let policy = PeriodicBackupPolicy {
+            rotation_budget: Duration::from_secs(20),
+            ..PeriodicBackupPolicy::new(&root, 3)
+        };
+        let mut now = Instant::now();
+        let mut schedule = AutomaticBackupSchedule::default();
+        let produced = std::cell::Cell::new(0);
+        for pass in 0..8 {
+            let wall_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + pass * (schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs() + 2);
+            backup_budget::with_admission(&primary, |admission| {
+                let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                    &primary,
+                    BackupKind::Proactive,
+                    wall_now,
+                )
+                .unwrap()
+                .expect("short deferred pacing must admit bounded reclamation retries");
+                assert!(!lease.retention_repair_spent());
+                assert!(run_with_backup_lease(
+                    &primary,
+                    &mut schedule,
+                    || now,
+                    Some(policy),
+                    admission.unwrap(),
+                    lease,
+                    |kind, before_export, admission| {
+                        let res =
+                            publish_automatic_backup(&pool, policy, kind, before_export, admission);
+                        if matches!(res, Ok(true)) {
+                            produced.set(produced.get() + 1);
+                        }
+                        res
+                    },
+                ));
+                Ok(())
+            })
+            .unwrap();
+            eprintln!(
+                "gh425 shared tasks=256 fds=550 pass={pass} wall={wall_now} budget={:?} published={} retry={:?}",
+                policy.rotation_budget,
+                produced.get(),
+                schedule.retry_remaining(now)
+            );
+            assert_eq!(schedule.consecutive_failures(), 0);
+            if produced.get() == 1 {
+                break;
+            }
+            assert_eq!(
+                schedule.retry_remaining(now),
+                schedule::BACKUP_RETENTION_DEFERRED_RETRY
+            );
+            now += schedule::BACKUP_RETENTION_DEFERRED_RETRY;
+        }
+        workload.release();
+        assert_eq!(
+            produced.get(),
+            1,
+            "automatic backup must reclaim and publish even with a 256-thread x 550-FD host process"
+        );
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(
+            crate::backup_rotation::inspect_storage_backups(&primary)
+                .unwrap()
+                .artifact_count,
+            3
+        );
+        assert_retention_restore(&backup);
     }
 }

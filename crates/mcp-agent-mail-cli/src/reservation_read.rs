@@ -68,6 +68,9 @@ pub(crate) struct ServerResourceSession {
     inbox_priority_snapshot: bool,
     search_recipient_kind: bool,
     search_cursor_scope: bool,
+    timeline_snapshot: bool,
+    overview_counts: bool,
+    overview_snapshot: bool,
 }
 
 impl ServerResourceSession {
@@ -77,6 +80,12 @@ impl ServerResourceSession {
             .filter(|token| !token.trim().is_empty())
             .or_else(|| crate::local_server_bearer_token(config))
             .map(|token| token.trim().to_string());
+        Self::at_endpoint(server_url, bearer)
+    }
+
+    /// Use an already selected endpoint and credential without rediscovering
+    /// either from the environment during a multi-request read.
+    pub(crate) fn at_endpoint(server_url: String, bearer: Option<String>) -> CliResult<Self> {
         if bearer.as_deref().is_some_and(|token| {
             token
                 .bytes()
@@ -97,6 +106,9 @@ impl ServerResourceSession {
             inbox_priority_snapshot: false,
             search_recipient_kind: false,
             search_cursor_scope: false,
+            timeline_snapshot: false,
+            overview_counts: false,
+            overview_snapshot: false,
         })
     }
 
@@ -160,6 +172,9 @@ impl ServerResourceSession {
         session.inbox_priority_snapshot = supports_inbox_priority_snapshot(&payload)?;
         session.search_recipient_kind = supports_search_recipient_kind(&payload)?;
         session.search_cursor_scope = supports_search_cursor_scope(&payload)?;
+        session.timeline_snapshot = supports_timeline_snapshot(&payload)?;
+        session.overview_counts = supports_overview_counts(&payload)?;
+        session.overview_snapshot = supports_overview_snapshot(&payload)?;
         Ok(Some(session))
     }
 
@@ -179,7 +194,24 @@ impl ServerResourceSession {
         self.search_cursor_scope
     }
 
+    pub(crate) const fn supports_timeline_snapshot(&self) -> bool {
+        self.timeline_snapshot
+    }
+
+    pub(crate) const fn supports_overview_counts(&self) -> bool {
+        self.overview_counts
+    }
+
+    pub(crate) const fn supports_overview_snapshot(&self) -> bool {
+        self.overview_snapshot
+    }
+
     pub(crate) async fn verify_local_mailbox(&self, config: &Config) -> CliResult<()> {
+        if !is_local_mailbox_endpoint(&self.server_url)? {
+            return Err(invalid_response(
+                "remote endpoint cannot establish local mailbox identity",
+            ));
+        }
         let (payload, _) = read_resource_json(
             &self.client,
             &self.server_url,
@@ -193,6 +225,9 @@ impl ServerResourceSession {
             || (self.inbox_priority_snapshot && !supports_inbox_priority_snapshot(&payload)?)
             || (self.search_recipient_kind && !supports_search_recipient_kind(&payload)?)
             || (self.search_cursor_scope && !supports_search_cursor_scope(&payload)?)
+            || (self.timeline_snapshot && !supports_timeline_snapshot(&payload)?)
+            || (self.overview_counts && !supports_overview_counts(&payload)?)
+            || (self.overview_snapshot && !supports_overview_snapshot(&payload)?)
         {
             return Err(invalid_response(
                 "mailbox identity changed during server read",
@@ -210,6 +245,24 @@ impl ServerResourceSession {
     }
 
     pub(crate) async fn call_tool_with_timeout(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout_seconds: u64,
+    ) -> CliResult<Value> {
+        let response = self
+            .call_tool_response(tool, arguments, timeout_seconds)
+            .await?;
+        if Self::is_tool_rejection(&response) {
+            return Err(self.tool_rejection(&response));
+        }
+        Self::tool_payload(&response)
+    }
+
+    /// Retain a well-formed tool rejection for callers with typed recovery
+    /// coordinates. HTTP authentication, redirects and malformed envelopes are
+    /// still errors and never authorize another endpoint or a local fallback.
+    pub(crate) async fn call_tool_response(
         &self,
         tool: &str,
         arguments: Value,
@@ -234,12 +287,66 @@ impl ServerResourceSession {
         .map_err(sanitize_transport_error)?;
         if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || response.get("id").and_then(Value::as_str) != Some(id.as_str())
-            || response.get("error").is_some()
         {
-            return Err(invalid_response(
-                "tool read was rejected or its request identity mismatched",
-            ));
+            return Err(invalid_response("tool read request identity mismatched"));
         }
+        if let Some(error) = response.get("error") {
+            if response.get("result").is_some()
+                || error.get("code").and_then(Value::as_i64).is_none()
+                || error.get("message").and_then(Value::as_str).is_none()
+            {
+                return Err(invalid_response("malformed tool error envelope"));
+            }
+        } else if Self::tool_error_payload(&response)?.is_none() {
+            Self::tool_payload(&response)?;
+        }
+        Ok(response)
+    }
+
+    /// A server refuses a tool call with a JSON-RPC error or with a result
+    /// marked `isError`.
+    pub(crate) fn is_tool_rejection(response: &Value) -> bool {
+        response.get("error").is_some() || matches!(Self::tool_error_payload(response), Ok(Some(_)))
+    }
+
+    pub(crate) fn tool_rejection(&self, response: &Value) -> CliError {
+        let secrets = [
+            self.bearer.as_deref().unwrap_or(""),
+            self.server_url.as_str(),
+        ];
+        if let Ok(Some(refused)) = Self::tool_error_payload(response) {
+            let reason = ["type", "message"]
+                .iter()
+                .filter_map(|part| refused["error"][part].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return CliError::Other(if reason.is_empty() {
+                "server rejected tool read without a reason".to_string()
+            } else {
+                format!(
+                    "server rejected tool read: {}",
+                    resource_error_detail(&reason, &secrets)
+                )
+            });
+        }
+        let error = &response["error"];
+        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("tool read rejected");
+        let reason = error
+            .pointer("/data/error/type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        CliError::Other(format!(
+            "server rejected tool read (JSON-RPC error {code}): {} {}",
+            resource_error_detail(reason, &secrets),
+            resource_error_detail(message, &secrets),
+        ))
+    }
+
+    pub(crate) fn tool_payload(response: &Value) -> CliResult<Value> {
         let result = response
             .get("result")
             .filter(|result| result.is_object())
@@ -250,6 +357,18 @@ impl ServerResourceSession {
         {
             return Err(invalid_response("server rejected the tool read"));
         }
+        Self::tool_result_content(result)
+    }
+
+    pub(crate) fn tool_error_payload(response: &Value) -> CliResult<Option<Value>> {
+        response
+            .get("result")
+            .filter(|result| result.get("isError") == Some(&Value::Bool(true)))
+            .map(Self::tool_result_content)
+            .transpose()
+    }
+
+    fn tool_result_content(result: &Value) -> CliResult<Value> {
         let content = result
             .get("content")
             .and_then(Value::as_array)
@@ -313,6 +432,38 @@ fn supports_search_cursor_scope(value: &Value) -> CliResult<bool> {
         None => Ok(false),
         Some(Value::String(capability)) => Ok(capability == MessageSearchCursorScope::CAPABILITY),
         Some(_) => Err(invalid_response("invalid search cursor scope capability")),
+    }
+}
+
+fn supports_timeline_snapshot(value: &Value) -> CliResult<bool> {
+    match value.get("timeline_snapshot") {
+        None => Ok(false),
+        Some(Value::String(capability)) => {
+            Ok(capability == mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY)
+        }
+        Some(_) => Err(invalid_response("invalid timeline snapshot capability")),
+    }
+}
+
+fn supports_overview_counts(value: &Value) -> CliResult<bool> {
+    match value.get("overview_counts") {
+        None => Ok(false),
+        Some(Value::String(capability)) => {
+            Ok(capability == mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY)
+        }
+        Some(_) => Err(invalid_response("invalid overview counts capability")),
+    }
+}
+
+fn supports_overview_snapshot(value: &Value) -> CliResult<bool> {
+    match value.get("overview_snapshot") {
+        None => Ok(false),
+        Some(Value::String(capability)) => {
+            Ok(capability == mcp_agent_mail_db::overview::OVERVIEW_SNAPSHOT_CAPABILITY)
+        }
+        Some(_) => Err(invalid_response(
+            "invalid full overview snapshot capability",
+        )),
     }
 }
 
@@ -382,7 +533,7 @@ pub(crate) struct ServerReservationRead {
 
 /// Read reservations without admitting a new connection to the local mailbox.
 ///
-/// Always require a complete listing. Large histories may use immutable pages
+/// Always require a complete listing. Large snapshots may use immutable pages
 /// captured by the server in one database snapshot; independent OFFSET reads
 /// cannot prove completeness. Native CLI ordering and pagination are applied
 /// only after the complete response has been verified.
@@ -390,6 +541,7 @@ pub(crate) fn read_server(
     config: &Config,
     project_key: &str,
     active_only: bool,
+    agent: Option<&str>,
 ) -> CliResult<ServerReservationRead> {
     let project_key = project_key.trim();
     if project_key.is_empty() {
@@ -413,6 +565,7 @@ pub(crate) fn read_server(
         &selection,
         &project_uri,
         active_only,
+        agent,
     ))
 }
 
@@ -422,6 +575,7 @@ pub(crate) fn try_read_local_mailbox(
     config: &Config,
     selection: &ProjectSelection,
     active_only: bool,
+    agent: Option<&str>,
 ) -> CliResult<Option<ServerReservationRead>> {
     if !selection.permits_automatic_read(config) {
         return Ok(None);
@@ -435,7 +589,8 @@ pub(crate) fn try_read_local_mailbox(
             return Ok(None);
         }
         let result =
-            read_reservations_session(&session, selection, &project_uri, active_only).await?;
+            read_reservations_session(&session, selection, &project_uri, active_only, agent)
+                .await?;
         session.verify_local_mailbox(config).await?;
         Ok(Some(result))
     })
@@ -446,26 +601,53 @@ async fn read_reservations_session(
     selection: &ProjectSelection,
     project_uri: &str,
     active_only: bool,
+    agent: Option<&str>,
 ) -> CliResult<ServerReservationRead> {
+    // Unscoped reads need the project's identity and the snapshot's holders.
+    // Agent selection also needs the selected agent's registered identity
+    // when it holds no current lease. Only that name is asked for (GH #423):
+    // `agent=` narrows the roster to it, so a project with thousands of
+    // identities cannot push the witness past the snapshot limit. A server
+    // that predates the filter ignores it and returns the whole roster,
+    // which is checked as before.
+    let identity_uri;
+    let project_uri = match agent.map(str::trim) {
+        None => {
+            identity_uri = format!("{project_uri}&identity_only=true");
+            &identity_uri
+        }
+        Some(name) if !name.is_empty() => {
+            identity_uri = format!("{project_uri}&agent={}", encode_resource_component(name));
+            &identity_uri
+        }
+        Some(_) => project_uri,
+    };
     let (project, before) = read_project_descriptor(session, project_uri, selection).await?;
-    let agent_roster = validate_agent_roster(&before, project.id)?;
+    let agent_roster = reservation_directory(&before, project.id, agent.is_none())?;
 
-    let (holder_roster, reservations) =
-        read_reservation_snapshot(session, &project, &agent_roster, active_only).await?;
-    if agent_roster
-        .iter()
-        .any(|agent| holder_roster.binary_search(agent).is_err())
+    let (mut holder_roster, reservations) =
+        read_reservation_snapshot(session, &project, agent_roster.as_ref(), active_only).await?;
+    // Snapshot identities describe the returned holders, not the full project
+    // directory. Keep registered agents without leases available to --agent,
+    // and retired holders available through the atomic snapshot. An identity
+    // present in both authorities must still have the same name.
+    holder_roster.extend_from_slice(agent_roster.as_deref().unwrap_or_default());
+    holder_roster.sort();
+    if holder_roster
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1)
     {
         return Err(invalid_response(
-            "snapshot omits a registered project identity",
+            "snapshot holder disagrees with the registered project identity",
         ));
     }
+    holder_roster.dedup();
 
     // Revalidate the stored project (and ancestor witness, when selected),
     // creation epoch, and roster so recreation or a newly nearer project
     // cannot lend authority to a stale reservation response.
     let (after_project, after) = read_project_descriptor(session, project_uri, selection).await?;
-    let after_agent_roster = validate_agent_roster(&after, after_project.id)?;
+    let after_agent_roster = reservation_directory(&after, after_project.id, agent.is_none())?;
     if !same_project(&project, &after_project) || agent_roster != after_agent_roster {
         return Err(CliError::Other(
             "server project identity or agent roster changed during reservation read; refusing unverified reservation data"
@@ -480,10 +662,25 @@ async fn read_reservations_session(
     })
 }
 
+fn reservation_directory(
+    descriptor: &Value,
+    project_id: i64,
+    identity_requested: bool,
+) -> CliResult<Option<AgentRoster>> {
+    match descriptor.get("identity_only") {
+        // Older servers ignore the projection. Retain all directory checks.
+        None => validate_agent_roster(descriptor, project_id).map(Some),
+        Some(Value::Bool(true)) if identity_requested && descriptor.get("agents").is_none() => {
+            Ok(None)
+        }
+        _ => Err(invalid_response("invalid project identity projection")),
+    }
+}
+
 async fn read_reservation_snapshot(
     session: &ServerResourceSession,
     project: &ResolvedProject,
-    agent_roster: &AgentRoster,
+    agent_roster: Option<&AgentRoster>,
     active_only: bool,
 ) -> CliResult<(AgentRoster, Vec<ServerReservation>)> {
     let reservation_uri = format!(
@@ -500,15 +697,15 @@ async fn read_reservation_snapshot(
     .await
     {
         Ok((payload, _)) => payload,
-        Err(error) if error.snapshot_limit && !active_only => {
-            // History-only negotiation after a precise capacity refusal. The
-            // new route retains one immutable DB snapshot, never independent
-            // live pages. Keep the original refusal if negotiation fails.
-            return read_paged_reservation_snapshot(session, project)
+        Err(error) if error.snapshot_limit => {
+            // Negotiate only after a precise capacity refusal, retaining the
+            // requested active/history scope in one immutable DB snapshot.
+            // Keep the original refusal if negotiation fails.
+            return read_paged_reservation_snapshot(session, project, active_only)
                 .await
                 .map_err(|paged_error| {
                     CliError::Other(format!(
-                        "{}; paged reservation history failed: {paged_error}",
+                        "{}; paged reservation snapshot failed: {paged_error}",
                         error.error
                     ))
                 });
@@ -523,6 +720,9 @@ async fn read_reservation_snapshot(
         // from the same authenticated authority. Do not negotiate after an
         // HTTP/RPC error, invalid envelope, or malformed snapshot object.
         validate_legacy_reservation_page(&payload, active_only)?;
+        let agent_roster = agent_roster.ok_or_else(|| {
+            invalid_response("legacy reservation pages require a verified project directory")
+        })?;
         let legacy_uri = format!(
             "resource://file_reservations/{}?active_only={active_only}&limit={LEGACY_RESOURCE_PAGE_MAX}&offset=0&format=json",
             encode_resource_component(&project.slug)
@@ -541,14 +741,18 @@ async fn read_reservation_snapshot(
 async fn read_paged_reservation_snapshot(
     session: &ServerResourceSession,
     project: &ResolvedProject,
+    active_only: bool,
 ) -> CliResult<(AgentRoster, Vec<ServerReservation>)> {
     let base_uri = format!(
-        "resource://file_reservations/{}?snapshot_pages=true&active_only=false&format=json",
+        "resource://file_reservations/{}?snapshot_pages=true&active_only={active_only}&format=json",
         encode_resource_component(&project.slug)
     );
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(PAGED_SNAPSHOT_TIMEOUT_SECONDS);
-    let mut state = PagedReservationRead::default();
+    let mut state = PagedReservationRead {
+        active_only,
+        ..PagedReservationRead::default()
+    };
     let result: CliResult<()> = async {
         let mut uri = base_uri.clone();
         for _ in 0..PAGED_SNAPSHOT_MAX_PAGES {
@@ -701,7 +905,7 @@ fn is_snapshot_limit_rejection(error: &Value) -> bool {
     )
 }
 
-fn sanitize_transport_error(error: CliError) -> CliError {
+pub(crate) fn sanitize_transport_error(error: CliError) -> CliError {
     // The generic transport annotates errors with the endpoint, and a malformed
     // HTTP status line can include peer text. Neither is safe to repeat here:
     // URLs can contain credentials and peer text may reflect our bearer token.
@@ -1153,6 +1357,7 @@ fn validate_snapshot_rows(
 
 #[derive(Default)]
 struct PagedReservationRead {
+    active_only: bool,
     token: String,
     supports_release: bool,
     captured_ts: i64,
@@ -1185,7 +1390,7 @@ impl PagedReservationRead {
         }
         if value.get("schema_version").and_then(Value::as_u64) != Some(1)
             || value.get("consistency").and_then(Value::as_str) != Some("materialized_snapshot")
-            || value.get("active_only").and_then(Value::as_bool) != Some(false)
+            || value.get("active_only").and_then(Value::as_bool) != Some(self.active_only)
             || value
                 .get("complete")
                 .is_some_and(|complete| complete != &Value::Bool(false))
@@ -1256,8 +1461,12 @@ impl PagedReservationRead {
                 "reservation page exceeds the response byte limit",
             ));
         }
-        let (roster, reservations) =
-            validate_snapshot_rows(value, project, false, FILE_RESERVATION_PAGED_MAX_ROWS)?;
+        let (roster, reservations) = validate_snapshot_rows(
+            value,
+            project,
+            self.active_only,
+            FILE_RESERVATION_PAGED_MAX_ROWS,
+        )?;
         let first_page = self.token.is_empty();
         if !first_page
             && (self.token != token
@@ -1592,7 +1801,9 @@ pub(crate) mod tests {
         for response in [
             serde_json::json!({"jsonrpc":"2.0","id":"wrong-request","result":{}}),
             serde_json::json!({"jsonrpc":"1.0","result":{}}),
-            serde_json::json!({"jsonrpc":"2.0","error":{"code":-32603,"message":"private-token"}}),
+            // The server's reason is shown, without our credential and URLs.
+            serde_json::json!({"jsonrpc":"2.0","error":{"code":-32603,
+                "message":"refused read-test-token at http://user:private-token@peer/"}}),
             serde_json::json!({"jsonrpc":"2.0","result":{"isError":true,"content":[{"type":"text","text":"{}"}]}}),
             serde_json::json!({"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"{}"}],"structuredContent":{"different":true}}}),
             serde_json::json!({"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"x".repeat(FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1)}]}}),
@@ -1608,6 +1819,7 @@ pub(crate) mod tests {
             );
             let error = result.unwrap_err().to_string();
             assert!(!error.contains("private-token"));
+            assert!(!error.contains("read-test-token"));
             assert_eq!(requests.len(), 2);
         }
         for drift_in_health in [true, false] {
@@ -1799,7 +2011,7 @@ pub(crate) mod tests {
                 replies.push(TestReply::Resource(project()));
                 replies
             },
-            |config| read_server(config, "test-project", false),
+            |config| read_server(config, "test-project", false, None),
         );
         let read = result.unwrap();
         assert_eq!(read.reservations.len(), total);
@@ -1959,44 +2171,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn history_pagination_never_negotiates_after_authentication_or_unrelated_rpc_errors() {
-        for status in [200, 401, 403] {
-            let (result, requests) = with_test_server(
-                |_| {
-                    vec![
-                        TestReply::Resource(project()),
-                        TestReply::Raw(
-                            status,
-                            serde_json::json!({
-                                "jsonrpc":"2.0", "error":{"code":-32000,"message":"maintenance window; retry later"}
-                            }),
-                        ),
-                    ]
-                },
-                |config| read_server(config, "test-project", false),
-            );
-            let error = result.unwrap_err().to_string();
-            assert_eq!(requests.len(), 2);
-            if status == 200 {
-                assert!(error.contains("maintenance window"));
-                assert!(!error.contains("authentication"));
-            } else {
-                assert!(
-                    error.contains("authentication failed"),
-                    "HTTP {status}: {error}"
+    fn snapshot_pagination_never_negotiates_after_authentication_or_unrelated_rpc_errors() {
+        for active_only in [false, true] {
+            for status in [200, 401, 403] {
+                let (result, requests) = with_test_server(
+                    |_| {
+                        vec![
+                            TestReply::Resource(project()),
+                            TestReply::Raw(
+                                status,
+                                serde_json::json!({
+                                    "jsonrpc":"2.0", "error":{"code":-32000,"message":"maintenance window; retry later"}
+                                }),
+                            ),
+                        ]
+                    },
+                    |config| read_server(config, "test-project", active_only, None),
                 );
+                let error = result.unwrap_err().to_string();
+                assert_eq!(requests.len(), 2);
+                if status == 200 {
+                    assert!(error.contains("maintenance window"));
+                    assert!(!error.contains("authentication"));
+                } else {
+                    assert!(
+                        error.contains("authentication failed"),
+                        "HTTP {status}: {error}"
+                    );
+                }
             }
         }
-        let (result, requests) = with_test_server(
-            |_| vec![TestReply::Resource(project()), snapshot_limit_reply()],
-            |config| read_server(config, "test-project", true),
-        );
-        assert!(result.unwrap_err().to_string().contains("10000-row"));
-        assert_eq!(
-            requests.len(),
-            2,
-            "active enforcement reads retain the original snapshot limit"
-        );
     }
 
     #[test]
@@ -2035,7 +2239,7 @@ pub(crate) mod tests {
                     ),
                 ]
             },
-            |config| read_server(config, "test-project", false),
+            |config| read_server(config, "test-project", false, None),
         );
         assert!(
             result
@@ -2063,7 +2267,7 @@ pub(crate) mod tests {
                         ),
                     ]
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             let error = result.unwrap_err().to_string();
             assert_eq!(requests.len(), 4);
@@ -2083,6 +2287,113 @@ pub(crate) mod tests {
         let mut page = snapshot_page(rows, offset, total);
         page["supports_release"] = true.into();
         page
+    }
+
+    #[test]
+    fn active_snapshot_capacity_uses_immutable_pages_and_releases_the_active_token() {
+        let total = 251;
+        let holder_count = FILE_RESERVATION_SNAPSHOT_MAX_ROWS + 1;
+        let (result, requests) = with_test_server(
+            |_| {
+                let mut replies = vec![TestReply::Resource(project()), snapshot_limit_reply()];
+                // Older servers materialize the whole roster even when very
+                // few agents hold reservations (GH#423). Accept their bounded
+                // paged snapshot without changing the requested active scope.
+                let agents = serde_json::json!(
+                    (0..holder_count)
+                        .map(|index| serde_json::json!({
+                            "id": index + 12, "project_id": 7,
+                            "name": if index == 0 { "BlueLake".to_string() } else { format!("RetiredHolder{index}") },
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                for offset in (0..total).step_by(LEGACY_RESOURCE_PAGE_MAX) {
+                    let end = (offset + LEGACY_RESOURCE_PAGE_MAX).min(total);
+                    let rows = (offset..end)
+                        .map(|index| reservation(i64::try_from(index + 1).unwrap()))
+                        .collect();
+                    let mut page = releasable_snapshot_page(rows, offset, total);
+                    page["active_only"] = true.into();
+                    page["agents"] = agents.clone();
+                    replies.push(TestReply::Resource(page));
+                }
+                replies.push(TestReply::Resource(serde_json::json!({
+                    "schema_version":1, "snapshot_token":"a".repeat(64), "released":true
+                })));
+                replies.push(TestReply::Resource(project()));
+                replies
+            },
+            |config| read_server(config, "test-project", true, None),
+        );
+        let read = result.unwrap();
+        assert_eq!(read.reservations.len(), total);
+        assert_eq!(read.agent_names.len(), holder_count);
+        assert!(read.reservations.iter().all(|row| row.agent == "BlueLake"));
+        assert_eq!(requests.len(), 6);
+        let base_uri = "resource://file_reservations/test-project?snapshot_pages=true&active_only=true&format=json";
+        assert_eq!(requests[2]["params"]["uri"], base_uri);
+        assert_eq!(
+            requests[3]["params"]["uri"],
+            format!("{base_uri}&snapshot_token={}&offset=250", "a".repeat(64))
+        );
+        assert_eq!(
+            requests[4]["params"]["uri"],
+            format!(
+                "{base_uri}&snapshot_token={}&snapshot_release=true",
+                "a".repeat(64)
+            )
+        );
+    }
+
+    #[test]
+    fn active_snapshot_pages_reject_released_expired_or_wrong_scope_rows() {
+        for failure in ["released", "expired", "scope"] {
+            let (result, requests) = with_test_server(
+                |_| {
+                    let mut first = releasable_snapshot_page(vec![reservation(1)], 0, 2);
+                    first["active_only"] = true.into();
+                    let mut second = releasable_snapshot_page(vec![reservation(2)], 1, 2);
+                    second["active_only"] = true.into();
+                    match failure {
+                        "released" => {
+                            second["reservations"][0]["released_ts"] =
+                                "2026-10-26T01:10:00Z".into();
+                        }
+                        "expired" => {
+                            second["reservations"][0]["expires_ts"] = second["captured_ts"].clone();
+                        }
+                        "scope" => second["active_only"] = false.into(),
+                        _ => unreachable!(),
+                    }
+                    vec![
+                        TestReply::Resource(project()),
+                        snapshot_limit_reply(),
+                        TestReply::Resource(first),
+                        TestReply::Resource(second),
+                        TestReply::Resource(serde_json::json!({
+                            "schema_version":1, "snapshot_token":"a".repeat(64), "released":true
+                        })),
+                    ]
+                },
+                |config| read_server(config, "test-project", true, None),
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("10000-row"), "{failure}: {error}");
+            assert!(error.contains(match failure {
+                "released" => "released reservation in active-only response",
+                "expired" => "expired reservation in active-only snapshot",
+                "scope" => "invalid materialized reservation snapshot page",
+                _ => unreachable!(),
+            }));
+            assert_eq!(requests.len(), 5);
+            assert_eq!(
+                requests[4]["params"]["uri"],
+                format!(
+                    "resource://file_reservations/test-project?snapshot_pages=true&active_only=true&format=json&snapshot_token={}&snapshot_release=true",
+                    "a".repeat(64)
+                )
+            );
+        }
     }
 
     #[test]
@@ -2108,7 +2419,7 @@ pub(crate) mod tests {
                     replies.push(TestReply::Resource(project()));
                     replies
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             assert_eq!(result.unwrap().reservations.len(), total);
             let release_uri = requests[requests.len() - 2]["params"]["uri"]
@@ -2143,7 +2454,7 @@ pub(crate) mod tests {
                         TestReply::Resource(project()),
                     ]
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             assert_eq!(result.unwrap().reservations.len(), 1);
             assert_eq!(requests.len(), 5);
@@ -2180,7 +2491,7 @@ pub(crate) mod tests {
                         TestReply::Raw(503, serde_json::json!({"error":"cleanup unavailable"})),
                     ]
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             let error = result.unwrap_err().to_string();
             assert!(error.contains("10000-row"));
@@ -2270,7 +2581,7 @@ pub(crate) mod tests {
                     TestReply::Resource(serde_json::json!([reservation(1)])),
                 ]
             },
-            |config| read_server(config, "test-project", false),
+            |config| read_server(config, "test-project", false, None),
         );
         let error = result.unwrap_err().to_string();
         assert!(error.contains("10000-row or 4 MiB"));
@@ -2290,14 +2601,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reservation_identity_only_requires_stable_project_and_atomic_holders() {
+        let (directory, snapshot) = reservation_read_fixture();
+        let mut identity = directory.clone();
+        identity.as_object_mut().unwrap().remove("agents");
+        identity["identity_only"] = true.into();
+        let (result, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Resource(identity.clone()),
+                    TestReply::Resource(snapshot.clone()),
+                    TestReply::Resource(identity.clone()),
+                ]
+            },
+            |config| read_server(config, "test-project", true, None),
+        );
+        let read = result.unwrap();
+        assert_eq!(read.agent_names, ["BlueLake"]);
+        assert_eq!(read.reservations[0].id, 1);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0]["params"]["uri"],
+            "resource://project/test-project?format=json&identity_only=true"
+        );
+        assert_eq!(requests[0]["params"], requests[2]["params"]);
+
+        let mut recreated = identity.clone();
+        recreated["created_at"] = "2024-01-01T00:00:00Z".into();
+        for after in [recreated, directory] {
+            let (result, requests) = with_test_server(
+                |_| {
+                    vec![
+                        TestReply::Resource(identity.clone()),
+                        TestReply::Resource(snapshot.clone()),
+                        TestReply::Resource(after),
+                    ]
+                },
+                |config| read_server(config, "test-project", true, None),
+            );
+            assert!(result.unwrap_err().to_string().contains("changed"));
+            assert_eq!(requests.len(), 3);
+        }
+        let (legacy, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Resource(identity.clone()),
+                    TestReply::Resource(serde_json::json!([])),
+                ]
+            },
+            |config| read_server(config, "test-project", true, None),
+        );
+        assert!(
+            legacy
+                .unwrap_err()
+                .to_string()
+                .contains("verified project directory")
+        );
+        assert_eq!(requests.len(), 2);
+        let (scoped, requests) = with_test_server(
+            |_| vec![TestReply::Resource(identity.clone())],
+            |config| read_server(config, "test-project", true, Some("BlueLake")),
+        );
+        assert!(scoped.unwrap_err().to_string().contains("projection"));
+        assert_eq!(
+            requests[0]["params"]["uri"],
+            "resource://project/test-project?format=json&agent=BlueLake"
+        );
+        identity["agents"] = serde_json::json!([]);
+        assert!(reservation_directory(&identity, 7, true).is_err());
+        assert!(reservation_directory(&serde_json::json!({}), 7, true).is_err());
+    }
+
+    #[test]
     fn automatic_reservation_reads_keep_complete_snapshots_and_registered_agents() {
         let (mut project, mut snapshot) = reservation_read_fixture();
         let idle_agent = serde_json::json!({"id":13,"project_id":7,"name":"IdleAgent"});
-        project["agents"]
-            .as_array_mut()
-            .unwrap()
-            .push(idle_agent.clone());
-        snapshot["agents"].as_array_mut().unwrap().push(idle_agent);
+        project["agents"].as_array_mut().unwrap().push(idle_agent);
         snapshot["reservations"] =
             serde_json::json!((1..=300).map(reservation).collect::<Vec<_>>());
         snapshot["count"] = 300.into();
@@ -2316,6 +2695,7 @@ pub(crate) mod tests {
                     config,
                     &ProjectSelection::Exact("test-project".into()),
                     true,
+                    Some("IdleAgent"),
                 )
             },
         );
@@ -2327,6 +2707,123 @@ pub(crate) mod tests {
             requests[2]["params"]["uri"],
             "resource://file_reservations/test-project?snapshot=true&active_only=true&format=json"
         );
+    }
+
+    #[test]
+    fn agent_scoped_reservation_reads_ask_only_for_that_agents_identity_gh423() {
+        // A server that honours `agent=` returns only the selected name's
+        // roster rows; the snapshot's holders still come from the snapshot.
+        let (_, snapshot) = reservation_read_fixture();
+        let mut scoped = project();
+        scoped["agents"] = serde_json::json!([
+            {"id":13,"project_id":7,"name":"IdleAgent"},
+        ]);
+        let (result, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Resource(scoped.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(scoped),
+                ]
+            },
+            |config| read_server(config, "test-project", true, Some(" IdleAgent ")),
+        );
+        let read = result.unwrap();
+        assert_eq!(read.agent_names, vec!["BlueLake", "IdleAgent"]);
+        assert_eq!(read.reservations.len(), 1);
+        assert_eq!(requests.len(), 3);
+        for witness in [&requests[0], &requests[2]] {
+            assert_eq!(
+                witness["params"]["uri"],
+                "resource://project/test-project?format=json&agent=IdleAgent"
+            );
+        }
+
+        // A name that needs escaping stays one query value.
+        let (_, requests) = with_test_server(
+            |_| vec![TestReply::Resource(project())],
+            |config| read_server(config, "test-project", true, Some("Blue&Lake")),
+        );
+        assert_eq!(
+            requests[0]["params"]["uri"],
+            format!(
+                "resource://project/test-project?format=json&agent={}",
+                encode_resource_component("Blue&Lake")
+            )
+        );
+        assert!(
+            !requests[0]["params"]["uri"]
+                .as_str()
+                .unwrap()
+                .contains("Blue&Lake")
+        );
+    }
+
+    #[test]
+    fn holder_only_snapshots_keep_registered_agents_and_retired_holders_resolvable() {
+        for active_only in [false, true] {
+            for with_holder in [false, true] {
+                let mut project = project();
+                project["agents"] = serde_json::json!([
+                    {"id":12,"project_id":7,"name":"BlueLake"},
+                    {"id":13,"project_id":7,"name":"IdleAgent"},
+                ]);
+                let mut snapshot = snapshot(vec![], active_only);
+                snapshot["agents"] = serde_json::json!([]);
+                if with_holder {
+                    let mut row = reservation(1);
+                    row["agent_id"] = 14.into();
+                    row["agent"] = "RetiredHolder".into();
+                    if !active_only {
+                        row["released_ts"] = "2026-10-26T01:10:00Z".into();
+                    }
+                    snapshot["agents"] = serde_json::json!([
+                        {"id":14,"project_id":7,"name":"RetiredHolder"},
+                    ]);
+                    snapshot["reservations"] = serde_json::json!([row]);
+                    snapshot["count"] = 1.into();
+                }
+                let (result, requests) = with_test_server(
+                    |_| {
+                        vec![
+                            TestReply::Resource(project.clone()),
+                            TestReply::Resource(snapshot),
+                            TestReply::Resource(project),
+                        ]
+                    },
+                    |config| read_server(config, "test-project", active_only, Some("IdleAgent")),
+                );
+                let read = result.unwrap();
+                let mut expected_names = vec!["BlueLake", "IdleAgent"];
+                if with_holder {
+                    expected_names.push("RetiredHolder");
+                    assert_eq!(read.reservations[0].agent, "RetiredHolder");
+                }
+                assert_eq!(read.agent_names, expected_names);
+                assert_eq!(read.reservations.len(), usize::from(with_holder));
+                assert_eq!(requests.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn holder_only_snapshots_reject_conflicting_registered_holder_names() {
+        let (project, mut snapshot) = reservation_read_fixture();
+        // The row and snapshot agree internally, but conflict with the same
+        // registered identity from the independent project descriptor.
+        snapshot["agents"][0]["name"] = "ReboundHolder".into();
+        snapshot["reservations"][0]["agent"] = "ReboundHolder".into();
+        let (result, requests) = with_test_server(
+            |_| vec![TestReply::Resource(project), TestReply::Resource(snapshot)],
+            |config| read_server(config, "test-project", true, Some("BlueLake")),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot holder disagrees with the registered project identity")
+        );
+        assert_eq!(requests.len(), 2);
     }
 
     #[test]
@@ -2356,17 +2853,20 @@ pub(crate) mod tests {
                     TestReply::Resource(ancestor_mailbox_payload(config)),
                 ]
             },
-            |config| try_read_local_mailbox(config, &selection, true),
+            |config| try_read_local_mailbox(config, &selection, true, None),
         );
         assert_eq!(result.unwrap().unwrap().project.human_key, root);
         assert_eq!(
             requests[1]["params"]["uri"],
-            project_resource_uri(&selection).unwrap()
+            format!(
+                "{}&identity_only=true",
+                project_resource_uri(&selection).unwrap()
+            )
         );
         assert_eq!(requests[1]["params"]["uri"], requests[3]["params"]["uri"]);
         let (result, requests) = with_test_server(
             |config| vec![TestReply::Resource(mailbox_payload(config))],
-            |config| try_read_local_mailbox(config, &selection, true),
+            |config| try_read_local_mailbox(config, &selection, true, None),
         );
         assert!(
             result.unwrap().is_none(),
@@ -2422,6 +2922,7 @@ pub(crate) mod tests {
                             config,
                             &ProjectSelection::Exact("test-project".into()),
                             true,
+                            None,
                         )
                     },
                 );
@@ -2461,6 +2962,7 @@ pub(crate) mod tests {
                         config,
                         &ProjectSelection::Exact("test-project".into()),
                         true,
+                        None,
                     )
                 },
             );

@@ -6,29 +6,54 @@ use std::{
 };
 
 const PATTERN_CACHE_CAPACITY: usize = 4096;
+// This cache is per worker thread. An entry limit alone can retain megabytes
+// of caller-controlled path text per entry, multiplied by every live worker.
+const PATTERN_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PATTERN_CACHE_MAX_KEY_BYTES: usize = 4096;
+const PATTERN_CACHE_MAX_MATCHERS: usize = 2048;
 
 thread_local! {
-    static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::new(PATTERN_CACHE_CAPACITY));
+    static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::new(
+        PATTERN_CACHE_CAPACITY,
+        PATTERN_CACHE_MAX_BYTES,
+        PATTERN_CACHE_MAX_MATCHERS,
+    ));
+}
+
+#[derive(Debug)]
+struct PatternCacheEntry {
+    compiled: Arc<CompiledPattern>,
+    retained_bytes: usize,
+    matchers: usize,
 }
 
 #[derive(Debug)]
 struct PatternCache {
     capacity: usize,
-    entries: HashMap<String, Arc<CompiledPattern>>,
+    max_bytes: usize,
+    max_matchers: usize,
+    retained_bytes: usize,
+    retained_matchers: usize,
+    entries: HashMap<String, PatternCacheEntry>,
     order: VecDeque<String>,
 }
 
 impl PatternCache {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, max_bytes: usize, max_matchers: usize) -> Self {
         Self {
             capacity,
+            max_bytes,
+            max_matchers,
+            retained_bytes: 0,
+            retained_matchers: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
     fn get_or_insert(&mut self, raw: &str) -> Arc<CompiledPattern> {
-        if let Some(compiled) = self.entries.get(raw).cloned() {
+        if let Some(entry) = self.entries.get(raw) {
+            let compiled = Arc::clone(&entry.compiled);
             // Move to back of order queue (LRU)
             if let Some(pos) = self.order.iter().position(|x| x == raw) {
                 let val = self.order.remove(pos).unwrap();
@@ -38,15 +63,41 @@ impl PatternCache {
         }
 
         let compiled = Arc::new(CompiledPattern::new(raw));
-        if self.entries.len() >= self.capacity
-            && let Some(oldest) = self.order.pop_front()
+        // Optional memoization must never change which patterns are accepted,
+        // and an uncacheable request must not evict useful small patterns.
+        if self.capacity == 0 || raw.len() > PATTERN_CACHE_MAX_KEY_BYTES {
+            return compiled;
+        }
+        let (retained_bytes, matchers) = compiled.cache_cost(raw.len());
+        if retained_bytes > self.max_bytes || matchers > self.max_matchers {
+            return compiled;
+        }
+
+        while self.entries.len() >= self.capacity
+            || retained_bytes > self.max_bytes.saturating_sub(self.retained_bytes)
+            || matchers > self.max_matchers.saturating_sub(self.retained_matchers)
         {
-            self.entries.remove(&oldest);
+            let Some(oldest) = self.order.pop_front() else {
+                return compiled;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.retained_bytes -= evicted.retained_bytes;
+                self.retained_matchers -= evicted.matchers;
+            }
         }
 
         let key = raw.to_owned();
-        self.entries.insert(key.clone(), Arc::clone(&compiled));
+        self.entries.insert(
+            key.clone(),
+            PatternCacheEntry {
+                compiled: Arc::clone(&compiled),
+                retained_bytes,
+                matchers,
+            },
+        );
         self.order.push_back(key);
+        self.retained_bytes += retained_bytes;
+        self.retained_matchers += matchers;
         compiled
     }
 }
@@ -68,6 +119,18 @@ fn normalize_pattern(pattern: &str) -> String {
     parts.join("/")
 }
 
+/// Index a normalized path or literal prefix under the same case policy used
+/// by overlap checks. Candidate routing must not discard case aliases before
+/// the matcher can check them on macOS or Windows.
+#[must_use]
+pub fn routing_key(normalized: &str) -> String {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized.to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPattern {
     norm: String,
@@ -75,6 +138,7 @@ pub struct CompiledPattern {
     is_glob: bool,
     first_literal_segment_end: Option<usize>,
     segments: Vec<PatternSegment>,
+    segments_are_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +353,53 @@ fn is_directory_prefix(prefix: &str, full: &str) -> bool {
 }
 
 impl CompiledPattern {
+    /// Estimated retained cache bytes, including both raw keys and owned
+    /// normalized/segment buffers. Globset does not expose its automaton heap
+    /// size, so charge a 1 KiB base plus 32 bytes per regex byte for compiled
+    /// state, in addition to its source and regex text. This is a weighting
+    /// estimate, not an automaton heap bound or an RSS meter. The raw-key and
+    /// matcher-count limits independently bound input and opaque object counts.
+    fn cache_cost(&self, raw_bytes: usize) -> (usize, usize) {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(std::mem::size_of::<PatternCacheEntry>())
+            .saturating_add(2 * std::mem::size_of::<String>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(raw_bytes.saturating_mul(2))
+            .saturating_add(self.norm.capacity())
+            .saturating_add(
+                self.segments
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PatternSegment>()),
+            );
+        let mut matchers = 0usize;
+        let mut add_matcher = |matcher: &GlobMatcher| {
+            matchers = matchers.saturating_add(1);
+            let glob = matcher.glob();
+            bytes = bytes
+                .saturating_add(1024)
+                .saturating_add(glob.glob().len().saturating_mul(2))
+                .saturating_add(glob.regex().len().saturating_mul(33));
+        };
+        if let Some(matcher) = &self.matcher {
+            add_matcher(matcher);
+        }
+        for segment in &self.segments {
+            if let PatternSegment::Glob { matcher, .. } = segment {
+                add_matcher(matcher);
+            }
+        }
+        for segment in &self.segments {
+            let owned = match segment {
+                PatternSegment::Literal(value) | PatternSegment::Glob { raw: value, .. } => {
+                    value.capacity()
+                }
+                PatternSegment::Recursive => 0,
+            };
+            bytes = bytes.saturating_add(owned);
+        }
+        (bytes, matchers)
+    }
+
     #[must_use]
     pub fn new(raw: &str) -> Self {
         let norm = normalize_pattern(raw);
@@ -310,6 +421,7 @@ impl CompiledPattern {
             None
         };
 
+        let mut segments_are_complete = true;
         let segments = norm
             .split('/')
             .map(|s| {
@@ -323,7 +435,13 @@ impl CompiledPattern {
                         .ok()
                         .map(|g| g.compile_matcher());
                     m.map_or_else(
-                        || PatternSegment::Literal(s.to_string()),
+                        || {
+                            // A valid whole glob can contain a slash inside
+                            // alternation or a character class. Its fragments
+                            // are not independent path-segment patterns.
+                            segments_are_complete = false;
+                            PatternSegment::Literal(s.to_string())
+                        },
                         |matcher| PatternSegment::Glob {
                             raw: s.to_string(),
                             matcher,
@@ -341,10 +459,12 @@ impl CompiledPattern {
             is_glob,
             first_literal_segment_end,
             segments,
+            segments_are_complete,
         }
     }
 
-    /// Get a compiled pattern from the thread-local cache, or compile it if missing.
+    /// Get a compiled pattern from the bounded thread-local cache, or compile
+    /// it if missing. Oversized patterns still work but are not retained.
     #[must_use]
     pub fn cached(raw: &str) -> Arc<Self> {
         PATTERN_CACHE.with(|cache| cache.borrow_mut().get_or_insert(raw))
@@ -394,8 +514,64 @@ impl CompiledPattern {
         &self.segments
     }
 
+    /// Prove shared scope without relying on conservative conflict fallbacks.
+    ///
+    /// Both patterns must be valid. Identical patterns, literal ancestry and
+    /// concrete literal/glob matches are evidence; distinct glob/glob pairs
+    /// are deliberately unproven. This may refuse a real intersection when
+    /// the available representation cannot establish it, which is appropriate
+    /// for authorization but not for ruling out reservation conflicts.
+    #[must_use]
+    pub fn proves_overlap(&self, other: &Self) -> bool {
+        if !self.is_matchable() || !other.is_matchable() {
+            return false;
+        }
+        if self.norm == other.norm {
+            return true;
+        }
+        if self.is_glob && other.is_glob {
+            return false;
+        }
+        if self.segments_are_complete && other.segments_are_complete {
+            return self.overlaps(other);
+        }
+
+        // A full matcher can prove a cross-segment glob contains a concrete
+        // path, as can a literal directory above its fixed textual prefix.
+        // A conservative segment-decomposition fallback cannot.
+        if self.is_glob {
+            self.matches(&other.norm) || is_directory_prefix(&other.norm, &self.norm)
+        } else {
+            other.matches(&self.norm) || is_directory_prefix(&self.norm, &other.norm)
+        }
+    }
+
+    /// Select existing reservation scope using the supported segment grammar.
+    ///
+    /// Unlike conflict detection, a filter must not expand its authority just
+    /// because a valid whole glob could not be decomposed. Direct whole-glob
+    /// matches, equality, ancestry and the existing segment overlap semantics
+    /// remain supported; incomplete decompositions alone never select a lease.
+    /// Use [`Self::proves_overlap`] for authorization, which also refuses
+    /// ambiguous pairs of otherwise supported globs.
+    #[must_use]
+    pub fn overlaps_for_selection(&self, other: &Self) -> bool {
+        self.overlaps_with_incomplete_fallback(other, false)
+    }
+
+    /// Conservatively detect possible reservation conflicts. An uncertain
+    /// cross-segment glob intersection remains a potential conflict; it is not
+    /// evidence for authorization or a broader release/renewal filter.
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
+        self.overlaps_with_incomplete_fallback(other, true)
+    }
+
+    fn overlaps_with_incomplete_fallback(
+        &self,
+        other: &Self,
+        conservative_incomplete: bool,
+    ) -> bool {
         let exact_match = if cfg!(any(target_os = "macos", target_os = "windows")) {
             self.norm.eq_ignore_ascii_case(&other.norm)
         } else {
@@ -449,6 +625,16 @@ impl CompiledPattern {
             if mismatch {
                 return false;
             }
+        }
+
+        // Splitting `{src/lib,tests}/foo.rs` on `/` produces invalid glob
+        // fragments. Treating those fragments as literals would miss its
+        // intersection with `src/**`, even though both match src/lib/foo.rs.
+        // Full-glob validity and disjoint literal prefixes were checked above;
+        // when the segment representation is incomplete, retain a potential
+        // conflict without expanding a possibly exponential set of alternates.
+        if !self.segments_are_complete || !other.segments_are_complete {
+            return conservative_incomplete;
         }
 
         // 2. Heuristic check for intersecting paths/globs
@@ -901,6 +1087,153 @@ mod tests {
         assert!(!patterns_overlap("src/*.rs", "docs/readme.md"));
     }
 
+    #[test]
+    fn pattern_cache_bounds_retained_payload_under_literal_churn() {
+        let budget = 64 * 1024;
+        let mut cache = PatternCache::new(PATTERN_CACHE_CAPACITY, budget, 128);
+        let first = cache.get_or_insert(&format!("first/{}", "x".repeat(2048)));
+        for index in 0..512 {
+            let raw = format!("project-{index}/{}", "x".repeat(2048));
+            let pattern = cache.get_or_insert(&raw);
+            assert_eq!(pattern.normalized(), raw);
+            assert!(pattern.matches(&raw));
+            assert!(cache.retained_bytes <= budget);
+            assert_eq!(cache.entries.len(), cache.order.len());
+            assert_eq!(
+                cache.retained_bytes,
+                cache
+                    .entries
+                    .values()
+                    .map(|entry| entry.retained_bytes)
+                    .sum::<usize>()
+            );
+        }
+        // All 512 keys fit the old count-only cache: their two raw copies
+        // alone retained over 2 MiB, even before normalized/segment storage.
+        assert!(cache.entries.len() < 512);
+        assert!(!cache.entries.contains_key(first.normalized()));
+        assert!(first.matches(&format!("first/{}", "x".repeat(2048))));
+    }
+
+    #[test]
+    fn pattern_cache_oversized_inputs_stay_correct_without_displacing_hot_patterns() {
+        let mut cache = PatternCache::new(16, PATTERN_CACHE_MAX_BYTES, 128);
+        let hot = cache.get_or_insert("src/*.rs");
+        let before = cache.retained_bytes;
+        let raw_inputs = [
+            "x".repeat(PATTERN_CACHE_MAX_KEY_BYTES + 1),
+            format!("{}src/main.rs", "./".repeat(PATTERN_CACHE_MAX_KEY_BYTES)),
+            format!("{}*.rs", "src/".repeat(PATTERN_CACHE_MAX_KEY_BYTES / 2)),
+        ];
+        for raw in raw_inputs {
+            let uncached = cache.get_or_insert(&raw);
+            let direct = CompiledPattern::new(&raw);
+            assert_eq!(uncached.normalized(), direct.normalized());
+            assert_eq!(uncached.is_matchable(), direct.is_matchable());
+            assert_eq!(uncached.overlaps(&hot), direct.overlaps(&hot));
+            assert!(!cache.entries.contains_key(&raw));
+            assert_eq!(cache.retained_bytes, before);
+            assert_eq!(cache.entries.len(), 1);
+        }
+        assert!(Arc::ptr_eq(&hot, &cache.get_or_insert("src/*.rs")));
+    }
+
+    #[test]
+    fn pattern_cache_accounts_for_compiled_matchers_and_segment_buffers() {
+        let raw = "src/*/lib/*.rs";
+        let compiled = CompiledPattern::new(raw);
+        let (cost, matchers) = compiled.cache_cost(raw.len());
+        assert_eq!(matchers, 3, "whole glob and two glob segments");
+        assert!(cost >= 3 * 1024);
+
+        let mut too_small = PatternCache::new(16, cost - 1, matchers);
+        let uncached = too_small.get_or_insert(raw);
+        assert!(uncached.matches("src/one/lib/main.rs"));
+        assert!(too_small.entries.is_empty());
+        assert_eq!(too_small.retained_bytes, 0);
+
+        let mut exact = PatternCache::new(16, cost, matchers);
+        let retained = exact.get_or_insert(raw);
+        assert_eq!(exact.retained_bytes, cost);
+        assert_eq!(exact.retained_matchers, matchers);
+        assert!(Arc::ptr_eq(&retained, &exact.get_or_insert(raw)));
+
+        // Even without glob engines, many short segments own a large vector.
+        let deep = CompiledPattern::new(&"a/".repeat(100));
+        let shallow = CompiledPattern::new(&"a".repeat(200));
+        assert!(deep.cache_cost(200).0 > shallow.cache_cost(200).0);
+    }
+
+    #[test]
+    fn pattern_cache_limits_matcher_count_and_keeps_returned_handles_valid() {
+        let mut cache = PatternCache::new(16, PATTERN_CACHE_MAX_BYTES, 2);
+        let first = cache.get_or_insert("first/*.rs");
+        for index in 0..32 {
+            let raw = format!("project-{index}/*.rs");
+            let pattern = cache.get_or_insert(&raw);
+            assert!(pattern.matches(&format!("project-{index}/main.rs")));
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.retained_matchers, 2);
+        }
+        assert!(first.matches("first/main.rs"));
+        assert!(!cache.entries.contains_key("first/*.rs"));
+        let before = cache.retained_bytes;
+        assert!(cache.get_or_insert("src/*/*.rs").matches("src/lib/main.rs"));
+        assert_eq!(cache.retained_bytes, before);
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn pattern_cache_keeps_a_swarm_reservation_working_set_hot() {
+        let mut cache = PatternCache::new(
+            PATTERN_CACHE_CAPACITY,
+            PATTERN_CACHE_MAX_BYTES,
+            PATTERN_CACHE_MAX_MATCHERS,
+        );
+        // A hundred agents can each hold several independently compiled globs.
+        // The byte estimate must not turn their next conflict scan into a full
+        // recompilation: retain both the whole-path and per-segment matchers.
+        let held: Vec<_> = (0..512)
+            .map(|index| {
+                let raw = format!("src/component-{index}/**/*.rs");
+                let compiled = cache.get_or_insert(&raw);
+                (raw, compiled)
+            })
+            .collect();
+        assert_eq!(cache.entries.len(), held.len());
+        assert!(cache.retained_bytes <= PATTERN_CACHE_MAX_BYTES);
+        for (raw, compiled) in held {
+            assert!(Arc::ptr_eq(&compiled, &cache.get_or_insert(&raw)));
+        }
+    }
+
+    #[test]
+    fn pattern_cache_preserves_lru_accounting_and_allows_zero_capacity() {
+        let mut cache = PatternCache::new(2, PATTERN_CACHE_MAX_BYTES, 2);
+        let first = cache.get_or_insert("first");
+        let second = cache.get_or_insert("second");
+        let initial_bytes = cache.retained_bytes;
+        assert!(Arc::ptr_eq(&first, &cache.get_or_insert("first")));
+        assert_eq!(cache.retained_bytes, initial_bytes);
+        assert_eq!(cache.order.len(), 2);
+        let third = cache.get_or_insert("third");
+        assert!(!cache.entries.contains_key("second"));
+        assert!(second.matches("second"));
+        assert_eq!(
+            cache.retained_bytes,
+            first.cache_cost("first".len()).0 + third.cache_cost("third".len()).0
+        );
+
+        for (entries, bytes, matchers) in [(0, 1024, 2), (2, 0, 2), (2, 1024 * 1024, 0)] {
+            let mut disabled = PatternCache::new(entries, bytes, matchers);
+            assert!(disabled.get_or_insert("src/*.rs").matches("src/main.rs"));
+            assert!(disabled.entries.is_empty());
+            assert!(disabled.order.is_empty());
+            assert_eq!(disabled.retained_bytes, 0);
+            assert_eq!(disabled.retained_matchers, 0);
+        }
+    }
+
     // ── edge cases ───────────────────────────────────────────────────
 
     #[test]
@@ -939,6 +1272,138 @@ mod tests {
         assert!(p.matches("src/main.rs"));
         assert!(p.matches("src/Cargo.toml"));
         assert!(!p.matches("src/readme.md"));
+    }
+
+    #[test]
+    fn cross_segment_alternation_overlaps_globs_with_a_shared_path() {
+        for (left, right, witness) in [
+            ("{src/lib,tests}/foo.rs", "src/**", "src/lib/foo.rs"),
+            (
+                "src/{lib/foo,bar}/file.rs",
+                "src/**/file.rs",
+                "src/lib/foo/file.rs",
+            ),
+            (
+                "src/{api/v1,api/v2}/handler.rs",
+                "src/api/*/*.rs",
+                "src/api/v2/handler.rs",
+            ),
+            (
+                "{src/lib,docs/examples}/a*.rs",
+                "src/**/api.rs",
+                "src/lib/api.rs",
+            ),
+        ] {
+            let left_pattern = CompiledPattern::new(left);
+            let right_pattern = CompiledPattern::new(right);
+            assert!(
+                left_pattern.is_matchable(),
+                "left glob must compile: {left}"
+            );
+            assert!(
+                right_pattern.is_matchable(),
+                "right glob must compile: {right}"
+            );
+            // The actual glob matchers establish a concrete intersection
+            // independently of the overlap algorithm and its decomposition.
+            assert!(left_pattern.matches(witness), "{left} must match {witness}");
+            assert!(
+                right_pattern.matches(witness),
+                "{right} must match {witness}"
+            );
+            assert!(left_pattern.overlaps(&right_pattern), "{left} vs {right}");
+            assert!(right_pattern.overlaps(&left_pattern), "{right} vs {left}");
+            assert!(patterns_overlap(left, right), "cached {left} vs {right}");
+            assert!(patterns_overlap(right, left), "cached {right} vs {left}");
+        }
+    }
+
+    #[test]
+    fn cross_segment_alternation_cannot_hide_a_reserved_directory() {
+        let glob = CompiledPattern::new("{src/lib,tests}/foo.rs");
+        let directory = CompiledPattern::new("src/lib");
+        assert!(glob.matches("src/lib/foo.rs"));
+        assert!(glob.overlaps(&directory));
+        assert!(directory.overlaps(&glob));
+    }
+
+    #[test]
+    fn cross_segment_alternation_preserves_proven_disjointness_and_invalid_globs() {
+        let glob = CompiledPattern::new("src/{api/v1,api/v2}/handler.rs");
+        let other_root = CompiledPattern::new("docs/**");
+        assert!(glob.is_matchable());
+        assert!(!glob.overlaps(&other_root));
+        assert!(!other_root.overlaps(&glob));
+
+        let invalid = CompiledPattern::new("src/{api/v1,api/v2/handler.rs");
+        let candidate = CompiledPattern::new("src/**/handler.rs");
+        assert!(!invalid.is_matchable());
+        assert!(!invalid.overlaps(&candidate));
+        assert!(!candidate.overlaps(&invalid));
+    }
+
+    #[test]
+    fn proven_overlap_requires_evidence_instead_of_conservative_conflicts() {
+        let glob = CompiledPattern::new("src/{api/v1,api/v2}/handler.rs");
+        let unrelated = CompiledPattern::new("src/private");
+        assert!(
+            glob.overlaps(&unrelated),
+            "conflict detection stays conservative"
+        );
+        assert!(!glob.proves_overlap(&unrelated));
+        assert!(!unrelated.proves_overlap(&glob));
+
+        let concrete = CompiledPattern::new("src/api/v1/handler.rs");
+        assert!(glob.matches(concrete.normalized()));
+        assert!(glob.proves_overlap(&concrete));
+        assert!(concrete.proves_overlap(&glob));
+        let directory = CompiledPattern::new("src");
+        assert!(directory.proves_overlap(&glob));
+        assert!(glob.proves_overlap(&directory));
+
+        let invalid = CompiledPattern::new("src/[");
+        assert!(!invalid.is_matchable());
+        assert!(!directory.proves_overlap(&invalid));
+        assert!(!invalid.proves_overlap(&directory));
+        assert!(!invalid.proves_overlap(&invalid));
+
+        let other_glob = CompiledPattern::new("src/**/handler.rs");
+        assert!(glob.overlaps(&other_glob));
+        assert!(!glob.proves_overlap(&other_glob));
+        assert!(!other_glob.proves_overlap(&glob));
+        assert!(glob.proves_overlap(&glob));
+    }
+
+    #[test]
+    fn reservation_selection_does_not_expand_with_conservative_conflicts() {
+        let glob = CompiledPattern::new("src/{api/v1,api/v2}/handler.rs");
+        let unrelated = CompiledPattern::new("src/private");
+        assert!(glob.overlaps(&unrelated));
+        assert!(!glob.overlaps_for_selection(&unrelated));
+        assert!(!unrelated.overlaps_for_selection(&glob));
+
+        for selected in [
+            "src/api/v1/handler.rs",
+            "src",
+            "src/{api/v1,api/v2}/handler.rs",
+        ] {
+            let selected = CompiledPattern::new(selected);
+            assert!(glob.overlaps_for_selection(&selected));
+            assert!(selected.overlaps_for_selection(&glob));
+        }
+
+        // Existing supported glob filters remain symmetric: lease selection
+        // can express whole subtrees and intersecting simple glob patterns.
+        for (held, filter) in [
+            ("src/**", "src/main.rs"),
+            ("src/**/handler.rs", "src/api/*.rs"),
+            ("src/a*.rs", "src/*b.rs"),
+        ] {
+            let held = CompiledPattern::new(held);
+            let filter = CompiledPattern::new(filter);
+            assert!(held.overlaps_for_selection(&filter));
+            assert!(filter.overlaps_for_selection(&held));
+        }
     }
 
     #[test]

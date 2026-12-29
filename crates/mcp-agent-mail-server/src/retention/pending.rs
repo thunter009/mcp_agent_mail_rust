@@ -466,7 +466,7 @@ fn pool_config(config: &Config) -> DbPoolConfig {
     selected.min_connections = 1;
     selected.max_connections = 1;
     selected.warmup_connections = 0;
-    // Every serving path performs startup migrations before starting workers.
+    // The serving path migrates; this pool never stands in for it.
     selected.run_migrations = false;
     selected
 }
@@ -668,33 +668,34 @@ async fn apply_ack(
         .id
         .filter(|id| *id > 0)
         .ok_or_else(|| "durable replay agent has no positive identity".to_string())?;
-    if let Some(idempotency) = &intent.idempotency {
-        // Do not call the tool handler: it would rediscover ambient config,
-        // recursively drain the queue, and append another intent on failure.
-        let claim = IdempotencyClaim {
+    let claim = intent
+        .idempotency
+        .as_ref()
+        .map(|idempotency| IdempotencyClaim {
             project_id,
             tool: "acknowledge_message",
             key: &idempotency.key,
             fingerprint: &idempotency.fingerprint,
-        };
-        let outcome = db_value(
-            queries::acknowledge_message_idempotent(
-                ctx.cx(),
-                pool,
-                agent_id,
-                intent.message_id,
-                claim,
-            )
-            .await,
-        )?;
-        Ok(match outcome {
-            IdempotentOutcome::Fresh(_) | IdempotentOutcome::Replayed(_) => Completion::Replayed,
-            IdempotentOutcome::Conflict(_) => Completion::KeyConflict,
-        })
-    } else {
-        db_value(queries::acknowledge_message(ctx.cx(), pool, agent_id, intent.message_id).await)?;
-        Ok(Completion::Replayed)
-    }
+        });
+    // Use the same transaction-bound authority as foreground replay. A durable
+    // intent cannot acknowledge a later message or replacement agent at reused
+    // IDs. A matching committed key still replays its original timestamps.
+    // Calling the tool handler would recursively drain and requeue on failure.
+    let outcome = db_value(
+        queries::acknowledge_message_with_replay_cutoff(
+            ctx.cx(),
+            pool,
+            agent_id,
+            intent.message_id,
+            intent.created_ts,
+            claim,
+        )
+        .await,
+    )?;
+    Ok(match outcome {
+        IdempotentOutcome::Fresh(_) | IdempotentOutcome::Replayed(_) => Completion::Replayed,
+        IdempotentOutcome::Conflict(_) => Completion::KeyConflict,
+    })
 }
 
 fn db_value<T>(outcome: Outcome<T, DbError>) -> Result<T, String> {
@@ -1196,9 +1197,19 @@ mod tests {
             );
         });
         assert_eq!(cursors.acknowledgements.after, Some(after));
+        // Admission reads every record twice: once for candidates, once for
+        // terminal markers. 257 records at 256 per poll therefore need a third
+        // poll, and the candidate found by the first must not be used before it.
         let second = readers.poll(&config, &stop, now + SCAN_INTERVAL);
-        assert!(second.needs_db());
-        assert_eq!(second.acknowledgements.unwrap().unwrap().len(), 1);
+        assert!(second.acknowledgements.as_ref().unwrap().is_none());
+        assert!(
+            !second.needs_db(),
+            "an unvalidated candidate is not an admitted snapshot"
+        );
+        assert_eq!(readers.next_delay(now + SCAN_INTERVAL), SCAN_INTERVAL);
+        let third = readers.poll(&config, &stop, now + 2 * SCAN_INTERVAL);
+        assert!(third.needs_db());
+        assert_eq!(third.acknowledgements.unwrap().unwrap().len(), 1);
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
