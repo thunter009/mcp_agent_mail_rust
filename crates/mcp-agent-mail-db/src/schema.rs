@@ -78,7 +78,6 @@ CREATE TABLE IF NOT EXISTS messages (
     sender_id INTEGER NOT NULL REFERENCES agents(id),
     thread_id TEXT,
     topic TEXT COLLATE NOCASE,
-    reply_to INTEGER REFERENCES messages(id),
     subject TEXT NOT NULL,
     body_md TEXT NOT NULL,
     importance TEXT NOT NULL DEFAULT 'normal',
@@ -92,13 +91,19 @@ CREATE INDEX IF NOT EXISTS idx_messages_project_created ON messages(project_id, 
 CREATE INDEX IF NOT EXISTS idx_messages_project_thread_activity ON messages(project_id, thread_id, created_ts, id);
 CREATE INDEX IF NOT EXISTS idx_messages_project_sender_created ON messages(project_id, sender_id, created_ts);
 CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id);
+CREATE INDEX IF NOT EXISTS idx_messages_project_topic ON messages(project_id, topic);
 CREATE INDEX IF NOT EXISTS idx_messages_importance ON messages(importance);
 CREATE INDEX IF NOT EXISTS idx_messages_created_ts ON messages(created_ts);
-CREATE INDEX IF NOT EXISTS idx_messages_project_topic ON messages(project_id, topic);
-CREATE INDEX IF NOT EXISTS ix_messages_reply_to ON messages(reply_to);
 CREATE INDEX IF NOT EXISTS idx_msg_thread_created ON messages(thread_id, created_ts);
 CREATE INDEX IF NOT EXISTS idx_msg_project_importance_created ON messages(project_id, importance, created_ts);
 CREATE INDEX IF NOT EXISTS idx_messages_ack_required_id ON messages(ack_required, id);
+
+-- Explicit logical thread changes do not rewrite immutable message artifacts.
+-- No live-row foreign key: retention must preserve assignments for archived mail.
+CREATE TABLE IF NOT EXISTS message_thread_assignments (
+    message_id INTEGER PRIMARY KEY,
+    assignment_json TEXT NOT NULL
+);
 
 -- Message recipients (many-to-many)
 CREATE TABLE IF NOT EXISTS message_recipients (
@@ -187,7 +192,67 @@ CREATE INDEX IF NOT EXISTS idx_al_a_agent_status ON agent_links(a_project_id, a_
 CREATE INDEX IF NOT EXISTS idx_al_b_agent_status ON agent_links(b_project_id, b_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_links_updated_id_desc ON agent_links(updated_ts DESC, id DESC);
 
--- Persistent terminal-window identities
+-- Transaction-coupled recovery snapshots. No live-row foreign keys: retention
+-- and metadata repair must not erase a committed receipt or contact decision.
+CREATE TABLE IF NOT EXISTS recovery_receipt_outbox (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL,
+    agent_id INTEGER NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    read_ts INTEGER,
+    ack_ts INTEGER,
+    message_created_ts INTEGER NOT NULL,
+    message_subject TEXT NOT NULL,
+    message_project_id INTEGER NOT NULL,
+    message_project_slug TEXT NOT NULL,
+    message_project_human_key TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    project_id INTEGER NOT NULL,
+    project_slug TEXT NOT NULL,
+    project_human_key TEXT NOT NULL,
+    UNIQUE(message_id, agent_id, shared),
+    CHECK (read_ts IS NOT NULL OR ack_ts IS NOT NULL),
+    CHECK (shared = 0 OR project_id = message_project_id)
+);
+
+CREATE TABLE IF NOT EXISTS recovery_contact_outbox (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_ts INTEGER NOT NULL,
+    updated_ts INTEGER NOT NULL,
+    expires_ts INTEGER,
+    from_agent_id INTEGER NOT NULL,
+    from_agent_name TEXT NOT NULL,
+    from_project_id INTEGER NOT NULL,
+    from_project_slug TEXT NOT NULL,
+    from_project_human_key TEXT NOT NULL,
+    to_agent_id INTEGER NOT NULL,
+    to_agent_name TEXT NOT NULL,
+    to_project_id INTEGER NOT NULL,
+    to_project_slug TEXT NOT NULL,
+    to_project_human_key TEXT NOT NULL,
+    UNIQUE(from_agent_id, to_agent_id)
+);
+
+-- A zero project_id snapshots a product, positive IDs snapshot complete links.
+-- These records have no live-row foreign keys so committed recovery debt
+-- survives removed source metadata until the archive acknowledges its version.
+CREATE TABLE IF NOT EXISTS recovery_product_outbox (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL,
+    product_uid TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    product_created_at INTEGER NOT NULL,
+    project_id INTEGER NOT NULL DEFAULT 0,
+    project_slug TEXT NOT NULL DEFAULT '',
+    project_human_key TEXT NOT NULL DEFAULT '',
+    link_created_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(product_id, project_id)
+);
+
+-- Persistent terminal-window identities.
 CREATE TABLE IF NOT EXISTS window_identities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -202,7 +267,7 @@ CREATE INDEX IF NOT EXISTS idx_window_identities_project ON window_identities(pr
 CREATE INDEX IF NOT EXISTS idx_window_identities_uuid ON window_identities(window_uuid);
 CREATE INDEX IF NOT EXISTS idx_window_identities_project_active ON window_identities(project_id, expires_ts);
 
--- On-demand project-wide summaries
+-- On-demand project-wide summaries.
 CREATE TABLE IF NOT EXISTS message_summaries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id),
@@ -333,7 +398,7 @@ END;
 ///
 /// - `journal_mode=WAL`: readers never block writers; writers never block readers
 /// - `synchronous=NORMAL`: fsync on commit (not per-statement); safe with WAL
-/// - `busy_timeout=20s`: bounded wait for locks; must stay below the 30s
+/// - `busy_timeout=15s`: bounded wait for locks; must stay below the 30s
 ///   ecosystem client deadline so a lock-contended query gives up before its
 ///   dispatch thread is abandoned (br-ovy6e). Keep the literal equal to
 ///   `mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS` (asserted by
@@ -356,7 +421,7 @@ END;
 ///   DML.
 pub const PRAGMA_SETTINGS_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -375,7 +440,7 @@ PRAGMA journal_size_limit = 268435456;
 /// runtime init connections so every phase agrees on lock and journal mode.
 pub const PRAGMA_DB_INIT_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA journal_mode = WAL;
 ";
@@ -389,7 +454,7 @@ PRAGMA journal_mode = WAL;
 /// `busy_timeout` deliberately stays at the generous 60s here: these one-shot
 /// recovery/export paths run outside any dispatch deadline, so waiting out a
 /// long lock is preferable to failing a recovery (br-ovy6e keeps only the
-/// runtime bundles at 20s).
+/// runtime bundles below that deadline).
 pub const PRAGMA_DB_INIT_BASE_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
 PRAGMA busy_timeout = 60000;
@@ -408,7 +473,7 @@ PRAGMA journal_mode = 'DELETE';
 /// contention.
 pub const PRAGMA_CONN_SETTINGS_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA synchronous = NORMAL;
 PRAGMA wal_autocheckpoint = 1000;
@@ -446,7 +511,7 @@ pub fn build_conn_pragmas(max_connections: usize, cache_budget_kb: usize) -> Str
     format!(
         "\
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA synchronous = NORMAL;
 PRAGMA wal_autocheckpoint = 1000;
@@ -489,16 +554,14 @@ pub fn init_schema_sql_base() -> String {
 
 /// Base-DDL index statements that depend on a column a later migration adds.
 ///
-/// `messages.topic` arrives with v27, `agents.retired_at` with v28 and the
-/// fork's `messages.reply_to` with v29.
+/// `messages.topic` arrives with v27 and `agents.retired_at` with v28.
 /// [`schema_migrations`] defers these ids behind their column migrations; an
 /// init path that executes the base DDL as one blob before migrations must
-/// skip them the same way, or a pre-v27/v28/v29 database fails with
+/// skip them the same way, or a pre-v27/v28 database fails with
 /// "no such column".
 pub const COLUMN_DEPENDENT_INDEX_MIGRATION_IDS: &[&str] = &[
     "v1_create_index_idx_agents_project_active",
     "v1_create_index_idx_messages_project_topic",
-    "v1_create_index_ix_messages_reply_to",
 ];
 
 /// [`init_schema_sql_base`] without the column-dependent index statements.
@@ -874,6 +937,16 @@ pub(crate) const PROJECT_EVENT_SCOPE_STATEMENTS: &[&str] = &[
      END",
 ];
 
+const INBOX_DELIVERY_CURSOR_SEEK_MIGRATION: &str = "v40_inbox_delivery_cursor_seek";
+const INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS: [&str; 3] = [
+    "ALTER TABLE inbox_delivery_events \
+     ADD COLUMN cursor_seq INTEGER GENERATED ALWAYS AS (seq) VIRTUAL",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_delivery_events_agent_cursor_seq \
+     ON inbox_delivery_events(agent_id, cursor_seq)",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_delivery_events_project_kind_cursor_seq \
+     ON inbox_delivery_events(project_id, kind, cursor_seq)",
+];
+
 const V28_AGENT_DEREGISTRATION_BACKFILL: &str = "v28_backfill_agent_deregistrations";
 
 // This definition has already been recorded in migration ledgers. Keep its
@@ -912,6 +985,12 @@ pub(crate) fn migration_sql_statements(migration: &Migration) -> Vec<&str> {
         SHARED_CURSOR_LIFECYCLE_STATEMENTS.to_vec()
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         RELEVANT_LEXICAL_IDENTITY_STATEMENTS.to_vec()
+    } else if migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION {
+        INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.to_vec()
+    } else if let Some(statements) = recovery_trigger_replacement(&migration.id)
+        && migration.up == statements.join(";\n")
+    {
+        statements.iter().map(String::as_str).collect()
     } else {
         vec![migration_execution_sql(migration)]
     }
@@ -1004,6 +1083,57 @@ fn owned_lexical_identity_triggers(
     Ok(owned)
 }
 
+/// The v38, v43 and v45 receipt-recovery triggers live on `message_recipients` and
+/// `project_mailbox_receipts` but read `messages`. On a legacy mailbox the
+/// base pass installs them before the deferred canonical v15 rebuild, and
+/// SQLite revalidates them during that rebuild's DROP/RENAME gap. Capture only
+/// the exact authored versions so the rebuild can remove and restore them;
+/// refuse any other definition under those names before any DDL.
+fn owned_recovery_receipt_triggers(
+    rows: &[sqlmodel_core::Row],
+) -> Result<Vec<(String, String)>, SqlError> {
+    let mut owned = Vec::new();
+    for update in [false, true] {
+        let suffix = if update { "update" } else { "insert" };
+        for shared in [false, true] {
+            let (lane, table) = if shared {
+                ("shared", "project_mailbox_receipts")
+            } else {
+                ("direct", "message_recipients")
+            };
+            let name = format!("trg_recovery_{lane}_receipt_{suffix}");
+            let authored = [
+                recovery_receipt_outbox_trigger(shared, update),
+                recovery_receipt_lookup_trigger(shared, update, false),
+                recovery_receipt_lookup_trigger(shared, update, true),
+            ];
+            let mut found = false;
+            for row in rows {
+                let actual_name = row.get_named::<String>("name")?;
+                if !actual_name.eq_ignore_ascii_case(&name) {
+                    continue;
+                }
+                let sql = row.get_named::<String>("sql")?;
+                if found
+                    || actual_name != name
+                    || row.get_named::<String>("type")? != "trigger"
+                    || row.get_named::<String>("tbl_name")? != table
+                    || !authored
+                        .iter()
+                        .any(|text| same_owned_creation_sql(&sql, text, "TRIGGER"))
+                {
+                    return Err(SqlError::Custom(format!(
+                        "refuses unsupported definition of {name}; preserve or migrate this schema before retrying"
+                    )));
+                }
+                found = true;
+                owned.push((actual_name, sql));
+            }
+        }
+    }
+    Ok(owned)
+}
+
 /// Trigger replacement is allowed only for exact versions owned by Agent
 /// Mail. Preserve customized schemas by rejecting them before any DDL. A
 /// restored schema may already contain v36 without its ledger entry.
@@ -1066,6 +1196,22 @@ pub(crate) fn validate_multi_statement_migration_schema(
         Ok(())
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         validate_relevant_lexical_identity_schema(migration, rows)
+    } else if let Some(statements) = recovery_trigger_replacement(&migration.id) {
+        if migration.up != statements.join(";\n") {
+            return Err(SqlError::Custom(format!(
+                "migration {} differs from its checked statements",
+                migration.id
+            )));
+        }
+        Ok(())
+    } else if migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION {
+        if migration.up != INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.join(";\n") {
+            return Err(SqlError::Custom(
+                "inbox cursor seek migration definition differs from its checked statements"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     } else {
         validate_project_event_rebuild_schema(migration, rows)
     }
@@ -1182,6 +1328,327 @@ CREATE TABLE IF NOT EXISTS file_reservations (
     expires_ts INTEGER NOT NULL,
     released_ts INTEGER
 )";
+
+// Keep the exact text of the v38 migrations for installed ledgers.
+fn recovery_receipt_outbox_trigger(shared: bool, update: bool) -> String {
+    let shared_delivery = if shared {
+        " AND a.project_id = m.project_id AND EXISTS (\
+         SELECT 1 FROM project_mailbox_deliveries d \
+         WHERE d.message_id = m.id AND d.project_id = m.project_id)"
+    } else {
+        ""
+    };
+    let source = format!(
+        "FROM messages m JOIN projects p ON p.id = m.project_id \
+         JOIN agents a ON a.id = NEW.agent_id \
+         JOIN projects ap ON ap.id = a.project_id \
+         WHERE m.id = NEW.message_id{shared_delivery}"
+    );
+    receipt_snapshot_trigger(
+        shared,
+        update,
+        "",
+        &format!("NOT EXISTS (SELECT 1 {source})"),
+        &format!(
+            "m.created_ts, m.subject, p.id, p.slug, p.human_key, \
+             a.name, ap.id, ap.slug, ap.human_key {source}"
+        ),
+    )
+}
+
+// br-kp1in.13: the native engine scans the agents, projects and deliveries for
+// v38's joins, so recording one receipt took 17 ms among 3,100 agents and 44 ms
+// for a project delivery. Reach every source row by its primary key instead. As
+// in v42, the projection has no FROM clause and always emits exactly one row.
+//
+// That still takes 6 ms, so a batch records its receipts beforehand
+// (`recovery_state::record_reads_ahead`), and v45 (`skip_recorded`) skips what
+// is already there. Keep the exact text of both for installed ledgers: a
+// mailbox does not open if a migration it has applied reads differently.
+fn recovery_receipt_lookup_trigger(shared: bool, update: bool, skip_recorded: bool) -> String {
+    const MESSAGE_PROJECT: &str = "(SELECT project_id FROM messages WHERE id = NEW.message_id)";
+    const AGENT_PROJECT: &str = "(SELECT project_id FROM agents WHERE id = NEW.agent_id)";
+    let no_shared_delivery = if shared {
+        format!(
+            " OR {AGENT_PROJECT} IS NOT {MESSAGE_PROJECT} \
+             OR NOT EXISTS (SELECT 1 FROM project_mailbox_deliveries \
+             WHERE message_id = NEW.message_id AND project_id = {MESSAGE_PROJECT})"
+        )
+    } else {
+        String::new()
+    };
+    let not_recorded = if skip_recorded {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM recovery_receipt_outbox \
+             WHERE message_id = NEW.message_id AND agent_id = NEW.agent_id AND shared = {} \
+             AND read_ts IS NEW.read_ts AND ack_ts IS NEW.ack_ts)",
+            i32::from(shared)
+        )
+    } else {
+        String::new()
+    };
+    // A missing message or agent has no project either.
+    receipt_snapshot_trigger(
+        shared,
+        update,
+        &not_recorded,
+        &format!(
+            "NOT EXISTS (SELECT 1 FROM projects WHERE id = {MESSAGE_PROJECT}) \
+             OR NOT EXISTS (SELECT 1 FROM projects WHERE id = {AGENT_PROJECT}){no_shared_delivery}"
+        ),
+        &format!(
+            "(SELECT created_ts FROM messages WHERE id = NEW.message_id), \
+             (SELECT subject FROM messages WHERE id = NEW.message_id), \
+             {MESSAGE_PROJECT}, (SELECT slug FROM projects WHERE id = {MESSAGE_PROJECT}), \
+             (SELECT human_key FROM projects WHERE id = {MESSAGE_PROJECT}), \
+             (SELECT name FROM agents WHERE id = NEW.agent_id), \
+             {AGENT_PROJECT}, (SELECT slug FROM projects WHERE id = {AGENT_PROJECT}), \
+             (SELECT human_key FROM projects WHERE id = {AGENT_PROJECT})"
+        ),
+    )
+}
+
+fn receipt_snapshot_trigger(
+    shared: bool,
+    update: bool,
+    not_recorded: &str,
+    missing_source: &str,
+    identities: &str,
+) -> String {
+    let (table, lane, shared_value) = if shared {
+        ("project_mailbox_receipts", "shared", 1)
+    } else {
+        ("message_recipients", "direct", 0)
+    };
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE OF read_ts, ack_ts, message_id, agent_id",
+            "update",
+            " AND (OLD.read_ts IS NOT NEW.read_ts OR OLD.ack_ts IS NOT NEW.ack_ts \
+             OR OLD.message_id IS NOT NEW.message_id OR OLD.agent_id IS NOT NEW.agent_id)",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    // Delete then insert also works when the outer statement uses OR IGNORE:
+    // its conflict policy must not turn an inner replacement into stale debt.
+    // RAISE is explicit so a missing identity cannot silently capture zero rows.
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_{lane}_receipt_{suffix} \
+         AFTER {event} ON {table} \
+         WHEN (NEW.read_ts IS NOT NULL OR NEW.ack_ts IS NOT NULL){changed}{not_recorded} BEGIN \
+             SELECT RAISE(ABORT, 'recovery receipt source identity is missing') \
+             WHERE {missing_source}; \
+             DELETE FROM recovery_receipt_outbox \
+             WHERE message_id = NEW.message_id AND agent_id = NEW.agent_id AND shared = {shared_value}; \
+             INSERT INTO recovery_receipt_outbox \
+                 (message_id, agent_id, shared, read_ts, ack_ts, message_created_ts, message_subject, \
+                  message_project_id, message_project_slug, message_project_human_key, \
+                  agent_name, project_id, project_slug, project_human_key) \
+             SELECT NEW.message_id, NEW.agent_id, {shared_value}, NEW.read_ts, NEW.ack_ts, \
+                    {identities}; \
+         END"
+    )
+}
+
+const RECOVERY_CONTACT_SOURCE_V38_SQL: &str = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+     JOIN agents b ON b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id \
+     JOIN projects bp ON bp.id = b.project_id \
+     WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id";
+
+const RECOVERY_CONTACT_SOURCE_V39_SQL: &str = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+     CROSS JOIN agents b JOIN projects bp ON bp.id = b.project_id \
+     WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id \
+     AND b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id";
+
+pub(crate) const RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION: &str = "v39_recovery_contact_source_join";
+pub(crate) const RECOVERY_CONTACT_LOOKUP_MIGRATION: &str = "v42_recovery_contact_endpoint_lookups";
+pub(crate) const RECOVERY_RECEIPT_LOOKUP_MIGRATION: &str = "v43_recovery_receipt_source_lookups";
+pub(crate) const RECOVERY_RECEIPT_SKIP_MIGRATION: &str = "v45_recovery_receipt_skip_recorded";
+
+static RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS: std::sync::LazyLock<[String; 4]> =
+    std::sync::LazyLock::new(|| {
+        [
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_insert".to_string(),
+            recovery_contact_outbox_trigger(false, RECOVERY_CONTACT_SOURCE_V39_SQL),
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_update".to_string(),
+            recovery_contact_outbox_trigger(true, RECOVERY_CONTACT_SOURCE_V39_SQL),
+        ]
+    });
+
+static RECOVERY_CONTACT_LOOKUP_STATEMENTS: std::sync::LazyLock<[String; 4]> =
+    std::sync::LazyLock::new(|| {
+        [
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_insert".to_string(),
+            recovery_contact_lookup_trigger(false),
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_update".to_string(),
+            recovery_contact_lookup_trigger(true),
+        ]
+    });
+
+static RECOVERY_RECEIPT_LOOKUP_STATEMENTS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| recovery_receipt_lookup_statements(false));
+
+static RECOVERY_RECEIPT_SKIP_STATEMENTS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| recovery_receipt_lookup_statements(true));
+
+fn recovery_receipt_lookup_statements(skip_recorded: bool) -> Vec<String> {
+    let mut statements = Vec::new();
+    for (update, suffix) in [(false, "insert"), (true, "update")] {
+        for (shared, lane) in [(false, "direct"), (true, "shared")] {
+            statements.push(format!(
+                "DROP TRIGGER IF EXISTS trg_recovery_{lane}_receipt_{suffix}"
+            ));
+            statements.push(recovery_receipt_lookup_trigger(
+                shared,
+                update,
+                skip_recorded,
+            ));
+        }
+    }
+    statements
+}
+
+/// The statements of a migration that replaces recovery triggers as a unit.
+fn recovery_trigger_replacement(id: &str) -> Option<&'static [String]> {
+    match id {
+        RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION => {
+            Some(RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.as_slice())
+        }
+        RECOVERY_CONTACT_LOOKUP_MIGRATION => Some(RECOVERY_CONTACT_LOOKUP_STATEMENTS.as_slice()),
+        RECOVERY_RECEIPT_LOOKUP_MIGRATION => Some(RECOVERY_RECEIPT_LOOKUP_STATEMENTS.as_slice()),
+        RECOVERY_RECEIPT_SKIP_MIGRATION => Some(RECOVERY_RECEIPT_SKIP_STATEMENTS.as_slice()),
+        _ => None,
+    }
+}
+
+// Keep the exact text of the v38/v39 migrations for installed ledgers.
+fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
+    contact_snapshot_trigger(
+        update,
+        &format!("NOT EXISTS (SELECT 1 {source})"),
+        &format!(
+            "a.id, a.name, ap.id, ap.slug, ap.human_key, \
+             b.id, b.name, bp.id, bp.slug, bp.human_key {source}"
+        ),
+    )
+}
+
+// GH#427: the native engine can materialize the entire agent cross product
+// before applying v39's WHERE clause. Validate each endpoint by primary key
+// before replacing any pending snapshot, even with foreign keys disabled.
+// The projection has no FROM clause and always emits exactly one row.
+fn recovery_contact_lookup_trigger(update: bool) -> String {
+    contact_snapshot_trigger(
+        update,
+        "NOT EXISTS (SELECT 1 FROM agents WHERE id = NEW.a_agent_id AND project_id = NEW.a_project_id) \
+         OR NOT EXISTS (SELECT 1 FROM projects WHERE id = NEW.a_project_id) \
+         OR NOT EXISTS (SELECT 1 FROM agents WHERE id = NEW.b_agent_id AND project_id = NEW.b_project_id) \
+         OR NOT EXISTS (SELECT 1 FROM projects WHERE id = NEW.b_project_id)",
+        "NEW.a_agent_id, (SELECT name FROM agents WHERE id = NEW.a_agent_id), \
+         NEW.a_project_id, (SELECT slug FROM projects WHERE id = NEW.a_project_id), \
+         (SELECT human_key FROM projects WHERE id = NEW.a_project_id), \
+         NEW.b_agent_id, (SELECT name FROM agents WHERE id = NEW.b_agent_id), \
+         NEW.b_project_id, (SELECT slug FROM projects WHERE id = NEW.b_project_id), \
+         (SELECT human_key FROM projects WHERE id = NEW.b_project_id)",
+    )
+}
+
+fn contact_snapshot_trigger(update: bool, missing_endpoint: &str, endpoints: &str) -> String {
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE",
+            "update",
+            " WHEN OLD.id IS NOT NEW.id OR OLD.a_project_id IS NOT NEW.a_project_id \
+             OR OLD.a_agent_id IS NOT NEW.a_agent_id OR OLD.b_project_id IS NOT NEW.b_project_id \
+             OR OLD.b_agent_id IS NOT NEW.b_agent_id OR OLD.status IS NOT NEW.status \
+             OR OLD.reason IS NOT NEW.reason OR OLD.created_ts IS NOT NEW.created_ts \
+             OR OLD.updated_ts IS NOT NEW.updated_ts OR OLD.expires_ts IS NOT NEW.expires_ts",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_contact_{suffix} \
+         AFTER {event} ON agent_links{changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery contact source identity is missing') \
+             WHERE {missing_endpoint}; \
+             DELETE FROM recovery_contact_outbox \
+             WHERE from_agent_id = NEW.a_agent_id AND to_agent_id = NEW.b_agent_id; \
+             INSERT INTO recovery_contact_outbox \
+                 (contact_id, status, reason, created_ts, updated_ts, expires_ts, \
+                  from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
+                  to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key) \
+             SELECT NEW.id, NEW.status, NEW.reason, NEW.created_ts, NEW.updated_ts, NEW.expires_ts, \
+                    {endpoints}; \
+         END"
+    )
+}
+
+fn recovery_product_outbox_trigger(update: bool) -> String {
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE",
+            "update",
+            " WHEN OLD.id IS NOT NEW.id OR OLD.product_uid IS NOT NEW.product_uid \
+             OR OLD.name IS NOT NEW.name OR OLD.created_at IS NOT NEW.created_at",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    let links = "FROM product_project_links l JOIN projects p ON p.id = l.project_id \
+                 WHERE l.product_id = NEW.id";
+    // Refresh embedded product identities in every current link snapshot too.
+    // Delete only those live keys: unrelated retained snapshots remain debt.
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_product_{suffix} \
+         AFTER {event} ON products{changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery product link source identity is missing') \
+             WHERE (SELECT COUNT(*) FROM product_project_links WHERE product_id = NEW.id) \
+                != (SELECT COUNT(*) {links}); \
+             DELETE FROM recovery_product_outbox WHERE product_id = NEW.id AND project_id = 0; \
+             INSERT INTO recovery_product_outbox \
+                 (product_id, product_uid, product_name, product_created_at) \
+             VALUES (NEW.id, NEW.product_uid, NEW.name, NEW.created_at); \
+             DELETE FROM recovery_product_outbox WHERE product_id = NEW.id AND project_id IN \
+                 (SELECT project_id FROM product_project_links WHERE product_id = NEW.id); \
+             INSERT INTO recovery_product_outbox \
+                 (product_id, product_uid, product_name, product_created_at, \
+                  project_id, project_slug, project_human_key, link_created_at) \
+             SELECT NEW.id, NEW.product_uid, NEW.name, NEW.created_at, \
+                    p.id, p.slug, p.human_key, l.created_at {links}; \
+         END"
+    )
+}
+
+fn recovery_product_link_outbox_trigger(update: bool) -> String {
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE",
+            "update",
+            " WHEN OLD.product_id IS NOT NEW.product_id OR OLD.project_id IS NOT NEW.project_id \
+             OR OLD.created_at IS NOT NEW.created_at",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    let source = "FROM products pr CROSS JOIN projects p \
+                  WHERE pr.id = NEW.product_id AND p.id = NEW.project_id";
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_product_link_{suffix} \
+         AFTER {event} ON product_project_links{changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery product link source identity is missing') \
+             WHERE NOT EXISTS (SELECT 1 {source}); \
+             DELETE FROM recovery_product_outbox \
+             WHERE product_id = NEW.product_id AND project_id = NEW.project_id; \
+             INSERT INTO recovery_product_outbox \
+                 (product_id, product_uid, product_name, product_created_at, \
+                  project_id, project_slug, project_human_key, link_created_at) \
+             SELECT pr.id, pr.product_uid, pr.name, pr.created_at, \
+                    p.id, p.slug, p.human_key, NEW.created_at {source}; \
+         END"
+    )
+}
 
 /// Return the complete list of schema migrations.
 ///
@@ -2989,100 +3456,6 @@ pub fn schema_migrations() -> Vec<Migration> {
         String::new(),
     ));
 
-    // Python persists the explicit parent edge separately from thread_id. The
-    // preflight probe skips this ALTER on imported databases where the column
-    // already exists.
-    migrations.push(Migration::new(
-        "v29_messages_reply_to".to_string(),
-        "preserve Python parent-to-child reply edges".to_string(),
-        "ALTER TABLE messages ADD COLUMN reply_to INTEGER DEFAULT NULL".to_string(),
-        String::new(),
-    ));
-    migrations.push(Migration::new(
-        "v29_idx_messages_reply_to".to_string(),
-        "index persisted parent-to-child reply edges".to_string(),
-        "CREATE INDEX IF NOT EXISTS ix_messages_reply_to ON messages(reply_to)".to_string(),
-        String::new(),
-    ));
-
-    // ── v29: Python compatibility state ────────────────────────────
-    //
-    // Generated v1 migrations create these tables for Rust-native
-    // databases. Imported Python databases already have them with
-    // SQLAlchemy DATETIME/TEXT values, so normalize those timestamps to the
-    // integer-microsecond convention used by every Rust query.
-    //
-    // Upstream's own migration tests install every `v29_*` migration on a
-    // bare mailbox that never ran the generated v1 DDL, so each fix-up is
-    // preceded by an idempotent CREATE TABLE IF NOT EXISTS of the table it
-    // touches (mirrors the base DDL) instead of assuming the table exists.
-    migrations.push(Migration::new(
-        "v29_ensure_window_identities_table".to_string(),
-        "create the persistent window identity table when the base DDL never ran".to_string(),
-        "CREATE TABLE IF NOT EXISTS window_identities (\
-            id INTEGER PRIMARY KEY AUTOINCREMENT,\
-            project_id INTEGER NOT NULL REFERENCES projects(id),\
-            window_uuid TEXT NOT NULL,\
-            display_name TEXT NOT NULL,\
-            created_ts INTEGER NOT NULL,\
-            last_active_ts INTEGER NOT NULL,\
-            expires_ts INTEGER,\
-            UNIQUE(project_id, window_uuid)\
-        )"
-        .to_string(),
-        String::new(),
-    ));
-    migrations.push(Migration::new(
-        "v29_ensure_message_summaries_table".to_string(),
-        "create the message summary table when the base DDL never ran".to_string(),
-        "CREATE TABLE IF NOT EXISTS message_summaries (\
-            id INTEGER PRIMARY KEY AUTOINCREMENT,\
-            project_id INTEGER NOT NULL REFERENCES projects(id),\
-            summary_text TEXT NOT NULL,\
-            start_ts INTEGER NOT NULL,\
-            end_ts INTEGER NOT NULL,\
-            source_message_count INTEGER NOT NULL DEFAULT 0,\
-            source_thread_ids TEXT NOT NULL DEFAULT '[]',\
-            llm_model TEXT,\
-            cost_usd REAL,\
-            created_ts INTEGER NOT NULL\
-        )"
-        .to_string(),
-        String::new(),
-    ));
-    migrations.push(Migration::new(
-        "v29_fix_window_identities_text_timestamps".to_string(),
-        "convert imported window identity timestamps to integer microseconds".to_string(),
-        format!(
-            "UPDATE window_identities SET \
-             created_ts = CASE WHEN typeof(created_ts) = 'text' THEN ({}) ELSE created_ts END, \
-             last_active_ts = CASE WHEN typeof(last_active_ts) = 'text' THEN ({}) ELSE last_active_ts END, \
-             expires_ts = CASE WHEN typeof(expires_ts) = 'text' THEN ({}) ELSE expires_ts END \
-             WHERE typeof(created_ts) = 'text' OR typeof(last_active_ts) = 'text' \
-             OR typeof(expires_ts) = 'text'",
-            ts_conversion("created_ts"),
-            ts_conversion("last_active_ts"),
-            ts_conversion("expires_ts")
-        ),
-        String::new(),
-    ));
-    migrations.push(Migration::new(
-        "v29_fix_message_summaries_text_timestamps".to_string(),
-        "convert imported message summary timestamps to integer microseconds".to_string(),
-        format!(
-            "UPDATE message_summaries SET \
-             start_ts = CASE WHEN typeof(start_ts) = 'text' THEN ({}) ELSE start_ts END, \
-             end_ts = CASE WHEN typeof(end_ts) = 'text' THEN ({}) ELSE end_ts END, \
-             created_ts = CASE WHEN typeof(created_ts) = 'text' THEN ({}) ELSE created_ts END \
-             WHERE typeof(start_ts) = 'text' OR typeof(end_ts) = 'text' \
-             OR typeof(created_ts) = 'text'",
-            ts_conversion("start_ts"),
-            ts_conversion("end_ts"),
-            ts_conversion("created_ts")
-        ),
-        String::new(),
-    ));
-
     // A row count and the highest message ID cannot detect edits to an older
     // message. These counters move in the source transaction, including writes
     // made outside the Agent Mail query helpers. Rollback restores the counters
@@ -3280,6 +3653,96 @@ pub fn schema_migrations() -> Vec<Migration> {
         "order reservation intent and expiry snapshots independently of TTL".to_string(),
         "ALTER TABLE file_reservations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)"
             .to_string(),
+        String::new(),
+    ));
+
+    // Record publication debt in the same transaction as its source mutation.
+    // Snapshots survive retention and deleted identity metadata, while a fresh
+    // AUTOINCREMENT version protects concurrent updates from delayed clearing.
+    for update in [false, true] {
+        let suffix = if update { "update" } else { "insert" };
+        for shared in [false, true] {
+            let lane = if shared { "shared" } else { "direct" };
+            migrations.push(Migration::new(
+                format!("v38_trg_recovery_{lane}_receipt_{suffix}"),
+                format!("retain committed {lane} receipt snapshots until archive publication"),
+                recovery_receipt_outbox_trigger(shared, update),
+                String::new(),
+            ));
+        }
+        migrations.push(Migration::new(
+            format!("v38_trg_recovery_contact_{suffix}"),
+            "retain committed contact snapshots until archive publication".to_string(),
+            recovery_contact_outbox_trigger(update, RECOVERY_CONTACT_SOURCE_V38_SQL),
+            String::new(),
+        ));
+    }
+
+    // Keep v38 bytes immutable for installed ledgers. Replace both triggers
+    // atomically; the independently rooted endpoint predicates belong in the
+    // shared WHERE clause for native and canonical execution alike.
+    migrations.push(Migration::new(
+        RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION.to_string(),
+        "preserve valid contact snapshots across both endpoint joins".to_string(),
+        RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
+    // The runtime engine excludes INTEGER PRIMARY KEY aliases from composite
+    // index ranges. A generated alias keeps seq as the only event authority
+    // while allowing recipient/project equality plus a cursor seek. Use kind
+    // for shared equality because IS NULL is a residual planner predicate.
+    migrations.push(Migration::new(
+        INBOX_DELIVERY_CURSOR_SEEK_MIGRATION.to_string(),
+        "seek inbox event cursors within recipient and project indexes".to_string(),
+        INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
+    for update in [false, true] {
+        let suffix = if update { "update" } else { "insert" };
+        migrations.push(Migration::new(
+            format!("v41_trg_recovery_product_{suffix}"),
+            "retain committed product snapshots until archive publication".to_string(),
+            recovery_product_outbox_trigger(update),
+            String::new(),
+        ));
+        migrations.push(Migration::new(
+            format!("v41_trg_recovery_product_link_{suffix}"),
+            "retain committed product-project links until archive publication".to_string(),
+            recovery_product_link_outbox_trigger(update),
+            String::new(),
+        ));
+    }
+
+    migrations.push(Migration::new(
+        RECOVERY_CONTACT_LOOKUP_MIGRATION.to_string(),
+        "capture contact recovery snapshots with independent endpoint lookups".to_string(),
+        RECOVERY_CONTACT_LOOKUP_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
+    migrations.push(Migration::new(
+        RECOVERY_RECEIPT_LOOKUP_MIGRATION.to_string(),
+        "capture receipt recovery snapshots with primary-key lookups".to_string(),
+        RECOVERY_RECEIPT_LOOKUP_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
+    // Three other indexes on this table start with agent_id. The runtime
+    // engine preferred this one for `agent_id = ? AND message_id = ?`, so
+    // recording one receipt read every message the agent had (br-kp1in.13).
+    migrations.push(Migration::new(
+        "v44_drop_idx_message_recipients_agent".to_string(),
+        "let receipt updates seek one recipient row".to_string(),
+        "DROP INDEX IF EXISTS idx_message_recipients_agent".to_string(),
+        String::new(),
+    ));
+
+    migrations.push(Migration::new(
+        RECOVERY_RECEIPT_SKIP_MIGRATION.to_string(),
+        "skip receipt recovery snapshots that a batch has already recorded".to_string(),
+        RECOVERY_RECEIPT_SKIP_STATEMENTS.join(";\n"),
         String::new(),
     ));
 
@@ -3968,6 +4431,8 @@ pub async fn validate_startup_schema_gate<C: Connection>(
         "idx_mr_ack_message",
         "idx_inbox_delivery_events_agent_seq",
         "idx_inbox_delivery_events_project_message",
+        "idx_inbox_delivery_events_agent_cursor_seq",
+        "idx_inbox_delivery_events_project_kind_cursor_seq",
         "idx_message_delivery_signal_receipts_message",
         "idx_file_reservations_released_expires_id",
         "idx_file_reservation_releases_ts",
@@ -4232,23 +4697,25 @@ pub async fn validate_startup_schema_gate<C: Connection>(
     }
 }
 
-async fn run_migrations<C: Connection>(
-    cx: &Cx,
-    conn: &C,
-    base_mode: bool,
-) -> Outcome<Vec<String>, SqlError> {
-    let migrations = if base_mode {
-        schema_migrations_base()
-    } else {
-        schema_migrations()
-    };
-    run_specific_migrations(cx, conn, migrations).await
+#[derive(Clone, Copy)]
+enum MigrationAccess {
+    Shared,
+    PrivateMemory,
 }
 
 async fn run_specific_migrations<C: Connection>(
     cx: &Cx,
     conn: &C,
     migrations: Vec<Migration>,
+) -> Outcome<Vec<String>, SqlError> {
+    apply_pending_migrations(cx, conn, migrations, MigrationAccess::Shared).await
+}
+
+async fn apply_pending_migrations<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    migrations: Vec<Migration>,
+    access: MigrationAccess,
 ) -> Outcome<Vec<String>, SqlError> {
     let runner = MigrationRunner::new(migrations.clone()).table_name(MIGRATIONS_TABLE_NAME);
     let status = match runner.status(cx, conn).await {
@@ -4272,11 +4739,17 @@ async fn run_specific_migrations<C: Connection>(
         if migration_status != MigrationStatus::Pending {
             continue;
         }
-        let already_applied = match has_applied_migration_id(cx, conn, &id).await {
-            Outcome::Ok(value) => value,
-            Outcome::Err(err) => return Outcome::Err(err),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        // status() just read and checked the ledger. Another initializer can
+        // change it on disk between steps. A fresh, unpublished :memory:
+        // connection has only our own successful commits to account for.
+        let already_applied = match access {
+            MigrationAccess::PrivateMemory => applied.contains(&id),
+            MigrationAccess::Shared => match has_applied_migration_id(cx, conn, &id).await {
+                Outcome::Ok(value) => value,
+                Outcome::Err(err) => return Outcome::Err(err),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            },
         };
         if already_applied {
             continue;
@@ -4462,9 +4935,10 @@ async fn migration_preflight_already_satisfied<C: Connection>(
     conn: &C,
     migration: &Migration,
 ) -> Outcome<bool, SqlError> {
-    // The first index is only one step of this checked transaction. Its
-    // presence cannot establish that all six owned triggers were upgraded.
-    if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
+    // The first statement cannot establish that an entire checked batch was
+    // applied. Only its transactional migration ledger proves completion.
+    // In particular, a generated cursor column alone cannot prove both indexes.
+    if migration_sql_statements(migration).len() > 1 {
         return Outcome::Ok(false);
     }
     if let Some((table, column)) = parse_alter_table_add_column(&migration.up) {
@@ -4515,6 +4989,19 @@ const V15_MESSAGES_COLUMNS: [&str; 11] = [
     "recipients_json",
     "attachments",
 ];
+
+/// Where the Python server (0.3.5 and later) stores a reply's parent, and the
+/// index it puts on that column.
+const PYTHON_REPLY_COLUMN: &str = "reply_to";
+const PYTHON_REPLY_INDEX: &str = "ix_messages_reply_to";
+/// Where this schema stores it.
+const ARCHIVE_METADATA_COLUMN: &str = "archive_metadata_json";
+/// A Python row's reply parent in the form a reply sent by this server has.
+/// NULL, "not known", for a row that names none: older Python versions did not
+/// record it. The conditions are those the readers of this column require.
+const PYTHON_REPLY_METADATA_SQL: &str = "CASE WHEN typeof(reply_to) = 'integer' \
+     AND reply_to > 0 AND reply_to <> id AND COALESCE(thread_id, '') <> '' \
+     THEN '{\"reply_to\":' || CAST(reply_to AS TEXT) || '}' END";
 
 /// Definition (`name TYPE ...`) of a `messages` column that an authored
 /// `ALTER TABLE messages ADD COLUMN` migration introduces.
@@ -4671,6 +5158,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
     let mut later_columns = Vec::new();
+    let mut python_reply_parents = false;
     for column in columns {
         let name = match column.get_named::<String>("name") {
             Ok(name) => name,
@@ -4694,6 +5182,10 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         {
             continue;
         }
+        if name.eq_ignore_ascii_case(PYTHON_REPLY_COLUMN) {
+            python_reply_parents = true;
+            continue;
+        }
         let Some(definition) = authored_messages_column_definition(&name) else {
             return Outcome::Err(SqlError::Custom(format!(
                 "v15 rebuild refuses unsupported messages column {name}; preserve or migrate this schema before retrying"
@@ -4701,23 +5193,46 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         };
         later_columns.push((name, definition));
     }
+    // A Python reply parent moves to the column this schema keeps it in. That
+    // column is already there when the base pass ran first.
+    let mut metadata_value = ARCHIVE_METADATA_COLUMN.to_string();
+    if python_reply_parents {
+        if later_columns
+            .iter()
+            .any(|(name, _)| name == ARCHIVE_METADATA_COLUMN)
+        {
+            metadata_value =
+                format!("COALESCE({ARCHIVE_METADATA_COLUMN}, {PYTHON_REPLY_METADATA_SQL})");
+        } else if let Some(definition) =
+            authored_messages_column_definition(ARCHIVE_METADATA_COLUMN)
+        {
+            later_columns.push((ARCHIVE_METADATA_COLUMN.to_string(), definition));
+            metadata_value = PYTHON_REPLY_METADATA_SQL.to_string();
+        }
+    }
     let external_cursor_delete = match v15_owned_cursor_delete_trigger(cx, conn).await {
         Outcome::Ok(sql) => sql,
         Outcome::Err(error) => return Outcome::Err(error),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
-    // The base pass can install v36 before this deferred canonical rebuild.
-    // Its agent/project triggers live on other tables but reference messages;
-    // SQLite validates those references during ALTER TABLE ... RENAME.
-    let external_lexical = match conn.query(cx, PROJECT_EVENT_SCHEMA_SQL, &[]).await {
-        Outcome::Ok(rows) => match owned_lexical_identity_triggers(&rows) {
-            Ok(triggers) => triggers,
-            Err(error) => return Outcome::Err(error),
-        },
+    // The base pass can install v36 and v38 before this deferred canonical
+    // rebuild. Their agent/project and receipt triggers live on other tables
+    // but reference messages; SQLite validates those references during
+    // ALTER TABLE ... RENAME.
+    let schema_rows = match conn.query(cx, PROJECT_EVENT_SCHEMA_SQL, &[]).await {
+        Outcome::Ok(rows) => rows,
         Outcome::Err(error) => return Outcome::Err(error),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let external_lexical = match owned_lexical_identity_triggers(&schema_rows) {
+        Ok(triggers) => triggers,
+        Err(error) => return Outcome::Err(error),
+    };
+    let external_receipts = match owned_recovery_receipt_triggers(&schema_rows) {
+        Ok(triggers) => triggers,
+        Err(error) => return Outcome::Err(error),
     };
     match conn
         .query(
@@ -4745,7 +5260,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         // only its verified authored definition during the DROP/RENAME gap.
         drops.push("DROP TRIGGER trg_inbox_delivery_cursor_delete".to_string());
     }
-    for (name, _) in &external_lexical {
+    for (name, _) in external_lexical.iter().chain(&external_receipts) {
         drops.push(format!("DROP TRIGGER {name}"));
     }
     match execute_statements(cx, conn, &drops).await {
@@ -4768,18 +5283,27 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
+    if python_reply_parents {
+        dependents.retain(|(name, _)| name != PYTHON_REPLY_INDEX);
+    }
     if let Some(sql) = external_cursor_delete {
         dependents.push(("trg_inbox_delivery_cursor_delete".to_string(), sql));
     }
     dependents.extend(external_lexical);
+    dependents.extend(external_receipts);
 
-    let carried = later_columns
-        .iter()
-        .fold(String::new(), |mut carried, (name, _)| {
-            carried.push_str(", ");
-            carried.push_str(name);
-            carried
+    let mut carried = String::new();
+    let mut carried_values = String::new();
+    for (name, _) in &later_columns {
+        carried.push_str(", ");
+        carried.push_str(name);
+        carried_values.push_str(", ");
+        carried_values.push_str(if name == ARCHIVE_METADATA_COLUMN {
+            &metadata_value
+        } else {
+            name
         });
+    }
     let mut rebuild = vec![
         "CREATE TABLE messages_v15_rebuild (\
             id INTEGER PRIMARY KEY AUTOINCREMENT,\
@@ -4808,7 +5332,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
                 COALESCE(ack_required, 0), \
                 created_ts, \
                 '{{}}', \
-                COALESCE(NULLIF(attachments, ''), '[]'){carried} \
+                COALESCE(NULLIF(attachments, ''), '[]'){carried_values} \
          FROM messages"
     ));
     rebuild.push("DROP TABLE messages".to_string());
@@ -5182,6 +5706,11 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
             PROJECT_EVENT_SCOPE_MIGRATION
                 | SHARED_CURSOR_LIFECYCLE_MIGRATION
                 | RELEVANT_LEXICAL_IDENTITY_MIGRATION
+                | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                | RECOVERY_CONTACT_LOOKUP_MIGRATION
+                | RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                | RECOVERY_RECEIPT_SKIP_MIGRATION
+                | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
         ) {
             match migration_set_is_complete(cx, conn, std::slice::from_ref(migration)).await {
                 Outcome::Ok(false) => {}
@@ -5248,6 +5777,11 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                     PROJECT_EVENT_SCOPE_MIGRATION
                         | SHARED_CURSOR_LIFECYCLE_MIGRATION
                         | RELEVANT_LEXICAL_IDENTITY_MIGRATION
+                        | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                        | RECOVERY_CONTACT_LOOKUP_MIGRATION
+                        | RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                        | RECOVERY_RECEIPT_SKIP_MIGRATION
+                        | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
                 ) {
                     execute_checked_multi_statement_migration(cx, conn, migration).await
                 } else {
@@ -5567,7 +6101,7 @@ pub async fn migrate_to_latest<C: Connection>(cx: &Cx, conn: &C) -> Outcome<Vec<
     let applied = if already_complete {
         Vec::new()
     } else {
-        match run_migrations(cx, conn, false).await {
+        match run_specific_migrations(cx, conn, expected).await {
             Outcome::Ok(applied) => applied,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -5607,6 +6141,14 @@ pub async fn migrate_to_latest_base<C: Connection>(
     cx: &Cx,
     conn: &C,
 ) -> Outcome<Vec<String>, SqlError> {
+    migrate_base(cx, conn, MigrationAccess::Shared).await
+}
+
+async fn migrate_base<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    access: MigrationAccess,
+) -> Outcome<Vec<String>, SqlError> {
     match init_migrations_table(cx, conn).await {
         Outcome::Ok(()) => {}
         Outcome::Err(e) => return Outcome::Err(e),
@@ -5623,7 +6165,7 @@ pub async fn migrate_to_latest_base<C: Connection>(
     let applied = if already_complete {
         Vec::new()
     } else {
-        match run_migrations(cx, conn, true).await {
+        match apply_pending_migrations(cx, conn, expected, access).await {
             Outcome::Ok(applied) => applied,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -5665,6 +6207,14 @@ pub async fn migrate_runtime_canonical_followup<C: Connection>(
     cx: &Cx,
     conn: &C,
 ) -> Outcome<Vec<String>, SqlError> {
+    migrate_followup(cx, conn, MigrationAccess::Shared).await
+}
+
+async fn migrate_followup<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    access: MigrationAccess,
+) -> Outcome<Vec<String>, SqlError> {
     match init_migrations_table(cx, conn).await {
         Outcome::Ok(()) => {}
         Outcome::Err(e) => return Outcome::Err(e),
@@ -5681,7 +6231,35 @@ pub async fn migrate_runtime_canonical_followup<C: Connection>(
     if already_complete {
         return Outcome::Ok(Vec::new());
     }
-    run_specific_migrations(cx, conn, expected).await
+    apply_pending_migrations(cx, conn, expected, access).await
+}
+
+/// Only for a newly opened `:memory:` connection before the pool publishes it.
+/// All file-backed and general-purpose migration entry points use shared access.
+pub(crate) async fn migrate_private_memory(cx: &Cx, conn: &crate::DbConn) -> Outcome<(), SqlError> {
+    if conn.path() != ":memory:" {
+        return Outcome::Err(SqlError::Custom(
+            "private memory migrations require a :memory: connection".into(),
+        ));
+    }
+    match migrate_base(cx, conn, MigrationAccess::PrivateMemory).await {
+        Outcome::Ok(_) => {}
+        Outcome::Err(err) => {
+            return Outcome::Err(SqlError::Custom(format!(
+                "sqlite memory init stage=migrate_to_latest_base failed: {err}"
+            )));
+        }
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    }
+    match migrate_followup(cx, conn, MigrationAccess::PrivateMemory).await {
+        Outcome::Ok(_) => Outcome::Ok(()),
+        Outcome::Err(err) => Outcome::Err(SqlError::Custom(format!(
+            "sqlite memory init stage=migrate_runtime_canonical_followup failed: {err}"
+        ))),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
 }
 
 pub async fn migrate_atc_runtime_canonical_followup<C: Connection>(
@@ -5715,6 +6293,1023 @@ mod tests {
     use sqlmodel_core::Value;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn delivery_cursor_index_upgrade_preserves_events_and_retention_state() {
+        let conn = crate::guard_db_conn(
+            DbConn::open_memory().unwrap(),
+            "delivery cursor index upgrade",
+        );
+        conn.execute_raw(PRAGMA_DB_INIT_SQL).unwrap();
+        let index_migration = "v40_inbox_delivery_cursor_seek";
+        block_on({
+            let conn = &*conn;
+            move |cx| async move {
+                init_migrations_table(&cx, conn)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let historical = schema_migrations_base()
+                    .into_iter()
+                    .filter(|migration| migration.id != index_migration)
+                    .collect();
+                run_specific_migrations(&cx, conn, historical)
+                    .await
+                    .into_result()
+                    .unwrap();
+            }
+        });
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'cursor','/cursor',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(1,1,'Sender','test','test',1,1),(2,1,'Viewer','test','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(1,1,1,'direct','direct body',2),(2,1,1,'shared','shared body',3); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to'); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(2,1,'to',3); \
+             INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+             VALUES(1,NULL,2,'project',3); \
+             DELETE FROM inbox_delivery_events WHERE agent_id=2",
+        )
+        .unwrap();
+        // The historical schema has no cursor_seq column, so snapshot its
+        // authoritative ledger and retention state before using the new reader.
+        let retained = || {
+            conn.query_sync(
+                "SELECT seq, message_id, kind, delivered_ts FROM inbox_delivery_events \
+                 ORDER BY seq",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("seq").unwrap(),
+                    row.get_named::<i64>("message_id").unwrap(),
+                    row.get_named::<String>("kind").unwrap(),
+                    row.get_named::<i64>("delivered_ts").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let retention = || {
+            conn.query_sync(
+                "SELECT scope, scope_id, tail_seq, pruned_through_seq \
+                 FROM inbox_delivery_cursor_state ORDER BY scope, scope_id",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get_named::<String>("scope").unwrap(),
+                    row.get_named::<i64>("scope_id").unwrap(),
+                    row.get_named::<i64>("tail_seq").unwrap(),
+                    row.get_named::<i64>("pruned_through_seq").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let before_events = retained();
+        let before_retention = retention();
+
+        let applied = block_on({
+            let conn = &*conn;
+            move |cx| async move {
+                migrate_to_latest_base(&cx, conn)
+                    .await
+                    .into_result()
+                    .unwrap()
+            }
+        });
+        assert_eq!(applied, vec![index_migration.to_string()]);
+        assert_eq!(retained(), before_events);
+        assert_eq!(retention(), before_retention);
+        let page = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 2, None, 10).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].message_id, 2);
+        assert_eq!(page.events[0].seq, 2);
+        assert_eq!(page.oldest_available_cursor, Some(2));
+        assert_eq!(page.next_cursor, 2);
+        assert_eq!(page.tail_cursor, 2);
+        assert!(!page.has_more);
+        assert!(matches!(
+            crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 2, Some(0), 10),
+            Err(crate::sync::InboxDeliveryEventError::CursorExpired { .. })
+        ));
+        let columns = conn
+            .query_sync(
+                "PRAGMA index_info(idx_inbox_delivery_events_project_kind_cursor_seq)",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get_named::<String>("name").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["project_id", "kind", "cursor_seq"]);
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(3,1,1,'after upgrade','future body',4); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(3,2,'to')",
+        )
+        .unwrap();
+        let future =
+            crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 2, Some(2), 10).unwrap();
+        assert_eq!(future.events.len(), 1);
+        assert_eq!(future.events[0].message_id, 3);
+        assert_eq!(future.events[0].seq, 3);
+        assert_eq!(future.tail_cursor, 3);
+        let repeated = block_on({
+            let conn = &*conn;
+            move |cx| async move {
+                migrate_to_latest_base(&cx, conn)
+                    .await
+                    .into_result()
+                    .unwrap()
+            }
+        });
+        assert_eq!(repeated, [] as [String; 0]);
+    }
+
+    #[test]
+    fn recovery_source_upgrades_preserve_historical_checksums() {
+        let migrations = schema_migrations_base();
+        // As mailboxes have recorded them. A later correction is a new migration.
+        for (id, checksum) in [
+            ("v38_trg_recovery_direct_receipt_insert", "5ddc382dd4ba5be3"),
+            ("v38_trg_recovery_shared_receipt_insert", "4e5a0e2744ccbea7"),
+            ("v38_trg_recovery_direct_receipt_update", "b5f3b6f3883bb12c"),
+            ("v38_trg_recovery_shared_receipt_update", "5e016007f72d4b34"),
+            ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
+            ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
+            (RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION, "ea7ead43982e7523"),
+            (RECOVERY_CONTACT_LOOKUP_MIGRATION, "fca1c0300a6d950f"),
+            (RECOVERY_RECEIPT_LOOKUP_MIGRATION, "3085df431899756e"),
+        ] {
+            let migration = migrations.iter().find(|item| item.id == id).unwrap();
+            assert_eq!(migration.checksum(), checksum, "{id}");
+        }
+        for (id, count) in [
+            (RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION, 4),
+            (RECOVERY_CONTACT_LOOKUP_MIGRATION, 4),
+            (RECOVERY_RECEIPT_LOOKUP_MIGRATION, 8),
+            (RECOVERY_RECEIPT_SKIP_MIGRATION, 8),
+        ] {
+            let replacement = migrations.iter().find(|item| item.id == id).unwrap();
+            let statements = migration_sql_statements(replacement);
+            assert_eq!(statements.len(), count);
+            assert_eq!(statements.join(";\n"), replacement.up);
+        }
+    }
+
+    async fn assert_product_recovery_outbox<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) {
+        init_migrations_table(cx, conn).await.into_result().unwrap();
+        let migrations = schema_migrations_base()
+            .into_iter()
+            .filter(|migration| {
+                matches!(
+                    migration.id.as_str(),
+                    "v1_create_table_projects"
+                        | "v1_create_table_products"
+                        | "v1_create_table_product_project_links"
+                        | "v1_create_table_recovery_product_outbox"
+                ) || migration.id.starts_with("v41_trg_recovery_product")
+            })
+            .collect();
+        run_specific_migrations(cx, conn, migrations)
+            .await
+            .into_result()
+            .unwrap();
+        for sql in [
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(41,'project','/project',1)",
+            "INSERT INTO products(id,product_uid,name,created_at) VALUES(700,'uid-product','Product',20)",
+            "INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(700,41,30)",
+        ] {
+            conn.execute(cx, sql, &[]).await.into_result().unwrap();
+        }
+        let snapshot = || {
+            conn.query_sync(
+                "SELECT version,product_id,product_uid,product_name,product_created_at, \
+             project_id,project_slug,project_human_key,link_created_at \
+             FROM recovery_product_outbox ORDER BY project_id",
+                &[],
+            )
+            .unwrap()
+        };
+        let inserted = snapshot();
+        assert_eq!(inserted.len(), 2);
+        assert_eq!(inserted[0].get_named::<i64>("project_id").unwrap(), 0);
+        assert_eq!(inserted[1].get_named::<i64>("project_id").unwrap(), 41);
+        assert_eq!(
+            inserted[1].get_named::<String>("project_slug").unwrap(),
+            "project"
+        );
+        assert_eq!(
+            inserted[1]
+                .get_named::<String>("project_human_key")
+                .unwrap(),
+            "/project"
+        );
+        for row in &inserted {
+            assert_eq!(row.get_named::<i64>("product_id").unwrap(), 700);
+            assert_eq!(
+                row.get_named::<String>("product_uid").unwrap(),
+                "uid-product"
+            );
+            assert_eq!(row.get_named::<String>("product_name").unwrap(), "Product");
+        }
+
+        // Outer OR IGNORE cannot retain the older snapshot, and refreshing a
+        // product must update the embedded product in each link snapshot.
+        conn.execute(
+            cx,
+            "UPDATE OR IGNORE products SET created_at=21 WHERE id=700",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let updated = snapshot();
+        for (old, new) in inserted.iter().zip(&updated) {
+            let old_version = old.get_named::<i64>("version").unwrap();
+            assert!(new.get_named::<i64>("version").unwrap() > old_version);
+            assert_eq!(new.get_named::<i64>("product_created_at").unwrap(), 21);
+            conn.execute(
+                cx,
+                "DELETE FROM recovery_product_outbox WHERE version=?",
+                &[Value::BigInt(old_version)],
+            )
+            .await
+            .into_result()
+            .unwrap();
+        }
+        assert_eq!(
+            snapshot().len(),
+            2,
+            "late acknowledgement cannot erase new debt"
+        );
+
+        conn.execute(cx, "BEGIN IMMEDIATE", &[])
+            .await
+            .into_result()
+            .unwrap();
+        conn.execute(
+            cx,
+            "UPDATE product_project_links SET created_at=99 WHERE product_id=700",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        assert_eq!(
+            snapshot()[1].get_named::<i64>("link_created_at").unwrap(),
+            99
+        );
+        conn.execute(cx, "ROLLBACK", &[])
+            .await
+            .into_result()
+            .unwrap();
+        let rolled_back = snapshot();
+        assert_eq!(
+            rolled_back[1].get_named::<i64>("link_created_at").unwrap(),
+            30
+        );
+        assert_eq!(
+            rolled_back[1].get_named::<i64>("version").unwrap(),
+            updated[1].get_named::<i64>("version").unwrap()
+        );
+
+        conn.execute(cx, "PRAGMA foreign_keys=OFF", &[])
+            .await
+            .into_result()
+            .unwrap();
+        let missing = conn.execute(cx,
+            "INSERT OR IGNORE INTO product_project_links(product_id,project_id,created_at) VALUES(700,999,31)", &[],
+        ).await.into_result().expect_err("missing source identity must abort instead of silently losing debt");
+        assert!(
+            missing
+                .to_string()
+                .contains("recovery product link source identity is missing"),
+            "{missing}"
+        );
+        assert_eq!(snapshot().len(), 2);
+        for sql in ["DELETE FROM product_project_links", "DELETE FROM products"] {
+            conn.execute(cx, sql, &[]).await.into_result().unwrap();
+        }
+        assert_eq!(
+            snapshot().len(),
+            2,
+            "committed snapshots survive source cleanup"
+        );
+    }
+
+    #[test]
+    fn product_recovery_outbox_is_transactional_and_versioned_on_both_engines() {
+        block_on(|cx| async move {
+            let canonical = crate::CanonicalDbConn::open_memory().unwrap();
+            assert_product_recovery_outbox(&cx, &canonical).await;
+            let native = DbConn::open_memory().unwrap();
+            assert_product_recovery_outbox(&cx, &native).await;
+            crate::close_db_conn(native, "product recovery outbox regression");
+        });
+    }
+
+    fn recovery_contact_source_join_snapshot(
+        conn: &impl crate::pool::SyncQuery,
+    ) -> (i64, Vec<Value>) {
+        let rows = conn
+            .query_sync(
+                "SELECT version, contact_id, status, reason, created_ts, updated_ts, expires_ts, \
+                 from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
+                 to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key \
+                 FROM recovery_contact_outbox ORDER BY version",
+                &[],
+            )
+            .expect("inspect the complete committed contact outbox");
+        assert_eq!(rows.len(), 1);
+        (
+            rows[0].get_named::<i64>("version").unwrap(),
+            rows[0]
+                .values()
+                .skip(1)
+                .map(|value| match value {
+                    Value::Int(value) => Value::BigInt(i64::from(*value)),
+                    value => value.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    async fn assert_recovery_contact_source_join_upgrade<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) -> (i64, Vec<Value>) {
+        init_migrations_table(cx, conn).await.into_result().unwrap();
+        let migrations = schema_migrations_base()
+            .into_iter()
+            .filter(|migration| {
+                matches!(
+                    migration.id.as_str(),
+                    "v1_create_table_projects"
+                        | "v1_create_table_agents"
+                        | "v1_create_table_agent_links"
+                        | "v1_create_table_recovery_contact_outbox"
+                        | "v38_trg_recovery_contact_insert"
+                        | "v38_trg_recovery_contact_update"
+                        | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(migrations.len(), 7);
+        let historical = migrations
+            .iter()
+            .filter(|migration| migration.id != RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
+            .cloned()
+            .collect();
+        run_specific_migrations(cx, conn, historical)
+            .await
+            .into_result()
+            .expect("install and record the historical v38 contact triggers");
+        let legacy_ledger_sql = format!(
+            "SELECT id, description, applied_at, checksum FROM {MIGRATIONS_TABLE_NAME} \
+             WHERE id LIKE 'v38_trg_recovery_contact_%' ORDER BY id"
+        );
+        let legacy_before = conn
+            .query_sync(&legacy_ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(legacy_before.len(), 2);
+        for (row, (id, checksum)) in legacy_before.iter().zip([
+            ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
+            ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
+        ]) {
+            assert_eq!(row[0], Value::Text(id.into()));
+            assert_eq!(row[3], Value::Text(checksum.into()));
+        }
+        for sql in [
+            "INSERT INTO projects(id,slug,human_key,created_at) \
+             VALUES(7,'sender-project','/work/sender',1),(19,'recipient-project','/work/recipient',1)",
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(17,7,'BlueLake','test','test',1,1),(29,19,'RedFox','test','test',1,1)",
+        ] {
+            conn.execute(cx, sql, &[]).await.into_result().unwrap();
+        }
+
+        // Fail the ledger write only after the production dispatcher has
+        // executed every replacement statement. Its transaction must restore
+        // the exact historical definitions, not leave a partial upgrade.
+        for sql in [
+            "CREATE TABLE contact_upgrade_fault(enabled INTEGER NOT NULL)".to_string(),
+            "INSERT INTO contact_upgrade_fault VALUES(1)".to_string(),
+            format!(
+                "CREATE TRIGGER refuse_contact_upgrade_ledger BEFORE INSERT ON {MIGRATIONS_TABLE_NAME} \
+                 WHEN NEW.id IN ('{RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION}', '{RECOVERY_CONTACT_LOOKUP_MIGRATION}') \
+                 AND (SELECT enabled FROM contact_upgrade_fault)=1 \
+                 BEGIN SELECT RAISE(ABORT,'fixture contact upgrade ledger failure'); END"
+            ),
+        ] {
+            conn.execute(cx, &sql, &[]).await.into_result().unwrap();
+        }
+        let trigger_sql = "SELECT name, sql FROM sqlite_master WHERE type='trigger' \
+             AND name IN ('trg_recovery_contact_insert','trg_recovery_contact_update') ORDER BY name";
+        let ledger_sql = format!(
+            "SELECT id, description, applied_at, checksum FROM {MIGRATIONS_TABLE_NAME} ORDER BY id"
+        );
+        let migration_snapshot = || {
+            [trigger_sql, ledger_sql.as_str()].map(|sql| {
+                conn.query_sync(sql, &[])
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.values().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before_failure = migration_snapshot();
+        assert_eq!(before_failure[0].len(), 2);
+        assert_eq!(before_failure[1].len(), 6);
+        let error = run_specific_migrations(cx, conn, migrations.clone())
+            .await
+            .into_result()
+            .expect_err("the planted v39 ledger failure must abort the whole upgrade");
+        let detail = error.to_string();
+        assert!(
+            detail.contains("fixture contact upgrade ledger failure"),
+            "{detail}"
+        );
+        assert!(detail.contains("migration record insert"), "{detail}");
+        assert_eq!(migration_snapshot(), before_failure);
+        let queued = conn
+            .query_sync("SELECT COUNT(*) AS n FROM recovery_contact_outbox", &[])
+            .unwrap();
+        assert_eq!(queued[0].get_named::<i64>("n").unwrap(), 0);
+        conn.execute(cx, "UPDATE contact_upgrade_fault SET enabled=0", &[])
+            .await
+            .into_result()
+            .expect("disable the fault without removing its regression fixture");
+
+        assert_eq!(
+            run_specific_migrations(cx, conn, migrations.clone())
+                .await
+                .into_result()
+                .expect("upgrade through the production migration dispatcher"),
+            vec![RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION.to_string()]
+        );
+        let triggers = conn
+            .query_sync(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' \
+                 AND name IN ('trg_recovery_contact_insert','trg_recovery_contact_update') ORDER BY name",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            triggers.len(),
+            2,
+            "both replacement triggers must be installed"
+        );
+        for (row, update) in triggers.iter().zip([false, true]) {
+            let suffix = if update { "update" } else { "insert" };
+            assert_eq!(
+                row.get_named::<String>("name").unwrap(),
+                format!("trg_recovery_contact_{suffix}")
+            );
+            assert!(same_owned_creation_sql(
+                &row.get_named::<String>("sql").unwrap(),
+                &recovery_contact_outbox_trigger(update, RECOVERY_CONTACT_SOURCE_V39_SQL),
+                "TRIGGER",
+            ));
+        }
+        let legacy_after = conn
+            .query_sync(&legacy_ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            legacy_after, legacy_before,
+            "v38 ledger bytes must survive upgrade"
+        );
+        let ledger_before = conn
+            .query_sync(&ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(ledger_before.len(), migrations.len());
+        let replacement = migrations
+            .iter()
+            .find(|migration| migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
+            .unwrap();
+        let recorded = ledger_before.last().unwrap();
+        assert_eq!(recorded[0], Value::Text(replacement.id.clone()));
+        assert_eq!(recorded[1], Value::Text(replacement.description.clone()));
+        assert_eq!(recorded[3], Value::Text(replacement.checksum()));
+
+        conn.execute(
+            cx,
+            "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+             status,reason,created_ts,updated_ts,expires_ts) \
+             VALUES(93,7,17,19,29,'pending','upgrade request',30,40,900)",
+            &[],
+        )
+        .await
+        .into_result()
+        .expect("the upgraded insert trigger must retain a valid cross-project contact");
+        let inserted = recovery_contact_source_join_snapshot(conn);
+        assert!(inserted.0 > 0);
+        let mut expected = vec![
+            Value::BigInt(93),
+            Value::Text("pending".into()),
+            Value::Text("upgrade request".into()),
+            Value::BigInt(30),
+            Value::BigInt(40),
+            Value::BigInt(900),
+            Value::BigInt(17),
+            Value::Text("BlueLake".into()),
+            Value::BigInt(7),
+            Value::Text("sender-project".into()),
+            Value::Text("/work/sender".into()),
+            Value::BigInt(29),
+            Value::Text("RedFox".into()),
+            Value::BigInt(19),
+            Value::Text("recipient-project".into()),
+            Value::Text("/work/recipient".into()),
+        ];
+        assert_eq!(inserted.1, expected);
+        conn.execute(
+            cx,
+            "UPDATE agent_links SET status='blocked',reason='upgrade decision',updated_ts=7,expires_ts=NULL WHERE id=93",
+            &[],
+        ).await.into_result().expect("the upgraded update trigger must replace the complete snapshot");
+        let updated = recovery_contact_source_join_snapshot(conn);
+        assert!(updated.0 > inserted.0);
+        expected[1] = Value::Text("blocked".into());
+        expected[2] = Value::Text("upgrade decision".into());
+        expected[4] = Value::BigInt(7);
+        expected[5] = Value::Null;
+        assert_eq!(updated.1, expected);
+
+        assert_eq!(
+            run_specific_migrations(cx, conn, migrations)
+                .await
+                .into_result()
+                .expect("repeated production migration must be idempotent"),
+            [] as [String; 0]
+        );
+        assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        let ledger_after = conn
+            .query_sync(&ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(ledger_after, ledger_before);
+        // Upgrade a real recorded v39 mailbox with an unpublished decision.
+        // A failed ledger write must roll back both replacements together.
+        let lookup = schema_migrations_base()
+            .into_iter()
+            .find(|m| m.id == RECOVERY_CONTACT_LOOKUP_MIGRATION)
+            .unwrap();
+        let before_lookup = migration_snapshot();
+        conn.execute(cx, "UPDATE contact_upgrade_fault SET enabled=1", &[])
+            .await
+            .into_result()
+            .unwrap();
+        let error = run_specific_migrations(cx, conn, vec![lookup.clone()])
+            .await
+            .into_result()
+            .expect_err("v42 ledger failure must restore both v39 triggers");
+        assert!(
+            error
+                .to_string()
+                .contains("fixture contact upgrade ledger failure"),
+            "{error}"
+        );
+        assert_eq!(migration_snapshot(), before_lookup);
+        assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        conn.execute(cx, "UPDATE contact_upgrade_fault SET enabled=0", &[])
+            .await
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            run_specific_migrations(cx, conn, vec![lookup.clone()])
+                .await
+                .into_result()
+                .unwrap(),
+            [RECOVERY_CONTACT_LOOKUP_MIGRATION]
+        );
+        assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        let installed = migration_snapshot();
+        assert_eq!(&installed[1][..ledger_before.len()], &ledger_before);
+        assert_eq!(installed[0].len(), 2);
+        for row in &installed[0] {
+            let Value::Text(sql) = &row[1] else {
+                panic!("expected trigger SQL")
+            };
+            assert!(!sql.to_ascii_uppercase().contains(" JOIN "), "{sql}");
+        }
+        assert_eq!(
+            run_specific_migrations(cx, conn, vec![lookup])
+                .await
+                .into_result()
+                .unwrap(),
+            Vec::<String>::new()
+        );
+
+        // Both projects exist. A mismatched endpoint must fail independently
+        // of foreign-key enforcement, without losing the pending decision.
+        for sql in [
+            "UPDATE agent_links SET a_project_id=19 WHERE id=93",
+            "UPDATE agent_links SET b_project_id=7 WHERE id=93",
+            "INSERT INTO agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id,created_ts,updated_ts) \
+             VALUES(7,29,19,17,1,1)",
+        ] {
+            let error = conn.execute(cx, sql, &[]).await.into_result().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("recovery contact source identity is missing"),
+                "{error}"
+            );
+            assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        }
+        // Exercise both trigger paths at the GH#427 roster size. Keep this
+        // after the installed SQL check so a reintroduced cross join fails
+        // before a native test worker can materialize millions of pairs.
+        for start in (100..2750).step_by(50) {
+            let batch = (start..start + 50)
+                .map(|id| format!("({id},7,'Other{id}','test','test',1,1)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute(cx, &format!(
+                "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES {batch}"
+            ), &[]).await.into_result().unwrap();
+        }
+        conn.execute(cx, "DELETE FROM agent_links WHERE id=93", &[])
+            .await
+            .into_result()
+            .unwrap();
+        conn.execute(
+            cx,
+            "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+             status,reason,created_ts,updated_ts,expires_ts) \
+             VALUES(93,7,17,19,29,'pending','upgrade request',30,40,900)",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let fresh = recovery_contact_source_join_snapshot(conn);
+        assert!(fresh.0 > updated.0);
+        assert_eq!(fresh.1, inserted.1);
+        conn.execute(
+            cx,
+            "UPDATE agent_links SET status='pending' WHERE id=93",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        assert_eq!(recovery_contact_source_join_snapshot(conn), fresh);
+        conn.execute(cx,
+            "UPDATE agent_links SET status='blocked',reason='upgrade decision',updated_ts=7,expires_ts=NULL WHERE id=93",
+            &[],
+        ).await.into_result().unwrap();
+        let decision = recovery_contact_source_join_snapshot(conn);
+        assert!(decision.0 > fresh.0);
+        assert_eq!(decision.1, updated.1);
+        decision
+    }
+
+    #[test]
+    fn recovery_contact_source_join_upgrades_recorded_v38_on_both_engines() {
+        let directory = tempfile::tempdir().unwrap();
+        block_on(|cx| async move {
+            let canonical_path = directory.path().join("canonical.sqlite3");
+            let canonical =
+                crate::CanonicalDbConn::open_file(canonical_path.to_str().unwrap()).unwrap();
+            let expected = assert_recovery_contact_source_join_upgrade(&cx, &canonical).await;
+            drop(canonical);
+            let reopened =
+                crate::CanonicalDbConn::open_file(canonical_path.to_str().unwrap()).unwrap();
+            assert_eq!(recovery_contact_source_join_snapshot(&reopened), expected);
+            drop(reopened);
+
+            let native_path = directory.path().join("native.sqlite3");
+            let native = DbConn::open_file(native_path.to_str().unwrap()).unwrap();
+            let expected = assert_recovery_contact_source_join_upgrade(&cx, &native).await;
+            crate::close_db_conn(native, "contact source upgrade regression");
+            let reopened = DbConn::open_file(native_path.to_str().unwrap()).unwrap();
+            assert_eq!(recovery_contact_source_join_snapshot(&reopened), expected);
+            crate::close_db_conn(reopened, "contact source upgrade regression reopened");
+        });
+    }
+
+    fn receipt_outbox(conn: &impl crate::pool::SyncQuery) -> Vec<Vec<Value>> {
+        conn.query_sync(
+            "SELECT message_id, agent_id, shared, read_ts, ack_ts, message_created_ts, \
+             message_subject, message_project_id, message_project_slug, message_project_human_key, \
+             agent_name, project_id, project_slug, project_human_key \
+             FROM recovery_receipt_outbox ORDER BY message_id, agent_id, shared",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.values()
+                .map(|value| match value {
+                    Value::Int(value) => Value::BigInt(i64::from(*value)),
+                    value => value.clone(),
+                })
+                .collect()
+        })
+        .collect()
+    }
+
+    /// Record one receipt through each of the four triggers, for the messages
+    /// numbered from `base`, and return the snapshots they must leave.
+    fn record_receipts(conn: &impl crate::pool::SyncQuery, base: i64) -> Vec<Vec<Value>> {
+        let [inserted, updated, shared_inserted, shared_updated] =
+            [base + 1, base + 2, base + 3, base + 4];
+        conn.execute_raw(&format!(
+            "INSERT INTO message_recipients(message_id,agent_id,kind,read_ts) VALUES({inserted},29,'to',11); \
+             UPDATE message_recipients SET read_ts=21,ack_ts=22 WHERE message_id={updated} AND agent_id=29; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,ack_ts) VALUES({shared_inserted},29,31); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id) VALUES({shared_updated},29); \
+             UPDATE project_mailbox_receipts SET read_ts=41 WHERE message_id={shared_updated} AND agent_id=29"
+        ))
+        .unwrap();
+        let snapshot = |message: i64, shared: i64, read: Option<i64>, ack: Option<i64>| {
+            // The updated direct message came from another project.
+            let (project, slug, key) = if message == updated {
+                (7, "sender", "/work/sender")
+            } else {
+                (19, "receiver", "/work/receiver")
+            };
+            vec![
+                Value::BigInt(message),
+                Value::BigInt(29),
+                Value::BigInt(shared),
+                read.map_or(Value::Null, Value::BigInt),
+                ack.map_or(Value::Null, Value::BigInt),
+                Value::BigInt(message * 10),
+                Value::Text(format!("subject {message}")),
+                Value::BigInt(project),
+                Value::Text(slug.into()),
+                Value::Text(key.into()),
+                Value::Text("RedFox".into()),
+                Value::BigInt(19),
+                Value::Text("receiver".into()),
+                Value::Text("/work/receiver".into()),
+            ]
+        };
+        vec![
+            snapshot(inserted, 0, Some(11), None),
+            snapshot(updated, 0, Some(21), Some(22)),
+            snapshot(shared_inserted, 1, None, Some(31)),
+            snapshot(shared_updated, 1, Some(41), None),
+        ]
+    }
+
+    /// A receipt whose message, agent or project is missing, or which claims a
+    /// project delivery its agent never had, is refused and changes nothing.
+    fn assert_receipts_without_a_source_are_refused(conn: &impl crate::pool::SyncQuery) {
+        let before = receipt_outbox(conn);
+        for (table, message, agent, reason) in [
+            ("message_recipients", 900, 29, "message"),
+            ("message_recipients", 105, 29, "message project"),
+            ("message_recipients", 106, 900, "agent"),
+            ("message_recipients", 106, 37, "agent project"),
+            ("project_mailbox_receipts", 900, 29, "message"),
+            ("project_mailbox_receipts", 106, 29, "project delivery"),
+            (
+                "project_mailbox_receipts",
+                107,
+                29,
+                "delivery to its project",
+            ),
+            ("project_mailbox_receipts", 103, 17, "agent of the project"),
+        ] {
+            let error = conn
+                .execute_raw(&format!(
+                    "UPDATE {table} SET read_ts=5 WHERE message_id={message} AND agent_id={agent}"
+                ))
+                .expect_err(reason);
+            assert!(
+                error
+                    .to_string()
+                    .contains("recovery receipt source identity is missing"),
+                "{table} without its {reason}: {error}"
+            );
+            let unread = conn
+                .query_sync(
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM {table} \
+                         WHERE message_id={message} AND agent_id={agent} AND read_ts IS NULL"
+                    ),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(unread[0].get_named::<i64>("n").unwrap(), 1, "{reason}");
+            assert_eq!(receipt_outbox(conn), before, "{table} without its {reason}");
+        }
+    }
+
+    async fn assert_receipt_lookup_upgrade<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) {
+        init_migrations_table(cx, conn).await.into_result().unwrap();
+        let migrations = schema_migrations_base();
+        let historical = migrations
+            .iter()
+            .filter(|migration| {
+                matches!(
+                    migration.id.as_str(),
+                    "v1_create_table_projects"
+                        | "v1_create_table_agents"
+                        | "v1_create_table_messages"
+                        | "v1_create_table_message_recipients"
+                        | "v1_create_table_project_mailbox_deliveries"
+                        | "v1_create_table_project_mailbox_receipts"
+                        | "v1_create_table_recovery_receipt_outbox"
+                        | "v38_trg_recovery_direct_receipt_insert"
+                        | "v38_trg_recovery_shared_receipt_insert"
+                        | "v38_trg_recovery_direct_receipt_update"
+                        | "v38_trg_recovery_shared_receipt_update"
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(historical.len(), 11);
+        run_specific_migrations(cx, conn, historical)
+            .await
+            .into_result()
+            .expect("install and record the historical v38 receipt triggers");
+        // Messages 105 to 107 and agent 37 exist only for the refusals.
+        conn.execute_raw(
+            "PRAGMA foreign_keys=OFF; \
+             INSERT INTO projects(id,slug,human_key,created_at) \
+             VALUES(7,'sender','/work/sender',1),(19,'receiver','/work/receiver',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(17,7,'BlueLake','test','test',1,1),(29,19,'RedFox','test','test',1,1), \
+                   (37,901,'GrayOwl','test','test',1,1)",
+        )
+        .unwrap();
+        for (message, project) in [
+            (101, 19),
+            (102, 7),
+            (103, 19),
+            (104, 19),
+            (105, 901),
+            (106, 19),
+            (107, 19),
+            (201, 19),
+            (202, 7),
+            (203, 19),
+            (204, 19),
+            (301, 19),
+            (302, 7),
+            (303, 19),
+            (304, 19),
+        ] {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES({message},{project},17,'subject {message}','body',{message}0)"
+            ))
+            .unwrap();
+        }
+        conn.execute_raw(
+            "INSERT INTO message_recipients(message_id,agent_id) \
+             VALUES(102,29),(202,29),(302,29),(900,29),(105,29),(106,900),(106,37); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,delivered_ts) \
+             VALUES(103,19,1),(104,19,1),(107,7,1),(203,19,1),(204,19,1), \
+                   (303,19,1),(304,19,1); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id) \
+             VALUES(900,29),(106,29),(107,29),(103,17)",
+        )
+        .unwrap();
+        let mut expected = record_receipts(conn, 100);
+        assert_eq!(receipt_outbox(conn), expected);
+        assert_receipts_without_a_source_are_refused(conn);
+
+        for (id, first_message) in [
+            (RECOVERY_RECEIPT_LOOKUP_MIGRATION, 200),
+            (RECOVERY_RECEIPT_SKIP_MIGRATION, 300),
+        ] {
+            let upgrade = migrations
+                .iter()
+                .find(|migration| migration.id == id)
+                .unwrap();
+            assert_receipt_triggers_replaced(cx, conn, upgrade, first_message, &mut expected).await;
+        }
+    }
+
+    /// `upgrade` replaces the four receipt triggers in one piece or not at all,
+    /// and the new ones record what the old ones did.
+    async fn assert_receipt_triggers_replaced<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+        upgrade: &Migration,
+        first_message: i64,
+        expected: &mut Vec<Vec<Value>>,
+    ) {
+        let ledger_sql =
+            format!("SELECT id, checksum, applied_at FROM {MIGRATIONS_TABLE_NAME} ORDER BY id");
+        let installed = || {
+            [
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' \
+                 AND name LIKE 'trg_recovery_%' ORDER BY name",
+                ledger_sql.as_str(),
+            ]
+            .map(|sql| {
+                conn.query_sync(sql, &[])
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.values().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Fail only the ledger write, after every trigger has been replaced.
+        conn.execute_raw(&format!(
+            "CREATE TRIGGER refuse_receipt_upgrade BEFORE INSERT ON {MIGRATIONS_TABLE_NAME} \
+             WHEN NEW.id = '{}' \
+             BEGIN SELECT RAISE(ABORT,'fixture receipt upgrade ledger failure'); END",
+            upgrade.id
+        ))
+        .unwrap();
+        let before = installed();
+        assert_eq!(before[0].len(), 4);
+        let error = run_specific_migrations(cx, conn, vec![upgrade.clone()])
+            .await
+            .into_result()
+            .expect_err("the planted ledger failure must abort the whole upgrade");
+        assert!(
+            error
+                .to_string()
+                .contains("fixture receipt upgrade ledger failure"),
+            "{error}"
+        );
+        assert_eq!(installed(), before);
+        conn.execute_raw("DROP TRIGGER refuse_receipt_upgrade")
+            .unwrap();
+
+        assert_eq!(
+            run_specific_migrations(cx, conn, vec![upgrade.clone()])
+                .await
+                .into_result()
+                .unwrap(),
+            [upgrade.id.as_str()]
+        );
+        let after = installed();
+        assert_eq!(after[0].len(), 4);
+        for (row, old) in after[0].iter().zip(&before[0]) {
+            assert_eq!(row[0], old[0]);
+            assert_ne!(row[1], old[1]);
+            let Value::Text(sql) = &row[1] else {
+                panic!("expected trigger SQL")
+            };
+            assert!(!sql.to_ascii_uppercase().contains(" JOIN "), "{sql}");
+        }
+        assert!(before[1].iter().all(|entry| after[1].contains(entry)));
+        // A legacy v15 rebuild must still recognize them as its own.
+        let schema = conn.query_sync(PROJECT_EVENT_SCHEMA_SQL, &[]).unwrap();
+        assert_eq!(owned_recovery_receipt_triggers(&schema).unwrap().len(), 4);
+        assert_eq!(receipt_outbox(conn), *expected);
+
+        expected.extend(record_receipts(conn, first_message));
+        assert_eq!(receipt_outbox(conn), *expected);
+        assert_receipts_without_a_source_are_refused(conn);
+        assert_eq!(
+            run_specific_migrations(cx, conn, vec![upgrade.clone()])
+                .await
+                .into_result()
+                .unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn recovery_receipt_lookups_replace_recorded_v38_on_both_engines() {
+        let directory = tempfile::tempdir().unwrap();
+        block_on(|cx| async move {
+            let path = directory.path().join("canonical.sqlite3");
+            let canonical = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+            assert_receipt_lookup_upgrade(&cx, &canonical).await;
+            drop(canonical);
+
+            let path = directory.path().join("native.sqlite3");
+            let native = DbConn::open_file(path.to_str().unwrap()).unwrap();
+            assert_receipt_lookup_upgrade(&cx, &native).await;
+            crate::close_db_conn(native, "receipt lookup upgrade regression");
+        });
+    }
+
+    #[test]
     fn owned_creation_sql_only_normalizes_the_authored_creation_prefix() {
         assert!(same_owned_creation_sql(
             V36_SENDER_INDEX_SQL,
@@ -5740,6 +7335,43 @@ mod tests {
             !same_owned_creation_sql("DROP INDEX first", "DROP INDEX second", "INDEX"),
             "two missing creation prefixes cannot establish schema ownership"
         );
+    }
+
+    #[test]
+    fn thread_assignment_migration_upgrades_existing_mail_without_rewriting_it() {
+        fn assert_upgrade(conn: &impl crate::pool::SyncQuery, sql: &str) {
+            conn.execute_raw(
+                "CREATE TABLE messages(id INTEGER PRIMARY KEY, thread_id TEXT); \
+                 INSERT INTO messages VALUES(7, 'original')",
+            )
+            .unwrap();
+            conn.execute_raw(sql).unwrap();
+            conn.execute_raw(sql).unwrap();
+            let rows = conn
+                .query_sync("SELECT thread_id FROM messages WHERE id = 7", &[])
+                .unwrap();
+            assert_eq!(
+                rows[0].get_named::<String>("thread_id").unwrap(),
+                "original"
+            );
+            conn.execute_raw("INSERT INTO message_thread_assignments VALUES(7, '{}'); DELETE FROM messages WHERE id = 7").unwrap();
+            assert_eq!(
+                conn.query_sync("SELECT message_id FROM message_thread_assignments", &[])
+                    .unwrap()
+                    .len(),
+                1,
+                "retention must preserve overlays for still-archived messages"
+            );
+        }
+        let migration = schema_migrations_base()
+            .into_iter()
+            .find(|migration| migration.id == "v1_create_table_message_thread_assignments")
+            .expect("the additive ledger must participate in normal existing-DB migration");
+        assert_upgrade(
+            &crate::CanonicalDbConn::open_memory().unwrap(),
+            &migration.up,
+        );
+        assert_upgrade(&DbConn::open_memory().unwrap(), &migration.up);
     }
 
     fn block_on<F, Fut, T>(f: F) -> T
@@ -5919,7 +7551,7 @@ mod tests {
         // Both directions of a primary-key move matter. An imported orphan
         // becomes searchable by its restored identity even without a message edit.
         for sql in [
-            "INSERT INTO messages(id,project_id,sender_id) VALUES(2,9,9)",
+            "INSERT INTO messages VALUES(2,9,9)",
             "INSERT INTO agents VALUES(9,'OrphanSender')",
             "INSERT INTO projects VALUES(9,'orphan-project')",
             "UPDATE agents SET id=10 WHERE id=9",
@@ -6387,7 +8019,9 @@ mod tests {
             .expect("v33 migration");
         let migration = migrations.remove(position);
         migrations.retain(|migration| {
-            !migration.id.starts_with("v34_") && migration.id != SHARED_CURSOR_LIFECYCLE_MIGRATION
+            !migration.id.starts_with("v34_")
+                && migration.id != SHARED_CURSOR_LIFECYCLE_MIGRATION
+                && migration.id != INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
         });
         run_specific_migrations(cx, conn, migrations)
             .await
@@ -6446,6 +8080,7 @@ mod tests {
             .filter(|migration| {
                 migration.id.starts_with("v34_")
                     || migration.id == SHARED_CURSOR_LIFECYCLE_MIGRATION
+                    || migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
             })
             .collect();
         run_specific_migrations(cx, conn, cursor_migrations.clone())
@@ -6975,41 +8610,6 @@ mod tests {
             ],
         )
         .expect("insert project");
-    }
-
-    #[test]
-    fn base_schema_creates_reply_edge_column_and_index() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("base_reply_edge.db");
-        let conn =
-            DbConn::open_file(db_path.display().to_string()).expect("open sqlite connection");
-        conn.execute_raw(&init_schema_sql_base())
-            .expect("apply base schema");
-
-        let columns = conn
-            .query_sync("PRAGMA table_info(messages)", &[])
-            .expect("inspect message columns");
-        assert!(
-            columns
-                .iter()
-                .any(|row| { row.get_named::<String>("name").ok().as_deref() == Some("reply_to") })
-        );
-
-        let indexes = conn
-            .query_sync("PRAGMA index_list(messages)", &[])
-            .expect("inspect message indexes");
-        assert!(indexes.iter().any(|row| {
-            row.get_named::<String>("name").ok().as_deref() == Some("ix_messages_reply_to")
-        }));
-
-        let foreign_keys = conn
-            .query_sync("PRAGMA foreign_key_list(messages)", &[])
-            .expect("inspect message foreign keys");
-        assert!(foreign_keys.iter().any(|row| {
-            row.get_named::<String>("from").ok().as_deref() == Some("reply_to")
-                && row.get_named::<String>("table").ok().as_deref() == Some("messages")
-                && row.get_named::<String>("to").ok().as_deref() == Some("id")
-        }));
     }
 
     fn insert_inbox_stats_test_agent(conn: &DbConn, name: &str) {
@@ -7564,6 +9164,308 @@ mod tests {
             .collect();
         let lost: Vec<&String> = before.difference(&after).collect();
         assert!(lost.is_empty(), "the v15 rebuild dropped {lost:?}");
+    }
+
+    /// Python-era tables and rows: `messages` predates `recipients_json`, so
+    /// only these mailboxes reach the deferred v15 rebuild.
+    const PYTHON_ERA_MAILBOX_SQL: [&str; 10] = [
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, human_key TEXT NOT NULL, created_at DATETIME NOT NULL)",
+        "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL, program TEXT NOT NULL, model TEXT NOT NULL, task_description TEXT NOT NULL, inception_ts DATETIME NOT NULL, last_active_ts DATETIME NOT NULL, attachments_policy TEXT NOT NULL DEFAULT 'auto', contact_policy TEXT NOT NULL DEFAULT 'auto', reaper_exempt INTEGER NOT NULL DEFAULT 0, registration_token TEXT)",
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, thread_id TEXT, subject TEXT NOT NULL, body_md TEXT NOT NULL, importance TEXT NOT NULL, ack_required INTEGER NOT NULL, created_ts DATETIME NOT NULL, attachments TEXT NOT NULL DEFAULT '[]')",
+        "CREATE TABLE message_recipients (message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, kind TEXT NOT NULL, read_ts DATETIME, ack_ts DATETIME, PRIMARY KEY (message_id, agent_id, kind))",
+        "CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, path_pattern TEXT NOT NULL, exclusive INTEGER NOT NULL, reason TEXT, created_ts DATETIME NOT NULL, expires_ts DATETIME NOT NULL, released_ts DATETIME)",
+        "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'python-era', '/tmp/python-era', '2026-02-24 15:30:00.123456')",
+        "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES (1, 1, 'LegacySender', 'python', 'legacy', 'sender', '2026-02-24 15:30:01', '2026-02-24 15:30:02')",
+        "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES (2, 1, 'LegacyReceiver', 'python', 'legacy', 'receiver', '2026-02-24 15:31:01', '2026-02-24 15:31:02')",
+        "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments) VALUES (1, 1, 1, 'python-thread', 'Python-era message', 'from the python mailbox', 'high', 1, '2026-02-24 15:32:00.654321', '[]')",
+        "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) VALUES (1, 2, 'to', NULL, NULL)",
+    ];
+
+    fn migration_version(id: &str) -> u32 {
+        id.trim_start_matches('v')
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("authored migration ids start with v<number>")
+    }
+
+    /// Seed a Python-era mailbox; with `through`, record the authored
+    /// migrations up to that version on it, as an earlier release did.
+    fn seed_python_era_mailbox(path: &str, through: Option<u32>) -> Result<(), String> {
+        let canonical = crate::CanonicalDbConn::open_file(path.to_string())
+            .map_err(|error| format!("open seed connection: {error:?}"))?;
+        for statement in PYTHON_ERA_MAILBOX_SQL {
+            canonical
+                .execute_raw(statement)
+                .map_err(|error| format!("seed `{statement}`: {error:?}"))?;
+        }
+        if let Some(through) = through {
+            let earlier: Vec<Migration> = schema_migrations()
+                .into_iter()
+                .take_while(|migration| migration_version(&migration.id) <= through)
+                .collect();
+            let canonical = &canonical;
+            block_on(move |cx| async move {
+                init_migrations_table(&cx, canonical)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("create ledger: {error:?}"))?;
+                run_specific_migrations(&cx, canonical, earlier)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("earlier release through v{through}: {error:?}"))
+            })?;
+        }
+        drop(canonical);
+        Ok(())
+    }
+
+    /// Startup order from `pool.rs`: the native base pass, then the canonical
+    /// pass, which runs the deferred v15 rebuild.
+    fn upgrade_like_startup(path: &str) -> Result<crate::CanonicalDbConn, String> {
+        let native = DbConn::open_file(path.to_string())
+            .map_err(|error| format!("open native connection: {error:?}"))?;
+        native
+            .execute_raw(PRAGMA_DB_INIT_SQL)
+            .map_err(|error| format!("native pragmas: {error:?}"))?;
+        {
+            let native = &native;
+            block_on(move |cx| async move {
+                migrate_to_latest_base(&cx, native)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("native base pass: {error:?}"))
+            })?;
+        }
+        native
+            .close_sync()
+            .map_err(|error| format!("close native connection: {error:?}"))?;
+
+        let canonical = crate::CanonicalDbConn::open_file(path.to_string())
+            .map_err(|error| format!("open canonical connection: {error:?}"))?;
+        canonical
+            .execute_raw(PRAGMA_DB_INIT_SQL)
+            .map_err(|error| format!("canonical pragmas: {error:?}"))?;
+        let applied = {
+            let canonical = &canonical;
+            block_on(move |cx| async move {
+                migrate_to_latest(&cx, canonical)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("canonical pass: {error:?}"))
+            })?
+        };
+        if !applied
+            .iter()
+            .any(|id| id == "v15_add_recipients_json_to_messages")
+        {
+            return Err(format!("the canonical pass did not run v15: {applied:?}"));
+        }
+        Ok(canonical)
+    }
+
+    /// The upgraded mailbox keeps its rows, carries the exact v38
+    /// receipt-recovery triggers across the rebuild, and they still record a
+    /// receipt written after the upgrade.
+    fn check_upgraded_python_era_mailbox(canonical: &crate::CanonicalDbConn) -> Result<(), String> {
+        let text = |row: &sqlmodel_core::Row, column: &str| {
+            row.get_named::<String>(column)
+                .map_err(|error| format!("decode {column}: {error:?}"))
+        };
+        let rows = canonical
+            .query_sync("SELECT subject, body_md FROM messages ORDER BY id", &[])
+            .map_err(|error| format!("read messages: {error:?}"))?;
+        let mut kept = Vec::new();
+        for row in &rows {
+            kept.push((text(row, "subject")?, text(row, "body_md")?));
+        }
+        if kept
+            != [(
+                "Python-era message".to_string(),
+                "from the python mailbox".to_string(),
+            )]
+        {
+            return Err(format!("messages changed: {kept:?}"));
+        }
+        let schema = canonical
+            .query_sync(PROJECT_EVENT_SCHEMA_SQL, &[])
+            .map_err(|error| format!("read schema: {error:?}"))?;
+        let receipts = owned_recovery_receipt_triggers(&schema)
+            .map_err(|error| format!("receipt-recovery triggers: {error:?}"))?;
+        if receipts.len() != 4 {
+            let names: Vec<&String> = receipts.iter().map(|(name, _)| name).collect();
+            return Err(format!(
+                "receipt-recovery triggers after upgrade: {names:?}"
+            ));
+        }
+        canonical
+            .execute_raw(
+                "UPDATE message_recipients SET read_ts = 1771947000000000 \
+                 WHERE message_id = 1 AND agent_id = 2",
+            )
+            .map_err(|error| format!("receipt written after the upgrade: {error:?}"))?;
+        let outbox = canonical
+            .query_sync(
+                "SELECT message_subject, agent_name FROM recovery_receipt_outbox \
+                 WHERE message_id = 1 AND agent_id = 2 AND shared = 0",
+                &[],
+            )
+            .map_err(|error| format!("read recovery outbox: {error:?}"))?;
+        let recorded = outbox
+            .iter()
+            .map(|row| Ok((text(row, "message_subject")?, text(row, "agent_name")?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        if recorded
+            != [(
+                "Python-era message".to_string(),
+                "LegacyReceiver".to_string(),
+            )]
+        {
+            return Err(format!("recovery outbox after the upgrade: {recorded:?}"));
+        }
+        Ok(())
+    }
+
+    /// A Python-era mailbox can reach this release with no migration ledger,
+    /// or with the authored migrations through any pre-v15 version recorded
+    /// by an earlier release. Either way the base pass installs the v38
+    /// receipt-recovery triggers, which read `messages`, before the canonical
+    /// pass rebuilds `messages` for v15. The rebuild must carry them across
+    /// its DROP/RENAME gap instead of failing startup with "error in trigger
+    /// `trg_recovery_direct_receipt_insert`: no such table: main.messages".
+    #[test]
+    fn v15_rebuild_upgrades_python_era_mailboxes_at_every_pre_v15_ledger_version() {
+        let authored = schema_migrations();
+        let v15 = authored
+            .iter()
+            .position(|migration| migration.id == "v15_add_recipients_json_to_messages")
+            .expect("v15 is authored");
+        let mut versions: Vec<u32> = authored[..v15]
+            .iter()
+            .map(|migration| migration_version(&migration.id))
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        // A ledger "through vN" is the authored prefix before the first later
+        // version (derived v1 triggers follow v2). Through the newest pre-v15
+        // version, that prefix is every migration authored before v15.
+        let newest = *versions.last().expect("migrations precede v15");
+        assert_eq!(
+            authored
+                .iter()
+                .take_while(|migration| migration_version(&migration.id) <= newest)
+                .count(),
+            v15,
+            "pre-v15 versions: {versions:?}"
+        );
+        let mut failures = Vec::new();
+        for through in std::iter::once(None).chain(versions.into_iter().map(Some)) {
+            let label = through.map_or_else(
+                || "no ledger".to_string(),
+                |version| format!("ledger through v{version}"),
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("python_era.sqlite3").display().to_string();
+            let outcome = seed_python_era_mailbox(&path, through)
+                .and_then(|()| upgrade_like_startup(&path))
+                .and_then(|canonical| check_upgraded_python_era_mailbox(&canonical));
+            match outcome {
+                Ok(()) => eprintln!("pre-v15 upgrade ok: {label}"),
+                Err(error) => failures.push(format!("{label}: {error}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "pre-v15 Python-era mailboxes failed to upgrade:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Python 0.3.5 records a reply's parent in `messages.reply_to`. v0.3.40
+    /// and v0.3.41 refused that column, so no mailbox from a current Python
+    /// server could be moved here.
+    #[test]
+    fn python_reply_parents_survive_the_v15_rebuild() {
+        // Python 0.3.5 at startup, then a reply, a reply whose parent is gone
+        // and an index of the operator's own.
+        const PYTHON_035_SQL: [&str; 6] = [
+            "ALTER TABLE messages ADD COLUMN topic VARCHAR(64) DEFAULT NULL",
+            "ALTER TABLE messages ADD COLUMN reply_to INTEGER DEFAULT NULL",
+            "CREATE INDEX ix_messages_reply_to ON messages (reply_to)",
+            "CREATE INDEX operator_subject ON messages (subject)",
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments, topic, reply_to) VALUES (2, 1, 2, 'python-thread', 'Re: Python-era message', 'an answer', 'normal', 0, '2026-02-24 15:33:00.000000', '[]', 'Release', 1)",
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments, reply_to) VALUES (3, 1, 2, '77', 'Re: deleted', 'too late', 'normal', 0, '2026-02-24 15:34:00.000000', '[]', 77)",
+        ];
+        // A server start runs v15 after the base pass has added
+        // archive_metadata_json; the full pass runs v15 before v30 adds it.
+        for base_pass_first in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("python_035.sqlite3").display().to_string();
+            seed_python_era_mailbox(&path, None).unwrap();
+            let python = crate::CanonicalDbConn::open_file(path.clone()).unwrap();
+            for statement in PYTHON_035_SQL {
+                python.execute_raw(statement).expect(statement);
+            }
+            drop(python);
+            let canonical = if base_pass_first {
+                upgrade_like_startup(&path).unwrap()
+            } else {
+                let canonical = crate::CanonicalDbConn::open_file(path.clone()).unwrap();
+                canonical.execute_raw(PRAGMA_DB_INIT_SQL).unwrap();
+                let connection = &canonical;
+                block_on(move |cx| async move {
+                    migrate_to_latest(&cx, connection)
+                        .await
+                        .into_result()
+                        .expect("the full pass");
+                });
+                canonical
+            };
+
+            let text = |value: &str| Value::Text(value.to_string());
+            assert_eq!(
+                v15_fixture_rows(
+                    &canonical,
+                    "SELECT id, thread_id, subject, topic, archive_metadata_json \
+                     FROM messages ORDER BY id",
+                ),
+                [
+                    vec![
+                        Value::Int(1),
+                        text("python-thread"),
+                        text("Python-era message"),
+                        Value::Null,
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::Int(2),
+                        text("python-thread"),
+                        text("Re: Python-era message"),
+                        text("Release"),
+                        text("{\"reply_to\":1}"),
+                    ],
+                    vec![
+                        Value::Int(3),
+                        text("77"),
+                        text("Re: deleted"),
+                        Value::Null,
+                        text("{\"reply_to\":77}"),
+                    ],
+                ],
+                "base pass first: {base_pass_first}"
+            );
+            assert_eq!(
+                v15_fixture_rows(
+                    &canonical,
+                    "SELECT name FROM pragma_table_info('messages') WHERE name = 'reply_to' \
+                     UNION ALL SELECT name FROM sqlite_master \
+                     WHERE name IN ('ix_messages_reply_to', 'operator_subject')",
+                ),
+                [vec![text("operator_subject")]],
+                "base pass first: {base_pass_first}"
+            );
+        }
     }
 
     async fn seed_v15_owned_trigger_fixture<C: Connection>(cx: &Cx, conn: &C) {
@@ -8297,8 +10199,7 @@ mod tests {
             let columns = canonical
                 .query_sync("PRAGMA table_info(messages)", &[])
                 .expect("read pre-v30 columns");
-            // 12 upstream columns plus the fork's v29 `reply_to`.
-            assert_eq!(columns.len(), 13, "pre-v30 messages rows have 13 fields");
+            assert_eq!(columns.len(), 12, "pre-v30 messages rows have 12 fields");
             canonical
                 .execute_raw(
                     "INSERT INTO projects(id,slug,human_key,created_at) VALUES(7,'p','/p',1); \
@@ -8328,7 +10229,7 @@ mod tests {
         }
         assert_eq!(
             messages_record_field_counts(&path),
-            vec![(42900, 13), (42901, 13)],
+            vec![(42900, 12), (42901, 12)],
             "ADD COLUMN leaves the pre-v30 records short"
         );
         {
@@ -8348,7 +10249,7 @@ mod tests {
         }
         assert_eq!(
             messages_record_field_counts(&path),
-            vec![(42900, 14), (42901, 14)],
+            vec![(42900, 13), (42901, 13)],
             "v31 must store every legacy row as a full record"
         );
 
@@ -8602,7 +10503,7 @@ mod tests {
                 .iter()
                 .map(|(rowid, fields, _)| (*rowid, *fields))
                 .collect::<Vec<_>>(),
-            vec![(42900, 13), (42901, 13)],
+            vec![(42900, 12), (42901, 12)],
             "v30 leaves the legacy records short"
         );
         assert!(
@@ -8641,7 +10542,7 @@ mod tests {
         }
         assert_eq!(
             messages_record_layout(&path),
-            vec![(42900, 14, 0), (42901, 14, 0)],
+            vec![(42900, 13, 0), (42901, 13, 0)],
             "v31 stores every legacy row as a full canonical record"
         );
         assert_eq!(
@@ -10406,43 +12307,6 @@ mod tests {
             ],
         ).expect("insert legacy product_project_link");
 
-        conn.execute_sync(
-            "CREATE TABLE IF NOT EXISTS window_identities (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, window_uuid TEXT NOT NULL, display_name TEXT NOT NULL, created_ts DATETIME NOT NULL, last_active_ts DATETIME NOT NULL, expires_ts DATETIME, UNIQUE(project_id, window_uuid))",
-            &[],
-        )
-        .expect("create legacy window_identities table");
-        conn.execute_sync(
-            "INSERT INTO window_identities (project_id, window_uuid, display_name, created_ts, last_active_ts, expires_ts) VALUES (?, ?, ?, ?, ?, ?)",
-            &[
-                Value::BigInt(1),
-                Value::Text("window-legacy".to_string()),
-                Value::Text("BlueLake".to_string()),
-                Value::Text("2026-02-04 22:40:00.100000".to_string()),
-                Value::Text("2026-02-04 22:45:00.200000".to_string()),
-                Value::Text("2026-02-05 22:45:00.300000".to_string()),
-            ],
-        )
-        .expect("insert legacy window identity");
-
-        conn.execute_sync(
-            "CREATE TABLE IF NOT EXISTS message_summaries (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, summary_text TEXT NOT NULL, start_ts DATETIME NOT NULL, end_ts DATETIME NOT NULL, source_message_count INTEGER NOT NULL DEFAULT 0, source_thread_ids TEXT NOT NULL DEFAULT '[]', llm_model TEXT, cost_usd REAL, created_ts DATETIME NOT NULL)",
-            &[],
-        )
-        .expect("create legacy message_summaries table");
-        conn.execute_sync(
-            "INSERT INTO message_summaries (project_id, summary_text, start_ts, end_ts, source_message_count, source_thread_ids, created_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            &[
-                Value::BigInt(1),
-                Value::Text("legacy summary".to_string()),
-                Value::Text("2026-02-04 21:45:00.400000".to_string()),
-                Value::Text("2026-02-04 22:45:00.500000".to_string()),
-                Value::BigInt(3),
-                Value::Text("[\"thread-1\"]".to_string()),
-                Value::Text("2026-02-04 22:46:00.600000".to_string()),
-            ],
-        )
-        .expect("insert legacy message summary");
-
         // Run migrations (v3 should convert TEXT timestamps).
         block_on({
             let conn = &conn;
@@ -10522,51 +12386,6 @@ mod tests {
             link_created > 1_700_000_000_000_000,
             "product_project_links.created_at should be microseconds: {link_created}"
         );
-
-        let rows = conn
-            .query_sync(
-                "SELECT typeof(created_ts) AS created_type, typeof(last_active_ts) AS active_type, typeof(expires_ts) AS expires_type FROM window_identities",
-                &[],
-            )
-            .expect("query migrated window identity timestamps");
-        assert_eq!(
-            rows[0].get_named::<String>("created_type").unwrap(),
-            "integer"
-        );
-        assert_eq!(
-            rows[0].get_named::<String>("active_type").unwrap(),
-            "integer"
-        );
-        assert_eq!(
-            rows[0].get_named::<String>("expires_type").unwrap(),
-            "integer"
-        );
-
-        let rows = conn
-            .query_sync(
-                "SELECT typeof(start_ts) AS start_type, typeof(end_ts) AS end_type, typeof(created_ts) AS created_type FROM message_summaries",
-                &[],
-            )
-            .expect("query migrated message summary timestamps");
-        assert_eq!(
-            rows[0].get_named::<String>("start_type").unwrap(),
-            "integer"
-        );
-        assert_eq!(rows[0].get_named::<String>("end_type").unwrap(), "integer");
-        assert_eq!(
-            rows[0].get_named::<String>("created_type").unwrap(),
-            "integer"
-        );
-
-        conn.execute_sync(
-            "UPDATE messages SET reply_to = ? WHERE id = 1",
-            &[Value::BigInt(99)],
-        )
-        .expect("write migrated reply_to column");
-        let rows = conn
-            .query_sync("SELECT reply_to FROM messages WHERE id = 1", &[])
-            .expect("query migrated reply_to column");
-        assert_eq!(rows[0].get_named::<i64>("reply_to").unwrap(), 99);
     }
 
     #[test]

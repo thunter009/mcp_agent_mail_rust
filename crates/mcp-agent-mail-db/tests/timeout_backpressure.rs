@@ -81,6 +81,7 @@ fn default_signals() -> HealthSignals {
         pool_acquire_p95_us: 0,
         pool_utilization_pct: 0,
         pool_over_80_for_s: 0,
+        pool_sample_stale: false,
         wbq_depth_pct: 0,
         wbq_queue_p95_us: 0,
         wbq_over_80_for_s: 0,
@@ -781,7 +782,7 @@ fn search_with_cost_quota_budget() {
     block_on_with_budget(
         Budget::new().with_deadline(Time::ZERO),
         move |cx| async move {
-            // An already-expired request must fail at connection admission,
+            // An already-expired request must end as cancelled by its deadline,
             // before synchronous SQLite search work can begin.
             match execute_search_simple(
                 &cx,
@@ -790,10 +791,11 @@ fn search_with_cost_quota_budget() {
             )
             .await
             {
-                Outcome::Err(mcp_agent_mail_db::DbError::Sqlite(message)) => {
-                    assert!(
-                        message.contains("acquire timeout: budget deadline reached"),
-                        "expected deadline admission failure, got: {message}"
+                Outcome::Cancelled(reason) => {
+                    assert_eq!(
+                        reason.kind,
+                        asupersync::CancelKind::Deadline,
+                        "expected the deadline as the reason: {reason:?}"
                     );
                 }
                 other => panic!("expired deadline search must be refused: {other:?}"),
@@ -891,7 +893,8 @@ fn product_search_budget_many_project_p95_and_diagnostics() {
     for _ in 0..iterations {
         let pool_c = pool.clone();
         let started = Instant::now();
-        let resp = block_on_with_budget(Budget::new().with_cost_quota(0), move |cx| async move {
+        // The last millisecond of budget; a request with none is refused.
+        let resp = block_on_with_budget(Budget::new().with_cost_quota(1), move |cx| async move {
             let query = SearchQuery {
                 limit: Some(requested_limit),
                 explain: true,
@@ -1080,6 +1083,7 @@ fn worst_signal_wins_classification() {
         pool_acquire_p95_us: backpressure::red::POOL_ACQUIRE_P95_US + 1,
         pool_utilization_pct: 90,
         pool_over_80_for_s: 300,
+        pool_sample_stale: false,
         wbq_depth_pct: 80,
         wbq_queue_p95_us: backpressure::red::QUEUE_WAIT_P95_US,
         wbq_over_80_for_s: 300,

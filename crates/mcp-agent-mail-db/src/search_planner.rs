@@ -475,7 +475,7 @@ impl SearchCursor {
     }
 }
 
-/// Binds a public message-search cursor to a project and mailbox read route.
+/// Binds a public message-search cursor to its request and mailbox read route.
 ///
 /// The tag prevents accidental replay in another scope. Result authorization
 /// still comes from the resolved project and the search query.
@@ -486,40 +486,198 @@ pub struct MessageSearchCursorScope {
 
 impl MessageSearchCursorScope {
     /// Capability announced by servers that validate scoped continuations.
-    pub const CAPABILITY: &'static str = "scoped_v1";
+    pub const CAPABILITY: &'static str = "scoped_query_v2";
 
-    const LIVE: &'static str = "ml1";
-    const SNAPSHOT: &'static str = "ms1";
+    const LIVE: &'static str = "ml2";
+    const SNAPSHOT: &'static str = "ms2";
+    const PRODUCT_LIVE: &'static str = "pl2";
+    const PRODUCT_SNAPSHOT: &'static str = "ps2";
 
     #[must_use]
-    pub fn live(project_id: i64, database_path: &Path) -> Self {
-        Self::new(Self::LIVE, project_id, database_path)
+    pub fn live(
+        project_id: i64,
+        database_path: &Path,
+        query: &SearchQuery,
+        recipient_kind: Option<&str>,
+    ) -> Self {
+        Self::new(Self::LIVE, project_id, database_path, query, recipient_kind)
     }
 
     #[must_use]
-    pub fn snapshot(project_id: i64, database_path: &Path) -> Self {
-        Self::new(Self::SNAPSHOT, project_id, database_path)
+    pub fn snapshot(
+        project_id: i64,
+        project_slug: &str,
+        database_path: &Path,
+        storage_root: &Path,
+        source_kind: &str,
+        query: &SearchQuery,
+        recipient_kind: Option<&str>,
+    ) -> Self {
+        let mut scope = Self::new(
+            Self::SNAPSHOT,
+            project_id,
+            database_path,
+            query,
+            recipient_kind,
+        );
+        // Legacy archive reconstruction can assign this numeric ID to a
+        // different project on the next read. The resolved slug must agree.
+        let identity = serde_json::json!({
+            "project_slug": project_slug,
+            "source_kind": source_kind,
+        });
+        let mut hash = Sha256::new();
+        hash.update(scope.tag.as_bytes());
+        hash.update(Sha256::digest(storage_root.as_os_str().as_encoded_bytes()));
+        hash.update(identity.to_string().as_bytes());
+        scope.tag = hex::encode(hash.finalize());
+        scope
     }
 
-    fn new(route: &'static str, project_id: i64, database_path: &Path) -> Self {
+    #[must_use]
+    pub fn product_live(
+        product_uid: &str,
+        project_slug: Option<&str>,
+        linked_projects: &[crate::ProjectRow],
+        database_path: &Path,
+        storage_root: &Path,
+        query: &SearchQuery,
+    ) -> Self {
+        Self::new_product(
+            Self::PRODUCT_LIVE,
+            product_uid,
+            project_slug,
+            linked_projects,
+            database_path,
+            storage_root,
+            query,
+        )
+    }
+
+    #[must_use]
+    pub fn product_snapshot(
+        product_uid: &str,
+        project_slug: Option<&str>,
+        linked_projects: &[crate::ProjectRow],
+        database_path: &Path,
+        storage_root: &Path,
+        query: &SearchQuery,
+    ) -> Self {
+        Self::new_product(
+            Self::PRODUCT_SNAPSHOT,
+            product_uid,
+            project_slug,
+            linked_projects,
+            database_path,
+            storage_root,
+            query,
+        )
+    }
+
+    fn new_product(
+        route: &'static str,
+        product_uid: &str,
+        project_slug: Option<&str>,
+        linked_projects: &[crate::ProjectRow],
+        database_path: &Path,
+        storage_root: &Path,
+        query: &SearchQuery,
+    ) -> Self {
+        let mut scope = Self::new(
+            route,
+            query.product_id.unwrap_or_default(),
+            database_path,
+            query,
+            None,
+        );
+        // A newly linked project's matches can sort before the saved position.
+        // The link query has no ordering guarantee, and reconstruction can
+        // assign the same numeric ID to a different project.
+        let mut members: Vec<_> = linked_projects
+            .iter()
+            .map(|project| (project.id, project.slug.as_str()))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        let identities = serde_json::json!({
+            "product_uid": product_uid,
+            "project_slug": project_slug,
+            "members": members,
+        });
+        let mut hash = Sha256::new();
+        hash.update(scope.tag.as_bytes());
+        hash.update(Sha256::digest(storage_root.as_os_str().as_encoded_bytes()));
+        hash.update(identities.to_string().as_bytes());
+        scope.tag = hex::encode(hash.finalize());
+        scope
+    }
+
+    fn new(
+        route: &'static str,
+        project_id: i64,
+        database_path: &Path,
+        query: &SearchQuery,
+        recipient_kind: Option<&str>,
+    ) -> Self {
+        // Bind every membership, visibility and ordering input. Page size and
+        // presentation may change; the position must not enter its own scope.
+        // Preserve inline hints, case and quoted whitespace in the query text.
+        let mut request = query.clone();
+        request.text = request.text.trim().to_string();
+        request.limit = None;
+        request.cursor = None;
+        request.explain = false;
+        request
+            .importance
+            .sort_unstable_by_key(|value| value.as_str());
+        request.importance.dedup();
+        if let ScopePolicy::ProjectSet {
+            allowed_project_ids,
+        } = &mut request.scope
+        {
+            allowed_project_ids.sort_unstable();
+            allowed_project_ids.dedup();
+        }
+        let request = serde_json::json!({
+            "query": request,
+            "recipient_kind": recipient_kind,
+        });
         let mut hash = Sha256::new();
         hash.update(route.as_bytes());
         hash.update(project_id.to_be_bytes());
-        hash.update(database_path.as_os_str().as_encoded_bytes());
+        // A fixed-width path digest separates the path from the request.
+        hash.update(Sha256::digest(database_path.as_os_str().as_encoded_bytes()));
+        hash.update(request.to_string().as_bytes());
         Self {
             route,
             tag: hex::encode(hash.finalize()),
         }
     }
 
+    // Detect accidental edits to a valid score or ID as well as scope changes.
+    // This checksum is not an authorization check.
+    fn position_tag(&self, position: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.tag.as_bytes());
+        hash.update(position.as_bytes());
+        hex::encode(hash.finalize())
+    }
+
     #[must_use]
     pub fn bind(&self, position: &str) -> String {
-        format!("{}:{}:{position}", self.route, self.tag)
+        format!("{}:{}:{position}", self.route, self.position_tag(position))
     }
 
     #[must_use]
     pub fn accepts_syntax(token: &str) -> bool {
-        Self::parts(token).is_some()
+        Self::parts(token).is_some_and(|(route, _, _)| matches!(route, Self::LIVE | Self::SNAPSHOT))
+    }
+
+    #[must_use]
+    pub fn accepts_product_syntax(token: &str) -> bool {
+        Self::parts(token).is_some_and(|(route, _, _)| {
+            matches!(route, Self::PRODUCT_LIVE | Self::PRODUCT_SNAPSHOT)
+        })
     }
 
     #[must_use]
@@ -530,7 +688,7 @@ impl MessageSearchCursorScope {
     #[must_use]
     pub fn position<'a>(&self, token: &'a str) -> Option<&'a str> {
         let (route, tag, position) = Self::parts(token)?;
-        (route == self.route && tag == self.tag).then_some(position)
+        (route == self.route && tag == self.position_tag(position)).then_some(position)
     }
 
     fn parts(token: &str) -> Option<(&str, &str, &str)> {
@@ -539,8 +697,10 @@ impl MessageSearchCursorScope {
         }
         let (route, rest) = token.split_once(':')?;
         let (tag, position) = rest.split_once(':')?;
-        if matches!(route, Self::LIVE | Self::SNAPSHOT)
-            && tag.len() == 64
+        if matches!(
+            route,
+            Self::LIVE | Self::SNAPSHOT | Self::PRODUCT_LIVE | Self::PRODUCT_SNAPSHOT
+        ) && tag.len() == 64
             && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             SearchCursor::decode(position).map(|_| (route, tag, position))
@@ -733,6 +893,8 @@ fn default_scope_label() -> String {
 pub struct SearchPlan {
     pub sql: String,
     pub params: Vec<PlanParam>,
+    /// The steps that read the page of a message search in place of `sql`.
+    pub(crate) message_keys: Option<MessageKeys>,
     pub method: PlanMethod,
     pub normalized_query: Option<String>,
     pub facets_applied: Vec<String>,
@@ -741,6 +903,30 @@ pub struct SearchPlan {
     /// Label for the scope policy applied.
     pub scope_label: String,
 }
+
+/// How the page of a message search is read: first the keys of every match,
+/// then, sorted and cut to the page, the messages themselves by their ids.
+///
+/// `SearchPlan::sql` defines the same page in one statement. The engine sorts
+/// whole messages for it and joins the sender of each, about one second for a
+/// page out of 15,000 messages; their keys take 15 to 130 milliseconds.
+#[derive(Debug, Clone)]
+pub(crate) struct MessageKeys {
+    /// Yields id, creation time, sender and whether the message is addressed
+    /// to `sender` as well.
+    pub(crate) sql: String,
+    pub(crate) params: Vec<PlanParam>,
+    /// Keep only what an agent of this name sent or, where the statement says
+    /// so, received.
+    pub(crate) sender: Option<String>,
+    /// Run the statement for each project of this product, whose number is one
+    /// more parameter at its end: without it the engine would search the text
+    /// of every message in the mailbox.
+    pub(crate) product_id: Option<i64>,
+}
+
+/// Whether a message is addressed to an agent, given as a JSON string.
+const ADDRESSED_SQL: &str = "instr(lower(COALESCE(m.recipients_json, '')), lower(?)) > 0";
 
 /// Parameter value for a planned SQL query.
 #[derive(Debug, Clone)]
@@ -902,6 +1088,9 @@ fn push_distinct_condition(terms: &mut Vec<LikeCondition>, condition: LikeCondit
 /// a trailing `*` (a substring match already covers a prefix). Other words
 /// split on punctuation, as before, each its own condition. `OR` is not
 /// supported here and is dropped, as before.
+/// Keep scanning for exclusions after the positive keyword budget is full.
+/// Exclusions have their own bounded budget; an incomplete exclusion list
+/// produces no usable conditions rather than a broader partial query.
 fn like_conditions(
     text: &str,
     default_columns: &'static [&'static str],
@@ -909,10 +1098,27 @@ fn like_conditions(
 ) -> Vec<LikeCondition> {
     let mut conditions = Vec::new();
     if max_terms > 0 {
-        visit_like_conditions(text, default_columns, max_terms, |c| {
+        let mut positive_count = 0;
+        let mut negative_count = 0;
+        let complete = visit_like_conditions(text, default_columns, max_terms, |c| {
+            let negated = c.negated;
+            if !negated && positive_count == max_terms {
+                return true;
+            }
+            let previous_len = conditions.len();
             push_distinct_condition(&mut conditions, c);
-            conditions.len() < max_terms
+            if conditions.len() > previous_len {
+                if negated {
+                    negative_count += 1;
+                } else {
+                    positive_count += 1;
+                }
+            }
+            negative_count <= max_terms
         });
+        if !complete {
+            conditions.clear();
+        }
     }
     conditions
 }
@@ -1028,6 +1234,25 @@ pub fn plan_search(query: &SearchQuery) -> SearchPlan {
         }
     }
 
+    deny_empty_project_set(query, plan)
+}
+
+/// An empty allowlist grants nothing, so its plan reads no table. The engine
+/// drops a condition that a literal decides before it numbers the
+/// placeholders: with `... LIKE ? AND 0 ... LIMIT ?` the limit was given the
+/// search text, and the search failed.
+fn deny_empty_project_set(query: &SearchQuery, mut plan: SearchPlan) -> SearchPlan {
+    if let ScopePolicy::ProjectSet {
+        allowed_project_ids,
+    } = &query.scope
+        && allowed_project_ids.is_empty()
+        && !plan.sql.is_empty()
+    {
+        plan.sql = empty_plan_sql(query.doc_kind).to_string();
+        plan.params.clear();
+        plan.message_keys = None;
+    }
+
     plan
 }
 
@@ -1071,9 +1296,37 @@ const fn empty_plan_sql(kind: DocKind) -> &'static str {
 
 pub(crate) fn plan_legacy_message_search(query: &SearchQuery) -> crate::DbResult<SearchPlan> {
     match crate::queries::message_candidate_predicate(&query.text)? {
-        Some(predicate) => Ok(plan_message_search(query, Some(predicate))),
+        Some(predicate) => Ok(deny_empty_project_set(
+            query,
+            plan_message_search(query, Some(predicate)),
+        )),
         None => Ok(SearchPlan::empty(scope_policy_label(&query.scope))),
     }
+}
+
+/// Apply the same allowlist before LIMIT for every searchable document kind.
+fn push_project_set_filter(
+    scope: &ScopePolicy,
+    project_column: &str,
+    where_clauses: &mut Vec<String>,
+    params: &mut Vec<PlanParam>,
+    facets_applied: &mut Vec<String>,
+) -> bool {
+    let ScopePolicy::ProjectSet {
+        allowed_project_ids,
+    } = scope
+    else {
+        return false;
+    };
+    if allowed_project_ids.is_empty() {
+        where_clauses.push("0".to_string());
+    } else {
+        let placeholders = vec!["?"; allowed_project_ids.len()].join(", ");
+        where_clauses.push(format!("{project_column} IN ({placeholders})"));
+        params.extend(allowed_project_ids.iter().copied().map(PlanParam::Int));
+    }
+    facets_applied.push("scope_project_set".to_string());
+    true
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1107,6 +1360,9 @@ fn plan_message_search(
 
     let mut params: Vec<PlanParam> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
+    // Conditions on other tables. `MessageKeys` checks them outside its statement.
+    let mut joined_clauses: Vec<String> = Vec::new();
+    let mut joined_params: Vec<PlanParam> = Vec::new();
     // created_ts is NOT NULL in both the live and recovery schemas. Keep the
     // indexed column bare so a chronological page can stop at its LIMIT;
     // COALESCE forced a full project scan and sort even for a 20-row page.
@@ -1130,8 +1386,15 @@ fn plan_message_search(
                     TextFieldScope::Subject => SUBJECT_COLUMN,
                     TextFieldScope::Body => BODY_COLUMN,
                 };
+                let conditions = like_conditions(&query.text, default_columns, 5);
+                if conditions.is_empty() {
+                    // Nonempty text can yield no usable condition (subject:x,
+                    // for example), or exceed the exclusion budget. It must
+                    // never turn into an unfiltered message scan.
+                    return SearchPlan::empty(scope_label);
+                }
                 let mut like_parts = Vec::new();
-                for condition in like_conditions(&query.text, default_columns, 5) {
+                for condition in conditions {
                     let any_column = condition.sql(|value| params.push(PlanParam::Text(value)));
                     like_parts.push(if condition.negated {
                         format!("NOT {any_column}")
@@ -1139,9 +1402,7 @@ fn plan_message_search(
                         any_column
                     });
                 }
-                if !like_parts.is_empty() {
-                    where_clauses.push(like_parts.join(" AND "));
-                }
+                where_clauses.push(like_parts.join(" AND "));
             }
 
             (
@@ -1167,32 +1428,27 @@ fn plan_message_search(
     };
 
     // ── Scope filters ──────────────────────────────────────────────
-    let mut scope_enforced = false;
     if let Some(pid) = query.project_id {
         where_clauses.push("m.project_id = ?".to_string());
         params.push(PlanParam::Int(pid));
         facets_applied.push("project_id".to_string());
-    } else if let Some(prod_id) = query.product_id {
+    }
+    // Product membership is live. An explicit project or a project: hint
+    // narrows this set and must not replace the membership predicate.
+    if let Some(prod_id) = query.product_id {
         from_clause.push_str(" JOIN product_project_links ppl ON ppl.project_id = m.project_id");
-        where_clauses.push("ppl.product_id = ?".to_string());
-        params.push(PlanParam::Int(prod_id));
+        joined_clauses.push("ppl.product_id = ?".to_string());
+        joined_params.push(PlanParam::Int(prod_id));
         facets_applied.push("product_id".to_string());
     }
 
-    // ── Visibility scope enforcement ──────────────────────────────
-    if let ScopePolicy::ProjectSet {
-        ref allowed_project_ids,
-    } = query.scope
-        && !allowed_project_ids.is_empty()
-    {
-        let placeholders: Vec<&str> = allowed_project_ids.iter().map(|_| "?").collect();
-        where_clauses.push(format!("m.project_id IN ({})", placeholders.join(", ")));
-        for &pid in allowed_project_ids {
-            params.push(PlanParam::Int(pid));
-        }
-        facets_applied.push("scope_project_set".to_string());
-        scope_enforced = true;
-    }
+    let scope_enforced = push_project_set_filter(
+        &query.scope,
+        "m.project_id",
+        &mut where_clauses,
+        &mut params,
+        &mut facets_applied,
+    );
 
     // ── Facet filters ──────────────────────────────────────────────
     if !query.importance.is_empty() {
@@ -1246,33 +1502,38 @@ fn plan_message_search(
     // envelope (`recipients_json`) remains durable even if `agents` rows are
     // missing, so planner filtering uses that payload instead of inner-joining
     // recipient identities.
-    if let (Some(dir), Some(agent)) = (query.direction, &query.agent_name) {
-        let recipient_json_match =
-            "instr(lower(COALESCE(m.recipients_json, '')), lower(?)) > 0".to_string();
-        let recipient_json_token =
-            serde_json::to_string(agent).unwrap_or_else(|_| format!("\"{agent}\""));
-        match dir {
-            Direction::Outbox => {
-                where_clauses.push("a.name = ? COLLATE NOCASE".to_string());
-                params.push(PlanParam::Text(agent.clone()));
+    let mut sender = None;
+    let mut addressed = "0";
+    let mut key_params = Vec::new();
+    if let Some(agent) = &query.agent_name {
+        let name = PlanParam::Text(agent.clone());
+        let token = PlanParam::Text(
+            serde_json::to_string(agent).unwrap_or_else(|_| format!("\"{agent}\"")),
+        );
+        match query.direction {
+            Some(Direction::Inbox) => {
+                where_clauses.push(ADDRESSED_SQL.to_string());
+                params.push(token);
             }
-            Direction::Inbox => {
-                where_clauses.push(recipient_json_match);
-                params.push(PlanParam::Text(recipient_json_token));
+            Some(Direction::Outbox) => {
+                joined_clauses.push("a.name = ? COLLATE NOCASE".to_string());
+                joined_params.push(name);
+                sender = Some(agent.clone());
+            }
+            None => {
+                joined_clauses.push(format!("(a.name = ? COLLATE NOCASE OR {ADDRESSED_SQL})"));
+                joined_params.extend([name, token.clone()]);
+                sender = Some(agent.clone());
+                addressed = ADDRESSED_SQL;
+                key_params.push(token);
             }
         }
-        facets_applied.push("direction".to_string());
-    } else if let Some(ref agent) = query.agent_name {
-        // Agent filter without direction: match sender OR recipient
-        where_clauses.push(
-            "(a.name = ? COLLATE NOCASE OR instr(lower(COALESCE(m.recipients_json, '')), lower(?)) > 0)"
-                .to_string(),
-        );
-        params.push(PlanParam::Text(agent.clone()));
-        params.push(PlanParam::Text(
-            serde_json::to_string(agent).unwrap_or_else(|_| format!("\"{agent}\"")),
-        ));
-        facets_applied.push("agent_name".to_string());
+        let facet = if query.direction.is_some() {
+            "direction"
+        } else {
+            "agent_name"
+        };
+        facets_applied.push(facet.to_string());
     }
 
     // ── Cursor-based pagination ────────────────────────────────────
@@ -1321,24 +1582,80 @@ fn plan_message_search(
     }
 
     // ── Assemble SQL ───────────────────────────────────────────────
-    let where_str = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", where_clauses.join(" AND "))
+    let where_sql = |clauses: &[String]| {
+        if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        }
     };
+    key_params.extend(params.iter().cloned());
+    let mut key_clauses = where_clauses.clone();
+    if query.product_id.is_some() {
+        key_clauses.push("m.project_id = ?".to_string());
+    }
+    let message_keys = Some(MessageKeys {
+        sql: format!(
+            "SELECT m.id, m.created_ts, m.sender_id, {addressed} FROM messages m{}",
+            where_sql(&key_clauses)
+        ),
+        params: key_params,
+        sender,
+        product_id: query.product_id,
+    });
 
+    where_clauses.extend(joined_clauses);
+    params.extend(joined_params);
+    let where_str = where_sql(&where_clauses);
     let sql = format!("SELECT {select_cols} FROM {from_clause}{where_str} {order_clause} LIMIT ?");
     params.push(PlanParam::Int(i64::try_from(limit).unwrap_or(50)));
 
     SearchPlan {
         sql,
         params,
+        message_keys,
         method,
         normalized_query: None,
         facets_applied,
         scope_enforced,
         scope_label,
     }
+}
+
+// Metadata results have a constant score and are ordered by their numeric ID.
+// Apply membership and continuation before LIMIT, as for message results.
+fn push_metadata_filters(
+    query: &SearchQuery,
+    project_column: &str,
+    id_column: &str,
+    where_clauses: &mut Vec<String>,
+    params: &mut Vec<PlanParam>,
+    facets_applied: &mut Vec<String>,
+) -> bool {
+    if let Some(id) = query.project_id {
+        where_clauses.push(format!("{project_column} = ?"));
+        params.push(PlanParam::Int(id));
+        facets_applied.push("project_id".to_string());
+    }
+    if let Some(id) = query.product_id {
+        where_clauses.push(format!(
+            "{project_column} IN (SELECT project_id FROM product_project_links WHERE product_id = ?)"
+        ));
+        params.push(PlanParam::Int(id));
+        facets_applied.push("product_id".to_string());
+    }
+    if let Some(cursor) = query.cursor.as_deref().and_then(SearchCursor::decode) {
+        where_clauses.push(format!("{id_column} > ?"));
+        params.push(PlanParam::Int(cursor.id));
+        facets_applied.push("cursor".to_string());
+    }
+    push_project_set_filter(
+        &query.scope,
+        project_column,
+        where_clauses,
+        params,
+        facets_applied,
+    )
 }
 
 fn plan_agent_search(query: &SearchQuery) -> SearchPlan {
@@ -1362,7 +1679,6 @@ fn plan_agent_search(query: &SearchQuery) -> SearchPlan {
     let mut params: Vec<PlanParam> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
     let mut facets_applied: Vec<String> = Vec::new();
-    let mut scope_enforced = false;
 
     let (select_cols, from_clause, order_clause) = {
         let mut like_parts = Vec::new();
@@ -1386,26 +1702,14 @@ fn plan_agent_search(query: &SearchQuery) -> SearchPlan {
         )
     };
 
-    if let Some(pid) = query.project_id {
-        where_clauses.push("a.project_id = ?".to_string());
-        params.push(PlanParam::Int(pid));
-        facets_applied.push("project_id".to_string());
-    }
-
-    // Scope enforcement for ProjectSet
-    if let ScopePolicy::ProjectSet {
-        ref allowed_project_ids,
-    } = query.scope
-        && !allowed_project_ids.is_empty()
-    {
-        let placeholders: Vec<&str> = allowed_project_ids.iter().map(|_| "?").collect();
-        where_clauses.push(format!("a.project_id IN ({})", placeholders.join(", ")));
-        for &pid in allowed_project_ids {
-            params.push(PlanParam::Int(pid));
-        }
-        facets_applied.push("scope_project_set".to_string());
-        scope_enforced = true;
-    }
+    let scope_enforced = push_metadata_filters(
+        query,
+        "a.project_id",
+        "a.id",
+        &mut where_clauses,
+        &mut params,
+        &mut facets_applied,
+    );
 
     let where_str = if where_clauses.is_empty() {
         String::new()
@@ -1417,6 +1721,7 @@ fn plan_agent_search(query: &SearchQuery) -> SearchPlan {
     params.push(PlanParam::Int(i64::try_from(limit).unwrap_or(50)));
 
     SearchPlan {
+        message_keys: None,
         sql,
         params,
         method,
@@ -1448,7 +1753,6 @@ fn plan_project_search(query: &SearchQuery) -> SearchPlan {
     let mut params: Vec<PlanParam> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
     let mut facets_applied: Vec<String> = Vec::new();
-    let mut scope_enforced = false;
 
     let (select_cols, from_clause, order_clause) = {
         let mut like_parts = Vec::new();
@@ -1471,20 +1775,14 @@ fn plan_project_search(query: &SearchQuery) -> SearchPlan {
         )
     };
 
-    // Scope enforcement for ProjectSet
-    if let ScopePolicy::ProjectSet {
-        ref allowed_project_ids,
-    } = query.scope
-        && !allowed_project_ids.is_empty()
-    {
-        let placeholders: Vec<&str> = allowed_project_ids.iter().map(|_| "?").collect();
-        where_clauses.push(format!("p.id IN ({})", placeholders.join(", ")));
-        for &pid in allowed_project_ids {
-            params.push(PlanParam::Int(pid));
-        }
-        facets_applied.push("scope_project_set".to_string());
-        scope_enforced = true;
-    }
+    let scope_enforced = push_metadata_filters(
+        query,
+        "p.id",
+        "p.id",
+        &mut where_clauses,
+        &mut params,
+        &mut facets_applied,
+    );
 
     let where_str = if where_clauses.is_empty() {
         String::new()
@@ -1496,6 +1794,7 @@ fn plan_project_search(query: &SearchQuery) -> SearchPlan {
     params.push(PlanParam::Int(i64::try_from(limit).unwrap_or(50)));
 
     SearchPlan {
+        message_keys: None,
         sql,
         params,
         method,
@@ -1540,6 +1839,7 @@ impl SearchPlan {
         Self {
             sql: String::new(),
             params: Vec::new(),
+            message_keys: None,
             method: PlanMethod::Empty,
             normalized_query: None,
             facets_applied: Vec::new(),
@@ -1713,7 +2013,8 @@ mod tests {
     #[test]
     fn message_page_cursor_binds_project_mailbox_and_read_route() {
         let db = Path::new("storage.sqlite3");
-        let scope = MessageSearchCursorScope::live(7, db);
+        let query = SearchQuery::messages("needle", 7);
+        let scope = MessageSearchCursorScope::live(7, db, &query, None);
         let position = SearchCursor {
             score: -2.5,
             id: 42,
@@ -1722,23 +2023,71 @@ mod tests {
         let token = scope.bind(&position);
         assert!(MessageSearchCursorScope::accepts_syntax(&token));
         assert_eq!(scope.position(&token), Some(position.as_str()));
+        for changed in [
+            SearchCursor {
+                score: -2.5,
+                id: 43,
+            },
+            SearchCursor {
+                score: -2.0,
+                id: 42,
+            },
+        ] {
+            let edited = token.replace(&position, &changed.encode());
+            assert!(MessageSearchCursorScope::accepts_syntax(&edited));
+            assert!(scope.position(&edited).is_none());
+        }
         assert!(scope.position(&position).is_none());
         assert!(
-            MessageSearchCursorScope::live(8, db)
+            MessageSearchCursorScope::live(8, db, &query, None)
                 .position(&token)
                 .is_none()
         );
         assert!(
-            MessageSearchCursorScope::live(7, Path::new("other.sqlite3"))
+            MessageSearchCursorScope::live(7, Path::new("other.sqlite3"), &query, None)
                 .position(&token)
                 .is_none()
         );
-        let snapshot = MessageSearchCursorScope::snapshot(7, db);
+        let archive = Path::new("archive");
+        let snapshot = MessageSearchCursorScope::snapshot(
+            7,
+            "z-project",
+            db,
+            archive,
+            "archive_snapshot",
+            &query,
+            None,
+        );
         assert!(snapshot.position(&token).is_none());
         assert!(!MessageSearchCursorScope::is_snapshot_token(&token));
         let snapshot_token = snapshot.bind(&position);
         assert!(MessageSearchCursorScope::is_snapshot_token(&snapshot_token));
         assert_eq!(snapshot.position(&snapshot_token), Some(position.as_str()));
+        assert!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "a-project",
+                db,
+                archive,
+                "archive_snapshot",
+                &query,
+                None,
+            )
+            .position(&snapshot_token)
+            .is_none(),
+            "a rebuilt archive must not rebind the cursor to a different project with the same ID"
+        );
+        for (root, kind) in [
+            (Path::new("other-archive"), "archive_snapshot"),
+            (archive, "live_snapshot"),
+        ] {
+            assert!(
+                MessageSearchCursorScope::snapshot(7, "z-project", db, root, kind, &query, None)
+                    .position(&snapshot_token)
+                    .is_none(),
+                "the acquired archive and source kind must remain bound"
+            );
+        }
         assert!(scope.position(&snapshot_token).is_none());
         assert!(
             scope
@@ -1750,6 +2099,305 @@ mod tests {
                 .position(&scope.bind(&format!("s0:i{}42", "0".repeat(60))))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn message_page_cursor_rejects_changed_query_filters_and_order() {
+        let db = Path::new("storage.sqlite3");
+        let query = SearchQuery::messages("needle", 7);
+        let token = MessageSearchCursorScope::live(7, db, &query, Some("cc"))
+            .bind(&SearchCursor { score: 1.5, id: 42 }.encode());
+        let variants = [
+            SearchQuery {
+                text: "different".into(),
+                ..query.clone()
+            },
+            SearchQuery {
+                text: "needle from:BlueFox".into(),
+                ..query.clone()
+            },
+            SearchQuery {
+                text_fields: TextFieldScope::Subject,
+                ..query.clone()
+            },
+            SearchQuery {
+                doc_kind: DocKind::Thread,
+                ..query.clone()
+            },
+            SearchQuery {
+                project_id: Some(8),
+                ..query.clone()
+            },
+            SearchQuery {
+                product_id: Some(1),
+                ..query.clone()
+            },
+            SearchQuery {
+                importance: vec![Importance::Urgent],
+                ..query.clone()
+            },
+            SearchQuery {
+                direction: Some(Direction::Outbox),
+                agent_name: Some("BlueFox".into()),
+                ..query.clone()
+            },
+            SearchQuery {
+                thread_id: Some("thread-2".into()),
+                ..query.clone()
+            },
+            SearchQuery {
+                ack_required: Some(true),
+                ..query.clone()
+            },
+            SearchQuery {
+                time_range: TimeRange {
+                    min_ts: Some(1),
+                    max_ts: None,
+                },
+                ..query.clone()
+            },
+            SearchQuery {
+                time_range: TimeRange {
+                    min_ts: None,
+                    max_ts: Some(2),
+                },
+                ..query.clone()
+            },
+            SearchQuery {
+                ranking: RankingMode::Recency,
+                ..query.clone()
+            },
+            SearchQuery {
+                scope: ScopePolicy::CallerScoped {
+                    caller_agent: "BlueFox".into(),
+                },
+                ..query.clone()
+            },
+        ];
+        for changed in variants {
+            assert!(
+                MessageSearchCursorScope::live(7, db, &changed, Some("cc"))
+                    .position(&token)
+                    .is_none(),
+                "changed request must not reuse the previous position: {changed:?}"
+            );
+        }
+        for kind in [None, Some("to"), Some("bcc")] {
+            assert!(
+                MessageSearchCursorScope::live(7, db, &query, kind)
+                    .position(&token)
+                    .is_none(),
+                "recipient kind must remain bound: {kind:?}"
+            );
+        }
+        for route in ["ml1", "ms1"] {
+            let old = format!("{route}:{}", token.split_once(':').unwrap().1);
+            assert!(!MessageSearchCursorScope::accepts_syntax(&old));
+        }
+    }
+
+    #[test]
+    fn message_page_cursor_preserves_normalized_filters_and_page_controls() {
+        let db = Path::new("storage.sqlite3");
+        let mut query = SearchQuery::messages("  needle \"two  words\"  ", 7);
+        query.importance = vec![Importance::Urgent, Importance::Normal];
+        query.scope = ScopePolicy::ProjectSet {
+            allowed_project_ids: vec![7, 8],
+        };
+        let position = SearchCursor { score: 1.5, id: 42 }.encode();
+        let archive = Path::new("archive");
+        let token = MessageSearchCursorScope::snapshot(
+            7,
+            "project",
+            db,
+            archive,
+            "archive_snapshot",
+            &query,
+            None,
+        )
+        .bind(&position);
+        query.text = query.text.trim().to_string();
+        query.importance = vec![Importance::Normal, Importance::Urgent, Importance::Normal];
+        query.scope = ScopePolicy::ProjectSet {
+            allowed_project_ids: vec![8, 7, 8],
+        };
+        query.limit = Some(100);
+        query.cursor = Some(position.clone());
+        query.explain = true;
+        assert_eq!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "project",
+                db,
+                archive,
+                "archive_snapshot",
+                &query,
+                None,
+            )
+            .position(&token),
+            Some(position.as_str())
+        );
+        query.text = "needle \"two words\"".into();
+        assert!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "project",
+                db,
+                archive,
+                "archive_snapshot",
+                &query,
+                None,
+            )
+            .position(&token)
+            .is_none(),
+            "whitespace within quoted text must not be normalized"
+        );
+    }
+
+    #[test]
+    fn product_page_cursor_binds_resolved_entities_archive_and_route() {
+        let db = Path::new("storage.sqlite3");
+        let archive = Path::new("archive");
+        let mut query = SearchQuery::product_messages("needle", 7);
+        query.project_id = Some(11);
+        let members = [crate::ProjectRow {
+            id: Some(11),
+            slug: "alpha".into(),
+            ..Default::default()
+        }];
+        let scope = MessageSearchCursorScope::product_live(
+            "product-uid",
+            Some("alpha"),
+            &members,
+            db,
+            archive,
+            &query,
+        );
+        let position = SearchCursor { score: 1.5, id: 42 }.encode();
+        let token = scope.bind(&position);
+        assert!(MessageSearchCursorScope::accepts_product_syntax(&token));
+        assert!(!MessageSearchCursorScope::accepts_syntax(&token));
+        assert_eq!(scope.position(&token), Some(position.as_str()));
+        assert!(!MessageSearchCursorScope::accepts_product_syntax(&position));
+        for foreign in [
+            MessageSearchCursorScope::product_live(
+                "different-product",
+                Some("alpha"),
+                &members,
+                db,
+                archive,
+                &query,
+            ),
+            MessageSearchCursorScope::product_live(
+                "product-uid",
+                Some("beta"),
+                &members,
+                db,
+                archive,
+                &query,
+            ),
+            MessageSearchCursorScope::product_live(
+                "product-uid",
+                Some("alpha"),
+                &members,
+                Path::new("other.sqlite3"),
+                archive,
+                &query,
+            ),
+            MessageSearchCursorScope::product_live(
+                "product-uid",
+                Some("alpha"),
+                &members,
+                db,
+                Path::new("other-archive"),
+                &query,
+            ),
+            MessageSearchCursorScope::product_snapshot(
+                "product-uid",
+                Some("alpha"),
+                &members,
+                db,
+                archive,
+                &query,
+            ),
+            MessageSearchCursorScope::live(11, db, &query, None),
+            MessageSearchCursorScope::snapshot(
+                11,
+                "alpha",
+                db,
+                archive,
+                "archive_snapshot",
+                &query,
+                None,
+            ),
+        ] {
+            assert!(foreign.position(&token).is_none());
+        }
+        let snapshot = MessageSearchCursorScope::product_snapshot(
+            "product-uid",
+            Some("alpha"),
+            &members,
+            db,
+            archive,
+            &query,
+        );
+        let snapshot_token = snapshot.bind(&position);
+        assert!(MessageSearchCursorScope::accepts_product_syntax(
+            &snapshot_token
+        ));
+        assert!(!MessageSearchCursorScope::accepts_syntax(&snapshot_token));
+        assert!(!MessageSearchCursorScope::is_snapshot_token(
+            &snapshot_token
+        ));
+        assert!(scope.position(&snapshot_token).is_none());
+        assert!(!MessageSearchCursorScope::accepts_product_syntax(
+            &MessageSearchCursorScope::live(11, db, &query, None).bind(&position)
+        ));
+        query.limit = Some(100);
+        query.cursor = Some(position.clone());
+        query.explain = true;
+        assert_eq!(
+            MessageSearchCursorScope::product_live(
+                "product-uid",
+                Some("alpha"),
+                &members,
+                db,
+                archive,
+                &query,
+            )
+            .position(&token),
+            Some(position.as_str())
+        );
+    }
+
+    #[test]
+    fn product_page_cursor_binds_membership_independently_of_link_order() {
+        let query = SearchQuery::product_messages("needle", 7);
+        let scope = |members: &[crate::ProjectRow]| {
+            MessageSearchCursorScope::product_snapshot(
+                "product-uid",
+                None,
+                members,
+                Path::new("storage.sqlite3"),
+                Path::new("archive"),
+                &query,
+            )
+        };
+        let project = |id, slug: &str| crate::ProjectRow {
+            id: Some(id),
+            slug: slug.to_owned(),
+            ..Default::default()
+        };
+        let mut members = [project(11, "alpha"), project(12, "beta")];
+        let position = SearchCursor { score: 1.5, id: 42 }.encode();
+        let token = scope(&members).bind(&position);
+        members.reverse();
+        assert_eq!(scope(&members).position(&token), Some(position.as_str()));
+        assert!(scope(&members[..1]).position(&token).is_none());
+        members[0] = project(12, "gamma");
+        assert!(scope(&members).position(&token).is_none());
+        members[0] = project(13, "beta");
+        assert!(scope(&members).position(&token).is_none());
     }
 
     // ── DocKind ────────────────────────────────────────────────────
@@ -1967,6 +2615,125 @@ mod tests {
             "{}",
             plan.sql
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sql_text_predicates_preserve_late_exclusions_and_refuse_empty_conditions() {
+        use sqlmodel_core::Value;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let conn = crate::guard_db_conn(
+                crate::DbConn::open_memory().unwrap(),
+                "SQL search predicate regression",
+            );
+            for sql in [
+                "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, \
+                 sender_id INTEGER NOT NULL, subject TEXT NOT NULL, body_md TEXT NOT NULL, \
+                 importance TEXT NOT NULL DEFAULT 'normal', ack_required INTEGER NOT NULL DEFAULT 0, \
+                 created_ts INTEGER NOT NULL DEFAULT 1, thread_id TEXT, topic TEXT)",
+                "CREATE TABLE product_project_links (product_id INTEGER NOT NULL, project_id INTEGER NOT NULL)",
+                "INSERT INTO agents VALUES (1, 'BlueLake'), (2, 'RedPeak')",
+                "INSERT INTO product_project_links VALUES (7, 1)",
+            ] {
+                conn.execute_raw(sql).unwrap();
+            }
+            for (id, project_id, subject, body) in [
+                (1, 1, "alpha beta gamma delta epsilon", "clear"),
+                (2, 1, "alpha beta gamma delta epsilon", "forbidden"),
+                (3, 1, "alpha beta gamma delta epsilon forbidden", "clear"),
+                (4, 1, "alpha beta gamma delta epsilon", "forbidden phrase"),
+                (5, 2, "alpha beta gamma delta epsilon", "clear"),
+                (6, 1, "unrelated", "clear"),
+            ] {
+                conn.execute_sync(
+                    "INSERT INTO messages (id, project_id, sender_id, subject, body_md) \
+                     VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(project_id),
+                        Value::BigInt(project_id),
+                        Value::Text(subject.to_string()),
+                        Value::Text(body.to_string()),
+                    ],
+                )
+                .unwrap();
+            }
+
+            let cases: &[(&str, &[i64])] = &[
+                ("alpha beta gamma delta epsilon NOT forbidden", &[1]),
+                (
+                    "-uno -dos -tres -cuatro -forbidden alpha beta gamma delta epsilon",
+                    &[1],
+                ),
+                (
+                    "alpha beta gamma delta epsilon NOT forbidden NOT FORBIDDEN \
+                     -forbidden NOT forbidden NOT FORBIDDEN -FORBIDDEN",
+                    &[1],
+                ),
+                (
+                    "alpha beta gamma delta epsilon NOT body:\"forbidden phrase\"",
+                    &[1, 2, 3],
+                ),
+                (
+                    "alpha beta gamma delta epsilon NOT subject:forbidden",
+                    &[1, 2, 4],
+                ),
+                (
+                    "alpha beta gamma delta epsilon -forbidden -blocked -hidden -denied -secret -retired",
+                    &[],
+                ),
+                (
+                    "alpha beta gamma delta epsilon -uno:dos:tres:cuatro:cinco:forbidden",
+                    &[],
+                ),
+                ("subject:x", &[]),
+                ("body:x", &[]),
+                ("subject:\"\"", &[]),
+                ("body:", &[]),
+                ("\"!!\"", &[]),
+                ("-forbidden", &[1, 6]),
+                ("", &[1, 2, 3, 4, 6]),
+            ];
+            // Both product search and chronological project search use these
+            // actual SQL predicates. The foreign project must stay excluded.
+            for project_scope in [false, true] {
+                for &(text, expected) in cases {
+                    let query = SearchQuery {
+                        text: text.to_string(),
+                        project_id: project_scope.then_some(1),
+                        product_id: (!project_scope).then_some(7),
+                        ranking: if project_scope {
+                            RankingMode::Recency
+                        } else {
+                            RankingMode::Relevance
+                        },
+                        ..Default::default()
+                    };
+                    let plan = plan_search(&query);
+                    let params: Vec<Value> = plan
+                        .params
+                        .iter()
+                        .map(|param| match param {
+                            PlanParam::Int(value) => Value::BigInt(*value),
+                            PlanParam::Text(value) => Value::Text(value.clone()),
+                            PlanParam::Float(value) => Value::Double(*value),
+                        })
+                        .collect();
+                    let ids: Vec<i64> = conn
+                        .query_sync(&plan.sql, &params)
+                        .unwrap()
+                        .iter()
+                        .map(|row| row.get_as::<i64>(0).unwrap())
+                        .collect();
+                    assert_eq!(ids, expected, "project_scope={project_scope}, query={text:?}");
+                }
+            }
+        });
     }
 
     #[test]

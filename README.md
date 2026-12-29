@@ -12,7 +12,7 @@
 
 > "It's like Gmail for your coding agents!"
 
-A mail-like coordination layer for AI coding agents, exposed as an MCP server with 51 tools and 25 resources, Git-backed archive, SQLite indexing, an interactive 16-screen TUI, a server-rendered web UI, and an agent-first robot CLI. The Rust rewrite of the [original Python project](https://github.com/Dicklesworthstone/mcp_agent_mail) (1,700+ stars).
+A mail-like coordination layer for AI coding agents, exposed as an MCP server with 47 tools and 25 resources, Git-backed archive, SQLite indexing, an interactive 16-screen TUI, a server-rendered web UI, and an agent-first robot CLI. The Rust rewrite of the [original Python project](https://github.com/Dicklesworthstone/mcp_agent_mail) (1,700+ stars).
 
 **Supported agents:** [Claude Code](https://claude.ai/code), [Codex CLI](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli), [Oh My Pi (OMP)](https://omp.sh), [GitHub Copilot CLI](https://docs.github.com/en/copilot), and any MCP-compatible client.
 
@@ -43,7 +43,7 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 - [Agent Configuration](#agent-configuration)
 - [Server Modes](#server-modes)
 - [Operator CLI Surface](#operator-cli-surface)
-- [The 51 MCP Tools](#the-51-mcp-tools)
+- [The 47 MCP Tools](#the-47-mcp-tools)
 - [TUI Operations Console](#tui-operations-console)
 - [Robot Mode (`am robot`)](#robot-mode-am-robot)
 - [File Reservations](#file-reservations-for-multi-agent-editing)
@@ -87,16 +87,20 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 | **Asynchronous Messaging** | Threaded inbox/outbox with subjects, CC/BCC, acknowledgments, and importance levels |
 | **Token-Efficient** | Messages stored in a per-project archive, not in agent context windows |
 | **25 MCP Resources** | Read-only inbox, thread, reservation, tooling, identity, and attention views for cheap lookups |
-| **51 MCP Tools** | Infrastructure, identity, messaging, contacts, reservations, search, macros, product bus, and build slots |
+| **47 MCP Tools** | Infrastructure, identity, messaging, contacts, reservations, search, macros, product bus, and build slots |
 | **16-Screen TUI** | Live operator cockpit for messages, threads, agents, search, reservations, metrics, health, analytics, attachments, archive browsing, and ATC |
 | **Web UI** | Server-rendered `/mail/` routes for human oversight, unified inbox review, search, attachments, and overseer messaging |
 | **Robot Mode** | 19 agent-optimized CLI subcommands with `toon`/`json` output (`md` for thread and message views) for non-interactive workflows |
-| **Git-Backed Archive** | Every message, reservation, and agent profile stored as files in per-project Git repos |
+| **Git-Backed Archive** | One Git repository per storage root, with a directory for each project's messages, reservations and profiles |
 | **Hybrid Search** | Portable releases default to lexical Search V3 through the local Tantivy bridge. Builds with `hybrid` and `AM_SEARCH_SEMANTIC_ENABLED=true` can add semantic candidates through FrankenSearch. |
 | **Pre-Commit Guard** | Git hook that blocks commits touching files reserved by other agents |
 | **Dual-Mode Interface** | MCP server (`mcp-agent-mail`) and operator CLI (`am`) share tools but enforce strict surface separation |
 
 ### Quick Example
+
+Before registering, use `tools/list` to [check the connected server's identity schema](#agent-identities).
+If `register_agent` lacks `return_registration_token`, keep the entire response private
+or stop. Use the returned name in subsequent calls. This example assumes BlueLake.
 
 ```bash
 # Start the server (the installer already configured your detected coding agents;
@@ -107,7 +111,7 @@ am
 
 # Agents coordinate through MCP tools:
 #   ensure_project(human_key="/abs/path")
-#   register_agent(project_key="/abs/path", program="claude-code", model="opus-4.6")
+#   register_agent(project_key="/abs/path", program="claude-code", model="opus-4.6", return_registration_token=false)
 #   file_reservation_paths(project_key="/abs/path", agent_name="BlueLake", paths=["src/**"], ttl_seconds=3600, exclusive=true)
 #   send_message(project_key="/abs/path", sender_name="BlueLake", to=["GreenCastle"], subject="Starting refactor", body_md="Taking src/**", thread_id="FEAT-123")
 #   fetch_inbox(project_key="/abs/path", agent_name="BlueLake")
@@ -166,6 +170,12 @@ Example exchange between two agents coordinating a refactor:
 ```
 
 No human relay needed. Agents negotiate file ownership, flag breaking changes in real time, and hand off work through structured, threaded messages stored in Git.
+
+### Companion skill
+
+The [agent-mail skill](https://jeffreys-skills.md/skills/agent-mail?utm_source=github&utm_campaign=mcp_agent_mail_rust) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to coordinate through Agent Mail: file reservations, messages, inboxes and threads.
+It needs a paid subscription; Agent Mail works without it.
 
 ---
 
@@ -280,7 +290,7 @@ The Python implementation had three recurring failure modes under real multi-age
 ### What Makes the Difference
 
 - **Fewer Git lock acquisitions.** The commit coalescer batches rapid-fire writes into fewer git commits (9.1x reduction in the recorded run). Git plumbing commits avoid `index.lock` in the normal archive path; other Git operations can still contend.
-- **Pool exhaustion handled gracefully.** Even with 4x more threads than pool connections (60 vs 15), all 600 operations succeeded with 0 timeouts. WAL mode + a bounded 20s `busy_timeout` lets writers queue rather than fail (and give up before the 30s client deadline).
+- **Pool exhaustion handled gracefully.** Even with 4x more threads than pool connections (60 vs 15), all 600 operations succeeded with 0 timeouts. WAL mode + a bounded 15s `busy_timeout` lets writers queue rather than fail (and give up before the 30s client deadline).
 - **Stale lock recovery works.** Crashed-process lock files are detected via PID checking and cleaned up automatically, so a dead agent never holds the archive hostage.
 - **Write-behind queue backpressure is clean.** 2000 rapid-fire enqueues from 20 threads &mdash; all accepted with 0 fallbacks or errors.
 - **Read/write concurrency is solid.** Concurrent inbox reads and message writes produce 0 errors. WAL mode allows unlimited readers alongside writers.
@@ -299,7 +309,7 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 
 **Prerequisites:** the installer verifies the release with `minisign` and refuses to install without it, and minimal Linux images also lack `xz`. macOS: `brew install minisign`. Debian 12+ and Ubuntu 24.04+: `apt install minisign xz-utils`. Ubuntu 22.04 and Debian 10 have no `minisign` package: use the static binary from the [minisign releases](https://github.com/jedisct1/minisign/releases).
 
-Downloads the right binary for your platform, installs to `~/.local/bin`, optionally updates your `PATH`, and auto-configures detected Codex CLI configs for HTTP MCP URL mode. Downloaded release archives are verified **before extraction by default**. The requested version is normalized to the release tag `vX.Y.Z` (or `vX.Y.Z-prerelease`), and the trust model depends on the release generation:
+The installer downloads both binaries for your platform, installs them in `~/.local/bin`, optionally updates your `PATH`, and runs setup for detected, supported MCP clients. If you add a client later, run `am setup run`. Downloaded release archives are verified **before extraction by default**. The requested version is normalized to the release tag `vX.Y.Z` (or `vX.Y.Z-prerelease`). The trust model depends on the release generation.
 
 - **Releases v0.3.31 and later** (the current model): releases are built and published by the maintainer's own release infrastructure rather than GitHub Actions, and every release ships a `SHA256SUMS` manifest plus a detached **minisign** signature (`SHA256SUMS.minisig`) made with the maintainer-held release key (id `1BBD79B28BF718D0`; the public key is pinned inside the installer). The installer verifies the signature over the exact manifest bytes with `minisign`, then verifies the archive's SHA-256 against the authenticated manifest. A missing `minisign` executable, manifest, signature, or checksum entry aborts the install; `cosign` is not required or consulted for these releases. This replaced the earlier keyless GitHub-Actions Sigstore requirement, which had become unsatisfiable once releases stopped being built by Actions — the trust anchor is now a key the maintainer controls (the same model as the maintainer's other released tools), and verification remains fail-closed. `am self-update` applies the same model with a built-in minisign verifier (the release public key is embedded in the binary; no `minisign` executable is needed) and refuses unsigned or tampered manifests. See [SECURITY.md](SECURITY.md#release-trust-model).
 - **Releases before v0.3.31** (legacy): the installer requires a SHA-256 witness plus a non-empty modern Sigstore bundle that `cosign` validates against the literal workflow identity `https://github.com/Dicklesworthstone/mcp_agent_mail_rust/.github/workflows/dist.yml@refs/tags/<requested-tag>` and OIDC issuer `https://token.actions.githubusercontent.com`, so a valid archive and bundle from any other tag are rejected. A stable `cosign` **v3.1.3 or newer in the v3 line** must be on `PATH`; older versions are rejected because of [GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98), and v4 is not accepted until its verifier contract is reviewed. Verification forces the modern bundle parser and ignores caller-supplied `SIGSTORE_ROOT_FILE`, `SIGSTORE_REKOR_PUBLIC_KEY`, and `SIGSTORE_CT_LOG_PUBLIC_KEY_FILE` overrides.
@@ -349,6 +359,8 @@ docker run -d --name agent-mail -p 127.0.0.1:8765:8765 \
 
 The image runs `mcp-agent-mail serve --no-tui` as the non-root `appuser`, serving MCP on port 8765 at `/mcp/`, with the whole mailbox (Git archive and SQLite) under `/data/mailbox`. Mount a volume there so mail survives replacing the container. Every request needs the token (`Authorization: Bearer <token>`); clients connect to `http://127.0.0.1:8765/mcp/` with it. Keep the published port on loopback unless remote agents should reach it. Docker's healthcheck polls `/health/liveness`. The image packages the release's Linux glibc binaries unchanged ([`Dockerfile.release`](Dockerfile.release)).
 
+Inside the container the server listens on all interfaces (`HTTP_HOST=0.0.0.0`), so the image's entrypoint refuses to start it without authentication: it exits with a one-line message unless `HTTP_BEARER_TOKEN`, `HTTP_BEARER_TOKEN_FILE` (for example a mounted secret) or JWT auth (`HTTP_JWT_ENABLED=true` with its settings) is configured, or `HTTP_HOST` is a loopback address. To run without authentication on purpose, for instance behind a reverse proxy that authenticates every request, set `-e AM_ALLOW_UNAUTHENTICATED_NETWORK=1`. This check belongs to the images only; `am serve-http` outside a container keeps its own startup behaviour.
+
 For a local source image, resolve the revision before building and tag the
 result by both the source commit and its image ID. A rebuild that produces
 different bytes receives a different tag. Run these commands from the checkout
@@ -390,7 +402,7 @@ Requires Rust nightly (see `rust-toolchain.toml`). Current `main` records [Frank
 
 A manual build, source installation, and the release build recipes need no FrankenSearch, fast_cmaes, or Beads sibling checkout. Use `cargo build --locked` to retain the checked-in dependency graph. Source-install receipts record that lockfile's digest alongside the exact source commit and binary pair.
 
-The mailbox uses FrankenSQLite `=0.4.13` through SQLModel 0.5.1 on Asupersync 0.5.0. Only `fsqlite-core` is patched to [revision `e7ffeff4`](https://github.com/Dicklesworthstone/frankensqlite/commit/e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f) to keep archive headers and rows on one transaction and recover bounded zero-filled WAL certificate tails, including false EOF boundaries; its package version is 0.4.14, while the other 19 engine packages remain registry 0.4.13.
+The mailbox uses FrankenSQLite `=0.4.13` through SQLModel 0.5.1 on Asupersync 0.5.0. `fsqlite-core` is patched to [revision `66b5e651`](https://github.com/Dicklesworthstone/frankensqlite/commit/66b5e6514f1c5f705c880fff42d60425034958a9) to keep archive headers and rows on one transaction, recover bounded zero-filled WAL certificate tails, including false EOF boundaries, wait for another process's lock once per statement instead of twice, wait for another connection's write lock without blocking that connection's COMMIT, count commits correctly after a checkpoint, and keep compiled statements across a connection's own COMMIT, each under the types of its folded subqueries; its package version is 0.4.14. `fsqlite-vfs` is patched to [revision `b3f0e53f`](https://github.com/Dicklesworthstone/frankensqlite/commit/b3f0e53fe8af5d8d84f79d41f4c140159d013d49), which is 0.4.13 plus the fix for a SIGBUS when the `-shm` file shrinks under a live connection. `fsqlite-btree` is patched to [revision `d5938125`](https://github.com/Dicklesworthstone/frankensqlite/commit/d5938125dad9be190c5972f4c755b76c2a1b37b1), which is 0.4.13 plus the fix for index pages that kept a stale freeblock pointer after an update. `fsqlite-pager` is patched to [revision `0e0d7fb2`](https://github.com/Dicklesworthstone/frankensqlite/commit/0e0d7fb248150f629c4b588802e1fb33689a1640), which is 0.4.13 plus the fixes for writers that kept a stale list of free pages after others had committed, and the pager's half of the commit count fix. `fsqlite-vdbe` is patched to [revision `5afea745`](https://github.com/Dicklesworthstone/frankensqlite/commit/5afea74531d8e4b34ecc81df69341d748f982b40), which is 0.4.13 without the 25 MB of empty cursor places that each connection kept after its first `NOT IN (SELECT ...)`. The other 15 engine packages remain registry 0.4.13.
 
 SQLModel's pool, core and FrankenSQLite driver are pinned to [revision `ca959f89`](https://github.com/Dicklesworthstone/sqlmodel_rust/commit/ca959f899b98fbea7af19e942e687dae9b71f258) for cancellation-safe waiter cleanup, cooperative acquisition deadlines and synchronous SQLite connection retirement; published 0.5.1 lacks these fixes. Synchronous driver work must still yield for a deadline to interrupt it.
 
@@ -402,12 +414,18 @@ Asupersync is pinned to [revision `2946438a`](https://github.com/Dicklesworthsto
 
 | Platform | Architecture | Binary |
 |----------|-------------|--------|
-| Linux | x86_64 (static; the installer's default) | `mcp-agent-mail-x86_64-unknown-linux-musl` |
-| Linux | x86_64 (glibc 2.28+) | `mcp-agent-mail-x86_64-unknown-linux-gnu` |
+| Linux | x86_64 (glibc 2.28+; the installer's choice where the host has glibc 2.28 or newer) | `mcp-agent-mail-x86_64-unknown-linux-gnu` |
+| Linux | x86_64 (static; the installer's choice elsewhere, such as Alpine) | `mcp-agent-mail-x86_64-unknown-linux-musl` |
 | Linux | aarch64 | `mcp-agent-mail-aarch64-unknown-linux-gnu` |
 | macOS | x86_64 | `mcp-agent-mail-x86_64-apple-darwin` |
 | macOS | Apple Silicon | `mcp-agent-mail-aarch64-apple-darwin` |
 | Windows | x86_64 | `mcp-agent-mail-x86_64-pc-windows-msvc.zip` |
+
+On Linux x86_64 the installer picks the glibc build where the host has glibc 2.28 or newer, because it serves more requests per second, and the static build elsewhere. To choose one yourself, set `AM_INSTALL_LINUX_LIBC` to `gnu` or `musl` for the installer's shell:
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.sh?$(date +%s)" | AM_INSTALL_LINUX_LIBC=musl bash
+```
 
 ---
 
@@ -428,9 +446,10 @@ Once the server is running, agents use MCP tools to coordinate:
 Terminology note: `ensure_project` takes a `human_key`, which must be the absolute repo path. Most follow-on tools take `project_key`, which can be that same absolute path or the project's computed slug.
 
 ```
-# Register identity
+# Check tools/list for register_agent.inputSchema.properties.return_registration_token first.
+# Stop if absent on a transcript-visible connection. Use the returned name below.
 ensure_project(human_key="/abs/path/to/repo")
-register_agent(project_key="/abs/path/to/repo", program="claude-code", model="opus-4.6")
+register_agent(project_key="/abs/path/to/repo", program="claude-code", model="opus-4.6", return_registration_token=false)
 
 # Reserve files before editing
 file_reservation_paths(project_key="/abs/path/to/repo", agent_name="GreenCastle", paths=["src/**"], ttl_seconds=3600, exclusive=true)
@@ -447,13 +466,18 @@ acknowledge_message(project_key="/abs/path/to/repo", agent_name="BlueLake", mess
 
 ### 3. Use macros for common flows
 
+Before using either registration macro in a visible transcript, check its own
+`tools/list` entry for a boolean `return_registration_token` option. If it
+is missing, use a private response channel or skip the call.
+
 ```
 # Boot a full session (ensure project + register agent + reserve files + fetch inbox)
-macro_start_session(human_key="/abs/path/to/repo", program="claude-code", model="opus-4.6")
+macro_start_session(human_key="/abs/path/to/repo", program="claude-code", model="opus-4.6",
+                    return_registration_token=false)
 
 # Prepare for a thread (fetch context + recent messages)
 macro_prepare_thread(project_key="/abs/path/to/repo", thread_id="FEAT-123",
-                     program="claude-code", model="opus-4.6")
+                     program="claude-code", model="opus-4.6", return_registration_token=false)
 
 # Reserve, work, release cycle
 macro_file_reservation_cycle(project_key="/abs/path/to/repo", agent_name="GreenCastle",
@@ -473,7 +497,7 @@ macro_contact_handshake(project_key="/abs/path/to/repo", requester="GreenCastle"
 
 ## Agent Configuration
 
-The installer and `am` command auto-detect installed agents and write their configs in HTTP URL mode. The examples below are the manual fallback.
+The installer detects supported coding agents and configures their MCP connections in HTTP URL mode. Run `am setup run` to configure clients explicitly. In an interactive terminal, bare `am` starts or attaches to the server and opens the TUI while preserving existing client configuration. Use the examples below for manual setup.
 
 ### Claude Code
 
@@ -657,15 +681,20 @@ project and user-level URLs. Use `am setup run` to configure clients separately,
 or `am serve-http --setup` to update detected clients to that launch's endpoint.
 The setup flag can rewrite existing entries; omit it for temporary test servers.
 
-`am agents register` and `am agents create` save the registration token privately
-for subsequent `am mail send` calls. Their table, JSON, and TOON output omits the
-token by default; structured output includes `registration_token_returned: false`.
+Check each command's help for `--show-token` before relying on these defaults.
+The signed Linux x86-64 GNU release v0.3.41 and an installed build with the
+same version printed credentials by default in JSON for agent registration
+and creation. Keep output private on unknown builds. In this checkout,
+`am agents register`, `am agents create`, `am macros start-session` and
+`am macros prepare-thread` save newly issued credentials privately for subsequent
+`am mail send` calls. Table, JSON, and TOON output omits the token by default.
+Structured output includes `registration_token_returned: false` on the agent
+object, nested under `agent` for macros.
 Use `--show-token` only when intentionally exporting the credential, for example
 `am agents register --project /abs/path --name BlueLake --program codex-cli --model gpt-5 --json --show-token`.
 Re-registering the same identity rotates its token and updates the CLI's saved
 credential without printing either token. The previous token stops authorizing
-sends. This CLI output policy does not change MCP tool responses or the
-`am macros start-session` response.
+sends. Preparing a thread preserves an existing token, even with `--show-token`.
 
 Use the explicit lifecycle commands to replace or revoke only an existing
 agent's sender credential, preserving its profile, activity timestamps, and mail:
@@ -712,11 +741,15 @@ transcript:
   requests that send it back (over any connection) share the session, and
   `DELETE` on the MCP endpoint with the header ends it. A session is tied to the
   `Authorization` it was created under: another credential, an unknown id or an
-  expired id (24 h idle) gets a stateless request. Sessions live in memory, so a
-  restart ends them. Bearer/JWT authorization is still checked on every request:
+  expired id (24 h idle) receives HTTP 404 before any tool runs. Sessions live in
+  memory, so a restart ends them. On 404, initialize again without the old session
+  header, then establish the identities the new session will act as. Failed
+  initialization never creates a session or evicts a live one. Requests without
+  a session header retain the default stateless behavior. Bearer/JWT authorization
+  is still checked on every request:
   this is identity context inside an authorized connection, not authentication.
-- **Binding.** `create_agent_identity` (use `return_registration_token: false`
-  to keep the token out of the transcript) binds the new agent, and so does a
+- **Binding.** `create_agent_identity` (check [its schema](#agent-identities)
+  before requesting `return_registration_token: false`) binds the new agent, and so does a
   `register_agent` that creates its agent. Naming an existing agent never binds
   it.
 - **Acting as a bound agent.** `send_message` / `reply_message` from the session
@@ -751,10 +784,10 @@ configured endpoint, it defaults to an attach/takeover/quit prompt
 (`AM_ATTACH_MODE=ask`). Enter chooses a read-only view of the service's
 `/mail/ws-state` snapshot; that attachment does not stop or restart the service,
 acquire a mutation lock, or run service-control commands. Set
-`AM_ATTACH_MODE=attach` to select it without prompting. Choose takeover, pass
-`--takeover`, or set `AM_ATTACH_MODE=takeover` for an explicit local replacement
-through the supervised service-control path; a managed service is restored when
-the local session ends. If this decision runs without interactive stdin, the
+`AM_ATTACH_MODE=attach` to select it without prompting. Choosing takeover,
+running `am serve-http --takeover`, or setting `AM_ATTACH_MODE=takeover` can
+stop the existing server. A managed service is restored when the local
+session ends. If this decision runs without interactive stdin, the
 default is read-only attachment.
 
 ### Dual-Mode Interface
@@ -779,15 +812,18 @@ Running CLI-only commands via the MCP binary produces a deterministic denial on 
 
 | Surface | Subcommands / form | What it is for |
 |---------|--------------------|----------------|
-| Runtime | `serve-http`, `serve-stdio`, `service install|status|logs|restart`, `check-inbox`, `inbox-events` | Start the server, run stdio MCP, manage a background service, poll inbox state, or resume a durable inbox monitor |
-| Quality gates | `ci`, `verify`, `lint`, `typecheck`, `bench` | Run the native quality pipeline, build-slot-protected verification lanes, and CLI/perf baselines |
-| E2E and determinism | `e2e list|run|show`, `golden capture|verify|list`, `flake-triage scan|reproduce|detect` | Test transports and workflows, guard CLI output contracts, and triage flaky failures |
-| Share and deploy | `share export|update|preview|verify|decrypt|wizard|static-export`, `share deploy validate|tooling|verify|verify-live` | Build portable mailbox bundles, preview them, and validate live static deployments |
-| Archive and recovery | `archive save|list|restore`, `doctor ...` (28 verbs: `check`, `health`, `triage`, `locks`, `drain`, `fix`, `undo`, `repair`, `reconstruct`, ...; see Family Detail) | Snapshot mailbox state, scan/archive hygiene, normalize safe archive debt, or repair/rebuild SQLite from the Git archive |
-| Coordination data | `agents ...`, `mail ...`, `contacts ...`, `macros ...`, `file_reservations ...`, `acks ...`, `list-acks` | Operate directly on the same concepts the MCP tools expose |
+| Runtime | `serve-http`, `serve-stdio`, `service install`, `service uninstall`, `service status`, `service logs`, `service restart`, `check-inbox`, `inbox-events` | Start the server, manage a background service, poll inbox state or resume a durable inbox monitor |
+| Agent workflows | `agent start`, `robot ...`, `robot-docs guide`, `capabilities` | Inspect identity, suggested actions, workflow recipes and machine-readable capabilities |
+| Robot shortcuts | `status`, `health`, `inbox`, `thread`, `reservations`, `tui-dump` | Read the corresponding robot views directly |
+| Quality gates | `check`, `ci`, `verify`, `lint`, `typecheck`, `bench`, `release health` | Run checks, use a build slot for verification, measure performance or inspect release evidence |
+| E2E and determinism | `e2e ...`, `golden ...`, `flake-triage ...` | Test transports and workflows, guard CLI output contracts, and triage flaky failures |
+| Share and deploy | `share ...`, `share deploy ...` | Build portable mailbox bundles, preview them, and validate live static deployments |
+| Archive and recovery | `archive ...`, `doctor ...` (28 verbs: `check`, `health`, `triage`, `locks`, `drain`, `fix`, `undo`, `repair`, `reconstruct`, ...) | Snapshot mailbox state, inspect archive hygiene or rebuild SQLite from the Git archive |
+| Coordination data | `agents ...`, `mail ...`, `mark-all-read`, `contacts ...`, `macros ...`, `file_reservations ...`, `acks ...`, `list-acks` | Manage identities and contacts, exchange mail, track acknowledgements and manage reservations |
 | Project and product routing | `projects ...`, `products ...`, `list-projects`, `beads ...` | Manage project identity, cross-project product groupings, and task-tracker views |
-| Platform and setup | `setup run|status`, `config set-port|show-port`, `amctl env`, `tooling ...`, `docs insert-blurbs` | Bootstrap connectors, inspect runtime config, introspect tool schemas/metrics/locks, and stamp docs |
-| Migration and lifecycle | `legacy detect|import|status`, `upgrade`, `migrate`, `self-update`, `am-run`, `guard ...` | Migrate Python installs, perform DB-format upgrades, run slot-aware build commands, and manage guard hooks |
+| Platform and setup | `setup run`, `setup status`, `config set-port`, `config show-port`, `config atc`, `flags ...`, `amctl env`, `tooling ...`, `docs insert-blurbs` | Configure MCP clients, inspect settings and tool metadata, and insert documentation |
+| Air Traffic Control | `atc ...` | Explain recorded decisions, simulate a policy or reprocess feature data |
+| Migration and lifecycle | `legacy ...`, `upgrade`, `migrate`, `self-update`, `am-run`, `guard ...` | Migrate Python installs, perform DB-format upgrades, run slot-aware build commands, and manage guard hooks |
 | Break-glass admin | `clear-and-reset-everything` | Fully reset local state after optional archival. A running server holding the mailbox is stopped for the wipe: a systemd user service or LaunchAgent through its manager (and started again afterwards), any other Agent Mail process with SIGTERM, then SIGKILL after a grace period. Use sparingly. |
 
 ### Managed service credentials
@@ -836,6 +872,10 @@ token-file credential as the server.
 
 ### Family Detail
 
+Use `am <family> --help` to check the commands in your installed build.
+The table lists public names in this checkout. The `verify` row lists
+values for its required `<LANE>` argument.
+
 | Family | Current subcommands / modes |
 |--------|------------------------------|
 | `share` | `export`, `update`, `preview`, `verify`, `decrypt`, `wizard`, `static-export`, `deploy validate`, `deploy tooling`, `deploy verify`, `deploy verify-live` |
@@ -844,21 +884,38 @@ token-file credential as the server.
 | `file_reservations` | `list`, `active`, `soon`, `reserve`, `renew`, `release`, `conflicts` |
 | `acks` | `pending`, `remind`, `overdue` |
 | `projects` | `mark-identity`, `discovery-init`, `adopt` |
-| `mail` | `status`, `send`, `reply`, `inbox`, `read`, `ack`, `search`, `summarize-thread`, `replay-queued`, `discard-queued` |
+| `mail` | `status`, `count`, `send`, `reply`, `inbox`, `read`, `ack`, `search`, `summarize-thread`, `replay-queued`, `discard-queued` |
 | `products` | `ensure`, `link`, `status`, `search`, `inbox`, `summarize-thread` |
 | `doctor` (28 verbs) | `check`, `health`, `triage`, `locks`, `drain`, `fix`, `undo`, `ls`, `explain`, `fixers`, `capabilities`, `robot-docs`, `artifacts`, `reclaim`, `selftest`, `mcp-selftest`, `write-selftest`, `support-bundle`, `repair`, `reconstruct`, `backups`, `restore`, `archive-scan`, `archive-verify`, `archive-normalize`, `fix-orphan-refs`, `pack-archive`, `vacuum` |
-| `agents` | `register`, `create`, `list`, `show`, `detect`, `reap`, `resolve-pane` |
+| `agent` | `start` |
+| `agents` | `register`, `create`, `rotate-token`, `revoke-token`, `list`, `show`, `detect`, `reap`, `set-reaper-exempt`, `resolve-pane` |
 | `tooling` | `directory`, `schemas`, `metrics`, `metrics-core`, `diagnostics`, `locks`, `decommission-fts` |
 | `macros` | `start-session`, `prepare-thread`, `file-reservation-cycle`, `contact-handshake` |
 | `contacts` | `request`, `respond`, `list`, `policy` |
 | `beads` | `ready`, `list`, `show`, `status` |
 | `setup` | `run`, `status` |
+| `config` | `set-port`, `show-port`, `atc` |
+| `flags` | `list`, `explain`, `on`, `off`, `status` |
+| `atc` | `explain`, `simulate`, `reprocess-features` |
+| `amctl` | `env` |
+| `docs` | `insert-blurbs` |
+| `e2e` | `list`, `run`, `show` |
 | `golden` | `capture`, `verify`, `list` |
 | `flake-triage` | `scan`, `reproduce`, `detect` |
 | `robot` | `status`, `inbox`, `timeline`, `overview`, `thread`, `search`, `message`, `navigate`, `reservations`, `metrics`, `health`, `analytics`, `agents`, `contacts`, `projects`, `attachments`, `atc`, `handoff`, `tui-dump` |
+| `robot-docs` | `guide` |
+| `release` | `health` |
 | `verify` | `cargo-fmt`, `cargo-check`, `cargo-clippy`, `cargo-test`, `e2e-list`, `e2e-stdio`, `bench-quick`, `reliability-coverage` |
 | `legacy` | `detect`, `import`, `status` |
 | `service` | `install`, `uninstall`, `status`, `logs`, `restart` |
+
+`am reservations` and `am robot reservations` are read-only views. Use
+`am file_reservations reserve`, `renew` or `release` to change a lease.
+`am am-run` uses a build slot when `WORKTREES_ENABLED=true`. Pass
+`--block-on-conflicts` to stop on contention. `am verify` enables slots
+and blocks on conflicts by default. For explicit control of the slot
+lifetime, use the MCP tools
+`acquire_build_slot`, `renew_build_slot` and `release_build_slot`.
 
 ### Durable Inbox Event Cursors
 
@@ -866,6 +923,10 @@ token-file credential as the server.
 append-only, body-free delivery events oldest first; its `--after` value is a
 delivery cursor, never a message ID. Persist `next_cursor` only after the
 corresponding events have been processed.
+
+Check `am inbox-events --help` on the client machine before adding
+`--timeout-seconds 5`. Builds offering this flag apply it separately to
+each route ping and the fetch. A timeout leaves your last processed cursor valid.
 
 ```bash
 # Establish a durable starting position without consuming events.
@@ -876,7 +937,15 @@ am inbox-events --project /abs/path --agent BlueLake --after 42 --limit 100 --fo
 ```
 
 Each page includes `events`, `next_cursor`, `has_more`,
-`oldest_available_cursor`, and `tail_cursor`. Retention records durable loss
+`oldest_available_cursor`, and `tail_cursor`. When `has_more` is false,
+`next_cursor` advances through the observed tail, including deliveries that
+are invisible to the recipient. Save that continuation even on an empty page
+so the next poll does not revisit the same history. Visibility is evaluated
+in the page's snapshot: later eligibility changes do not rewind a saved
+cursor. Omit `--after` to explicitly replay retained history under the current
+visibility rules.
+
+Retention records durable loss
 markers for the affected recipient. Deleting another recipient's mail does
 not expire your cursor, and deleting the newest or every retained event does
 not move your durable tail backwards.
@@ -898,18 +967,18 @@ which recipients lost events before durable retention markers were introduced.
 
 ---
 
-## The 51 MCP Tools
+## The 47 MCP Tools
 
 ### 9 Clusters
 
 | Cluster | Count | Tools |
 |---------|-------|-------|
 | Infrastructure | 4 | `health_check`, `ensure_project`, `install_precommit_guard`, `uninstall_precommit_guard` |
-| Identity | 13 | `register_agent`, `create_agent_identity`, `list_window_identities`, `sweep_stale_agents`, `rotate_agent_token`, `revoke_agent_token`, `retire_agent`, `unretire_agent`, `deregister_agent`, `whois`, `resolve_pane_identity`, `cleanup_pane_identities`, `list_agents` |
+| Identity | 11 | `register_agent`, `create_agent_identity`, `rotate_agent_token`, `revoke_agent_token`, `retire_agent`, `unretire_agent`, `deregister_agent`, `whois`, `resolve_pane_identity`, `cleanup_pane_identities`, `list_agents` |
 | Messaging | 9 | `send_message`, `reply_message`, `fetch_inbox`, `fetch_topic`, `fetch_inbox_events`, `get_message_delivery_receipt`, `acknowledge_message`, `mark_message_read`, `mark_all_read` |
 | Contacts | 4 | `request_contact`, `respond_contact`, `list_contacts`, `set_contact_policy` |
 | File Reservations | 5 | `check_file_reservation_conflicts`, `file_reservation_paths`, `renew_file_reservations`, `release_file_reservations`, `force_release_file_reservation` |
-| Search | 4 | `search_messages`, `summarize_thread`, `summarize_recent`, `fetch_summary` |
+| Search | 2 | `search_messages`, `summarize_thread` |
 | Macros | 4 | `macro_start_session`, `macro_prepare_thread`, `macro_contact_handshake`, `macro_file_reservation_cycle` |
 | Product Bus | 5 | `ensure_product`, `products_link`, `search_messages_product`, `fetch_inbox_product`, `summarize_thread_product` |
 | Build Slots | 3 | `acquire_build_slot`, `renew_build_slot`, `release_build_slot` |
@@ -938,10 +1007,36 @@ The original grants remain unchanged; inspect them before making a new attempt.
 
 ### Agent identities
 
+**Check the specific operation before a transcript-visible registration.**
+After MCP initialization, use `tools/list` and follow any `nextCursor`.
+Find the exact tool by name and inspect `inputSchema.properties` for
+a boolean `return_registration_token` option. If missing, decline the call or
+use a trusted private response channel with transcript and raw RPC logging
+disabled. The signed v0.3.41 Linux x86-64 GNU server accepted the unknown
+option on `register_agent` and still returned credentials over stdio and
+HTTP. It advertised and honored the option on `create_agent_identity`.
+Creation cannot update an existing agent.
+Check `macro_start_session`, `macro_prepare_thread`, `rotate_agent_token` and
+`revoke_agent_token` individually too.
+See the [operator checks](docs/OPERATOR_COOKBOOK.md#check-the-connected-build-before-registering).
+
 Omit `name` from `register_agent` (or `name_hint` from `create_agent_identity`)
-to get an automatically generated adjective+noun name such as `GreenLake`.
-For a stable task identity, supply a name such as `app-x-refactor`, `worker_42`,
-or `api.review`.
+to allocate a fresh identity. The allocator tries up to four short adjective+noun
+names such as `GreenLake`. If those draws collide, it switches to names such as
+`GreenLake-0123456789abcdef0123456789abcdef`: a readable prefix followed by
+32 hexadecimal digits from 128 bits of fresh OS randomness. This allows new
+identities even after every short vocabulary name has been used. Each candidate
+is claimed atomically, and the whole allocation is bounded to 16 draws. For a
+stable task identity, supply a name such as `app-x-refactor`, `worker_42`, or
+`api.review`.
+
+Names belonging to live, retired, or deregistered identities remain reserved
+within their project. Automatic allocation preserves their credentials and
+message history and never reuses their rows. Re-registering a retired name does
+not clear its retirement. To resume that particular identity, use the existing
+authenticated `unretire_agent` operation with its `registration_token` (a bound
+tmux pane also authorizes over stdio). Permanently deregistered identities cannot
+be unretired.
 
 Explicit task identifiers start with an ASCII letter or digit, contain at
 least one `.`, `_`, or `-`, and use only ASCII letters, digits, and those
@@ -951,10 +1046,12 @@ without regard to case: registering `APP-X-REFACTOR` after `app-x-refactor`
 updates the same identity and returns its original canonical spelling.
 `create_agent_identity` instead rejects a name that is already in use.
 
-Both `register_agent` and `create_agent_identity` accept
+In this checkout, both `register_agent` and `create_agent_identity` accept
 `return_registration_token: false` to omit the credential from the MCP result
-and return `registration_token_returned: false`. The default remains `true`.
-The token is still issued and stored; session-bound identities can send without
+and return `registration_token_returned: false`. The two registration macros
+accept the same option and return `agent.registration_token_returned: false`.
+All four operations default to returning newly issued tokens.
+The token is still issued and stored. Session-bound identities can send without
 echoing it when `MESSAGING_SESSION_IDENTITY=true`.
 
 `rotate_agent_token` and `revoke_agent_token` operate on an existing identity
@@ -995,6 +1092,25 @@ resource://config/environment
 ```
 
 `resource://agents/...` and `resource://file_reservations/...` take the project in the path segment. Inbox, mailbox, thread, and message resources put the agent or thread in the path and the project in the query string.
+
+For roster polling, use `resource://agents/<project-slug>?unread=false&format=json`.
+Check a populated roster first. Older servers may ignore the option and
+include `unread_count` anyway. In this checkout the option has the following behavior.
+This returns the canonical active and retired identities without reading messages
+or receipts, and omits `unread_count` from every entry. The default
+`unread=true` keeps exact direct and eligible shared unread counts. Its database
+work has a budget of 100,000 row visits (including repeated timestamp-offset work)
+and 10,000 data queries, plus fixed schema checks and bounded overflow probes.
+An over-budget read returns an error recommending `unread=false` instead of
+returning partial counts. Only literal `true` or `false` is accepted.
+
+Agent discovery and project-detail rosters refuse more than 10,000 stored project
+profiles, more than 64 KiB of text in one profile, more than 4 MiB of profile text
+in total, or more than 4 MiB of serialized JSON. Profile limits are checked before
+loading text; the JSON limit is enforced during serialization, including escaping.
+These limits also apply to `unread=false`. A successful roster is complete under
+the canonical identity and lifecycle rules; over-limit results are never silently
+truncated. Cancelled or expired requests stop between bounded database statements.
 
 ### Macros vs. Granular Tools
 
@@ -1053,7 +1169,7 @@ Archive Browser note: use `Enter` to expand/preview, `Tab` to switch tree vs pre
 
 If an interactive `am` attaches to an already running service, this terminal is
 read-only and detaches with `Ctrl-C`; the service keeps serving MCP/API traffic.
-Use an explicit `--takeover` only when replacement is intended.
+Use `am serve-http --takeover` only when replacement is intended.
 
 ---
 
@@ -1072,17 +1188,17 @@ Non-interactive, agent-first CLI surface for TUI-equivalent situational awarenes
 | `am robot thread <id>` | Full thread rendering | `--limit`, `--since`, `--format`, `--server` |
 | `am robot search <query>` | Full-text search with facets/relevance | `--kind`, `--importance`, `--since`, `--limit`, `--cursor`, `--format` |
 | `am robot message <id>` | Single-message deep view | `--format`, `--project`, `--server` |
-| `am robot navigate <resource://...>` | Resolve resources into robot-formatted output | `--format`, `--project`, `--agent` |
-| `am robot reservations` | Reservation view with conflict/expiry awareness; JSON entries carry absolute `granted_ts`/`expires_ts` (RFC 3339 UTC) and integer `remaining_seconds`/`granted_age_seconds` next to the humanized `remaining` | `--all`, `--conflicts`, `--expiring`, `--agent` |
+| `am robot navigate <resource://...>` | Resolve resources into robot-formatted output | `--format`, `--project`, `--agent`, `--server` (reservation resources only) |
+| `am robot reservations` | Check conflicts and expiry. JSON entries include absolute `granted_ts`/`expires_ts` (RFC 3339 UTC) and integer `remaining_seconds`/`granted_age_seconds` next to the humanized `remaining` | `--all`, `--conflicts`, `--expiring`, `--agent`, `--server` |
 | `am robot metrics` | Tool call rates, failures, latency percentiles (server-wide) | `--format` |
 | `am robot health` | Runtime/system diagnostics (server-wide) | `--format`, `--include-host` |
 | `am robot analytics` | Anomaly and remediation summary | `--format`, `--project`, `--agent` |
-| `am robot agents` | Agent roster and activity overview | `--active`, `--sort` |
+| `am robot agents` | Agent roster, activity and optional health grades | `--active`, `--sort`, `--health` (optional agent name), `--threshold` (grade or worse) |
 | `am robot contacts` | Contact graph (incoming cross-project requests included) and policy surface | `--format`, `--project`, `--agent` (links on either side) |
 | `am robot projects` | Per-project aggregate stats (every project) | `--format` |
 | `am robot attachments` | Attachment inventory | `--format`, `--project` |
 | `am robot atc` | Live ATC snapshot with local DB fallback when the server is unavailable | `--since`, `--stratum`, `--summary-only`, `--limit` |
-| `am robot handoff` | Read-only stale bead ownership and handoff dashboard | `--stale-minutes`, `--active-minutes`, `--fresh-comment-minutes`, `--include-fresh`, `--dry-run` |
+| `am robot handoff` | Read-only stale bead ownership and handoff dashboard | `--stale-minutes`, `--active-minutes`, `--fresh-comment-minutes`, `--include-fresh`, `--limit`, `--max-seconds`, `--dry-run` |
 | `am robot tui-dump` | TUI freeze escape hatch (alias of `am tui-dump`): the situational snapshot the TUI renders, fetched live or from local SQLite | `--format` |
 
 ### Output Formats
@@ -1112,12 +1228,17 @@ reflect the current index; they do not freeze a changing corpus across calls.
 `am robot overview` summarizes the whole mailbox; the global `--project` and
 `--agent` flags do not scope this command. Message counts use one grouped query,
 and active reservations use one candidate scan with release-ledger filtering.
-`--counts` returns totals from the same aggregation. The snapshot cache is
-process-local, so separate CLI invocations each read the database.
+`--counts` returns totals from the same aggregation. Every `am robot` read
+asks the database; nothing is cached between calls.
 
 `am robot atc` reads the live ATC snapshot over `/mail/ws-state` when the local server is running and falls back to a local SQLite rollup/liveness view when that snapshot is unavailable. Use `--since` to trim recent decisions/executions, `--stratum` to focus open-stratum counts, and `--summary-only` for the compact health view.
 
-`am robot handoff` correlates in-progress beads with Agent Mail activity, active file reservations, thread mail, and recent comments. It is always read-only: reopen/takeover rows contain proposed `br update ... --status open --json` commands, but agents must inspect reservations, peer dirty work, and the related thread before running them.
+`am robot handoff` correlates in-progress beads with Agent Mail activity,
+active file reservations, thread mail and recent comments. Use `--limit` to
+cap returned records and `--max-seconds` to bound classification time
+(default 20 seconds). If `summary.truncated_by_budget` is true, the dashboard
+is partial. Handoff is always read-only. Inspect reservations, peer changes
+and the related thread before running any proposed `br update` command.
 
 ### Agent Workflow Recipes
 
@@ -1172,10 +1293,14 @@ than turning stale/missing mailbox state into a universal commit gate.
 The pre-push hook lists the paths a push touches with one streamed
 `git rev-list | git diff-tree --stdin` pipeline per pushed ref, so its cost no
 longer grows with a git process per commit. The scan is bounded by
-`AGENT_MAIL_GUARD_PUSH_MAX_COMMITS` (default 2000 commits per ref, newest
+`AGENT_MAIL_GUARD_PUSH_MAX_COMMITS` (default 2000 unadmitted commits per ref, newest
 first), `AGENT_MAIL_GUARD_PUSH_MAX_PATHS` (default 100000 path records per
 ref) and `AGENT_MAIL_GUARD_PUSH_TIMEOUT_SECS` (default 120 seconds for the
-whole push); `0` removes a bound. Reaching a bound truncates the scan: the
+whole push); `0` removes a bound. Valid admission receipts do not consume the
+commit inspection allowance. A separate history walk, including admitted
+commits, is capped at `max(10 * commit bound, 20000)` per ref; setting the
+commit bound to `0` also removes this derived history bound.
+Reaching a bound truncates the scan: the
 paths already read are still checked, and if none of them conflicts while
 another agent holds an active lease, the hook fails closed (exit 2) naming what
 was skipped and which variable to raise, the same way every other unfinished
@@ -1341,11 +1466,14 @@ sequenceDiagram
     participant S as Agent Mail Server
     participant B as Agent B (BlueLake)
 
+    A->>S: tools/list
+    B->>S: tools/list
+    Note over A,B: Both clients verify register_agent supports token suppression
     A->>S: ensure_project(human_key="/abs/path")
-    A->>S: register_agent(project_key="/abs/path", program="claude-code")
+    A->>S: register_agent(project_key="/abs/path", program="claude-code", model="opus-4.6", return_registration_token=false)
     S-->>A: identity: GreenCastle
 
-    B->>S: register_agent(project_key="/abs/path", program="codex-cli")
+    B->>S: register_agent(project_key="/abs/path", program="codex-cli", model="gpt-5", return_registration_token=false)
     S-->>B: identity: BlueLake
 
     A->>S: file_reservation_paths(project_key="/abs/path", agent_name="GreenCastle", paths=["src/auth/**"], exclusive=true)
@@ -1372,7 +1500,7 @@ sequenceDiagram
 
 ### Same Repository
 
-1. **Register identity:** `ensure_project(human_key=<abs-path>)` + `register_agent(project_key=<abs-path>, ...)`
+1. **Register identity** after [checking the connected server's schema](#agent-identities). Use `ensure_project(human_key=<abs-path>)` and `register_agent(project_key=<abs-path>, return_registration_token=false, ...)` when supported.
 2. **Reserve files before editing:** `file_reservation_paths(project_key, agent_name, paths=["src/**"], ttl_seconds=3600, exclusive=true)`
 3. **Communicate with threads:** `send_message(..., thread_id="FEAT-123")`, check with `fetch_inbox`, acknowledge with `acknowledge_message`
 4. **Quick reads:** `resource://inbox/{Agent}?project=<abs-path>&limit=20`
@@ -1478,13 +1606,18 @@ for the shipped replay boundary and the still-deferred live parity contract.
 
 ### Routes
 
-| Route | What You See |
+Use GET unless the route specifies another method. The web UI sends JSON for
+all four POST actions.
+
+| Route | Page or action |
 |-------|-------------|
-| `/mail/` and `/mail/unified-inbox` | Unified inbox across all projects with importance filtering and related-project context |
+| `/mail`, `/mail/` and `/mail/unified-inbox` | Unified inbox across all projects with importance filtering and related-project context |
 | `/mail/projects` | Project inventory page for browsing into one mailbox at a time |
 | `/mail/{project}` | Project overview with the six most recently active conversations, search, agent roster, and quick links |
 | `/mail/{project}/threads` | All project conversations, with subjects, canonical IDs, message counts, timestamps, and older/newer navigation |
 | `/mail/{project}/inbox/{agent}` | Reverse-chronological inbox for one agent with pagination and mark-read actions |
+| `POST /mail/{project}/inbox/{agent}/mark-read` | Mark up to 500 selected messages as read for this agent using the `message_ids` array |
+| `POST /mail/{project}/inbox/{agent}/mark-all-read` | Mark all messages in this agent's inbox as read |
 | `/mail/{project}/message/{id}` | Full message detail with metadata, recipients, thread preview, and attachments |
 | `/mail/{project}/thread/{thread_id}` | Full thread rendering with chronological conversation context |
 | `/mail/{project}/thread?thread_id=...` | Query-form conversation link, including dot-only identifiers that browsers normalize in URL paths |
@@ -1492,9 +1625,20 @@ for the shipped replay boundary and the still-deferred live parity contract.
 | `/mail/{project}/file_reservations` | Active and historical file reservations |
 | `/mail/{project}/attachments` | Messages with attachments and provenance |
 | `/mail/{project}/overseer/compose` | Human compose form for pushing high-priority instructions to agents |
+| `POST /mail/{project}/overseer/send` | Send the high-priority message to the selected recipients |
 | `/mail/api/unified-inbox` | JSON feed backing the unified inbox |
 | `/mail/api/projects/{project}/agents` | JSON roster for one project |
-| `/mail/archive/*` | Archive browser and time-travel routes |
+| `POST /mail/api/projects/{project_id}/siblings/{other_id}` | Set `action` to `confirm`, `dismiss` or `reset` for a suggested link between two numeric project IDs |
+| `/mail/api/locks` | JSON inventory of archive lock files |
+| `/mail/ws-state` | Read-only JSON snapshot of server state via HTTP polling. WebSocket upgrades return 501. |
+| `/mail/static/tailwind-3.4.17.min.js` | Embedded Tailwind script used by the web UI. Also accepts HEAD. |
+| `/mail/archive/guide` and `/mail/archive/activity` | Archive overview and recent Git commits |
+| `/mail/archive/commit/{sha}` | Details of a single commit |
+| `/mail/archive/timeline?project=...` and `/mail/archive/network?project=...` | Project history and agent communication graph |
+| `/mail/archive/browser?project=...&path=...` | Browse a directory in a project's archive |
+| `/mail/archive/browser/{project}/file?path=...` | File contents as a JSON string |
+| `/mail/archive/time-travel` | Choose a project, agent and time to inspect a historical inbox |
+| `/mail/archive/time-travel/snapshot` | JSON inbox snapshot for the `project`, `agent` and `timestamp` query parameters |
 
 Auth: HTTP authentication is off when neither `HTTP_BEARER_TOKEN` (including a
 credential loaded through `HTTP_BEARER_TOKEN_FILE`) nor JWT auth
@@ -1576,6 +1720,8 @@ All configuration via environment variables. The server reads them at startup vi
 | `DATABASE_CACHE_BUDGET_KB` | profile-derived `524288` | Total SQLite page-cache budget across pooled connections, clamped to 16 MiB..4 GiB |
 | `AM_READ_CACHE_ENTRIES_PER_CATEGORY` | profile-derived `16384` | Per-category read-cache entry cap, clamped to 1,024..1,048,576 |
 | `STORAGE_ROOT` | XDG-aware (see below) | Archive root directory |
+| `AM_EPHEMERAL_MODE` | `auto` | With default storage, a temporary server launch selects a separate mailbox. `force` always selects it and `deny` disables automatic routing. Sharing requires separate permission. |
+| `AM_EPHEMERAL_ROOT` | `/tmp/.am-ephemeral` | Absolute private base for isolated server storage, partitioned by the canonical launch directory |
 | `ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE` | `false` | Permit `/tmp`-style project roots in the default global mailbox archive. Prefer a per-run `STORAGE_ROOT` instead. |
 | `LOG_LEVEL` | `info` | Minimum level for Agent Mail's own logs: `trace`, `debug`, `info`, `warn`, `error` or `off` (`WARNING`/`CRITICAL` accepted). Dependencies log at `warn` unless `LOG_LEVEL` is stricter. `RUST_LOG`, when set, replaces it for `mcp-agent-mail` (and for `am` with `AM_ALLOW_DEBUG_STARTUP_LOGS=1`) |
 | `TUI_ENABLED` | `true` | Interactive TUI toggle |
@@ -1607,7 +1753,7 @@ All configuration via environment variables. The server reads them at startup vi
 | `DB_JOURNAL_SIZE_LIMIT_BYTES` | `16777216` | `journal_size_limit` WAL truncation cap (16 MiB); an automatic checkpoint over the cap truncates the WAL |
 | `AM_GIT_BINARY` | (resolver) | Override the `git` binary for all in-process shell-outs (mitigates the git 2.51.0 index race) |
 | `AM_GIT_FLOCK_TIMEOUT_SECS` | `60` | Bounded wait for the per-repo `am.git-serialize.lock` before a git shell-out fails `EX_TEMPFAIL` (75) |
-| `AGENT_MAIL_GUARD_PUSH_MAX_COMMITS` | `2000` | Most commits the pre-push guard inspects per pushed ref (newest first); past it the scan is truncated and fails closed. `0` removes the bound |
+| `AGENT_MAIL_GUARD_PUSH_MAX_COMMITS` | `2000` | Most unadmitted commits inspected per pushed ref (newest first); total history is bounded by `max(10 * value, 20000)`. Truncation fails closed with foreign leases. `0` removes both commit bounds |
 | `AGENT_MAIL_GUARD_PUSH_MAX_PATHS` | `100000` | Most `--name-status` path records the pre-push guard reads per pushed ref before truncating. `0` removes the bound |
 | `AGENT_MAIL_GUARD_PUSH_TIMEOUT_SECS` | `120` | Wall-clock budget for the whole pre-push path scan; git is killed at the deadline and the scan is truncated. `0` removes the bound |
 
@@ -1643,7 +1789,7 @@ two canary-report paths.
 | `AM_ATC_LEDGER_CAPACITY` | `1000` | In-memory evidence-ledger ring buffer size (entries) behind transparency cards (floor 10). |
 | `AM_ATC_SUSPICION_K` | `3` | Rhythm-based liveness factor: an agent is suspect once its silence exceeds its expected gap by `k` standard deviations; lower probes sooner. Finite, `> 0`. |
 | `AM_ATC_EXPERIENCE_MAX_ROWS` | `50000` | Ceiling on raw `atc_experiences` rows in the sidecar; the retention sweep rolls up/evicts above it. `0` disables. |
-| `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | `900` | Cadence of the sweep enforcing the ceiling above. `0` disables the sweep. |
+| `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | `900` | Seconds between age and row-ceiling sweeps. Age applies even with the ceiling disabled. `0` disables periodic sweeps and leaves the append-time ceiling in effect. |
 | `AM_ATC_POPULATION_RECENCY_SECS` | `604800` | Only agents active within this window (7 days) are hydrated into ATC on cold start / periodic sync. Lower it on mailboxes with many recently-active identities to bound cold-start effect bursts. `0` hydrates nobody. |
 | `AM_ATC_POPULATION_LIMIT` | `4096` | Maximum agents materialized per population sync, most recently active first (clamped to `1..=65536`). |
 | `AM_ATC_POLICY_BUNDLE_PATH` | `(unset)` | Path to a liveness policy bundle JSON to load instead of the compiled-in baseline. |
@@ -1651,8 +1797,13 @@ two canary-report paths.
 | `AM_ATC_CANARY_REPORT_DIR` | `(unset)` | Directory holding `latest_canary_report.json`; `AM_ATC_CANARY_REPORT_PATH` wins if both are set. Read per render. |
 | `ATC_LEARNING_DISABLED` | `false` | Hard kill switch (no `AM_` prefix, kept for compatibility): forces `AM_ATC_ENABLED=false` and `AM_ATC_WRITE_MODE=off` regardless of the values above. Dynamic: `am flags on ATC_LEARNING_DISABLED`. |
 
-The file `<STORAGE_ROOT>/.atc_kill_switch` additionally stops durable ATC writes
-without a restart (checked every operator tick).
+The file `<STORAGE_ROOT>/.atc_kill_switch` additionally stops ATC without a
+restart: no durable ATC writes, no mail and no reservation releases. ATC reads it
+every operator tick and again before each action; an action already under way
+finishes. Once the file is gone, ATC reports a deadlock it still knows about; it
+forgets a conflict after a few minutes. It does not repeat a stopped release.
+While the file is there, ATC takes no note of new conflicts: a deadlock that
+arises then is reported only after its agents ask for the paths again.
 To keep ATC's observation but stop it from writing mail, leave the default
 `AM_ATC_EXECUTOR_MODE=shadow`; to switch ATC off entirely use
 `AM_ATC_ENABLED=false`.
@@ -1710,31 +1861,25 @@ verifier backends can be added without touching registration call sites.
 
 ## Architecture
 
-Cargo workspace with strict dependency layering:
+The server and CLI share the mailbox database, search service and Git archive.
+These are the main runtime paths.
 
 ```text
-MCP Client / Operator / Browser
-   │           │           │
-   ├─ stdio ───┤           │
-   ├─ HTTP  ───┼───────────┤
-   ▼           ▼           ▼
-             mcp-agent-mail-server
-                     │
-        ┌────────────┼────────────┬─────────────┐
-        ▼            ▼            ▼             ▼
-   51 MCP Tools  25 Resources   TUI         Web UI
-        │            │            │             │
-        └────────────┴──────┬─────┴─────────────┘
-                            ▼
-                    mcp-agent-mail-tools
-                            │
-                 ┌──────────┼──────────┬──────────────┐
-                 ▼          ▼          ▼              ▼
-          mcp-agent-mail-db storage  search-core   share/export
-           (SQLite index)  (Git)     (query path)  (bundles/static)
-                 │
-           mcp-agent-mail-core
-      (config, models, errors, metrics)
+MCP clients (stdio/HTTP), browser (HTTP), operator (TUI)
+└── mcp-agent-mail-server
+    ├── 47 MCP tools ──► mcp-agent-mail-tools ──► db, storage, guard
+    ├── 25 resources
+    ├── TUI and web UI search ──► db::search_service
+    └── Archive browser ──► storage
+
+mcp-agent-mail-cli (am binary)
+├── mail search, robot search ──► db::search_service
+└── share ──► mcp-agent-mail-share (bundles and static exports)
+
+Shared crates
+├── mcp-agent-mail-db       SQLite index, search_service, search_v3
+├── mcp-agent-mail-storage  Git archive
+└── mcp-agent-mail-core     Config, models, errors, metrics
 ```
 
 ### Workspace Structure
@@ -1746,10 +1891,10 @@ mcp_agent_mail_rust/
 │   ├── mcp-agent-mail-core/                # Zero-dep: config, models, errors, metrics
 │   ├── mcp-agent-mail-db/                  # SQLite schema, queries, pool, cache, Search V3 integration
 │   ├── mcp-agent-mail-storage/             # Git archive, commit coalescer, notification signals
-│   ├── mcp-agent-mail-search-core/         # Pluggable search traits
+│   ├── mcp-agent-mail-search-core/         # Standalone search traits, outside the runtime query path
 │   ├── mcp-agent-mail-guard/               # Pre-commit guard, reservation enforcement
 │   ├── mcp-agent-mail-share/               # Snapshot, scrub, bundle, crypto, export
-│   ├── mcp-agent-mail-tools/               # 51 MCP tool implementations (9 clusters)
+│   ├── mcp-agent-mail-tools/               # 47 MCP tool implementations (9 clusters)
 │   ├── mcp-agent-mail-server/              # HTTP/MCP runtime, dispatch, TUI (16 screens)
 │   ├── mcp-agent-mail/                     # Server binary (mcp-agent-mail)
 │   ├── mcp-agent-mail-cli/                 # CLI binary (am) with robot mode
@@ -1773,24 +1918,32 @@ This table resolves the three-way ambiguity:
 
 | Path | Purpose | Notes |
 |------|---------|-------|
-| `~/.mcp_agent_mail_git_mailbox_repo/` | Legacy archive root (pre-v1) | No longer created; honored if it already exists on disk |
+| `~/.mcp_agent_mail_git_mailbox_repo/` | Legacy archive root (pre-v1) | Honored when it contains a `projects/` directory |
 | `$XDG_DATA_HOME/mcp-agent-mail/git_mailbox_repo/` | Current archive root (`STORAGE_ROOT` default) | `~/.local/share/mcp-agent-mail/git_mailbox_repo/` on most Linux systems |
 | `$XDG_CONFIG_HOME/mcp-agent-mail/config.env` | Canonical env file (installer writes here) | `~/.config/mcp-agent-mail/config.env` on most Linux systems |
 | `$XDG_CONFIG_HOME/mcp-agent-mail/.env` | Compatibility env file | Checked when `config.env` is absent |
 | `~/.mcp_agent_mail/.env` | Legacy env file | Checked after XDG paths |
 | `<STORAGE_ROOT>/storage.sqlite3` | Runtime database (`DATABASE_URL` default) | Inside the archive root unless `DATABASE_URL` is set |
 
-The `STORAGE_ROOT` resolution logic: if the legacy path `~/.mcp_agent_mail_git_mailbox_repo/`
-exists on disk, it is used for backward compatibility. Otherwise the XDG data
-directory is preferred. Override with `STORAGE_ROOT=/your/path` in the environment.
+An explicit `STORAGE_ROOT` takes precedence. Otherwise a legacy archive with a
+`projects/` directory wins over the XDG path. An empty legacy directory does not.
+
+For test runs on any build, use a private `STORAGE_ROOT` and a `DATABASE_URL`
+inside it. With automatic isolation in this checkout, start the server from
+the temporary project directory and reopen it from the same directory. All
+projects on that server share one mailbox. A default server refuses temporary
+project writes that would require switching stores. An explicit database
+outside the default mailbox requires an explicit archive root for these runs.
 
 ### Storage Layout (inside STORAGE_ROOT)
 
 ```
 $STORAGE_ROOT/                              # e.g. ~/.local/share/mcp-agent-mail/git_mailbox_repo/
+├── .git/                                   # Shared history for all projects in this root
+├── storage.sqlite3                         # Default database unless DATABASE_URL overrides it
 ├── projects/
 │   └── {project_slug}/
-│       ├── .git/                           # Per-project git repository
+│       ├── project.json
 │       ├── messages/
 │       │   └── {YYYY}/{MM}/               # Date-partitioned canonical messages
 │       ├── agents/
@@ -1801,6 +1954,13 @@ $STORAGE_ROOT/                              # e.g. ~/.local/share/mcp-agent-mail
 │       └── file_reservations/              # Reservation artifacts
 └── .archive.lock                           # Global advisory lock
 ```
+
+Back up the full archive including `.git/` and take a consistent SQLite
+snapshot from the actual `DATABASE_URL`. Publication can lag an accepted
+write. Copying a project directory loses history. An archive-only rebuild
+cannot restore the original database's retained retry receipts. Even on the
+original database, retry guarantees depend on the tool and retention window.
+After recovery, check the original delivery or grant before retrying.
 
 ### Key Design Decisions
 
@@ -1916,7 +2076,10 @@ That consistency comes from a shared DB + archive + metrics pipeline. The TUI, w
 
 ## Search Architecture
 
-Search V3 is not an afterthought bolted onto mailbox rows. It is a dedicated query path with shared planning and diagnostics:
+The `mcp-agent-mail-db` crate owns Search V3. Its
+[`search_service::execute_search`](crates/mcp-agent-mail-db/src/search_service.rs)
+function chooses the query plan. The `search_v3` module provides the
+`TantivyBridge` for lexical retrieval.
 
 - Queries are normalized, classified, and routed through a unified search service.
 - Lexical mode provides the baseline contract and diagnostics surface; semantic and hybrid modes extend that contract in a `hybrid`-feature build with `AM_SEARCH_SEMANTIC_ENABLED=true`. Otherwise a semantic, hybrid, or auto request runs lexical.
@@ -1924,8 +2087,6 @@ Search V3 is not an afterthought bolted onto mailbox rows. It is a dedicated que
 - The same search path serves MCP tools, `am mail search`, `am robot search`, TUI search, and web UI search routes.
 - Empty or non-searchable queries route through a deterministic SQL plan before Search V3 candidate retrieval. Legacy SQLite FTS artifacts still exist for migration hygiene and cleanup, but the current search architecture is Search V3 plus that deterministic SQL plan, not a hidden FTS fallback.
 - In shadow mode (`AM_SEARCH_ENGINE=shadow`), the SQL keyword scan for messages considers the first five distinct positive terms and accepts up to five distinct exclusions. For example, `deployment NOT checklist` finds messages containing “deployment” and excludes any with “checklist” in the subject or body. Exceeding the exclusion limit returns an error.
-
-The dedicated `mcp-agent-mail-search-core` crate exists specifically so search planning and backends can evolve without entangling the rest of the mailbox stack.
 
 ---
 
@@ -2176,6 +2337,7 @@ Over time, mailbox state can drift: stale locks from crashed processes, unrespon
 am doctor check
 am doctor check --verbose
 am doctor check --json          # Machine-readable output
+am doctor triage --quick --json # Local metadata and recovery controls only
 
 # Audit/archive hygiene without mutating the mailbox archive
 am doctor archive-scan
@@ -2186,7 +2348,7 @@ am doctor archive-normalize --yes
 # Repair (creates backup first, prompts before data changes)
 am doctor repair --dry-run      # Preview what would change
 am doctor repair                # Apply safe fixes, prompt for data fixes
-am doctor repair --yes          # Auto-confirm everything (CI/automation)
+am doctor repair --yes          # Skip prompts, keep orphan recipients by default
 
 # Archive-first recovery
 am doctor reconstruct           # Rebuild SQLite from the Git archive (+ salvage what it can)
@@ -2204,6 +2366,14 @@ am doctor support-bundle --stdout-log /tmp/am.stdout --stderr-log /tmp/am.stderr
 am doctor backups               # List available backups
 am doctor restore /path/to/backup.sqlite3
 ```
+
+Quick triage lists its checks and omissions in `live_health.coverage`. It
+skips daemon discovery, opening SQLite and walking the archive. Even a clean
+result leaves integrity unverified. Use `am doctor check` for full diagnostics.
+
+`am doctor repair` operates on the whole mailbox and takes no positional
+arguments. Use `am doctor check <PROJECT>` to add a project lookup and
+registered agent count to the read-only mailbox diagnostics.
 
 `am doctor reconstruct --dry-run` builds a candidate in temporary scratch space
 using the same archive and salvage merge as reconstruction. It checks full
@@ -2248,6 +2418,7 @@ What `check` inspects:
 |---------|-----|
 | `"sender or recipients not registered"` | Register the sender and verify all recipient names are registered in the target `project_key` |
 | `"FILE_RESERVATION_CONFLICT"` | Adjust patterns, wait for TTL expiry, or use non-exclusive reservation |
+| `am robot health` still reports `commit_repair` after restart | [Inspect the retained repair files](docs/OPERATOR_COOKBOOK.md#inspect-parked-archive-commits). The queue can drain while Git still lacks a requested change. Check the affected paths against SQLite and Git before taking action. |
 | Auth errors with JWT | Include bearer token with matching `kid` in the request header |
 | Port 8765 already in use | `am serve-http --port 9000` or stop the existing server |
 | TUI not rendering | Check `TUI_ENABLED=true` and that your terminal supports 256 colors |
@@ -2255,7 +2426,7 @@ What `check` inspects:
 | TUI shows **garbled / stale cells** (render corruption that clears on resize) | A guaranteed full redraw is bounded by wall clock: `AM_TUI_FULL_REDRAW_MAX_SECS` (default `30`s). Lower it (e.g. `2`) to repair desync faster at the cost of resending the whole screen that often, or set `<= 0` to disable the bound. Ensure you are on the latest build — confirm with `am --version` and reinstall via `./install-local.sh` if stale, since render fixes ship in the binary, not the running session. |
 | TUI becomes **mostly blank after running for a while** | Upgrade to `v0.3.21` or later and confirm with `am --version`. Older builds could mistake a healthy 100 ms frame for a missed 16.6 ms budget and then replace most content with an `EssentialOnly` frame. Current builds keep the console at full visual fidelity under load; `am e2e run --project . tui_full_traversal` verifies this against an emulated terminal screen. |
 | `Resource is temporarily busy` | The message includes the activity-lock owner PID, age, mode, subject, and executable when metadata is available. Run the read-only `am doctor locks --json`; do not remove lock files. Stale advisory metadata is reaped only after an exclusive-lock probe proves no kernel holder and records PID/executable liveness evidence. `am clear-and-reset-everything` and `am archive restore` do not stop here: they stop the running server themselves and start its service again afterwards. |
-| Interactive `am` while a service is running | It attaches a read-only TUI snapshot and leaves the service running. Restart coordination uses a single mailbox mutex with bounded jittered backoff, so concurrent starts wait for a live peer instead of restart-fighting. Use `--takeover` only for an intentional replacement. |
+| Interactive `am` while a service is running | It attaches a read-only TUI snapshot and leaves the service running. Restart coordination uses a single mailbox mutex with bounded jittered backoff, so concurrent starts wait for a live peer. Use `am serve-http --takeover` only for an intentional replacement. |
 | `CURSOR_EXPIRED` from `am inbox-events` | The saved delivery cursor fell below retained history. Start from `--position-now` for a new tail position, or choose a recovery policy using `oldest_available_cursor`; do not substitute a message ID. |
 | Empty inbox | Verify recipient names match exactly and messages were sent to that agent |
 | Search returns nothing | Try simpler terms and fewer filters; inspect diagnostics in `search_messages` explain output |
@@ -2302,13 +2473,13 @@ need to do anything.
 ## FAQ
 
 **Q: How is this different from the Python version?**
-A: This is a ground-up Rust rewrite with the same conceptual model but significant improvements: a 16-screen interactive TUI, robot mode CLI, Search V3 (lexical tier in release binaries; the semantic/hybrid tier is compiled into default-feature source builds), build slots, the product bus for cross-project coordination, and substantially better performance. The conformance suite protects supported compatibility for 42 tools (37 through the captured sequential behavior fixture plus `fetch_topic`, `list_window_identities`, `sweep_stale_agents`, `summarize_recent`, and `fetch_summary` through retained inventory/input-schema compatibility, Rust-owned non-empty descriptions, and focused coverage), covers 7 Rust-native tools, and exercises all 25 MCP resources (23 through the captured fixture; the two Rust-native tooling resources through unit tests). The Rust implementation remains authoritative.
+A: This is a ground-up Rust rewrite with the same conceptual model but significant improvements: a 16-screen interactive TUI, robot mode CLI, Search V3 (lexical tier in release binaries; the semantic/hybrid tier is compiled into default-feature source builds), build slots, the product bus for cross-project coordination, and substantially better performance. The conformance suite protects supported compatibility for 38 tools (37 through the captured sequential behavior fixture plus `fetch_topic` through its retained schema/description and topic-bearing router tests), covers 9 Rust-native tools, and exercises all 25 MCP resources (23 through the captured fixture; the two Rust-native tooling resources through unit tests). The Rust implementation remains authoritative.
 
 **Q: Do I need to run a separate server for each project?**
 A: No. One server handles multiple projects. Each project is identified by its absolute filesystem path as the `project_key`.
 
 **Q: How do agents get their names?**
-A: Agent Mail generates memorable adjective+noun names (e.g., `GreenCastle`, `BlueLake`, `RedHarbor`) when agents register. Agents can also specify a name explicitly.
+A: Agent Mail first tries memorable adjective+noun names (e.g., `GreenCastle`, `BlueLake`, `RedHarbor`). After four colliding draws it adds a 128-bit random hexadecimal suffix, so a crowded or exhausted short-name vocabulary still permits new identities. Agents can also specify a stable task name explicitly; see [Agent identities](#agent-identities).
 
 **Q: Can agents in different repos talk to each other?**
 A: Yes. Either share one `project_key` for both repos (Option A under "Across Different Repos"), or keep separate projects, approve a contact link with `macro_contact_handshake(..., to_project=...)`, and address the other agent as `Name@project` (Option B). The message is stored in the recipient's project, where it reads, acknowledges and replies as usual. A plain name only addresses the sender's own project.
@@ -2330,6 +2501,9 @@ This is what a realistic agent-to-agent coordination flow looks like on the wire
 
 ### 1. Boot a session
 
+First verify that `macro_start_session` advertises boolean token suppression
+in `tools/list`.
+
 ```json
 {"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"macro_start_session","arguments":{
   "human_key":"/data/projects/acme-api",
@@ -2339,6 +2513,7 @@ This is what a realistic agent-to-agent coordination flow looks like on the wire
   "task_description":"Auth refactor",
   "file_reservation_paths":["src/auth/**"],
   "file_reservation_reason":"br-123",
+  "return_registration_token":false,
   "inbox_limit":10
 }}}
 ```
@@ -2348,7 +2523,7 @@ Representative response shape:
 ```json
 {
   "project":{"slug":"data-projects-acme-api","human_key":"/data/projects/acme-api"},
-  "agent":{"name":"BlueLake","program":"codex-cli","model":"gpt-5"},
+  "agent":{"name":"BlueLake","program":"codex-cli","model":"gpt-5","registration_token_returned":false},
   "file_reservations":{"granted":[{"path_pattern":"src/auth/**","exclusive":true}]},
   "inbox":[]
 }
@@ -2498,8 +2673,10 @@ Why it's useful
 - Offers quick reads (`resource://inbox/{Agent}?project=<abs-path>`, `resource://thread/{id}?project=<abs-path>`) and macros that bundle common flows.
 
 How to use effectively
-1) Register an identity: call ensure_project with this repo's absolute path as
-   `human_key`, then call register_agent using that same absolute path as `project_key`.
+1) Inspect tools/list for register_agent.inputSchema.properties.return_registration_token.
+   If absent, keep responses private or stop. Call ensure_project with this repo's
+   absolute path as `human_key`, then register_agent with that path as `project_key`
+   and return_registration_token=false when supported.
 2) Reserve files before you edit: file_reservation_paths(project_key, agent_name,
    paths=["src/**"], ttl_seconds=3600, exclusive=true)
 3) Communicate with threads: use send_message(..., thread_id="FEAT-123"); check inbox

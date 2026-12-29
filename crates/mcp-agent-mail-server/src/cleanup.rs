@@ -292,12 +292,17 @@ pub fn start(config: &Config) {
     drop(worker);
 }
 
+pub fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
+}
+
 /// Signal the worker to stop and wait for it to finish.
 pub fn shutdown() {
-    SHUTDOWN.store(true, Ordering::Release);
     let mut worker = WORKER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A concurrent start clears the flag under this same lock.
+    request_shutdown();
     if let Some(handle) = worker.take() {
         let _ = handle.join();
     }
@@ -310,8 +315,7 @@ fn cleanup_pool_config(config: &Config) -> DbPoolConfig {
     pool_config.min_connections = 1;
     pool_config.max_connections = 1;
     pool_config.warmup_connections = 0;
-    // HTTP/TUI startup already runs readiness_check with migrations before
-    // this worker starts, so keep the worker path lean.
+    // The serving path migrates; this pool never stands in for it.
     pool_config.run_migrations = false;
     pool_config
 }
@@ -1554,10 +1558,13 @@ fn write_cleanup_artifacts(
                 "created_ts": mcp_agent_mail_db::micros_to_iso(row.created_ts),
                 "expires_ts": mcp_agent_mail_db::micros_to_iso(row.expires_ts),
                 "released_ts": mcp_agent_mail_db::micros_to_iso(released_ts),
-                "revision": row.revision,
             });
             if let Some(generation) = &scope.generation {
                 artifact["db_generation"] = serde_json::json!(generation);
+                // A revision orders records of one generation. Without the
+                // generation it proves nothing, and the archive refuses it;
+                // the scope has established that this mailbox has none.
+                artifact["revision"] = serde_json::json!(row.revision);
             }
             res_jsons.push(artifact);
         }
@@ -2020,6 +2027,58 @@ mod tests {
         }
     }
 
+    fn write_cleanup_recovery_archive(config: &Config) {
+        let project = config
+            .storage_root
+            .join("projects")
+            .join("cleanup-recovery");
+        let messages = project.join("messages").join("2026").join("10");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"cleanup-recovery","human_key":"/cleanup-recovery"}"#,
+        )
+        .unwrap();
+        // Registration archives a profile for every agent, recipients included.
+        // A rebuild without Bob's is incomplete, and only an operator may
+        // accept that.
+        for name in ["Alice", "Bob"] {
+            let agent = project.join("agents").join(name);
+            std::fs::create_dir_all(&agent).unwrap();
+            std::fs::write(
+                agent.join("profile.json"),
+                format!(
+                    r#"{{"name":"{name}","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}}"#
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            messages.join("2026-10-28T12-00-00Z__first__1.md"),
+            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
+        )
+        .unwrap();
+    }
+
+    /// The background worker is not an operator: it must not accept the losses
+    /// of a rebuild from an archive without continuity evidence (GH#404).
+    #[test]
+    fn cleanup_cold_initialization_refuses_an_archive_without_continuity_evidence() {
+        if isolated_cleanup_admission_test() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let config = explicit_cleanup_config(&tmp);
+        write_cleanup_recovery_archive(&config);
+        let pool = create_pool(&cleanup_pool_config(&config)).unwrap();
+        let error = run_cleanup_cycle(&config, &pool)
+            .expect_err("cleanup must not promote an unprotected archive rebuild");
+        assert!(error.contains("--allow-state-loss"), "{error}");
+        assert!(!pool.is_initialized());
+        assert!(!Path::new(pool.sqlite_path()).exists());
+        assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+    }
+
     #[test]
     fn cleanup_cold_initialization_recovers_archive_before_write_activity() {
         if isolated_cleanup_admission_test() {
@@ -2027,29 +2086,17 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let config = explicit_cleanup_config(&tmp);
-        let project = config
-            .storage_root
-            .join("projects")
-            .join("cleanup-recovery");
-        let agent = project.join("agents").join("Alice");
-        let messages = project.join("messages").join("2026").join("10");
-        std::fs::create_dir_all(&agent).unwrap();
-        std::fs::create_dir_all(&messages).unwrap();
-        std::fs::write(
-            project.join("project.json"),
-            r#"{"slug":"cleanup-recovery","human_key":"/cleanup-recovery"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            agent.join("profile.json"),
-            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            messages.join("2026-10-28T12-00-00Z__first__1.md"),
-            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
-        )
-        .unwrap();
+        write_cleanup_recovery_archive(&config);
+        // Publish the cursor ceiling and receipt checkpoint a real startup
+        // leaves, from an independent source; the live database stays absent.
+        let seed = tmp.path().join("seed.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&seed, &config.storage_root).unwrap();
+        let source = mcp_agent_mail_db::CanonicalDbConn::open_file(seed.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&source, &config.storage_root)
+            .unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &config.storage_root)
+            .unwrap();
+        drop(source);
         let pool = create_pool(&cleanup_pool_config(&config)).unwrap();
         assert!(!pool.is_initialized());
         assert!(!Path::new(pool.sqlite_path()).exists());
@@ -2840,13 +2887,17 @@ mod tests {
                     other => panic!("seed cleanup fixture identity: {other:?}"),
                 }
             } else {
-                if identity == "legacy-table" {
-                    cleanup_fixture_sql(
-                        &pool,
-                        &cx,
-                        "ALTER TABLE db_identity RENAME TO cleanup_saved_db_identity",
-                    );
-                }
+                // Startup now stamps every mailbox (GH#404), so recreate the
+                // state an older one still has.
+                cleanup_fixture_sql(
+                    &pool,
+                    &cx,
+                    if identity == "legacy-table" {
+                        "ALTER TABLE db_identity RENAME TO cleanup_saved_db_identity"
+                    } else {
+                        "DELETE FROM db_identity"
+                    },
+                );
                 assert_eq!(cleanup_archive_generation(&cx, &pool).unwrap(), None);
                 None
             };
@@ -2983,8 +3034,8 @@ mod tests {
     #[test]
     fn cleanup_cycle_refuses_invalid_or_unreadable_generation_before_releasing() {
         for sql in [
-            "INSERT INTO db_identity (singleton, generation_id) VALUES (0, '')",
-            "INSERT INTO db_identity (singleton, generation_id) VALUES (0, '../foreign')",
+            "UPDATE db_identity SET generation_id = '' WHERE singleton = 0",
+            "UPDATE db_identity SET generation_id = '../foreign' WHERE singleton = 0",
             "ALTER TABLE db_identity RENAME COLUMN generation_id TO unreadable_generation",
         ] {
             let tmp = tempfile::tempdir().unwrap();

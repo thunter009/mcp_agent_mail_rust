@@ -24,11 +24,15 @@ pub mod tool_metrics;
 
 use asupersync::Cx;
 use fastmcp::prelude::McpContext;
-use fastmcp_core::block_on;
-use ftui::layout::Rect;
+use fastmcp_core::{McpError, block_on};
+use ftui::layout::{Constraint, Flex, Rect};
+use ftui::widgets::block::Block;
+use ftui::widgets::borders::Borders;
 use ftui_runtime::program::Cmd;
+use mcp_agent_mail_db::sqlmodel_core::Value;
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 
 use crate::tui_action_menu::ActionEntry;
 use crate::tui_bridge::TuiSharedState;
@@ -36,6 +40,297 @@ pub use crate::tui_screen_registry::*;
 
 // Re-export the Event type that screens use
 pub use ftui::Event;
+
+/// A search deadline independent of the shell's adaptive tick cadence.
+///
+/// User input needs a short, coalescing delay; recovery retries can wait for
+/// seconds without keeping the whole console on its fast tick schedule.
+#[derive(Debug, Default)]
+struct SearchDebounce {
+    deadline: Option<Instant>,
+}
+
+impl SearchDebounce {
+    const INPUT_DELAY: Duration = Duration::from_millis(75);
+
+    fn restart(&mut self) {
+        self.defer_for(Self::INPUT_DELAY);
+    }
+
+    fn defer_for(&mut self, delay: Duration) {
+        self.deadline = Some(Instant::now() + delay);
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        self.deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(now)
+        })
+    }
+
+    fn is_ready(&self) -> bool {
+        self.remaining_at(Instant::now()).is_zero()
+    }
+
+    fn prefers_fast_tick(&self) -> bool {
+        self.remaining_at(Instant::now()) <= Self::INPUT_DELAY
+    }
+}
+
+/// Keep scope lookups, search candidates and displayed rows on the same
+/// observed mailbox. An archive fallback owns a private SQLite file whose
+/// lifetime must cover both the synchronous reads and search service calls.
+struct SearchMailbox {
+    db: crate::ObservabilitySyncDb,
+    source: crate::TerminalMailbox,
+}
+
+impl SearchMailbox {
+    fn open(source: crate::TerminalMailbox, context: &str) -> Result<Option<Self>, String> {
+        Ok(source.open(context)?.map(|db| Self { db, source }))
+    }
+
+    /// The id that `id` of `earlier` has here. Another database of the same
+    /// mailbox may number its projects differently.
+    fn project_id_from(&self, earlier: &Self, id: i64) -> Option<i64> {
+        let read = |db: &crate::ObservabilitySyncDb, sql: &str, value: Value| {
+            db.conn()
+                .query_sync(sql, &[value])
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+        };
+        let slug = read(
+            &earlier.db,
+            "SELECT slug FROM projects WHERE id = ?",
+            Value::BigInt(id),
+        )?
+        .get_as::<String>(0)
+        .ok()?;
+        read(
+            &self.db,
+            "SELECT id FROM projects WHERE slug = ?",
+            Value::Text(slug),
+        )?
+        .get_as::<i64>(0)
+        .ok()
+    }
+
+    /// Whether the poller's mailbox could not be opened in place of what a
+    /// screen has open. On a quiet mailbox nothing else would ask for it again.
+    fn is_behind(open: Option<&Self>, wanted: &crate::TerminalMailbox) -> bool {
+        let shown = open.map_or(&crate::TerminalMailbox::Unreadable, |mailbox| {
+            &mailbox.source
+        });
+        wanted.is_new_since(shown)
+    }
+
+    fn query_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
+        observed_query_pool(
+            &self.db.sqlite_path,
+            self.source.location().map(|(_, root)| root.to_path_buf()),
+            self.db.archive_primary_path.as_deref(),
+        )
+    }
+}
+
+/// The pool a text search reads an opened mailbox through. For a rebuilt copy,
+/// `archive_primary_path` names the database it stands in for.
+fn observed_query_pool(
+    sqlite_path: &str,
+    storage_root: Option<std::path::PathBuf>,
+    archive_primary_path: Option<&str>,
+) -> Result<mcp_agent_mail_db::DbPool, String> {
+    let config = mcp_agent_mail_db::DbPoolConfig {
+        database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(std::path::Path::new(
+            sqlite_path,
+        )),
+        storage_root,
+        min_connections: 0,
+        max_connections: 4,
+        run_migrations: false,
+        ..Default::default()
+    };
+    archive_primary_path
+        .map_or_else(
+            || mcp_agent_mail_db::get_or_create_live_query_only_pool(&config),
+            |primary| {
+                // Never cache a temporary DB or let its private lexical
+                // index replace the live index.
+                mcp_agent_mail_db::create_query_only_pool(&config)
+                    .map(|pool| pool.with_search_identity_path(primary))
+            },
+        )
+        .map_err(|error| format!("failed to open search pool: {error}"))
+}
+
+/// Pause before a screen repeats a read that failed.
+const FAILED_READ_PAUSE: Duration = Duration::from_secs(5);
+
+/// What a background read answers, and how long it took.
+type TimedAnswer<T> = (Result<T, String>, Duration);
+
+/// A read that takes long on a large mailbox, kept off the thread that draws.
+///
+/// One read runs at a time. What it was asked for is kept beside it, so the
+/// screen can tell an answer that came too late from the one it waits for.
+struct BackgroundRead<R, T> {
+    running: Option<(R, std::sync::mpsc::Receiver<TimedAnswer<T>>)>,
+    rest_until: Option<Instant>,
+}
+
+impl<R, T> Default for BackgroundRead<R, T> {
+    fn default() -> Self {
+        Self {
+            running: None,
+            rest_until: None,
+        }
+    }
+}
+
+impl<R: Clone + Send + 'static, T: Send + 'static> BackgroundRead<R, T> {
+    /// Rest after a read nobody asked for, as a multiple of its length.
+    const REST_FACTOR: u32 = 4;
+
+    /// Start `read` for `request`, unless an earlier one is still running.
+    fn start(
+        &mut self,
+        name: &str,
+        request: R,
+        read: impl FnOnce(&R) -> Result<T, String> + Send + 'static,
+    ) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        let asked = request.clone();
+        let spawned = std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = read(&asked);
+                let _ = answer.send((result, started.elapsed()));
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, name, "could not start a background read");
+        }
+        // Without a thread, or after a panic in it, the channel is closed and
+        // `finish` reports the failure.
+        self.running = Some((request, answers));
+        true
+    }
+
+    const fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Whether a repeated read has to wait, so that a slow one does not follow
+    /// itself without a pause.
+    fn is_resting(&self) -> bool {
+        self.rest_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// What was asked for and the answer, once it is there.
+    fn finish(&mut self) -> Option<(R, Result<T, String>)> {
+        let (_, answers) = self.running.as_ref()?;
+        let (result, took) = match answers.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => (
+                Err("the background read stopped unexpectedly".to_string()),
+                Duration::ZERO,
+            ),
+        };
+        self.rest_until = Instant::now().checked_add(took.saturating_mul(Self::REST_FACTOR));
+        let (request, _) = self.running.take()?;
+        Some((request, result))
+    }
+}
+
+/// A name cut at its beginning if it does not fit. The projects of one machine
+/// mostly begin alike, as in `data-projects-…`, and differ at the end.
+pub(super) fn end_of_name(name: &str, width: usize) -> String {
+    use ftui::text::display_width;
+    if display_width(name) <= width {
+        return name.to_string();
+    }
+    let Some(room) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let start = name
+        .char_indices()
+        .map(|(start, _)| start)
+        .find(|&start| display_width(&name[start..]) <= room)
+        .unwrap_or(name.len());
+    format!("…{}", &name[start..])
+}
+
+/// The borders of a pane: a line on top that carries its title, unless the
+/// pane is too low to spare a row.
+pub(crate) const fn title_line(area: Rect) -> Borders {
+    if area.height > 3 {
+        Borders::TOP
+    } else {
+        Borders::NONE
+    }
+}
+
+/// What a pane with a [`title_line`] leaves for its content.
+pub(crate) fn below_title_line(area: Rect) -> Rect {
+    Block::default().borders(title_line(area)).inner(area)
+}
+
+/// Width of one column of a table with the usual gap of one cell.
+pub(super) fn table_column_width(columns: &[Constraint], area: Rect, column: usize) -> usize {
+    Flex::horizontal()
+        .constraints(columns.to_vec())
+        .gap(1)
+        .split(area)
+        .get(column)
+        .map_or(0, |cell| usize::from(cell.width))
+}
+
+/// Names by key, without the rows that have none. Joined to other rows, the
+/// engine would read the whole table.
+pub(crate) fn names_by_key(
+    conn: &mcp_agent_mail_db::DbConn,
+    table: &'static str,
+    column: &'static str,
+    ids: impl Iterator<Item = i64>,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    /// Keys looked up in one statement.
+    const BATCH: usize = 256;
+    let ids: Vec<_> = ids
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut names = std::collections::HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(BATCH) {
+        let binds = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
+        let rows = conn
+            .query_sync(
+                &format!("SELECT id, {column} FROM {table} WHERE id IN ({binds})"),
+                &params,
+            )
+            .map_err(|error| format!("{table} lookup by key: {error}"))?;
+        names.extend(rows.iter().filter_map(|row| {
+            let name = row.get_named::<String>(column).ok()?.trim().to_string();
+            (!name.is_empty()).then_some((row.get_named("id").ok()?, name))
+        }));
+    }
+    Ok(names)
+}
+
+/// Whether the poller is still looking for the mailbox, so that a screen
+/// without one has nothing to report yet.
+fn mailbox_is_being_examined(state: &TuiSharedState) -> bool {
+    !state.terminal_mailbox().is_unwatched()
+        && state.db_warmup_state() == crate::tui_bridge::DbWarmupState::Pending
+}
 
 /// Zero-allocation case-insensitive string comparison for sort comparators.
 /// Folds ASCII bytes to lowercase on the fly — no heap allocation per call.
@@ -96,6 +391,20 @@ pub(crate) fn operator_tool_context() -> McpContext {
         Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
     });
     mcp_agent_mail_tools::tool_util::operator_context(cx)
+}
+
+/// Why a tool refused an operator's action. For a busy mailbox the message
+/// says only that; which part was busy stands in the error's details.
+pub(crate) fn operator_reason(error: &McpError) -> String {
+    let detail = error
+        .data
+        .as_ref()
+        .filter(|_| error.message.starts_with("Resource is temporarily busy."))
+        .and_then(|data| data["error"]["data"]["error_detail"].as_str());
+    detail.map_or_else(
+        || error.to_string(),
+        |detail| format!("Busy, try again: {detail}"),
+    )
 }
 
 /// An operator task's human-readable outcome and screen-specific result data.
@@ -192,9 +501,48 @@ pub(crate) fn operator_result(
     ))
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct OperatorTestArchiveDrain {
+    wbq: mcp_agent_mail_storage::WbqFlushOutcome,
+    drained: bool,
+    stopped: bool,
+    lag: mcp_agent_mail_storage::ArchiveLagSnapshot,
+}
+
+#[cfg(test)]
+impl OperatorTestArchiveDrain {
+    fn quiescent(&self) -> bool {
+        matches!(
+            self.wbq,
+            mcp_agent_mail_storage::WbqFlushOutcome::Drained
+                | mcp_agent_mail_storage::WbqFlushOutcome::PersistenceFailed
+                | mcp_agent_mail_storage::WbqFlushOutcome::NoQueue
+        ) && self.drained
+            && self.stopped
+    }
+}
+
+#[cfg(test)]
+fn drain_operator_test_archive_writes() -> OperatorTestArchiveDrain {
+    let wbq = mcp_agent_mail_storage::wbq_flush_status();
+    let drained =
+        mcp_agent_mail_storage::archive_backlog_flush_blocking(std::time::Duration::from_secs(10));
+    let stopped =
+        mcp_agent_mail_storage::archive_backlog_shutdown(std::time::Duration::from_secs(10));
+    mcp_agent_mail_storage::flush_async_commits();
+    OperatorTestArchiveDrain {
+        wbq,
+        drained,
+        stopped,
+        lag: mcp_agent_mail_storage::archive_lag_snapshot(),
+    }
+}
+
 /// Run `f` against a fresh file-backed mailbox in a tempdir, with the tool
 /// layer's `DATABASE_URL` and `STORAGE_ROOT` pointing at it. `f` receives the
-/// absolute key of a project directory inside that tempdir.
+/// absolute key of a project directory inside that tempdir. Archive workers
+/// settle before its environment and directory are released, even on unwind.
 #[cfg(test)]
 pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
     let temp = tempfile::tempdir().expect("operator test tempdir");
@@ -205,16 +553,66 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
     let database_url = format!("sqlite://{}", temp.path().join("storage.sqlite3").display());
     let storage_root = storage_root.to_string_lossy().to_string();
     let project_key = project_root.to_string_lossy().to_string();
-    mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-        &[
-            ("DATABASE_URL", database_url.as_str()),
-            ("STORAGE_ROOT", storage_root.as_str()),
-            // The project root is a `.tmpXXXXXX` tempdir inside this isolated
-            // mailbox, which the ephemeral-root guard otherwise refuses.
-            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
-        ],
-        || f(&project_key),
-    )
+    let (result, before, after, degraded) =
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", database_url.as_str()),
+                ("STORAGE_ROOT", storage_root.as_str()),
+                // The project root is a `.tmpXXXXXX` tempdir inside this isolated
+                // mailbox, which the ephemeral-root guard otherwise refuses.
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+            ],
+            || {
+                mcp_agent_mail_storage::wbq_start();
+                let before = drain_operator_test_archive_writes();
+                mcp_agent_mail_storage::clear_durability_degraded();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert!(
+                        before.quiescent(),
+                        "operator fixture could not settle the previous archive generation: {before:?}"
+                    );
+                    mcp_agent_mail_storage::archive_backlog_recover(
+                        &mcp_agent_mail_core::Config::get(),
+                    );
+                    f(&project_key)
+                }));
+                // Keep the test's mailbox authority and filesystem alive until
+                // publishers have stopped and their final Git work is flushed.
+                let after = drain_operator_test_archive_writes();
+                let degraded = mcp_agent_mail_storage::durability_degraded();
+                mcp_agent_mail_storage::clear_durability_degraded();
+                (result, before, after, degraded)
+            },
+        );
+    let cleanup_succeeded = after.quiescent()
+        && !degraded
+        && after.lag.dropped_total == before.lag.dropped_total
+        && after.lag.dead_lettered_total == before.lag.dead_lettered_total;
+    if cleanup_succeeded {
+        drop(temp);
+    } else {
+        let retained = temp.keep();
+        eprintln!(
+            "operator fixture retained mailbox {} because archive cleanup failed or was incomplete: {after:?}",
+            retained.display()
+        );
+    }
+    match result {
+        Ok(value) => {
+            assert!(!degraded, "operator test degraded archive write durability");
+            assert!(
+                after.quiescent(),
+                "operator test left archive work pending or running: {after:?}"
+            );
+            assert_eq!(
+                (after.lag.dropped_total, after.lag.dead_lettered_total),
+                (before.lag.dropped_total, before.lag.dead_lettered_total),
+                "operator test lost archive retry work (dropped, dead-lettered): {after:?}"
+            );
+            value
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Create the project at `project_key` and register `agents` with an open
@@ -468,7 +866,9 @@ pub trait MailScreen {
     /// Handle an incoming deep-link navigation request.
     ///
     /// Screens that support deep-linking should override this to jump
-    /// to the relevant content.  Returns `true` if the link was handled.
+    /// to the relevant content.  Returns `true` only if the screen now shows
+    /// it: after `false` the app ticks the screen and asks once more, so a
+    /// screen that knows the entry only by its id can ask for it to be read.
     fn receive_deep_link(&mut self, _target: &DeepLinkTarget) -> bool {
         false
     }
@@ -633,8 +1033,7 @@ pub const fn dirty_since(prev: &DataGeneration, current: &DataGeneration) -> Dir
     }
 }
 
-pub(super) const POLLER_DB_WAITING_BANNER: &str =
-    " Database context unavailable. Waiting for poller data...";
+pub(super) const POLLER_DB_WAITING_BANNER: &str = " Reading the mailbox...";
 pub(super) const POLLER_DB_UNAVAILABLE_BANNER: &str =
     " Database context unavailable. Check DB URL/project scope and refresh.";
 const POLLER_DB_GRACE_TICKS: u64 = 30;
@@ -645,30 +1044,21 @@ pub(super) fn poller_db_context_banner(
     applied_db_stats_gen: u64,
     tick_count: u64,
 ) -> Option<&'static str> {
-    let warmup_state = state.db_warmup_state();
-    // During startup, suppress the "waiting for data" banner entirely
-    // while the poller is still warming up.  The banner adds no
-    // actionable information — the data arrives automatically within
-    // a few seconds.
-    if applied_db_stats_gen == 0 && tick_count < POLLER_DB_GRACE_TICKS {
-        return None;
-    }
+    // Until the first look is through, "0 agents" would be wrong. A look that
+    // fails right at the start may only have come before the server was ready.
+    let nothing_read = applied_db_stats_gen == 0;
     if state.db_context_available() {
-        return if applied_db_stats_gen == 0 {
-            Some(POLLER_DB_WAITING_BANNER)
-        } else {
-            None
-        };
+        return nothing_read.then_some(POLLER_DB_WAITING_BANNER);
     }
-    if applied_db_stats_gen > 0 {
-        return Some(POLLER_DB_UNAVAILABLE_BANNER);
-    }
-    match warmup_state {
-        crate::tui_bridge::DbWarmupState::Pending => Some(POLLER_DB_WAITING_BANNER),
-        crate::tui_bridge::DbWarmupState::Ready | crate::tui_bridge::DbWarmupState::Failed => {
-            Some(POLLER_DB_UNAVAILABLE_BANNER)
-        }
-    }
+    let unreadable = !nothing_read
+        || tick_count >= POLLER_DB_GRACE_TICKS
+            && (state.db_context_lost()
+                || state.db_warmup_state() == crate::tui_bridge::DbWarmupState::Failed);
+    Some(if unreadable {
+        POLLER_DB_UNAVAILABLE_BANNER
+    } else {
+        POLLER_DB_WAITING_BANNER
+    })
 }
 
 /// Messages produced by individual screens, wrapped by `MailMsg`.
@@ -683,12 +1073,47 @@ pub enum MailScreenMsg {
     /// Execute an action-menu operation on the active screen.
     /// Contains `(operation, context_id)`.
     ActionExecute(String, String),
+    /// Move one message using both identities observed by the originating view.
+    RethreadMessage(mcp_agent_mail_db::sync::MessageThreadMove),
     /// A background action completed for its originating screen.
     OperatorCompleted {
         screen: MailScreenId,
         operation: String,
         result: Result<OperatorTaskResult, String>,
     },
+}
+
+/// A name and the project it belongs to, as palette ids, action operations
+/// and contact links carry it: `BlueLake@harbour`. Agent names and thread ids
+/// never contain an `@`.
+#[must_use]
+pub(crate) fn scoped_name(name: &str, project: &str) -> String {
+    if project.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}@{project}")
+    }
+}
+
+/// The name and the project of a [`scoped_name`]; no project is an empty one.
+#[must_use]
+pub(crate) fn split_scoped_name(scoped: &str) -> (&str, &str) {
+    scoped.split_once('@').unwrap_or((scoped, ""))
+}
+
+/// A name and its project in at most `width` columns. The end of a project's
+/// name tells more than its start, which often is the same for all of them.
+pub(crate) fn name_with_project(name: &str, project: &str, width: usize) -> String {
+    let room = width.saturating_sub(name.chars().count() + 3);
+    let length = project.chars().count();
+    if project.is_empty() || room < 4 {
+        return name.to_string();
+    }
+    if length <= room {
+        return format!("{name} [{project}]");
+    }
+    let end: String = project.chars().skip(length + 1 - room).collect();
+    format!("{name} […{end}]")
 }
 
 /// Context for deep-link navigation between screens.
@@ -712,15 +1137,60 @@ pub enum DeepLinkTarget {
     ProjectBySlug(String),
     /// Jump to a specific file reservation in the Reservations screen.
     ReservationByAgent(String),
-    /// Jump to a contact link between two agents.
+    /// Jump to a contact link between two agents, each as a plain name or as
+    /// `name@project`.
     ContactByPair(String, String),
     /// Jump to the Explorer filtered for a specific agent.
     ExplorerForAgent(String),
     /// Open Search Cockpit with query bar focused (and optional pre-filled query).
     SearchFocused(String),
+    /// One of the targets above in the project with this slug. Agent names and
+    /// thread ids are only unique inside a project.
+    InProject(String, Box<Self>),
 }
 
 impl DeepLinkTarget {
+    /// The same target in one project; an empty slug leaves it as it is.
+    #[must_use]
+    pub fn in_project(self, project: &str) -> Self {
+        if project.is_empty() {
+            self
+        } else {
+            Self::InProject(project.to_string(), Box::new(self))
+        }
+    }
+
+    /// A link to a name that may carry its project, see [`scoped_name`].
+    #[must_use]
+    pub(crate) fn scoped(link: impl FnOnce(String) -> Self, name: &str) -> Self {
+        let (name, project) = split_scoped_name(name);
+        link(name.to_string()).in_project(project)
+    }
+
+    /// The same link with its project named by slug. A tool call names its
+    /// project as the agent did, which can be the folder.
+    #[must_use]
+    pub(crate) fn by_slug(self) -> Self {
+        match self {
+            Self::InProject(project, target) => {
+                Self::InProject(crate::normalize_project_value(project), target)
+            }
+            Self::ProjectBySlug(project) => {
+                Self::ProjectBySlug(crate::normalize_project_value(project))
+            }
+            target => target,
+        }
+    }
+
+    /// What is linked to, and the project it is in if the link names one.
+    #[must_use]
+    pub fn scope(&self) -> (&Self, Option<&str>) {
+        match self {
+            Self::InProject(project, target) => (target.scope().0, Some(project)),
+            target => (target, None),
+        }
+    }
+
     /// Returns the screen ID that this deep-link targets.
     #[must_use]
     pub const fn target_screen(&self) -> MailScreenId {
@@ -737,19 +1207,41 @@ impl DeepLinkTarget {
             Self::ContactByPair(_, _) => MailScreenId::Contacts,
             Self::ExplorerForAgent(_) => MailScreenId::Explorer,
             Self::SearchFocused(_) => MailScreenId::Search,
+            Self::InProject(_, target) => target.target_screen(),
+        }
+    }
+
+    /// What the link points at, for messages to the operator.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::TimelineAtTime(_) => "An event at that time".to_string(),
+            Self::MessageById(id) | Self::ReplyToMessage(id) => format!("Message #{id}"),
+            Self::ThreadById(thread) => format!("Thread {thread}"),
+            Self::ComposeToAgent(agent)
+            | Self::AgentByName(agent)
+            | Self::ReservationByAgent(agent)
+            | Self::ExplorerForAgent(agent) => format!("Agent {agent}"),
+            Self::ToolByName(tool) => format!("Tool {tool}"),
+            Self::ProjectBySlug(project) => format!("Project {project}"),
+            Self::ContactByPair(from, to) => format!("Contact {from} -> {to}"),
+            Self::SearchFocused(query) => format!("Search {query}"),
+            Self::InProject(project, target) => format!("{} in {project}", target.label()),
         }
     }
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// Placeholder screen for unimplemented screens
+// Minimal screen for trait default tests
 // ──────────────────────────────────────────────────────────────────────
 
 /// Placeholder screen rendering a centered label.
-pub struct PlaceholderScreen {
+#[cfg(test)]
+struct PlaceholderScreen {
     id: MailScreenId,
 }
 
+#[cfg(test)]
 impl PlaceholderScreen {
     #[must_use]
     pub const fn new(id: MailScreenId) -> Self {
@@ -757,6 +1249,7 @@ impl PlaceholderScreen {
     }
 }
 
+#[cfg(test)]
 impl MailScreen for PlaceholderScreen {
     fn update(&mut self, _event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
         Cmd::None
@@ -780,6 +1273,145 @@ impl MailScreen for PlaceholderScreen {
     }
 }
 
+/// A small mailbox and a terminal whose poller has found it.
+#[cfg(test)]
+pub(crate) struct WatchedMailbox {
+    dir: tempfile::TempDir,
+    config: mcp_agent_mail_core::Config,
+    pub(crate) state: std::sync::Arc<TuiSharedState>,
+}
+
+#[cfg(test)]
+impl WatchedMailbox {
+    /// Three agents in two projects, a thread of two messages with one still
+    /// unread, an overdue acknowledgement, an attachment and a lease.
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("mailbox folder");
+        let storage_root = dir.path().join("archive");
+        std::fs::create_dir_all(&storage_root).expect("archive folder");
+        let path = dir.path().join("mail.sqlite3");
+        let config = mcp_agent_mail_core::Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+            storage_root,
+            ..mcp_agent_mail_core::Config::default()
+        };
+        let mailbox = Self {
+            state: TuiSharedState::new(&config),
+            config,
+            dir,
+        };
+        let conn = mailbox.connect();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql())
+            .expect("mailbox schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES \
+             (1, 'harbour', '/harbour', 1), (2, 'station', '/station', 2); \
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 1, 'GoldFox', 'p', 'model-a', 1, 10), \
+             (2, 1, 'BlueLake', 'p', 'model-b', 1, 20), \
+             (3, 2, 'RedStone', 'p', 'model-c', 1, 30); \
+             INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, \
+             importance, ack_required, created_ts, attachments) VALUES \
+             (1, 1, 1, 'plan', 'first plan', 'body one', 'normal', 0, 1700000000000000, '[]'), \
+             (2, 1, 2, 'plan', 'second plan', 'body two', 'normal', 0, 1700000060000000, \
+              '[{\"type\":\"file\",\"media_type\":\"image/webp\",\"bytes\":7,\"path\":\"a.webp\"}]'), \
+             (3, 2, 3, 'alarm', 'please confirm', 'body three', 'urgent', 1, 1700000120000000, '[]'); \
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) VALUES \
+             (1, 2, 'to', 5, NULL), (2, 1, 'to', NULL, NULL), (2, 2, 'cc', 5, NULL), \
+             (3, 3, 'to', NULL, NULL); \
+             INSERT INTO file_reservations \
+             (id, project_id, agent_id, path_pattern, created_ts, expires_ts) \
+             VALUES (1, 1, 2, 'src/*.rs', 1, 9000000000000000);",
+        )
+        .expect("mailbox rows");
+        mcp_agent_mail_db::close_db_conn(conn, "watched mailbox test");
+        mailbox.publish();
+        mailbox
+    }
+
+    pub(crate) fn database_path(&self) -> String {
+        self.dir
+            .path()
+            .join("mail.sqlite3")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub(crate) fn connect(&self) -> mcp_agent_mail_db::DbConn {
+        mcp_agent_mail_db::DbConn::open_file(self.database_path()).expect("open the mailbox")
+    }
+
+    /// Hand the screens the mailbox as if the poller had just opened it anew.
+    pub(crate) fn publish(&self) {
+        let path = self.database_path();
+        let found = crate::ObservedMailbox::new(
+            &self.config.database_url,
+            &self.config.storage_root,
+            &path,
+            &path,
+            None,
+        );
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Observed(std::sync::Arc::new(
+                found,
+            ))));
+    }
+
+    /// Put a folder in the place of the database, so that opening it fails.
+    pub(crate) fn take_away(&self) {
+        std::fs::rename(self.database_path(), self.dir.path().join("away.sqlite3"))
+            .expect("take the database away");
+        std::fs::create_dir(self.database_path()).expect("a folder in its place");
+    }
+
+    pub(crate) fn bring_back(&self) {
+        std::fs::remove_dir(self.database_path()).expect("remove the empty folder");
+        std::fs::rename(self.dir.path().join("away.sqlite3"), self.database_path())
+            .expect("bring the database back");
+    }
+
+    /// Hand the screens a copy rebuilt from the archive in its place.
+    pub(crate) fn publish_copy(
+        &self,
+        copy: &std::path::Path,
+        folder: std::sync::Arc<crate::SnapshotDirGuard>,
+    ) {
+        let found = crate::ObservedMailbox::new(
+            &self.config.database_url,
+            &self.config.storage_root,
+            &copy.to_string_lossy(),
+            &self.database_path(),
+            Some(folder),
+        );
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Observed(std::sync::Arc::new(
+                found,
+            ))));
+    }
+
+    /// A terminal without a poller on the same mailbox: its screens read on
+    /// the spot what the others have to wait for.
+    pub(crate) fn unwatched(&self) -> std::sync::Arc<TuiSharedState> {
+        TuiSharedState::new(&self.config)
+    }
+
+    pub(crate) fn tick_until<S: MailScreen>(
+        &self,
+        screen: &mut S,
+        what: &str,
+        done: impl Fn(&S) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut tick = 0;
+        while !done(screen) {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            tick += 1;
+            screen.tick(tick, &self.state);
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Tests
 // ──────────────────────────────────────────────────────────────────────
@@ -789,6 +1421,106 @@ mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_busy_mailbox_says_what_was_busy() {
+        use mcp_agent_mail_db::DbError;
+        use mcp_agent_mail_tools::tool_util::db_error_to_mcp_error;
+
+        let busy = "database pool initialization is already in progress; retry the operation";
+        assert_eq!(
+            operator_reason(&db_error_to_mcp_error(DbError::ResourceBusy(busy.into()))),
+            format!("Busy, try again: {busy}")
+        );
+        let missing = db_error_to_mcp_error(DbError::not_found("Agent", "BlueLake"));
+        assert_eq!(operator_reason(&missing), missing.to_string());
+    }
+
+    fn answer_of<R, T>(read: &mut BackgroundRead<R, T>) -> (R, Result<T, String>)
+    where
+        R: Clone + Send + 'static,
+        T: Send + 'static,
+    {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(answer) = read.finish() {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "no answer from the read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_background_read_runs_once_at_a_time_and_rests_as_long_as_it_took() {
+        let mut read = BackgroundRead::<u8, u8>::default();
+        assert!(read.finish().is_none());
+        assert!(!read.is_resting());
+        let (go, wait) = std::sync::mpsc::channel();
+        assert!(read.start("test-read", 1, move |asked| {
+            wait.recv().map_err(|error| error.to_string())?;
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(asked + 10)
+        }));
+        assert!(!read.start("test-read", 2, |asked| Ok(*asked)));
+        assert!(read.is_running());
+        assert!(read.finish().is_none());
+        go.send(()).expect("let the read go on");
+        assert_eq!(answer_of(&mut read), (1, Ok(11)));
+        assert!(!read.is_running());
+        assert!(read.is_resting(), "half a second of reading, two of rest");
+        assert!(read.finish().is_none(), "an answer is handed out once");
+        // Only repeated reads wait; one that is asked for starts at once.
+        assert!(read.start("test-read", 3, |_| Err("no".to_string())));
+        assert_eq!(answer_of(&mut read), (3, Err("no".to_string())));
+    }
+
+    #[test]
+    fn a_background_read_that_dies_is_reported_as_failed() {
+        let mut read = BackgroundRead::<u8, u8>::default();
+        assert!(read.start("test-read", 1, |_| panic!("planted")));
+        let (asked, answer) = answer_of(&mut read);
+        assert_eq!(asked, 1);
+        assert!(answer.unwrap_err().contains("stopped unexpectedly"));
+        assert!(!read.is_running());
+    }
+
+    #[test]
+    fn search_debounce_uses_elapsed_time_instead_of_tick_count() {
+        let start = Instant::now();
+        let mut debounce = SearchDebounce {
+            deadline: Some(start + SearchDebounce::INPUT_DELAY),
+        };
+        for _ in 0..100 {
+            assert_eq!(
+                debounce.remaining_at(start + Duration::from_millis(74)),
+                Duration::from_millis(1),
+            );
+        }
+        assert_eq!(
+            debounce.remaining_at(start + Duration::from_millis(75)),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            debounce.remaining_at(start + Duration::from_secs(1)),
+            Duration::ZERO,
+        );
+        debounce.clear();
+        assert_eq!(debounce.remaining_at(start), Duration::ZERO);
+    }
+
+    #[test]
+    fn search_debounce_does_not_fast_tick_through_recovery_backoff() {
+        let mut debounce = SearchDebounce::default();
+        debounce.defer_for(Duration::from_secs(5));
+        assert!(!debounce.is_ready());
+        assert!(!debounce.prefers_fast_tick());
+
+        debounce.restart();
+        assert!(debounce.prefers_fast_tick());
+        debounce.clear();
+        assert!(debounce.is_ready());
+    }
 
     #[test]
     fn operator_task_defers_work_and_preserves_origin() {
@@ -1184,6 +1916,50 @@ mod tests {
     }
 
     #[test]
+    fn a_long_project_keeps_the_end_of_its_name() {
+        assert_eq!(name_with_project("Blue", "station", 20), "Blue [station]");
+        assert_eq!(
+            name_with_project("Blue", "data-station", 14),
+            "Blue [\u{2026}tation]"
+        );
+        assert_eq!(name_with_project("BlueLake", "station", 14), "BlueLake");
+        assert_eq!(name_with_project("BlueLake", "", 40), "BlueLake");
+    }
+
+    #[test]
+    fn a_link_carries_the_project_of_its_name() {
+        let link = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, "BlueLake@harbour");
+        assert_eq!(link.target_screen(), MailScreenId::Agents);
+        assert_eq!(link.label(), "Agent BlueLake in harbour");
+        assert_eq!(
+            link.scope(),
+            (
+                &DeepLinkTarget::AgentByName("BlueLake".to_string()),
+                Some("harbour")
+            )
+        );
+        let plain = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, "br-7");
+        assert_eq!(plain, DeepLinkTarget::ThreadById("br-7".to_string()));
+        assert_eq!(plain.clone().in_project(""), plain);
+        assert_eq!(scoped_name("BlueLake", "harbour"), "BlueLake@harbour");
+        assert_eq!(scoped_name("BlueLake", ""), "BlueLake");
+
+        // A tool call may name its project by folder.
+        let dir = tempfile::tempdir().expect("project folder");
+        let folder = dir.path().to_string_lossy().into_owned();
+        let slug = mcp_agent_mail_core::resolve_project_identity(&folder).slug;
+        assert_ne!(slug, folder);
+        assert_eq!(
+            plain.clone().in_project(&folder).by_slug(),
+            plain.in_project(&slug)
+        );
+        assert_eq!(
+            DeepLinkTarget::ProjectBySlug(folder).by_slug(),
+            DeepLinkTarget::ProjectBySlug(slug)
+        );
+    }
+
+    #[test]
     fn deep_link_target_variants_exist() {
         // Ensure all variants can be constructed
         let _ = DeepLinkTarget::TimelineAtTime(0);
@@ -1440,6 +2216,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_project_name_keeps_the_end_that_tells_it_apart() {
+        assert_eq!(end_of_name("alpha", 8), "alpha");
+        assert_eq!(end_of_name("data-projects-beads-rust", 10), "…eads-rust");
+        assert_eq!(end_of_name("data-projects-frankentui", 10), "…rankentui");
+        assert_eq!(end_of_name("proj—超長slug", 7), "…長slug");
+        assert_eq!(end_of_name("alpha", 1), "…");
+        assert_eq!(end_of_name("alpha", 0), "");
+    }
+
+    #[test]
     fn poller_db_context_banner_waits_while_warmup_is_pending() {
         let state = TuiSharedState::new(&Config::default());
         assert_eq!(
@@ -1449,9 +2235,23 @@ mod tests {
     }
 
     #[test]
-    fn poller_db_context_banner_stays_quiet_during_pending_startup_grace() {
+    fn poller_db_context_banner_says_from_the_start_that_nothing_is_read_yet() {
         let state = TuiSharedState::new(&Config::default());
-        assert_eq!(poller_db_context_banner(&state, 0, 0), None);
+        assert_eq!(
+            poller_db_context_banner(&state, 0, 0),
+            Some(POLLER_DB_WAITING_BANNER)
+        );
+        // The first look came before the server was ready.
+        state.mark_db_warmup_failed();
+        state.mark_db_context_unavailable();
+        assert_eq!(
+            poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS - 1),
+            Some(POLLER_DB_WAITING_BANNER)
+        );
+        assert_eq!(
+            poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS),
+            Some(POLLER_DB_UNAVAILABLE_BANNER)
+        );
     }
 
     #[test]
@@ -1475,9 +2275,14 @@ mod tests {
     }
 
     #[test]
-    fn poller_db_context_banner_escalates_after_successful_warmup_without_snapshot() {
+    fn poller_db_context_banner_escalates_only_once_the_first_look_failed() {
         let state = TuiSharedState::new(&Config::default());
         state.mark_db_ready();
+        assert_eq!(
+            poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS),
+            Some(POLLER_DB_WAITING_BANNER)
+        );
+        state.mark_db_context_unavailable();
         assert_eq!(
             poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS),
             Some(POLLER_DB_UNAVAILABLE_BANNER)

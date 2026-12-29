@@ -126,14 +126,9 @@ fn should_preserve_previous_project_rows(
 }
 
 fn recover_projects_list_from_sqlite(
-    database_url: &str,
-    storage_root: &std::path::Path,
+    mailbox: &crate::TerminalMailbox,
 ) -> Option<Vec<ProjectSummary>> {
-    let db = match crate::open_observability_sync_db_connection(
-        database_url,
-        storage_root,
-        "projects screen recovery",
-    ) {
+    let db = match mailbox.open("projects screen recovery") {
         Ok(Some(db)) => db,
         Ok(None) => return None,
         Err(error) => {
@@ -243,6 +238,7 @@ fn parse_recovered_created_at_text(value: &str) -> i64 {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct ProjectsScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     projects: Vec<ProjectSummary>,
     sort_col: usize,
@@ -279,6 +275,7 @@ impl ProjectsScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             projects: Vec::new(),
             sort_col: COL_CREATED,
@@ -314,10 +311,7 @@ impl ProjectsScreen {
                     && rows.iter().all(|project| project.reservation_count == 0)));
         let recovery_attempted = total_rows > 0 && (rows.is_empty() || zero_only_counts);
         let detail_recovered = if recovery_attempted
-            && let Some(recovered) = recover_projects_list_from_sqlite(
-                &cfg.raw_database_url,
-                std::path::Path::new(&cfg.storage_root),
-            )
+            && let Some(recovered) = recover_projects_list_from_sqlite(&state.terminal_mailbox())
             && !recovered.is_empty()
         {
             rows = recovered;
@@ -521,6 +515,15 @@ fn totals_from_projects(projects: &[ProjectSummary]) -> (u64, u64, u64, u64) {
 
 impl MailScreen for ProjectsScreen {
     fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event {
+            self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.projects.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            );
+        }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -626,6 +629,7 @@ impl MailScreen for ProjectsScreen {
 
     #[allow(clippy::cast_possible_truncation)]
     fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 20 {
             return;
         }
@@ -826,6 +830,7 @@ impl ProjectsScreen {
         let inner = block.inner(area);
         block.render(area, frame);
 
+        self.hits.detail(inner);
         let Some(selected_idx) = self.table_state.selected else {
             crate::tui_panel_helpers::render_empty_state(
                 frame,
@@ -1059,10 +1064,10 @@ impl ProjectsScreen {
             .collect();
 
         let block = Block::default()
-            .title("Projects")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
+        let inner = block.inner(area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
@@ -1070,6 +1075,7 @@ impl ProjectsScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
     }
 
     fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1554,6 +1560,31 @@ mod tests {
     fn sanitize_diagnostic_value_strips_delimiters_and_whitespace() {
         let value = sanitize_diagnostic_value(" alpha;\n beta,\r gamma ");
         assert_eq!(value, "alpha beta gamma");
+    }
+
+    #[test]
+    fn mouse_selects_visible_project_after_scrolling_and_ignores_hidden_rows() {
+        let state = test_state();
+        let mut screen = ProjectsScreen::new();
+        screen.projects = (0..100)
+            .map(|i| ProjectSummary {
+                slug: format!("proj-{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        screen.table_state.selected = Some(99);
+        let mouse = crate::tui_hit_regions::mouse_target(&screen, &state, "proj-98");
+        screen.update(&Event::Mouse(mouse), &state);
+        assert_eq!(screen.table_state.selected, Some(98));
+        screen.table_state.selected = Some(0);
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = Frame::new(30, 2, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 30, 2), &state);
+        screen.update(&Event::Mouse(mouse), &state);
+        assert_eq!(screen.table_state.selected, Some(0));
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &state, "proj-01", |s| {
+            s.table_state.selected
+        });
     }
 
     #[test]

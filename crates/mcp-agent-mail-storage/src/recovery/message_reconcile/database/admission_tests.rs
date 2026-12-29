@@ -134,12 +134,7 @@ pub(super) fn database_evidence(cx: &Cx, pool: &DbPool) -> Value {
 /// enqueue timestamp so the test exercises minutes of lag without sleeping
 /// for minutes; queue accounting, drain, lag sampling and reconciliation are
 /// the production paths. `fixture` isolates their process-global state.
-fn with_queued_archive_lag(
-    config: &Config,
-    age: Duration,
-    expected_flush: crate::WbqFlushOutcome,
-    test: impl FnOnce(),
-) {
+fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) {
     crate::wbq_start();
     // Publication admission is reentrant on its owning thread. Keep the owner
     // separate from both this caller and the WBQ so real repair attempts must
@@ -187,7 +182,13 @@ fn with_queued_archive_lag(
     test();
     release_tx.send(()).unwrap();
     owner.join().unwrap().unwrap();
-    assert_eq!(crate::wbq_flush_status(), expected_flush);
+    // A drained queue also names a failed write that the test left on record.
+    let drained = if crate::durability_degraded() {
+        crate::WbqFlushOutcome::PersistenceFailed
+    } else {
+        crate::WbqFlushOutcome::Drained
+    };
+    assert_eq!(crate::wbq_flush_status(), drained);
     crate::wbq_shutdown();
     assert_eq!(crate::archive_lag_snapshot().oldest_unmaterialized_us, 0);
 }
@@ -248,26 +249,21 @@ fn archive_lag_grace_leaves_queued_mail_to_drain_then_reconciles_orphans() {
         let before = database_evidence(cx, pool);
         let mut cursor = ReconcileCursor::default();
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(
-            config,
-            Duration::from_secs(120),
-            crate::WbqFlushOutcome::Drained,
-            || {
-                let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
-                assert_eq!(
-                    (
-                        report.scanned,
-                        report.repaired,
-                        report.deferred,
-                        report.retry_len
-                    ),
-                    (0, 0, 0, 0),
-                    "still-queued mail must not contend with its drain: {report:?}"
-                );
-                assert!(!report.budget_exhausted);
-                assert_eq!(database_evidence(cx, pool), before);
-            },
-        );
+        with_queued_archive_lag(config, Duration::from_secs(120), || {
+            let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (
+                    report.scanned,
+                    report.repaired,
+                    report.deferred,
+                    report.retry_len
+                ),
+                (0, 0, 0, 0),
+                "still-queued mail must not contend with its drain: {report:?}"
+            );
+            assert!(!report.budget_exhausted);
+            assert_eq!(database_evidence(cx, pool), before);
+        });
         // No failure ticket was needed: once the actual queue drains, ordinary
         // scanning must repair same-process orphans on the next bounded pass.
         let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
@@ -292,19 +288,14 @@ fn archive_lag_grace_does_not_hide_pre_restart_mail() {
         let before = database_evidence(cx, pool);
         let mut cursor = ReconcileCursor::settled_before(now - 30 * 1_000_000);
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(
-            config,
-            Duration::from_secs(120),
-            crate::WbqFlushOutcome::Drained,
-            || {
-                let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
-                assert_eq!(
-                    (report.scanned, report.deferred_transient, report.retry_len),
-                    (2, 2, 2),
-                    "old-process mail must reach repair despite new-process queue lag"
-                );
-            },
-        );
+        with_queued_archive_lag(config, Duration::from_secs(120), || {
+            let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (report.scanned, report.deferred_transient, report.retry_len),
+                (2, 2, 2),
+                "old-process mail must reach repair despite new-process queue lag"
+            );
+        });
         let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
         assert_eq!((report.repaired, report.retry_len), (2, 0));
         assert_recovered(cx, pool, config, 901, false);
@@ -316,6 +307,8 @@ fn archive_lag_grace_does_not_hide_pre_restart_mail() {
 #[test]
 fn archive_lag_grace_does_not_hide_known_failed_writes() {
     fixture(|cx, pool, config| {
+        // It counts repairs, however long one takes on this disk.
+        super::tests::BATCH_TURN.set(Duration::MAX);
         let created = mcp_agent_mail_db::now_micros() - 60 * 1_000_000;
         let conn = outcome(block_on(pool.acquire(cx))).unwrap();
         conn.execute_raw(&format!("UPDATE messages SET created_ts = {created}"))
@@ -335,22 +328,17 @@ fn archive_lag_grace_does_not_hide_known_failed_writes() {
         durability::record_failures(std::iter::once(&failed));
         assert!(crate::durability_degraded());
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(
-            config,
-            Duration::from_secs(120),
-            crate::WbqFlushOutcome::PersistenceFailed,
-            || {
-                let mut cursor = ReconcileCursor::default();
-                let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
-                assert_eq!(
-                    (report.scanned, report.deferred_transient, report.retry_len),
-                    (1, 1, 1),
-                    "the failed-write lane must bypass normal-scan grace"
-                );
-                assert_eq!(cursor.retries.front().unwrap().id, 901);
-                assert!(crate::durability_degraded());
-            },
-        );
+        with_queued_archive_lag(config, Duration::from_secs(120), || {
+            let mut cursor = ReconcileCursor::default();
+            let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (report.scanned, report.deferred_transient, report.retry_len),
+                (1, 1, 1),
+                "the failed-write lane must bypass normal-scan grace"
+            );
+            assert_eq!(cursor.retries.front().unwrap().id, 901);
+            assert!(crate::durability_degraded());
+        });
         // Release the refusal only through real archive publication and proof,
         // never by resetting the ledger or ignoring its retry backoff.
         let report =
@@ -379,21 +367,16 @@ fn archive_lag_grace_is_capped_for_stalled_or_unrelated_work() {
         drop(conn);
         let before = database_evidence(cx, pool);
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(
-            config,
-            Duration::from_secs(3_600),
-            crate::WbqFlushOutcome::Drained,
-            || {
-                let mut cursor = ReconcileCursor::default();
-                let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
-                assert_eq!(
-                    (report.scanned, report.deferred_transient, report.retry_len),
-                    (1, 1, 1),
-                    "an hour of lag may shield recent mail, but not an old orphan"
-                );
-                assert_eq!(cursor.retries.front().unwrap().id, 901);
-            },
-        );
+        with_queued_archive_lag(config, Duration::from_secs(3_600), || {
+            let mut cursor = ReconcileCursor::default();
+            let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (report.scanned, report.deferred_transient, report.retry_len),
+                (1, 1, 1),
+                "an hour of lag may shield recent mail, but not an old orphan"
+            );
+            assert_eq!(cursor.retries.front().unwrap().id, 901);
+        });
         let report =
             reconcile_message_batch(cx, pool, config, &mut ReconcileCursor::default(), &stop)
                 .unwrap();
@@ -622,6 +605,32 @@ fn while_publication_fence_is_held<T>(observe: impl FnOnce() -> T) -> T {
 }
 
 #[test]
+fn embedded_metadata_waits_for_a_short_publication_but_defers_behind_a_stalled_owner() {
+    fixture(|cx, pool, config| {
+        let project = outcome(block_on(mcp_agent_mail_db::queries::get_project_by_id(
+            cx, pool, 101,
+        )))
+        .unwrap();
+        let archive = crate::ensure_archive(config, &project.slug).unwrap();
+        crate::flush_async_commits();
+        let path = config.storage_root.join("projects/project/project.json");
+        let publish = || publish_mailbox_project_metadata(cx, &archive, config, &project);
+        let refusal = while_publication_fence_is_held(publish).unwrap_err();
+        assert!(matches!(
+            refusal,
+            crate::StorageError::LockContention { .. }
+        ));
+        assert!(!path.exists());
+        assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+
+        crate::recovery::with_competing_publisher(publish).unwrap();
+        let metadata: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(metadata["id"], 101);
+        assert_eq!(metadata["human_key"], "/project");
+    });
+}
+
+#[test]
 fn complete_bundles_verify_without_acquiring_the_global_publication_fence() {
     fixture(|cx, pool, config| {
         let initial = reconcile_message_batch(
@@ -739,6 +748,86 @@ fn complete_failed_bundle_requires_guarded_verification_before_clearing_durabili
 }
 
 #[test]
+fn a_pass_reads_each_committed_directory_once_and_still_sees_every_change() {
+    fixture(|cx, pool, config| {
+        let prepared = prepare_message(cx, pool, 901).unwrap();
+        reconcile_prepared(config, &prepared).unwrap();
+        crate::flush_async_commits();
+        let archive = crate::open_archive(config, "project").unwrap().unwrap();
+        let paths = crate::message_paths_for_bundle(
+            &archive,
+            &prepared.message,
+            &prepared.sender,
+            &prepared.recipients,
+        )
+        .unwrap()
+        .0;
+        let relative =
+            |path: &Path| crate::rel_path_cached(&archive.canonical_repo_root, path).unwrap();
+        let repo = git2::Repository::open(&archive.repo_root).unwrap();
+        crate::sync_archive_index_to_head(repo.path()).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let mut above = HashSet::from([tree.id()]);
+        for path in [&paths.canonical, &paths.outbox]
+            .into_iter()
+            .chain(&paths.inbox)
+        {
+            for directory in Path::new(&relative(path)).ancestors().skip(1) {
+                if !directory.as_os_str().is_empty() {
+                    above.insert(tree.get_path(directory).unwrap().id());
+                }
+            }
+        }
+
+        let directories = CommittedDirectories::default();
+        let unchanged =
+            || verify_prepared_without_mutation(config, &prepared, None, &directories).unwrap();
+        assert!(unchanged());
+        assert_eq!(directories.reads(), above.len());
+        assert!(unchanged());
+        assert_eq!(directories.reads(), above.len());
+
+        // Files on disk are looked at again for every message.
+        let retained = config.storage_root.join("retained-inbox.md");
+        fs::rename(&paths.inbox[0], &retained).unwrap();
+        assert!(!unchanged());
+        fs::rename(&retained, &paths.inbox[0]).unwrap();
+        assert!(unchanged());
+        assert_eq!(directories.reads(), above.len());
+
+        // So is HEAD, in both directions.
+        let original = fs::read(&paths.canonical).unwrap();
+        let commit = |bytes: &[u8]| {
+            fs::write(&paths.canonical, bytes).unwrap();
+            crate::commit_paths_with_retry(
+                &archive.repo_root,
+                config,
+                "fixture: another canonical copy",
+                &[relative(&paths.canonical).as_str()],
+            )
+            .unwrap();
+            fs::write(&paths.canonical, &original).unwrap();
+        };
+        let mut conflicting = prepared.message.clone();
+        conflicting["reply_to"] = json!(701);
+        commit(
+            crate::render_message_bundle_content(&conflicting, &prepared.body)
+                .unwrap()
+                .as_bytes(),
+        );
+        assert!(
+            !verify_prepared_without_mutation(config, &prepared, None, &directories)
+                .unwrap_or(false),
+            "HEAD holds another canonical copy"
+        );
+        commit(&original);
+        crate::sync_archive_index_to_head(repo.path()).unwrap();
+        assert!(unchanged());
+        assert_recovered(cx, pool, config, 901, false);
+    });
+}
+
+#[test]
 fn missing_committed_copy_cannot_be_reported_as_an_unchanged_bundle() {
     fixture(|cx, pool, config| {
         let prepared = prepare_message(cx, pool, 901).unwrap();
@@ -762,7 +851,7 @@ fn missing_committed_copy_cannot_be_reported_as_an_unchanged_bundle() {
                 config,
                 &prepared,
                 Some(RepairControl { cx, stop: &stop }),
-                false,
+                Some(&CommittedDirectories::default()),
             )
         })
         .unwrap_err();
@@ -811,7 +900,7 @@ fn uncommitted_complete_files_still_require_repair_publication_admission() {
                 config,
                 &prepared,
                 Some(RepairControl { cx, stop: &stop }),
-                false,
+                Some(&CommittedDirectories::default()),
             )
         })
         .unwrap_err();
@@ -861,13 +950,25 @@ fn read_only_verification_keeps_staged_conflicting_identity_visible() {
         fs::write(&paths.canonical, &original).unwrap();
         let before_index = fs::read(repo.path().join("index")).unwrap();
         let before_head = repo.head().unwrap().target();
-        let error = verify_prepared_without_mutation(config, &prepared, None).unwrap_err();
+        let error = verify_prepared_without_mutation(
+            config,
+            &prepared,
+            None,
+            &CommittedDirectories::default(),
+        )
+        .unwrap_err();
         assert!(
             error.detail.contains("staged canonical payload conflicts"),
             "{error:?}"
         );
         assert!(!error.transient);
-        let error = reconcile_prepared_inner(config, &prepared, None, false).unwrap_err();
+        let error = reconcile_prepared_inner(
+            config,
+            &prepared,
+            None,
+            Some(&CommittedDirectories::default()),
+        )
+        .unwrap_err();
         assert!(
             error.detail.contains("staged canonical payload conflicts"),
             "{error:?}"
@@ -898,10 +999,12 @@ fn read_only_verification_retries_when_archive_epoch_changes_during_its_reads() 
             }));
         });
         let stop = AtomicBool::new(false);
+        let directories = CommittedDirectories::default();
         let result = verify_prepared_without_mutation(
             config,
             &prepared,
             Some(RepairControl { cx, stop: &stop }),
+            &directories,
         );
         super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));
         assert!(fired.load(Ordering::Acquire));
@@ -911,7 +1014,7 @@ fn read_only_verification_retries_when_archive_epoch_changes_during_its_reads() 
             crate::archive_epoch_read_stamp(&config.storage_root).unwrap(),
             before
         );
-        assert!(verify_prepared_without_mutation(config, &prepared, None).unwrap());
+        assert!(verify_prepared_without_mutation(config, &prepared, None, &directories).unwrap());
         assert_recovered(cx, pool, config, 901, false);
     });
 }
@@ -951,10 +1054,12 @@ fn read_only_verification_retries_when_head_changes_even_with_identical_tree() {
             }));
         });
         let stop = AtomicBool::new(false);
+        let directories = CommittedDirectories::default();
         let result = verify_prepared_without_mutation(
             config,
             &prepared,
             Some(RepairControl { cx, stop: &stop }),
+            &directories,
         );
         super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));
         assert!(fired.load(Ordering::Acquire));
@@ -963,7 +1068,7 @@ fn read_only_verification_retries_when_head_changes_even_with_identical_tree() {
         let after = CommittedMessages::open(&archive).unwrap();
         assert_ne!(before.head_id, after.head_id);
         assert_eq!(before.tree_id, after.tree_id);
-        assert!(verify_prepared_without_mutation(config, &prepared, None).unwrap());
+        assert!(verify_prepared_without_mutation(config, &prepared, None, &directories).unwrap());
     });
 }
 
@@ -1167,7 +1272,7 @@ fn busy_index_stamp_still_refuses_conflicting_staged_authority() {
             config,
             &prepared,
             Some(RepairControl { cx, stop: &stop }),
-            false,
+            Some(&CommittedDirectories::default()),
         )
         .unwrap_err();
         assert!(!error.transient, "{error:?}");
@@ -1264,7 +1369,7 @@ fn optimistic_head_drift_still_requires_publication_admission() {
                 config,
                 &prepared,
                 Some(RepairControl { cx, stop: &stop }),
-                false,
+                Some(&CommittedDirectories::default()),
             )
         });
         super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));
@@ -2218,7 +2323,7 @@ fn retention_admission_shutdown_during_project_wait_preserves_unconsumed_work() 
             // Retention reaches this real registry only after taking the
             // publication fence. Latch that boundary until stop is set, so
             // try-only project admission cannot end the observed window early.
-            let lookup = crate::ARCHIVE_LOCK_MAP.get().unwrap().write();
+            let lookup = crate::ARCHIVE_LOCK_MAP.get().unwrap().locks.write();
             ready_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while crate::archive_mutations_active() == 0 && std::time::Instant::now() < deadline {

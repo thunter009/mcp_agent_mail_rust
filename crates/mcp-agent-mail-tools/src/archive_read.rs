@@ -63,6 +63,7 @@ struct CheapGeneration {
 
 pub struct SharedSnapshot {
     pool: mcp_agent_mail_db::DbPool,
+    source_sqlite_path: PathBuf,
     receipt_state_preserved: bool,
     recovery_checkpoint_present: bool,
     _directory: mcp_agent_mail_db::pool::CanonicalSnapshotTempDir,
@@ -71,6 +72,10 @@ pub struct SharedSnapshot {
 impl SharedSnapshot {
     pub(crate) fn pool(&self) -> mcp_agent_mail_db::DbPool {
         self.pool.clone()
+    }
+
+    pub(crate) fn source_sqlite_path(&self) -> &Path {
+        &self.source_sqlite_path
     }
 
     pub(crate) const fn has_preserved_receipt_state(&self) -> bool {
@@ -806,16 +811,19 @@ fn live_read_is_sufficient(
     if live_primary_identity(&scope.sqlite_path).as_ref() != Some(&primary_before) {
         return Ok(false);
     }
-    let inventory = crate::tool_util::read_archive_inventory(&scope.storage_root);
+    // A damaged message matters here only if the live database lacks it.
+    let Some(inventory) =
+        crate::tool_util::read_archive_inventory(&scope.storage_root).counting_damaged_messages()
+    else {
+        return Ok(false);
+    };
     if cx.is_cancel_requested() {
         return Err(AcquireError::Cancelled);
     }
-    if inventory.parse_errors != 0
-        || !matches!(
-            live_snapshot_requires_archive(&conn, scope, database_url, &inventory),
-            Ok(false)
-        )
-    {
+    if !matches!(
+        live_snapshot_requires_archive(&conn, scope, database_url, &inventory),
+        Ok(false)
+    ) {
         return Ok(false);
     }
     #[cfg(test)]
@@ -947,6 +955,7 @@ fn build_snapshot(
     .map_err(AcquireError::failed)?;
     Ok(Arc::new(SharedSnapshot {
         pool,
+        source_sqlite_path: slot.scope.sqlite_path.clone(),
         receipt_state_preserved: stats.has_receipt_state(),
         recovery_checkpoint_present: stats.recovery_checkpoint_present,
         _directory: directory,
@@ -971,7 +980,12 @@ fn try_reserve_worker(counter: &AtomicUsize, limit: usize) -> bool {
 
 impl WorkerPermit {
     fn acquire() -> Option<Self> {
-        try_reserve_worker(&WORKERS_ACTIVE, WORKER_LIMIT).then_some(Self)
+        // Construct only after admission. An eagerly constructed permit would
+        // decrement WORKERS_ACTIVE on rejection and underflow it on drain.
+        if !try_reserve_worker(&WORKERS_ACTIVE, WORKER_LIMIT) {
+            return None;
+        }
+        Some(Self)
     }
 }
 
@@ -1115,12 +1129,22 @@ fn run_build(slot: &Slot, database_url: &str, build: &Build) -> Result<BuildOutp
 }
 
 fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireError>) {
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            // Failure has no snapshot to publish. Waiting behind an archive
+            // writer here would pin the claim and its worker past the deadline.
+            fail_claimed_build(slot, build, error);
+            return;
+        }
+    };
     // A last snapshot owner closes its pool and removes its temporary database
     // family. Carry both displaced and rejected snapshots out of publication
-    // exclusion: cleanup has no authority over the newly published generation.
+    // exclusion, including when admission never invokes the callback. Cleanup
+    // has no authority over the newly published generation.
     let mut retired = None;
-    let mut rejected = None;
-    let completion = mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
+    let mut pending = Some(output);
+    let completion = mcp_agent_mail_storage::try_with_archive_snapshot_publication_fence(|| {
         let mut state = slot
             .state
             .lock()
@@ -1130,64 +1154,68 @@ fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireE
             .as_ref()
             .is_none_or(|active| active.token != build.token)
         {
-            rejected = Some(result);
             return Err(AcquireError::Busy(
                 "archive-read snapshot build ownership changed before publication".to_string(),
             ));
         }
-        let result = match result {
-            Ok(output)
-                if Instant::now() < build.deadline
-                    && slot.invalidation_epoch.load(Ordering::Acquire)
-                        == build.invalidation_epoch
-                    && WRITER_EPOCH.load(Ordering::Acquire) == build.writer_epoch
-                    && WRITERS_ACTIVE.load(Ordering::Acquire) == 0
-                    && mcp_agent_mail_storage::archive_mutations_active() == 0
-                    && mcp_agent_mail_storage::archive_mutation_epoch() == build.archive_epoch
-                    && state.writers == 0 =>
-            {
-                retired = state.ready.replace(Ready {
-                    build_token: build.token,
-                    generation: output.generation,
-                    cheap: output.cheap,
-                    decision: output.decision,
-                    exact_at: Instant::now(),
-                    invalidation_epoch: build.invalidation_epoch,
-                    writer_epoch: build.writer_epoch,
-                    archive_epoch: build.archive_epoch,
-                });
-                Ok(())
-            }
-            Ok(output) => {
-                rejected = Some(Ok(output));
-                tracing::debug!(
-                    deadline_ok = Instant::now() < build.deadline,
-                    invalidation_epoch = slot.invalidation_epoch.load(Ordering::Acquire),
-                    build_invalidation_epoch = build.invalidation_epoch,
-                    writer_epoch = WRITER_EPOCH.load(Ordering::Acquire),
-                    build_writer_epoch = build.writer_epoch,
-                    global_writers = WRITERS_ACTIVE.load(Ordering::Acquire),
-                    archive_mutations = mcp_agent_mail_storage::archive_mutations_active(),
-                    archive_epoch = mcp_agent_mail_storage::archive_mutation_epoch(),
-                    build_archive_epoch = build.archive_epoch,
-                    slot_writers = state.writers,
-                    "archive-read publication superseded"
-                );
-                Err(AcquireError::Busy(
-                    "archive-read snapshot build was superseded before publication".to_string(),
-                ))
-            }
-            Err(error) => Err(error),
+        let result = if Instant::now() < build.deadline
+            && slot.invalidation_epoch.load(Ordering::Acquire) == build.invalidation_epoch
+            && WRITER_EPOCH.load(Ordering::Acquire) == build.writer_epoch
+            && WRITERS_ACTIVE.load(Ordering::Acquire) == 0
+            && mcp_agent_mail_storage::archive_mutations_active() == 0
+            && mcp_agent_mail_storage::archive_mutation_epoch() == build.archive_epoch
+            && state.writers == 0
+        {
+            let output = pending.take().expect("admitted snapshot build output");
+            retired = state.ready.replace(Ready {
+                build_token: build.token,
+                generation: output.generation,
+                cheap: output.cheap,
+                decision: output.decision,
+                exact_at: Instant::now(),
+                invalidation_epoch: build.invalidation_epoch,
+                writer_epoch: build.writer_epoch,
+                archive_epoch: build.archive_epoch,
+            });
+            Ok(())
+        } else {
+            tracing::debug!(
+                deadline_ok = Instant::now() < build.deadline,
+                invalidation_epoch = slot.invalidation_epoch.load(Ordering::Acquire),
+                build_invalidation_epoch = build.invalidation_epoch,
+                writer_epoch = WRITER_EPOCH.load(Ordering::Acquire),
+                build_writer_epoch = build.writer_epoch,
+                global_writers = WRITERS_ACTIVE.load(Ordering::Acquire),
+                archive_mutations = mcp_agent_mail_storage::archive_mutations_active(),
+                archive_epoch = mcp_agent_mail_storage::archive_mutation_epoch(),
+                build_archive_epoch = build.archive_epoch,
+                slot_writers = state.writers,
+                "archive-read publication superseded"
+            );
+            Err(AcquireError::Busy(
+                "archive-read snapshot build was superseded before publication".to_string(),
+            ))
         };
         state.building = None;
         result
     });
     // Publish completion and wake readers before potentially slow destruction,
     // outside both the slot mutex and the native archive publication fence.
-    build.completion.finish(completion);
-    slot.wake.notify_all();
+    if let Some(completion) = completion {
+        build.completion.finish(completion);
+        slot.wake.notify_all();
+    } else {
+        fail_claimed_build(
+            slot,
+            build,
+            AcquireError::Busy(
+                "archive-read snapshot publication is blocked by an active archive operation"
+                    .to_string(),
+            ),
+        );
+    }
     drop(retired);
-    drop(rejected);
+    drop(pending);
 }
 
 fn claim_build(slot: &Slot, deadline: Instant) -> Result<Option<Build>, AcquireError> {
@@ -1231,15 +1259,20 @@ fn fail_claimed_build(slot: &Slot, build: &Build, error: AcquireError) {
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state
+    let error = if state
         .building
         .as_ref()
         .is_some_and(|active| active.token == build.token)
     {
         state.building = None;
-        build.completion.finish(Err(error));
-    }
+        error
+    } else {
+        AcquireError::Busy(
+            "archive-read snapshot build ownership changed before publication".to_string(),
+        )
+    };
     drop(state);
+    build.completion.finish(Err(error));
     slot.wake.notify_all();
 }
 
@@ -1827,6 +1860,230 @@ mod tests {
         }
     }
 
+    fn hold_snapshot_publication_fence() -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
+                held_tx.send(()).expect("report held snapshot fence");
+                release_rx
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("release held snapshot fence");
+            });
+        });
+        held_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acquire snapshot publication fence");
+        (release_tx, holder)
+    }
+
+    #[test]
+    fn failed_snapshot_builds_release_all_workers_while_the_publication_fence_is_held() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, fixture, _database_url) = retirement_fixture();
+        let mut builds = Vec::new();
+        for index in 0..WORKER_LIMIT {
+            let sqlite_path = fixture
+                .scope
+                .sqlite_path
+                .with_file_name(format!("failed-{index}.db"));
+            let slot = slot_for(scope(&fixture.scope.storage_root, &sqlite_path).unwrap()).unwrap();
+            let build = claim_build(&slot, Instant::now() + BUILD_TIMEOUT)
+                .unwrap()
+                .unwrap();
+            let error = match index % 4 {
+                0 => AcquireError::Failed("snapshot reconstruction failed".into()),
+                1 => AcquireError::TimedOut("snapshot reconstruction deadline elapsed".into()),
+                2 => AcquireError::Cancelled,
+                _ => AcquireError::Busy("snapshot reconstruction was superseded".into()),
+            };
+            let permit = WorkerPermit::acquire().expect("reserve each available worker");
+            builds.push((slot, build, error, permit));
+        }
+        for _ in 0..=WORKER_LIMIT {
+            assert!(
+                WorkerPermit::acquire().is_none(),
+                "the worker cap is enforced"
+            );
+            assert_eq!(
+                WORKERS_ACTIVE.load(Ordering::Acquire),
+                WORKER_LIMIT,
+                "a rejected reservation cannot release someone else's permit"
+            );
+        }
+        let (release_fence, holder) = hold_snapshot_publication_fence();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let mut observations = Vec::new();
+        let mut workers = Vec::new();
+        for (slot, build, error, permit) in builds {
+            observations.push((Arc::clone(&slot), build.clone(), error.clone()));
+            let finished_tx = finished_tx.clone();
+            workers.push(std::thread::spawn(move || {
+                finish_build(&slot, &build, Err(error));
+                drop(permit);
+                finished_tx.send(()).unwrap();
+            }));
+        }
+        let all_finished_while_held =
+            (0..WORKER_LIMIT).all(|_| finished_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        let active_while_held = WORKERS_ACTIVE.load(Ordering::Acquire);
+        let results_while_held: Vec<_> = observations
+            .iter()
+            .map(|(slot, build, _)| {
+                (
+                    slot.state
+                        .try_lock()
+                        .ok()
+                        .map(|state| state.building.is_none()),
+                    build.completion.result(),
+                )
+            })
+            .collect();
+        release_fence.send(()).unwrap();
+        holder.join().unwrap();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        reset_for_test();
+
+        assert!(
+            all_finished_while_held,
+            "failed builds must not wait for archive publication"
+        );
+        assert_eq!(
+            active_while_held, 0,
+            "the fence must not pin all worker permits"
+        );
+        let next = WorkerPermit::acquire().expect("the next build must be admitted after drain");
+        assert_eq!(WORKERS_ACTIVE.load(Ordering::Acquire), 1);
+        drop(next);
+        assert_eq!(WORKERS_ACTIVE.load(Ordering::Acquire), 0);
+        for ((_, _, expected), (claim_cleared, completion)) in
+            observations.iter().zip(results_while_held)
+        {
+            assert_eq!(claim_cleared, Some(true));
+            assert_eq!(completion, Some(Err(expected.clone())));
+        }
+    }
+
+    fn assert_contended_snapshot_completion(replace_owner: bool) {
+        let (_directory, slot, database_url) = retirement_fixture();
+        let (first, output) = retirement_build(&slot, &database_url);
+        let ready_path = snapshot_decision_path(&output.decision).unwrap();
+        finish_build(&slot, &first, Ok(output));
+        assert_eq!(first.completion.result(), Some(Ok(())));
+        drop(WriteGuard::begin(
+            &slot.scope.storage_root,
+            Some(&slot.scope.sqlite_path),
+        ));
+        let (build, output) = retirement_build(&slot, &database_url);
+        let rejected_path = snapshot_decision_path(&output.decision).unwrap();
+        let newer_owner = if replace_owner {
+            // Transfer ownership while an old result is still pending. Its
+            // eventual refusal must complete it without retiring the new claim.
+            slot.state.lock().unwrap().building = None;
+            claim_build(&slot, Instant::now() + BUILD_TIMEOUT).unwrap()
+        } else {
+            None
+        };
+        let (release_fence, holder) = hold_snapshot_publication_fence();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_cleanup, cleanup_rx) = mpsc::channel();
+        let publisher_slot = Arc::clone(&slot);
+        let publisher_build = build.clone();
+        let observed_path = rejected_path.clone();
+        let publisher = std::thread::spawn(move || {
+            SNAPSHOT_DROP_OBSERVER.with(|observer| {
+                *observer.borrow_mut() = Some(SnapshotDropObserver {
+                    path: observed_path,
+                    entered: entered_tx,
+                    release: cleanup_rx,
+                });
+            });
+            finish_build(&publisher_slot, &publisher_build, Ok(output));
+        });
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let waiter_slot = Arc::clone(&slot);
+        let mut waiter_build = build.clone();
+        waiter_build.deadline = Instant::now() + Duration::from_secs(3);
+        let waiter = std::thread::spawn(move || {
+            let result = wait_for_build(&waiter_slot, &waiter_build, &Cx::for_testing());
+            waiter_tx.send(result).unwrap();
+        });
+        let cleanup_started_while_held = entered_rx.recv_timeout(Duration::from_secs(2));
+        let completion_before_cleanup = build.completion.result();
+        let waiter_while_held = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let state_before_cleanup = slot.state.try_lock().ok().map(|state| {
+            (
+                state
+                    .ready
+                    .as_ref()
+                    .and_then(|ready| snapshot_decision_path(&ready.decision)),
+                state.building.as_ref().map(|active| active.token),
+            )
+        });
+        let newer_completion_untouched = newer_owner
+            .as_ref()
+            .is_none_or(|newer| newer.completion.result().is_none());
+        let file_exists_before_cleanup = rejected_path.is_file();
+        // Release both blockers before assertions, including against the old
+        // unbounded admission path, so the regression cannot hang the suite.
+        release_fence.send(()).unwrap();
+        let _ = release_cleanup.send(());
+        let holder_result = holder.join();
+        let publisher_result = publisher.join();
+        let waiter_result = waiter.join();
+        let expected_token = newer_owner.as_ref().map(|newer| newer.token);
+        if let Some(newer) = &newer_owner {
+            fail_claimed_build(&slot, newer, AcquireError::Busy("fixture finished".into()));
+        }
+        let rejected_file_removed = !rejected_path.exists();
+
+        assert!(holder_result.is_ok());
+        assert!(publisher_result.is_ok());
+        assert!(waiter_result.is_ok());
+        assert!(
+            cleanup_started_while_held.is_ok(),
+            "publication admission must not wait"
+        );
+        assert!(matches!(
+            completion_before_cleanup,
+            Some(Err(AcquireError::Busy(_)))
+        ));
+        assert!(matches!(waiter_while_held, Ok(Err(AcquireError::Busy(_)))));
+        assert_eq!(
+            state_before_cleanup,
+            Some((Some(ready_path), expected_token))
+        );
+        assert!(newer_completion_untouched);
+        assert!(file_exists_before_cleanup);
+        assert!(
+            rejected_file_removed,
+            "the rejected snapshot family must retire"
+        );
+
+        let (retry, output) = retirement_build(&slot, &database_url);
+        finish_build(&slot, &retry, Ok(output));
+        assert_eq!(retry.completion.result(), Some(Ok(())));
+        reset_for_test();
+    }
+
+    #[test]
+    fn contended_snapshot_publication_completes_before_rejected_snapshot_cleanup() {
+        if !isolated_retirement_test() {
+            assert_contended_snapshot_completion(false);
+        }
+    }
+
+    #[test]
+    fn contended_snapshot_publication_preserves_a_replacement_build_owner() {
+        if !isolated_retirement_test() {
+            assert_contended_snapshot_completion(true);
+        }
+    }
+
     #[test]
     fn retired_snapshot_remains_queryable_until_its_last_reader_releases_it() {
         if isolated_retirement_test() {
@@ -2292,6 +2549,31 @@ mod tests {
             *hook.borrow_mut() = Some(Box::new(move || add_second_archive_message(&archive_root)));
         });
         assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        reset_for_test();
+    }
+
+    #[test]
+    fn live_read_decision_accepts_a_damaged_message_the_database_holds() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        let messages = slot
+            .scope
+            .storage_root
+            .join("projects/single-flight-project/messages/2026/07");
+        let damaged = "---json\n{malformed\n---\n\nretained evidence\n";
+        let cx = Cx::for_testing();
+        fs::write(messages.join("2026-07-19T00-00-00Z__hello__1.md"), damaged).unwrap();
+        assert!(live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        // A reader that needs the archive itself is still refused.
+        let inventory = crate::tool_util::read_archive_inventory(&slot.scope.storage_root);
+        assert!(matches!(
+            snapshot_required(&slot.scope, &database_url, &inventory),
+            Err(AcquireError::Failed(_))
+        ));
+        fs::write(messages.join("nameless.md"), damaged).unwrap();
         assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
         reset_for_test();
     }
@@ -2995,9 +3277,10 @@ mod tests {
         reset_for_test();
     }
 
-    async fn fetch_checkpoint_fixture_unread(
+    async fn fetch_checkpoint_fixture_inbox(
         ctx: &fastmcp::prelude::McpContext,
-    ) -> Vec<serde_json::Value> {
+        unread_only: bool,
+    ) -> fastmcp::prelude::McpResult<Vec<serde_json::Value>> {
         let response = crate::fetch_inbox(
             ctx,
             "/single-flight-project".to_string(),
@@ -3006,14 +3289,13 @@ mod tests {
             None,
             Some(10),
             Some(true),
-            Some(true),
+            Some(unread_only),
             None,
             None,
             Some(false),
         )
-        .await
-        .expect("validated checkpoint supports a fresh unread query");
-        serde_json::from_str(&response).expect("inbox messages")
+        .await?;
+        Ok(serde_json::from_str(&response).expect("inbox messages"))
     }
 
     #[test]
@@ -3070,8 +3352,11 @@ mod tests {
                 runtime.block_on(async {
                     let cx = Cx::for_testing();
                     let ctx = fastmcp::prelude::McpContext::new(cx.clone(), 1);
-                    let initial = fetch_checkpoint_fixture_unread(&ctx).await;
+                    let initial = fetch_checkpoint_fixture_inbox(&ctx, true)
+                        .await
+                        .expect("validated checkpoint supports a fresh unread query");
                     assert_eq!(initial.len(), 1);
+                    assert_eq!(initial[0]["id"], 1);
                     let first = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
                         .expect("read cache")
                         .expect("archive snapshot");
@@ -3086,7 +3371,9 @@ mod tests {
                         cheap_generation(&scope, Instant::now() + BUILD_TIMEOUT).unwrap();
 
                     retained
-                        .execute_raw("UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000")
+                        .execute_raw(
+                            "UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000",
+                        )
                         .expect("handle the message in retained source");
                     mcp_agent_mail_db::recovery_state::persist_receipts(
                         &retained,
@@ -3096,28 +3383,32 @@ mod tests {
                     )
                     .expect("publish receipt without touching Git or configured live database");
                     let retained_after = fs::read(&retained_path).unwrap();
-                    let handled = fetch_checkpoint_fixture_unread(&ctx).await;
+                    let handled = fetch_checkpoint_fixture_inbox(&ctx, true)
+                        .await
+                        .expect("published receipts support a fresh unread query");
                     assert!(handled.is_empty(), "next read must not replay handled mail");
-                    let refreshed = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
-                        .expect("refreshed cache")
-                        .expect("archive snapshot");
+                    let refreshed =
+                        acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
+                            .expect("refreshed cache")
+                            .expect("archive snapshot");
                     assert!(!Arc::ptr_eq(&first, &refreshed));
                     let after = exact_generation(&scope, Instant::now() + BUILD_TIMEOUT).unwrap();
                     let cheap_after =
                         cheap_generation(&scope, Instant::now() + BUILD_TIMEOUT).unwrap();
                     assert_eq!(before.archive, after.archive, "no Git/storage publication");
-                    assert_eq!(before.live, after.live, "configured live source is unchanged");
+                    assert_eq!(
+                        before.live, after.live,
+                        "configured live source is unchanged"
+                    );
                     assert_ne!(before.recovery, after.recovery);
                     assert_ne!(cheap_before, cheap_after);
 
                     let revision_path = storage_root
                         .join(mcp_agent_mail_db::recovery_state::DIRECTORY)
                         .join("read-revision.json");
-                    fs::rename(
-                        &revision_path,
-                        directory.path().join("retained-read-revision.json"),
-                    )
-                    .expect("retain revision while exercising an older checkpoint");
+                    let complete_revision = directory.path().join("retained-read-revision.json");
+                    fs::rename(&revision_path, &complete_revision)
+                        .expect("retain the completed publication witness");
                     let slot = slot_for(scope).unwrap();
                     for malformed in [false, true] {
                         if malformed {
@@ -3126,15 +3417,36 @@ mod tests {
                         }
                         let builds_before = slot.reconstructions.load(Ordering::Acquire);
                         for new_builds in 1..=2 {
-                            let handled = fetch_checkpoint_fixture_unread(&ctx).await;
-                            assert_eq!(handled, [] as [serde_json::Value; 0]);
+                            let error = fetch_checkpoint_fixture_inbox(&ctx, true)
+                                .await
+                                .expect_err("unverified receipts cannot establish unread state");
+                            let data = error.data.expect("structured recovery error");
+                            assert_eq!(data["error"]["type"], "RECOVERY_STATE_UNAVAILABLE");
+                            assert_eq!(data["error"]["recoverable"], true);
+                            assert_eq!(data["error"]["data"]["source"], "archive_snapshot");
                             assert_eq!(
                                 slot.reconstructions.load(Ordering::Acquire),
                                 builds_before + new_builds,
-                                "missing/malformed revision must allow fresh reads without cache reuse or a rebuild loop"
+                                "each read must rebuild once without reusing an unverified snapshot"
                             );
                         }
+                        let history = fetch_checkpoint_fixture_inbox(&ctx, false)
+                            .await
+                            .expect("history remains readable without a publication witness");
+                        assert_eq!(history.len(), 1);
+                        assert_eq!(history[0]["id"], 1);
+                        assert_eq!(history[0]["subject"], "hello");
                     }
+                    fs::rename(
+                        &revision_path,
+                        directory.path().join("malformed-revision.json"),
+                    )
+                    .expect("retain the malformed witness");
+                    fs::rename(&complete_revision, &revision_path).expect("restore publication");
+                    let restored = fetch_checkpoint_fixture_inbox(&ctx, true)
+                        .await
+                        .expect("completed publication restores unread filtering");
+                    assert!(restored.is_empty(), "handled mail must not reappear");
                     assert_eq!(fs::read(&retained_path).unwrap(), retained_after);
                 });
             },

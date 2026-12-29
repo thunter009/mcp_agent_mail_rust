@@ -1161,8 +1161,16 @@ echo "latency spike incident 2026-04-18" > ~/.mcp_agent_mail_git_mailbox_repo/.a
 rm ~/.mcp_agent_mail_git_mailbox_repo/.atc_kill_switch
 ```
 
-The ATC operator loop checks for this file every tick (~5 seconds). When present,
-`atc_write_mode()` returns `Off` regardless of `AM_ATC_WRITE_MODE`.
+The ATC operator loop checks for this file every tick (~5 seconds) and again before
+each action. When present, `atc_write_mode()` returns `Off` regardless of
+`AM_ATC_WRITE_MODE`, and actions already decided are stopped as
+`suppressed:kill_switch_active` instead of sending mail or releasing reservations.
+After the file is removed, a deadlock that ATC still knows about is reported in the
+next rounds. ATC forgets a conflict after `AM_ATC_ADVISORY_COOLDOWN_SECS` or four
+probe intervals, whichever is longer. It takes no note of conflicts while the file is
+there, so a deadlock that arises then is reported only after its agents ask for the
+paths again. A stopped reservation release is not repeated:
+the reservation ends with its own TTL.
 
 ### Verify
 
@@ -1199,7 +1207,7 @@ in the README ("Air Traffic Control (ATC) configuration").
 | `AM_ATC_LEDGER_CAPACITY` | integer ≥ 10 | `1000` | Evidence ledger ring-buffer size |
 | `AM_ATC_SUSPICION_K` | float > 0 | `3` | Rhythm-liveness suspicion factor |
 | `AM_ATC_EXPERIENCE_MAX_ROWS` | integer (`0` = off) | `50000` | Ceiling on raw experience rows |
-| `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | integer (`0` = off) | `900` | Ceiling-enforcement sweep cadence |
+| `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | integer (`0` = off) | `900` | Seconds between ATC age and row-ceiling sweeps. The append-time ceiling is independent. |
 | `AM_ATC_POPULATION_RECENCY_SECS` | integer ≥ 0 | `604800` | Hydration recency window (7 days) |
 | `AM_ATC_POPULATION_LIMIT` | `1..=65536` | `4096` | Max agents per population sync |
 | `AM_ATC_POLICY_BUNDLE_PATH` | path | unset | Policy bundle JSON overriding the baseline |
@@ -1215,6 +1223,34 @@ When ATC learning is enabled, watch these signals together:
 - TUI surface: the SystemHealth dashboard includes an `ATC Health` widget summarizing write volume, unresolved strata, sweep p95, kill-switch state, and safe-mode state
 
 Use [`docs/ATC_ALERTS_EXAMPLE.yaml`](ATC_ALERTS_EXAMPLE.yaml) as the baseline alert contract for Prometheus-compatible rules. The file is intentionally small and focuses on operator actionability rather than exhaustive coverage.
+
+### ATC retention
+
+Run `am robot atc --project /absolute/project --format json` and inspect
+`privacy.retention_debt` for the local ATC sidecar. The counts span the whole
+sidecar. A null inventory means the data could not be read. A null `progress`
+means no age sweep has committed yet. Neither indicates zero backlog.
+
+- `stale_open_rows` counts unresolved work at least 7 days old.
+  `open_past_terminalization` counts the subset at least 30 days old.
+  A sweep expires up to 256 open or executed rows. Planned and dispatched
+  rows stay visible because execution is unconfirmed.
+- Each sweep examines up to 256 resolved, censored or expired rows in
+  resolution order. After 30 days it removes feature detail and free-form
+  evidence. The numeric message ID and feedback label still support late
+  acknowledgements. `terminal_past_drop` counts rows at least 365 days past
+  resolution. The age sweep removes them only after checking the stored rollup.
+- `progress.last_success_ts_micros` is the last committed sweep time.
+  `more` indicates another terminal batch is pending at the saved cutoff.
+  `held_in_pass` counts rows the current or most recently completed pass
+  could not summarize. A failed batch rolls back its changes and cursor.
+  Check maintenance failures and subsequent sweep timestamps before assuming
+  the backlog is clearing.
+
+These are eligibility ages. Sweep cadence, holds and backlog affect actual
+residence time. The independent emergency row ceiling can evict earlier.
+This job does not prune the operator's evidence JSONL, individual cards or
+Git history.
 
 ### ATC historical backfill policy
 

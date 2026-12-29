@@ -34,7 +34,12 @@ use serde_json::json;
 #[cfg(test)]
 use self::source::prepare_message;
 use self::source::prepare_message_classified;
-use super::{ReconcileResult, RepairControl, read_surviving_message, reconcile_message_bundle};
+#[cfg(test)]
+use super::read_surviving_message;
+use super::{
+    ReconcileResult, RepairControl, read_surviving_message_bounded, reconcile_message_bundle,
+};
+use crate::recovery::{CommittedDirectories, CommittedEntry};
 use crate::{MessageBundleBatchEntry, ProjectArchive};
 
 const IDS_PER_LANE: i64 = 16;
@@ -243,17 +248,23 @@ impl ReconcileCursor {
 
     fn advance_scan(&mut self, id: i64, lane: ScanLane) {
         match lane {
-            ScanLane::Tail => self.advance(id, true),
+            ScanLane::Tail => {
+                self.advance(id, true);
+                // The forward scan passes no row unseen, so the startup scan
+                // ends where the two meet.
+                if let Some(range) = &mut self.startup_tail {
+                    range.after = range.after.max(id);
+                }
+            }
             ScanLane::History => self.advance(id, false),
             ScanLane::StartupTail => {
                 if let Some(range) = &mut self.startup_tail {
                     range.ceiling = id.saturating_sub(1);
-                    if range.ceiling <= range.after {
-                        self.startup_tail = None;
-                    }
                 }
             }
         }
+        self.startup_tail
+            .take_if(|range| range.ceiling <= range.after);
         self.next_lane_is_startup = lane != ScanLane::StartupTail;
     }
 
@@ -312,9 +323,9 @@ pub struct ReconcileReport {
     pub payload_bytes: usize,
     pub interrupted: bool,
     /// More bounded work should follow at catch-up cadence: an execution limit
-    /// was reached, or a consumed startup history page has not yet proved the
-    /// end of its round, or a consumed forward page has an eligible successor.
-    /// This is not a count of missing archive messages.
+    /// left more than healthy history behind, or a consumed startup history page
+    /// has not yet proved the end of its round, or a consumed forward page has an
+    /// eligible successor. This is not a count of missing archive messages.
     pub budget_exhausted: bool,
     /// Scheduling hints were restored, not archive authority or read/ack state.
     pub checkpoint_restored: bool,
@@ -425,7 +436,7 @@ fn source_error(error: impl std::fmt::Display) -> String {
     format!("message reconciliation source query failed: {error}")
 }
 
-fn validate_pool_binding(pool: &DbPool, config: &Config) -> Result<(), String> {
+pub(crate) fn validate_pool_binding(pool: &DbPool, config: &Config) -> Result<(), String> {
     let selected =
         mcp_agent_mail_core::disk::sqlite_file_path_from_database_url(&config.database_url)
             .ok_or_else(|| "message reconciliation requires a file-backed source".to_string())?;
@@ -442,6 +453,125 @@ fn validate_pool_binding(pool: &DbPool, config: &Config) -> Result<(), String> {
         return Err("message reconciliation pool and archive roots do not match".to_string());
     }
     Ok(())
+}
+
+/// The facade warms the pool before entering recovery admission. Use the same
+/// guarded observation for its writable-source probe and targeted publication:
+/// a failed or panicked pager must not return to a one-connection live pool.
+pub(crate) fn ensure_mailbox_pool_writable(cx: &Cx, pool: &DbPool) -> Result<(), String> {
+    source::with_source_connection(cx, pool, |conn| {
+        let mode = conn
+            .query_sync("PRAGMA query_only", &[])
+            .map_err(ReconcileFailure::source_unavailable)?;
+        if mode.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
+            return Err(
+                "query-only snapshots cannot authorize embedded mailbox activity"
+                    .to_string()
+                    .into(),
+            );
+        }
+        Ok(())
+    })
+    .map_err(|error| error.detail)
+}
+
+/// Preserve conflicting project evidence before an embedded sender writes the
+/// metadata needed for archive-only reconstruction. Use the same bounded
+/// working/HEAD readers and publication locks as lifecycle recovery.
+pub(crate) fn publish_mailbox_project_metadata(
+    cx: &Cx,
+    archive: &ProjectArchive,
+    config: &Config,
+    project: &mcp_agent_mail_db::ProjectRow,
+) -> crate::Result<()> {
+    use super::super::agent_reconcile::{committed_artifact, head_tree, read_artifact};
+
+    let stop = AtomicBool::new(false);
+    let control = RepairControl { cx, stop: &stop };
+    control.checkpoint()?;
+    // A previous send's Git worker may still be publishing. Give metadata
+    // the same bounded, cancellable turn as its message, before taking the
+    // project lock or reading the working tree and HEAD.
+    let _mutation = control.begin_at(&config.storage_root)?;
+    archive.with_reservation_repair_lock(
+        || control.cancelled(),
+        || {
+            let root = crate::archive_project_root_checked(archive)?;
+            let repo = git2::Repository::open(crate::archive_repo_root_checked(archive)?)?;
+            let tree = head_tree(&repo)?;
+            let path = root.join("project.json");
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
+            for metadata in [
+                read_artifact(&path)?,
+                committed_artifact(&repo, tree.as_ref(), &relative)?,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if metadata.value["slug"].as_str() != Some(project.slug.as_str())
+                    || metadata.value["human_key"].as_str() != Some(project.human_key.as_str())
+                {
+                    return Err(super::invalid(
+                        "embedded project metadata conflicts; archive preserved",
+                    ));
+                }
+            }
+            control.checkpoint()?;
+            crate::write_project_metadata_with_config(
+                archive,
+                config,
+                &project.human_key,
+                project
+                    .id
+                    .ok_or_else(|| super::invalid("project has no archive identity"))?,
+                project.created_at,
+            )
+        },
+    )
+}
+
+/// Publish one authenticated embedded send from a new live-source observation.
+/// The caller holds write admission across its DB mutation and this call. The
+/// saved idempotency result supplies only the ID; it never supplies archive
+/// bytes, routing, optional metadata, or permission to overwrite evidence.
+pub(crate) fn reconcile_mailbox_message(
+    cx: &Cx,
+    pool: &DbPool,
+    config: &Config,
+    id: i64,
+    project_slug: &str,
+    sender: &str,
+) -> Result<ReconcileResult, String> {
+    let stop = AtomicBool::new(false);
+    let control = RepairControl { cx, stop: &stop };
+    control.checkpoint().map_err(|error| error.to_string())?;
+    if id <= 0 || corruption_circuit_breaker().is_tripped() {
+        return Err("embedded message publication requires a healthy live source".into());
+    }
+    if mcp_agent_mail_core::global_metrics()
+        .system
+        .disk_pressure_level
+        .load()
+        >= mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64()
+    {
+        return Err("critical disk pressure prevented message artifact publication".into());
+    }
+    let _activity = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
+        .ok_or("embedded message publication deferred by recovery promotion")?;
+    validate_pool_binding(pool, config)?;
+    // A query-only snapshot is not publication authority even when it names
+    // the configured source. The pool has already been warmed by the facade.
+    ensure_mailbox_pool_writable(cx, pool)?;
+    let prepared = prepare_message_classified(cx, pool, id).map_err(|error| error.detail)?;
+    if prepared.project_slug != project_slug || prepared.sender != sender {
+        return Err("embedded message publication identity changed; archive preserved".into());
+    }
+    if prepared.payload_bytes > MAX_BATCH_PAYLOAD_BYTES {
+        return Err("embedded message exceeds the bounded archive payload limit".into());
+    }
+    // Reuse canonical ordering, reply/topic metadata, BCC projections, collision
+    // checks and independently verified Git durability from normal recovery.
+    reconcile_prepared_inner(config, &prepared, Some(control), None).map_err(|error| error.detail)
 }
 
 fn interleave_ids(tail: &[i64], history: &[i64], history_first: bool) -> Vec<(i64, bool)> {
@@ -541,6 +671,18 @@ fn select_ids(
     .map_err(|error| error.detail)?;
     *cursor = pending;
     Ok(selected)
+}
+
+/// The newest messages of a range of ids, for one bound settlement time.
+///
+/// The range stands in the text as numbers. Beside the time the engine walks
+/// to a bound row number from the end of the table: with 50,000 newer messages
+/// that took a tenth of a second for every page of old history.
+fn settled_ids_sql(after: i64, ceiling: i64) -> String {
+    format!(
+        "SELECT id FROM messages WHERE id > {after} AND id <= {ceiling} \
+         AND created_ts <= ? ORDER BY id DESC LIMIT {IDS_PER_LANE}"
+    )
 }
 
 fn select_ids_from_connection(
@@ -657,16 +799,12 @@ fn select_ids_from_connection(
     };
     tail.sort_unstable();
     let history = query(
-            "SELECT id FROM messages WHERE id > 0 AND id <= ? AND created_ts <= ? ORDER BY id DESC LIMIT ?",
-            &[
-                cursor.backfill_ceiling.unwrap_or(max_id).into(),
-                cutoff.into(),
-                IDS_PER_LANE.into(),
-            ],
-        )?
-        .into_iter()
-        .map(|row| row.get_named::<i64>("id").map_err(source_error))
-        .collect::<Result<Vec<_>, _>>()?;
+        &settled_ids_sql(0, cursor.backfill_ceiling.unwrap_or(max_id)),
+        &[cutoff.into()],
+    )?
+    .into_iter()
+    .map(|row| row.get_named::<i64>("id").map_err(source_error))
+    .collect::<Result<Vec<_>, _>>()?;
     if history.is_empty() {
         cursor.backfill_ceiling = None;
         // The descending round is finite even while new IDs keep arriving.
@@ -675,13 +813,8 @@ fn select_ids_from_connection(
     }
     let startup = if let Some(range) = &cursor.startup_tail {
         query(
-            "SELECT id FROM messages WHERE id > ? AND id <= ? AND created_ts <= ? ORDER BY id DESC LIMIT ?",
-            &[
-                range.after.into(),
-                range.ceiling.into(),
-                cursor.settled_before_us.into(),
-                IDS_PER_LANE.into(),
-            ],
+            &settled_ids_sql(range.after, range.ceiling),
+            &[cursor.settled_before_us.into()],
         )?
         .into_iter()
         .map(|row| row.get_named::<i64>("id").map_err(source_error))
@@ -877,17 +1010,26 @@ fn reconcile_prepared(
     config: &Config,
     prepared: &PreparedMessage,
 ) -> Result<ReconcileResult, String> {
-    reconcile_prepared_inner(config, prepared, None, false).map_err(|error| error.detail)
+    reconcile_prepared_inner(
+        config,
+        prepared,
+        None,
+        Some(&CommittedDirectories::default()),
+    )
+    .map_err(|error| error.detail)
 }
 
+/// With the directories of its pass, a bundle that is complete and committed
+/// may be reported unchanged from an observation alone. Without them only the
+/// guarded path answers.
 fn reconcile_prepared_inner(
     config: &Config,
     prepared: &PreparedMessage,
     control: Option<RepairControl<'_>>,
-    require_guarded_proof: bool,
+    observation: Option<&CommittedDirectories>,
 ) -> Result<ReconcileResult, ReconcileFailure> {
-    if !require_guarded_proof {
-        match verify_prepared_without_mutation(config, prepared, control) {
+    if let Some(directories) = observation {
+        match verify_prepared_without_mutation(config, prepared, control, directories) {
             Ok(true) => return Ok(ReconcileResult::default()),
             Ok(false) => {}
             // An optimistic observation unavailable or invalidated by a writer proves
@@ -928,9 +1070,13 @@ fn reconcile_prepared_inner(
     )?
     .0;
     let mut surviving = None;
+    // Full copies can disappear before the inboxes do. Inspecting every
+    // remaining copy for metadata agreement must stay within a bundle's
+    // byte budget, even before we know enough to render its repair.
+    let mut remaining = super::MAX_BUNDLE_BYTES;
     for path in [&paths.canonical, &paths.outbox] {
         super::checkpoint(control)?;
-        if let Some((message, body)) = read_surviving_message(path)? {
+        if let Some((message, body)) = read_surviving_message_bounded(path, &mut remaining)? {
             validate_surviving_message(prepared, &message, &body)?;
             merge_surviving_metadata(
                 &mut surviving,
@@ -949,7 +1095,7 @@ fn reconcile_prepared_inner(
     if let Some(committed) = &committed {
         for path in [&paths.canonical, &paths.outbox] {
             super::checkpoint(control)?;
-            if let Some((message, body)) = committed.read(&archive, path)? {
+            if let Some((message, body)) = committed.read_bounded(&archive, path, &mut remaining)? {
                 validate_surviving_message(prepared, &message, &body)?;
                 merge_surviving_metadata(
                     &mut surviving,
@@ -965,7 +1111,7 @@ fn reconcile_prepared_inner(
     if surviving.is_none() {
         for path in &paths.inbox {
             super::checkpoint(control)?;
-            if let Some((message, body)) = read_surviving_message(path)? {
+            if let Some((message, body)) = read_surviving_message_bounded(path, &mut remaining)? {
                 let message = restore_inbox_metadata(prepared, message, &body)?;
                 merge_surviving_metadata(
                     &mut surviving,
@@ -983,7 +1129,7 @@ fn reconcile_prepared_inner(
     {
         for path in &paths.inbox {
             super::checkpoint(control)?;
-            if let Some((message, body)) = committed.read(&archive, path)? {
+            if let Some((message, body)) = committed.read_bounded(&archive, path, &mut remaining)? {
                 let message = restore_inbox_metadata(prepared, message, &body)?;
                 merge_surviving_metadata(
                     &mut surviving,
@@ -1001,14 +1147,7 @@ fn reconcile_prepared_inner(
         && let Some(committed) = &committed
     {
         super::checkpoint(control)?;
-        surviving = staged::read_metadata(
-            &committed.repo,
-            &archive,
-            prepared,
-            &paths.canonical,
-            &paths.outbox,
-            &paths.inbox,
-        )?;
+        surviving = staged::read_metadata(&committed.repo, &archive, prepared, &paths, control)?;
     }
     let message = match surviving {
         Some(message) => message,
@@ -1055,6 +1194,7 @@ fn verify_prepared_without_mutation(
     config: &Config,
     prepared: &PreparedMessage,
     control: Option<RepairControl<'_>>,
+    directories: &CommittedDirectories,
 ) -> Result<bool, ReconcileFailure> {
     super::checkpoint(control)?;
     let Some(archive) = crate::open_archive(config, &prepared.project_slug)? else {
@@ -1066,12 +1206,12 @@ fn verify_prepared_without_mutation(
         return Ok(false);
     };
     let changed = ReconcileFailure::optimistic_observation_changed;
-    let committed = CommittedMessages::open(&archive)?;
+    let committed = CommittedMessages::open_with(&archive, Some(directories))?;
     if before.generation.head != committed.head_id {
         return Err(changed());
     }
     if !matches!(
-        verify_retention_archive_at(&archive, prepared, &mut 0, &committed, control),
+        verify_retention_archive_at(&archive, prepared, &mut 0, &committed, control, None),
         Ok(Some(_))
     ) {
         super::checkpoint(control)?;
@@ -1084,31 +1224,7 @@ fn verify_prepared_without_mutation(
     if !committed.same_head(&archive)? {
         return Err(changed());
     }
-    let paths = crate::message_paths_for_bundle(
-        &archive,
-        &prepared.message,
-        &prepared.sender,
-        &prepared.recipients,
-    )?
-    .0;
-    let canonical = crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical)?;
-    let expected = committed.file_identity(&archive, &paths.canonical)?.0;
-    let mut budget = super::CanonicalScanBudget {
-        control,
-        ..Default::default()
-    };
-    if !super::identity::preflight(
-        &committed.repo,
-        &archive,
-        prepared.message["id"]
-            .as_i64()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| super::invalid("message has no positive archive identity"))?,
-        &canonical,
-        expected,
-        false,
-        &mut budget,
-    )? {
+    if !canonical_identity_matches(&archive, prepared, &committed, control, &[])? {
         return Ok(false);
     }
     super::checkpoint(control)?;
@@ -1123,16 +1239,61 @@ fn verify_prepared_without_mutation(
     Ok(true)
 }
 
+/// Check the committed canonical object and the current staged identities.
+fn canonical_identity_matches(
+    archive: &ProjectArchive,
+    prepared: &PreparedMessage,
+    committed: &CommittedMessages<'_>,
+    control: Option<RepairControl<'_>>,
+    required_index_entries: &[(String, git2::Oid)],
+) -> Result<bool, ReconcileFailure> {
+    let paths = crate::message_paths_for_bundle(
+        archive,
+        &prepared.message,
+        &prepared.sender,
+        &prepared.recipients,
+    )?
+    .0;
+    let canonical = crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical)?;
+    let expected = committed.file_identity(archive, &paths.canonical)?.0;
+    let mut budget = super::CanonicalScanBudget {
+        control,
+        directories: committed.directories,
+        ..Default::default()
+    };
+    Ok(super::identity::preflight(
+        &committed.repo,
+        archive,
+        prepared.message["id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| super::invalid("message has no positive archive identity"))?,
+        (&canonical, expected),
+        required_index_entries,
+        false,
+        &mut budget,
+    )?)
+}
+
 /// Immutable Git observation for all surviving copies of one message.
 /// Holding the tree identity avoids mixing metadata from separate HEADs.
-struct CommittedMessages {
+struct CommittedMessages<'a> {
     repo: git2::Repository,
     head_id: Option<git2::Oid>,
     tree_id: Option<git2::Oid>,
+    /// Set only for an observation that authorizes nothing.
+    directories: Option<&'a CommittedDirectories>,
 }
 
-impl CommittedMessages {
+impl<'a> CommittedMessages<'a> {
     fn open(archive: &ProjectArchive) -> Result<Self, String> {
+        Self::open_with(archive, None)
+    }
+
+    fn open_with(
+        archive: &ProjectArchive,
+        directories: Option<&'a CommittedDirectories>,
+    ) -> Result<Self, String> {
         let repo = git2::Repository::open(
             crate::archive_repo_root_checked(archive).map_err(|error| error.to_string())?,
         )
@@ -1156,6 +1317,7 @@ impl CommittedMessages {
             repo,
             head_id,
             tree_id,
+            directories,
         })
     }
 
@@ -1164,24 +1326,41 @@ impl CommittedMessages {
         Ok(self.head_id == current.head_id && self.tree_id == current.tree_id)
     }
 
+    /// What this HEAD records at a path, `None` when nothing is there.
+    fn entry(&self, relative: &str) -> Result<Option<CommittedEntry>, String> {
+        let Some(tree_id) = self.tree_id else {
+            return Ok(None);
+        };
+        if let Some(directories) = self.directories {
+            return directories
+                .lookup(&self.repo, tree_id, relative)
+                .map_err(|error| error.to_string());
+        }
+        let tree = self
+            .repo
+            .find_tree(tree_id)
+            .map_err(|error| error.to_string())?;
+        match tree.get_path(std::path::Path::new(relative)) {
+            Ok(entry) => Ok(Some(CommittedEntry::of(&entry))),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn file_identity(
         &self,
         archive: &ProjectArchive,
         path: &std::path::Path,
     ) -> Result<(git2::Oid, usize), String> {
-        let tree_id = self
-            .tree_id
-            .ok_or("retention requires a committed archive")?;
+        if self.tree_id.is_none() {
+            return Err("retention requires a committed archive".into());
+        }
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)
             .map_err(|error| error.to_string())?;
-        let tree = self
-            .repo
-            .find_tree(tree_id)
-            .map_err(|error| error.to_string())?;
-        let entry = tree
-            .get_path(std::path::Path::new(&relative))
-            .map_err(|error| format!("retention archive is missing {relative}: {error}"))?;
-        if entry.kind() != Some(git2::ObjectType::Blob)
+        let entry = self
+            .entry(&relative)?
+            .ok_or_else(|| format!("retention archive is missing {relative}"))?;
+        if entry.kind() != git2::ObjectType::Blob
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
         {
             return Err("retention archive evidence is not a regular-file blob".into());
@@ -1202,21 +1381,22 @@ impl CommittedMessages {
         archive: &ProjectArchive,
         path: &std::path::Path,
     ) -> Result<Option<(Value, String)>, String> {
-        let Some(tree_id) = self.tree_id else {
-            return Ok(None);
-        };
+        let mut remaining = super::MAX_MESSAGE_ARTIFACT_BYTES;
+        self.read_bounded(archive, path, &mut remaining)
+    }
+
+    fn read_bounded(
+        &self,
+        archive: &ProjectArchive,
+        path: &std::path::Path,
+        remaining: &mut usize,
+    ) -> Result<Option<(Value, String)>, String> {
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)
             .map_err(|error| error.to_string())?;
-        let tree = self
-            .repo
-            .find_tree(tree_id)
-            .map_err(|error| error.to_string())?;
-        let entry = match tree.get_path(std::path::Path::new(&relative)) {
-            Ok(entry) => entry,
-            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
+        let Some(entry) = self.entry(&relative)? else {
+            return Ok(None);
         };
-        if entry.kind() != Some(git2::ObjectType::Blob)
+        if entry.kind() != git2::ObjectType::Blob
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
         {
             return Err("committed message is not a regular-file blob".to_string());
@@ -1225,9 +1405,12 @@ impl CommittedMessages {
         let (size, kind) = odb
             .read_header(entry.id())
             .map_err(|error| error.to_string())?;
-        if kind != git2::ObjectType::Blob || size > super::MAX_MESSAGE_ARTIFACT_BYTES {
+        if kind != git2::ObjectType::Blob
+            || size > super::MAX_MESSAGE_ARTIFACT_BYTES.min(*remaining)
+        {
             return Err("committed message exceeds the archive recovery byte bound".to_string());
         }
+        *remaining -= size;
         let blob = self
             .repo
             .find_blob(entry.id())
@@ -1238,7 +1421,7 @@ impl CommittedMessages {
             entry.id().object_format(),
         )
         .map_err(|error| error.to_string())?;
-        if actual_id != entry.id() {
+        if blob.content().len() != size || actual_id != entry.id() {
             return Err("committed message content does not match its object identity".to_string());
         }
         let text = std::str::from_utf8(blob.content())
@@ -1282,7 +1465,8 @@ impl CommittedMessages {
 /// The first descending history round requests catch-up after each consumed
 /// page, including already-archived pages. It resumes the checkpoint's position
 /// rather than restarting at the newest ID. Once that round reaches its end,
-/// subsequent healthy history rounds return to the ordinary polling cadence.
+/// subsequent healthy history rounds return to the ordinary polling cadence,
+/// also when a page takes longer than one pass may work.
 /// A restored, lagging tail also receives a finite newest-first startup lane,
 /// restricted to rows predating this process. It interleaves with the original
 /// scans without advancing their durable watermarks or enlarging pass budgets.
@@ -1339,7 +1523,8 @@ fn reconcile_message_batch_inner(
         config,
         cursor,
         stop,
-        mcp_agent_mail_db::now_micros(),
+        pool.mailbox_now_micros()
+            .map_err(|error| error.to_string())?,
     )
 }
 
@@ -1352,6 +1537,23 @@ fn reconcile_message_batch_at(
     now_us: i64,
 ) -> Result<ReconcileReport, String> {
     reconcile_message_batch_with_clock(cx, pool, config, cursor, stop, now_us, Instant::now)
+}
+
+/// Whether a pass that reached an execution limit needs a prompt successor.
+///
+/// Later history rounds only look for silent losses in mail that this process
+/// has already checked once. On an archive where a page does not fit one pass,
+/// treating its healthy rest as backlog would repeat the whole history without
+/// a pause (#383). New mail, startup work, due retries and rounds that found
+/// something to repair do not wait.
+fn leftover_needs_catch_up(
+    cursor: &ReconcileCursor,
+    report: &ReconcileReport,
+    mut leftover: impl Iterator<Item = Option<ScanLane>>,
+) -> bool {
+    !cursor.startup_backfill_complete
+        || report.repaired > 0
+        || leftover.any(|lane| lane != Some(ScanLane::History))
 }
 
 fn reconcile_message_batch_with_clock(
@@ -1401,6 +1603,10 @@ fn reconcile_message_batch_with_clock(
     let history_started_at = cursor.backfill_ceiling;
     let startup_started_at = cursor.startup_tail.as_ref().map(|range| range.ceiling);
     let now = clock();
+    #[cfg(not(test))]
+    let turn = MAX_BATCH_TURN;
+    #[cfg(test)]
+    let turn = tests::BATCH_TURN.get();
     let mut retries = cursor
         .retries
         .iter()
@@ -1411,6 +1617,7 @@ fn reconcile_message_batch_with_clock(
         .into_iter();
     let mut selected = selected.ids.into_iter().map(|(id, lane)| (id, Some(lane)));
     let mut seen = HashSet::new();
+    let directories = CommittedDirectories::default();
     loop {
         // At saturation only a retained item can free capacity. Do not let
         // normal-lane priority pin a full queue before any due retry runs.
@@ -1431,9 +1638,12 @@ fn reconcile_message_batch_with_clock(
         }
         if report.repaired >= MAX_REPAIRS_PER_BATCH
             || report.scanned >= MAX_IDS_PER_PASS
-            || (report.scanned > 0 && clock().saturating_duration_since(now) >= MAX_BATCH_TURN)
+            || (report.scanned > 0 && clock().saturating_duration_since(now) >= turn)
         {
-            report.budget_exhausted = true;
+            let leftover = std::iter::once(lane)
+                .chain(selected.map(|(_, lane)| lane))
+                .chain(retries.map(|(_, lane)| lane));
+            report.budget_exhausted = leftover_needs_catch_up(cursor, &report, leftover);
             break;
         }
         // A scan-lane duplicate cannot bypass a retry's cooldown or cause a
@@ -1488,7 +1698,10 @@ fn reconcile_message_batch_with_clock(
                 PayloadAdmission::NextBatch => {
                     // This item CAN fit a fresh batch. Do not consume its
                     // cursor or lane priority before it has been attempted.
-                    report.budget_exhausted = true;
+                    let leftover = std::iter::once(lane)
+                        .chain(selected.map(|(_, lane)| lane))
+                        .chain(retries.map(|(_, lane)| lane));
+                    report.budget_exhausted = leftover_needs_catch_up(cursor, &report, leftover);
                     break;
                 }
                 PayloadAdmission::Fits => {
@@ -1506,7 +1719,7 @@ fn reconcile_message_batch_with_clock(
                         // proof, so even unchanged failed mail must retain the
                         // original guarded verification. The optimistic path
                         // is only an observation for ordinary maintenance.
-                        ticket.is_some(),
+                        ticket.is_none().then_some(&directories),
                     );
                     if result.is_ok() {
                         durability::confirm_repaired(
@@ -1593,21 +1806,61 @@ fn reconcile_message_batch_with_clock(
 /// tree, then check that those exact objects remain in HEAD and on disk. Git
 /// staging or working-tree files alone cannot authorize deleting the DB source.
 /// `None` means the complete bundle fits a fresh pass but not its remaining budget.
+#[cfg(test)]
 fn verify_retention_archive(
     archive: &ProjectArchive,
     prepared: &PreparedMessage,
     admitted_bytes: &mut usize,
 ) -> Result<Option<usize>, String> {
+    verify_retention_candidate(archive, prepared, admitted_bytes, None)
+}
+
+fn verify_retention_candidate(
+    archive: &ProjectArchive,
+    prepared: &PreparedMessage,
+    admitted_bytes: &mut usize,
+    control: Option<RepairControl<'_>>,
+) -> Result<Option<usize>, String> {
     let committed = CommittedMessages::open(archive)?;
-    verify_retention_archive_at(archive, prepared, admitted_bytes, &committed, None)
+    let mut required_index_entries = Vec::new();
+    let Some(bytes) = verify_retention_archive_at(
+        archive,
+        prepared,
+        admitted_bytes,
+        &committed,
+        control,
+        Some(&mut required_index_entries),
+    )?
+    else {
+        return Ok(None);
+    };
+    // Retention relinquishes the live source. Even when all expected bytes
+    // match on disk and in HEAD, a replacement inbox, outbox or attachment
+    // may still be staged for the next commit. Check all required objects
+    // in the same bounded index snapshot as the canonical identity.
+    if !committed.same_head(archive)?
+        || !canonical_identity_matches(
+            archive,
+            prepared,
+            &committed,
+            control,
+            &required_index_entries,
+        )
+        .map_err(|error| error.detail)?
+        || !committed.same_head(archive)?
+    {
+        return Err("retention canonical identity changed during verification".into());
+    }
+    Ok(Some(bytes))
 }
 
 fn verify_retention_archive_at(
     archive: &ProjectArchive,
     prepared: &PreparedMessage,
     admitted_bytes: &mut usize,
-    committed: &CommittedMessages,
+    committed: &CommittedMessages<'_>,
     control: Option<RepairControl<'_>>,
+    mut required_index_entries: Option<&mut Vec<(String, git2::Oid)>>,
 ) -> Result<Option<usize>, String> {
     super::checkpoint(control).map_err(|error| error.to_string())?;
     let paths = crate::message_paths_for_bundle(
@@ -1695,7 +1948,7 @@ fn verify_retention_archive_at(
             return Err("retention attachment differs from its committed authority".into());
         }
     }
-    let current = CommittedMessages::open(archive)?;
+    let current = CommittedMessages::open_with(archive, committed.directories)?;
     for (path, oid) in expected {
         super::checkpoint(control).map_err(|error| error.to_string())?;
         if current.file_identity(archive, path)?.0 != oid {
@@ -1708,9 +1961,15 @@ fn verify_retention_archive_at(
         if git2::Oid::hash_object_ext(git2::ObjectType::Blob, blob.content(), oid.object_format())
             .map_err(|error| error.to_string())?
             != oid
-            || super::artifact_missing(path, blob.content()).map_err(|error| error.to_string())?
+            || super::artifact_missing(path, blob.content(), control)
+                .map_err(|error| error.to_string())?
         {
             return Err("retention requires intact committed and on-disk archive copies".into());
+        }
+        if let Some(entries) = required_index_entries.as_deref_mut() {
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)
+                .map_err(|error| error.to_string())?;
+            entries.push((relative, oid));
         }
     }
     Ok(Some(bundle_bytes))
@@ -1760,9 +2019,14 @@ fn prune_retention_candidate(
                 if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
                     return Ok(PruneAttempt::Interrupted);
                 }
-                if verify_retention_archive(&archive, &prepared, &mut report.archive_bytes)
-                    .map_err(super::invalid)?
-                    .is_none()
+                if verify_retention_candidate(
+                    &archive,
+                    &prepared,
+                    &mut report.archive_bytes,
+                    Some(control),
+                )
+                .map_err(super::invalid)?
+                .is_none()
                 {
                     return Ok(PruneAttempt::NextBatch);
                 }
@@ -1905,6 +2169,24 @@ mod tests {
     std::thread_local! {
         static DISCOVERY_READ_FAULT: std::cell::Cell<Option<(usize, bool)>> =
             const { std::cell::Cell::new(None) };
+        pub(super) static BATCH_TURN: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(MAX_BATCH_TURN) };
+    }
+
+    /// The tests here count messages, so no pass may end early because one
+    /// repair takes longer than a turn on the disk they run on. Tests of the
+    /// turn itself bring their own clock or work through the original.
+    fn reconcile_message_batch(
+        cx: &Cx,
+        pool: &DbPool,
+        config: &Config,
+        cursor: &mut ReconcileCursor,
+        stop: &AtomicBool,
+    ) -> Result<ReconcileReport, String> {
+        BATCH_TURN.set(Duration::MAX);
+        let report = super::reconcile_message_batch(cx, pool, config, cursor, stop);
+        BATCH_TURN.set(MAX_BATCH_TURN);
+        report
     }
 
     // Fail one chosen SQL boundary on the owning test thread. Real queries,
@@ -2290,7 +2572,7 @@ mod tests {
                 cx: &cx,
                 stop: &stop,
             }),
-            true,
+            None,
         );
         let initialized = temp.path().join(".git").exists();
         let unchanged_epoch = crate::archive_mutation_epoch() == epoch;
@@ -2406,7 +2688,7 @@ mod tests {
                     cx: &cx,
                     stop: &stop,
                 }),
-                true,
+                None,
             );
             drop(observer);
             // Release and reap even if an older implementation refused before
@@ -2622,6 +2904,77 @@ mod tests {
     }
 
     #[test]
+    fn surviving_copy_reads_share_a_byte_budget_across_disk_and_git() {
+        let (_temp, _config, original, archive) = git_fixture();
+        let paths = crate::message_paths_for_bundle(
+            &archive,
+            &original.message,
+            &original.sender,
+            &original.recipients,
+        )
+        .unwrap()
+        .0;
+        let inbox = crate::redact_message_bcc_for_inbox(&original.message);
+        let content = crate::render_message_bundle_content(&inbox, &original.body).unwrap();
+        commit_survivors(
+            &archive,
+            &[(paths.inbox[0].as_path(), &inbox)],
+            &original.body,
+        );
+        let committed = CommittedMessages::open(&archive).unwrap();
+        let disk = &paths.inbox[1];
+        crate::ensure_parent_dir(disk).unwrap();
+        std::fs::write(disk, content.as_bytes()).unwrap();
+
+        let mut remaining = content.len() * 2 - 1;
+        assert_eq!(
+            read_surviving_message_bounded(disk, &mut remaining)
+                .unwrap()
+                .unwrap()
+                .0,
+            inbox
+        );
+        assert_eq!(remaining, content.len() - 1);
+        assert!(
+            committed
+                .read_bounded(&archive, &paths.inbox[0], &mut remaining)
+                .unwrap_err()
+                .contains("byte bound")
+        );
+        assert_eq!(remaining, content.len() - 1);
+        assert!(read_surviving_message_bounded(disk, &mut remaining).is_err());
+
+        let mut remaining = content.len() * 2;
+        assert_eq!(
+            committed
+                .read_bounded(&archive, &paths.inbox[0], &mut remaining)
+                .unwrap()
+                .unwrap()
+                .0,
+            inbox
+        );
+        assert_eq!(
+            read_surviving_message_bounded(disk, &mut remaining)
+                .unwrap()
+                .unwrap()
+                .0,
+            inbox
+        );
+        assert_eq!(remaining, 0);
+        assert!(
+            read_surviving_message_bounded(&paths.canonical, &mut remaining)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            committed
+                .read_bounded(&archive, &paths.canonical, &mut remaining)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn committed_message_snapshot_does_not_follow_head_advancement() {
         let (_temp, _config, original, archive) = git_fixture();
         let paths = crate::message_paths_for_bundle(
@@ -2687,6 +3040,46 @@ mod tests {
             payload_admission(MAX_BATCH_PAYLOAD_BYTES - 1, 1),
             PayloadAdmission::Fits
         );
+    }
+
+    #[test]
+    fn a_page_of_old_history_jumps_to_its_ceiling() {
+        let conn = mcp_agent_mail_db::DbConn::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts INTEGER)")
+            .unwrap();
+        // Every tenth message is younger than the settlement time.
+        for id in 1..=100_i64 {
+            let created_ts = if id % 10 == 0 { 9_000 } else { 1_000 };
+            conn.execute_sync(
+                "INSERT INTO messages VALUES (?, ?)",
+                &[id.into(), created_ts.into()],
+            )
+            .unwrap();
+        }
+        let settled = [5_000_i64.into()];
+        for (after, ceiling) in [(0, 100), (0, 40), (30, 40), (0, 7), (50, 50), (0, 0)] {
+            let sql = settled_ids_sql(after, ceiling);
+            let ids: Vec<i64> = conn
+                .query_sync(&sql, &settled)
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("id").unwrap())
+                .collect();
+            let expected: Vec<i64> = (after + 1..=ceiling)
+                .rev()
+                .filter(|id| id % 10 != 0)
+                .take(usize::try_from(IDS_PER_LANE).unwrap())
+                .collect();
+            assert_eq!(ids, expected, "{after}..={ceiling}");
+        }
+        let program: Vec<String> = conn
+            .query_sync(&format!("EXPLAIN {}", settled_ids_sql(0, 40)), &settled)
+            .unwrap()
+            .iter()
+            .map(|row| row.get_as(1).unwrap())
+            .collect();
+        assert!(program.iter().any(|op| op == "SeekLE"), "{program:?}");
+        assert!(!program.iter().any(|op| op == "Last"), "{program:?}");
     }
 
     #[test]
@@ -3260,6 +3653,71 @@ mod tests {
         });
     }
 
+    // Leave the verified blob in HEAD and on disk; only Git's index disagrees.
+    fn stage_retention_conflict(archive: &ProjectArchive, path: &std::path::Path) {
+        let original = std::fs::read(path).unwrap();
+        let mut conflicting = original.clone();
+        conflicting.extend_from_slice(b"\ndifferent staged contents");
+        std::fs::write(path, conflicting).unwrap();
+        stage_worktree_copy(archive, path);
+        std::fs::write(path, original).unwrap();
+    }
+
+    fn stage_worktree_copy(archive: &ProjectArchive, path: &std::path::Path) {
+        let repo = git2::Repository::open(&archive.repo_root).unwrap();
+        let relative = crate::rel_path_cached(&archive.canonical_repo_root, path).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new(&relative)).unwrap();
+        index.write().unwrap();
+    }
+
+    #[test]
+    fn retention_preserves_db_source_while_conflicting_canonical_payload_is_staged() {
+        retention_fixture(2, |cx, pool, config| {
+            let prepared = prepare_message(cx, pool, 901).unwrap();
+            reconcile_prepared(config, &prepared).unwrap();
+            reconcile_prepared(config, &prepare_message(cx, pool, 902).unwrap()).unwrap();
+            crate::flush_async_commits();
+
+            let archive = crate::open_archive(config, "project").unwrap().unwrap();
+            let paths = crate::message_paths_for_bundle(
+                &archive,
+                &prepared.message,
+                &prepared.sender,
+                &prepared.recipients,
+            )
+            .unwrap()
+            .0;
+            let repo = git2::Repository::open(&archive.repo_root).unwrap();
+            let mut cursor = ArchivePruneCursor::default();
+            let stop = AtomicBool::new(false);
+            for (i, path) in [&paths.canonical, &paths.outbox]
+                .into_iter()
+                .chain(&paths.inbox)
+                .enumerate()
+            {
+                let original = std::fs::read(path).unwrap();
+                stage_retention_conflict(&archive, path);
+                let staged = std::fs::read(repo.path().join("index")).unwrap();
+                let refused =
+                    prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
+                        .unwrap();
+                // The unrelated settled message remains independently prunable.
+                assert_eq!(refused.pruned.deleted_messages, u64::from(i == 0));
+                assert_eq!(refused.deferred, 1, "{}", path.display());
+                assert_eq!(retained_message_ids(cx, pool), [901]);
+                assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), staged);
+                assert_eq!(std::fs::read(path).unwrap(), original);
+                stage_worktree_copy(&archive, path);
+            }
+            let cleared =
+                prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
+                    .unwrap();
+            assert_eq!((cleared.deferred, cleared.pruned.deleted_messages), (0, 1));
+            assert!(retained_message_ids(cx, pool).is_empty());
+        });
+    }
+
     #[test]
     fn retention_preserves_source_until_referenced_attachment_is_durable() {
         use sha1::{Digest as _, Sha1};
@@ -3323,6 +3781,14 @@ mod tests {
             assert_eq!(missing.deferred, 1);
             assert_eq!(retained_message_ids(cx, pool), [901]);
             std::fs::rename(&held, &path).unwrap();
+            stage_retention_conflict(&archive, &path);
+            let staged =
+                prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
+                    .unwrap();
+            assert_eq!((staged.deferred, staged.pruned.deleted_messages), (1, 0));
+            assert_eq!(retained_message_ids(cx, pool), [901]);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            stage_worktree_copy(&archive, &path);
             let complete =
                 prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
                     .unwrap();
@@ -3520,6 +3986,74 @@ mod tests {
                 assert_eq!(receipt.get_named::<i64>("read_ts").unwrap(), 2_000_000);
                 assert_eq!(receipt.get_named::<i64>("ack_ts").unwrap(), 2_500_000);
             }
+        });
+    }
+
+    #[test]
+    fn gh383_slow_healthy_history_waits_for_the_next_poll() {
+        retention_fixture(40, |cx, pool, config| {
+            archive_fixture_range(cx, pool, config, 901..939);
+            archive_fixture_range(cx, pool, config, 940..941);
+            let stop = AtomicBool::new(false);
+            // Every message takes 300 ms, so four fit one pass and a page of 16
+            // never does.
+            let slow_pass = |cursor: &mut ReconcileCursor| {
+                let started = Instant::now();
+                let mut samples = 0;
+                let report = reconcile_message_batch_with_clock(
+                    cx,
+                    pool,
+                    config,
+                    cursor,
+                    &stop,
+                    mcp_agent_mail_db::now_micros(),
+                    || {
+                        samples += 1;
+                        started + Duration::from_millis(300) * (samples - 1)
+                    },
+                )
+                .unwrap();
+                assert_eq!((report.scanned, report.deferred), (4, 0), "{report:?}");
+                report
+            };
+            let settled = || ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(940),
+                startup_backfill_complete: true,
+                ..Default::default()
+            };
+
+            // A page that needed a repair is followed up at once.
+            let mut cursor = settled();
+            let damaged = slow_pass(&mut cursor);
+            assert_eq!((damaged.repaired, damaged.unchanged), (1, 3));
+            assert!(damaged.budget_exhausted, "{damaged:?}");
+            // Healthy history goes on from the same place, once per poll.
+            for ceiling in [932, 928] {
+                let healthy = slow_pass(&mut cursor);
+                assert_eq!(healthy.unchanged, 4);
+                assert!(!healthy.budget_exhausted, "{healthy:?}");
+                assert_eq!(cursor.backfill_ceiling, Some(ceiling));
+            }
+
+            // The first round of a process, new mail and due retries do not wait.
+            let mut startup = ReconcileCursor {
+                startup_backfill_complete: false,
+                ..settled()
+            };
+            assert!(slow_pass(&mut startup).budget_exhausted);
+            let mut new_mail = ReconcileCursor {
+                tail_after: Some(930),
+                ..settled()
+            };
+            assert!(slow_pass(&mut new_mail).budget_exhausted);
+            let mut retries = settled();
+            for id in 901..906 {
+                retries.defer_transient(id, Instant::now());
+            }
+            let retried = slow_pass(&mut retries);
+            assert_eq!(retried.retry_len, 3);
+            assert!(retried.budget_exhausted);
         });
     }
 
@@ -3754,6 +4288,39 @@ mod tests {
     }
 
     #[test]
+    fn the_startup_scan_ends_where_the_forward_scan_has_been() {
+        retention_fixture(40, |cx, pool, _config| {
+            let anchor = 2_000_000;
+            let mut cursor = ReconcileCursor::settled_before(anchor);
+            cursor.source_identity = pool.sqlite_identity_key();
+            cursor.tail_after = Some(900);
+            cursor.backfill_ceiling = Some(900);
+            let mut forward = HashSet::new();
+            let mut startup = HashSet::new();
+            for _ in 0..4 {
+                let ids = select_ids(cx, pool, &mut cursor, anchor).unwrap().ids;
+                assert!(
+                    ids.iter()
+                        .all(|(id, lane)| *lane != ScanLane::StartupTail || !forward.contains(id)),
+                    "an earlier pass has checked some of these: {ids:?}"
+                );
+                for (id, lane) in ids {
+                    match lane {
+                        ScanLane::Tail => assert!(forward.insert(id)),
+                        ScanLane::StartupTail => assert!(startup.insert(id)),
+                        ScanLane::History => {}
+                    }
+                    cursor.advance_scan(id, lane);
+                }
+            }
+            assert!(cursor.startup_tail.is_none());
+            assert_eq!(cursor.tail_after, Some(940));
+            assert_eq!(forward, (901..941).collect());
+            assert_eq!(startup, (917..941).collect());
+        });
+    }
+
+    #[test]
     fn forward_tail_lookahead_distinguishes_more_work_from_newest_and_exact_end_pages() {
         retention_fixture(32, |cx, pool, config| {
             archive_fixture_range(cx, pool, config, 901..933);
@@ -3871,6 +4438,7 @@ mod tests {
     #[test]
     fn newest_page_retains_young_lower_id_without_blocking_history_repairs() {
         retention_fixture(20, |cx, pool, config| {
+            BATCH_TURN.set(Duration::MAX);
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             conn.execute_raw("UPDATE messages SET created_ts = 2000000 WHERE id = 901")
                 .unwrap();

@@ -6,6 +6,7 @@
 //! DB row, or replaces another generation's reservation history.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -19,12 +20,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 
-use super::agent_reconcile::{Artifact, committed_artifact, head_tree, read_artifact};
-use super::{ReservationArchiveState, reservation_artifact_state};
+use super::agent_reconcile::{
+    Artifact, committed_artifact, committed_artifact_in, head_tree, read_artifact,
+};
+use super::{CommittedDirectories, ReservationArchiveState, reservation_artifact_state};
 use crate::{ProjectArchive, StorageError};
 
+mod durability;
 mod repair_lock;
 mod retry;
+
+pub(in crate::recovery) use self::retry::HistoryPace;
 
 const IDS_PER_BATCH: i64 = 32;
 const MAX_REPAIRS_PER_BATCH: usize = 4;
@@ -57,6 +63,7 @@ pub struct ReservationReconcileCursor {
     priority: ScanPosition,
     history: ScanPosition,
     retries: retry::RetryQueue,
+    pace: HistoryPace,
 }
 
 impl ReservationReconcileCursor {
@@ -83,6 +90,9 @@ struct ScanPosition {
 pub struct ReservationReconcileReport {
     pub scanned: usize,
     pub unchanged: usize,
+    /// Subset of `unchanged` verified as current terminal releases under
+    /// the publication fence. Active and missing rows do not enter the fence.
+    pub verified_releases: usize,
     /// Publication attempts, including writes followed by a failed Git commit.
     pub attempted: usize,
     pub repaired: usize,
@@ -91,6 +101,9 @@ pub struct ReservationReconcileReport {
     pub deferred_transient: usize,
     /// Pending IDs, including those whose per-ID cooldown has not elapsed.
     pub retry_len: usize,
+    /// Shared publication admission blocked the entire lane. A busy follow-up
+    /// probe can set this without scanning or deferring another reservation.
+    pub publication_fence_busy: bool,
     pub scan_advanced: bool,
     pub interrupted: bool,
     pub budget_exhausted: bool,
@@ -170,13 +183,24 @@ struct ReleaseSource {
 struct ReleaseFailure {
     detail: String,
     transient: bool,
+    publication_fence_busy: bool,
 }
 
 impl ReleaseFailure {
+    fn publication_admission(error: StorageError) -> Self {
+        // Only contention at this boundary is shared across all projects.
+        // Project locks can return the same error variant after admission.
+        Self {
+            publication_fence_busy: matches!(error, StorageError::LockContention { .. }),
+            ..Self::from(error)
+        }
+    }
+
     fn source_unavailable(error: impl std::fmt::Display) -> Self {
         Self {
             detail: source_error(error),
             transient: true,
+            publication_fence_busy: false,
         }
     }
 }
@@ -186,6 +210,7 @@ impl From<String> for ReleaseFailure {
         Self {
             detail,
             transient: false,
+            publication_fence_busy: false,
         }
     }
 }
@@ -201,6 +226,7 @@ impl From<StorageError> for ReleaseFailure {
         Self {
             transient: retry::transient(&error),
             detail: error.to_string(),
+            publication_fence_busy: false,
         }
     }
 }
@@ -332,18 +358,21 @@ fn select_ids(
         }
         // History walks a bounded primary-key window, including active rows as
         // unchanged, so a sparse release history cannot force a full table scan.
+        // The window and the limit stand in the text as numbers: beside other
+        // conditions the engine walks to a bound row number from the first row.
         let rows = discovery_query(
             conn,
-            "SELECT fr.id FROM file_reservations fr WHERE fr.id > ? AND fr.id <= ? \
-         AND (? = 0 OR (fr.expires_ts > ? AND (fr.released_ts IS NOT NULL OR EXISTS \
-             (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)))) \
-         ORDER BY fr.id LIMIT ?",
+            &format!(
+                "SELECT fr.id FROM file_reservations fr WHERE fr.id > {} AND fr.id <= {} \
+                 AND (? = 0 OR (fr.expires_ts > ? AND (fr.released_ts IS NOT NULL OR EXISTS \
+                 (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)))) \
+                 ORDER BY fr.id LIMIT {limit}",
+                selected.after,
+                selected.ceiling.unwrap_or(0),
+            ),
             &[
-                selected.after.into(),
-                selected.ceiling.unwrap_or(0).into(),
                 i64::from(unexpired_only).into(),
-                mcp_agent_mail_db::now_micros().into(),
-                limit.into(),
+                pool.mailbox_now_micros().map_err(source_error)?.into(),
             ],
         )?;
         if rows.is_empty() {
@@ -559,22 +588,21 @@ fn belongs(source: &ReleaseSource, artifact: &Artifact) -> bool {
             .is_none_or(|generation| Some(generation) == source.generation.as_deref())
 }
 
-/// The one real project path recorded by any surviving copy of this release.
-/// Every file the repair writes takes it, so a newly created file cannot carry
-/// `/<slug>` beside a sibling that names the real project.
+/// Find the real project path in any surviving copy of this release.
 fn surviving_project_path(
     archive: &ProjectArchive,
     repo: &Repository,
     tree: Option<&git2::Tree<'_>>,
     source: &ReleaseSource,
     paths: &[(PathBuf, bool)],
+    verification: &PassVerification,
 ) -> crate::Result<Option<String>> {
     let mut found: Option<String> = None;
     for (path, _) in paths {
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)?;
         let copies = [
             read_artifact(path)?,
-            committed_artifact(repo, tree, &relative)?,
+            verification.committed(repo, tree, &relative)?,
         ];
         for artifact in copies.iter().flatten() {
             let Some(project) = archived_project(source, &artifact.value) else {
@@ -602,6 +630,17 @@ struct Target {
     committed_matches: bool,
 }
 
+enum PreparedTarget {
+    AbsentAlias,
+    PreservedAlias,
+    Ready(Target),
+}
+
+struct PreparedReleaseTargets {
+    targets: Vec<Target>,
+    preserved_alias: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_target(
     archive: &ProjectArchive,
@@ -612,31 +651,40 @@ fn prepare_target(
     optional: bool,
     project: Option<&str>,
     archive_state: &mut ReservationArchiveState,
-) -> crate::Result<Option<Target>> {
+    verification: &PassVerification,
+) -> crate::Result<PreparedTarget> {
     let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
     let working = read_artifact(&path)?;
     if !optional {
         archive_state.working = reservation_artifact_state(working.as_ref().map(|a| &a.value));
     }
-    let committed = committed_artifact(repo, tree, &relative)?;
+    let committed = verification.committed(repo, tree, &relative)?;
     if !optional {
         archive_state.committed = reservation_artifact_state(committed.as_ref().map(|a| &a.value));
     }
     if optional && working.is_none() && committed.is_none() {
-        return Ok(None);
+        return Ok(PreparedTarget::AbsentAlias);
     }
+    let belongs = |artifact: &Artifact| {
+        artifact.value["id"] == source.artifact["id"]
+            && artifact
+                .value
+                .get("db_generation")
+                .and_then(Value::as_str)
+                .is_none_or(|generation| Some(generation) == source.generation.as_deref())
+    };
     if optional
         && working
             .as_ref()
             .or(committed.as_ref())
-            .is_some_and(|artifact| !belongs(source, artifact))
+            .is_some_and(|artifact| !belongs(artifact))
     {
-        return Ok(None);
+        return Ok(PreparedTarget::PreservedAlias);
     }
     // The digest is reused by later leases. Its working copy, when present,
     // decides current ownership; a previous lease's committed digest remains
     // history and is not merged into this lease's release record.
-    let committed = committed.filter(|artifact| !optional || belongs(source, artifact));
+    let committed = committed.filter(|artifact| !optional || belongs(artifact));
     for artifact in [working.as_ref(), committed.as_ref()].into_iter().flatten() {
         validate_artifact(source, &artifact.value)?;
     }
@@ -683,7 +731,6 @@ fn prepare_target(
     }
     // Preserve unknown fields while restoring the DB-authored release record.
     object.extend(source.artifact.as_object().expect("source object").clone());
-    // Restoring the row must not replace a real archived path with `/<slug>`.
     if let Some(project) = project {
         object.insert("project".to_owned(), project.into());
     }
@@ -699,7 +746,7 @@ fn prepare_target(
     let committed_matches = committed
         .as_ref()
         .is_some_and(|artifact| artifact.bytes == bytes);
-    Ok(Some(Target {
+    Ok(PreparedTarget::Ready(Target {
         path,
         relative,
         working,
@@ -714,14 +761,437 @@ enum ReleaseTargets {
     WithOwnedAliases,
 }
 
+/// Publication and durability confirmation share the same ownership rules.
+/// A missing alias has no blocker in either copy. A reused alias is preserved,
+/// but cannot discharge the failed release without separate ownership proof.
+fn prepare_release_targets(
+    archive: &ProjectArchive,
+    repo: &Repository,
+    tree: Option<&git2::Tree<'_>>,
+    original: &ReleaseSource,
+    selection: ReleaseTargets,
+    archive_state: &mut ReservationArchiveState,
+    verification: &mut PassVerification,
+) -> crate::Result<PreparedReleaseTargets> {
+    let root = crate::archive_project_root_checked(archive)?;
+    let project_path = root.join("project.json");
+    let project_rel = crate::rel_path_cached(&archive.canonical_repo_root, &project_path)?;
+    verification.verify_project(repo, tree, &project_path, &project_rel, original)?;
+    let dir = root.join("file_reservations");
+    let stable = dir.join(reservation_artifact_filename(
+        original.generation.as_deref(),
+        original.id,
+    ));
+    let mut paths = vec![(stable, false)];
+    if selection == ReleaseTargets::WithOwnedAliases {
+        let digest = hex::encode(Sha1::digest(
+            original.artifact["path_pattern"]
+                .as_str()
+                .expect("source path")
+                .as_bytes(),
+        ));
+        paths.push((dir.join(format!("{digest}.json")), true));
+        // Only the history reconciler visits reusable aliases, checking
+        // their current owner. A closeout replay never writes these paths.
+        if original.generation.is_some() {
+            paths.push((dir.join(format!("id-{}.json", original.id)), true));
+        }
+    }
+    let project = surviving_project_path(archive, repo, tree, original, &paths, verification)?;
+    let mut targets = Vec::new();
+    let mut preserved_alias = false;
+    for (path, optional) in paths {
+        match prepare_target(
+            archive,
+            repo,
+            tree,
+            original,
+            path,
+            optional,
+            project.as_deref(),
+            archive_state,
+            verification,
+        )? {
+            PreparedTarget::Ready(target) => targets.push(target),
+            PreparedTarget::AbsentAlias => {}
+            PreparedTarget::PreservedAlias => preserved_alias = true,
+        }
+    }
+    Ok(PreparedReleaseTargets {
+        targets,
+        preserved_alias,
+    })
+}
+
+enum ReleaseAdmission<'a> {
+    Immediate,
+    RetainedRetry(&'a AtomicBool),
+}
+
+/// Discovery and decoded project identity belong to one bounded batch, never
+/// to the scan cursor. Neither cached value authorizes an artifact write: the
+/// source, paths, HEAD, project bytes and target bytes are observed again under
+/// the ordinary publication locks for every reservation.
+#[derive(Default)]
+struct PassVerification {
+    reuse: bool,
+    #[cfg(unix)]
+    repository: Option<PassRepository>,
+    project: Option<VerifiedProject>,
+    directories: CommittedDirectories,
+    #[cfg(test)]
+    discoveries: usize,
+    #[cfg(test)]
+    project_decodes: usize,
+}
+
+struct VerifiedProject {
+    path: PathBuf,
+    slug: String,
+    human_key: Value,
+    working: Option<Vec<u8>>,
+    committed: Option<Vec<u8>>,
+}
+
+/// Pin directory identities rather than trusting names, mtimes or sizes. The
+/// open handles also prevent inode reuse from making a replaced repository
+/// look like the repository discovered earlier in this batch.
+#[cfg(unix)]
+struct PassRepository {
+    repository: Repository,
+    root: fs::File,
+    git_dir: fs::File,
+    owner_uid: u32,
+    config: Vec<u8>,
+    packed_refs: Option<Vec<u8>>,
+}
+
+#[cfg(unix)]
+impl PassRepository {
+    fn pin_directory(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(path)
+    }
+
+    fn same_directory(file: &fs::File, path: &Path, owner_uid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let Ok(current) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let Ok(pinned) = file.metadata() else {
+            return false;
+        };
+        current.is_dir()
+            && current.dev() == pinned.dev()
+            && current.ino() == pinned.ino()
+            && current.uid() == owner_uid
+            && pinned.uid() == owner_uid
+    }
+
+    fn capture(repository: Repository, root: &Path) -> Result<Self, Repository> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // Worktrees, gitfiles, unusual extensions and external configuration
+        // includes keep the existing fresh-open path. Only the ordinary local
+        // archive layout has a small, complete discovery witness here.
+        let git_dir = root.join(".git");
+        let capture = || {
+            if repository.is_bare()
+                || repository.path() != git_dir
+                || repository.commondir() != git_dir
+                || repository.workdir() != Some(root)
+                || git_dir.join("objects").to_str().is_none()
+                || fs::symlink_metadata(git_dir.join("commondir")).is_ok()
+            {
+                return None;
+            }
+            let pinned_root = Self::pin_directory(root).ok()?;
+            let pinned_git_dir = Self::pin_directory(&git_dir).ok()?;
+            let owner_uid = nix::unistd::geteuid().as_raw();
+            // Only intrinsic current-user ownership can be reused. Archives
+            // admitted through sudo/admin rules or safe.directory keep normal
+            // discovery, including its live ownership/configuration check.
+            if pinned_root.metadata().ok()?.uid() != owner_uid
+                || pinned_git_dir.metadata().ok()?.uid() != owner_uid
+            {
+                return None;
+            }
+            let config = read_bounded_regular_bytes(&git_dir.join("config")).ok()??;
+            let text = std::str::from_utf8(&config).ok()?.to_ascii_lowercase();
+            if text.contains("include") || text.contains("[extensions") {
+                return None;
+            }
+            Some((
+                pinned_root,
+                pinned_git_dir,
+                owner_uid,
+                config,
+                read_bounded_regular_bytes(&git_dir.join("packed-refs")).ok()?,
+            ))
+        };
+        match capture() {
+            Some((root, git_dir, owner_uid, config, packed_refs)) => Ok(Self {
+                repository,
+                root,
+                git_dir,
+                owner_uid,
+                config,
+                packed_refs,
+            }),
+            None => Err(repository),
+        }
+    }
+
+    fn matches(&self, root: &Path) -> bool {
+        let git_dir = root.join(".git");
+        nix::unistd::geteuid().as_raw() == self.owner_uid
+            && Self::same_directory(&self.root, root, self.owner_uid)
+            && Self::same_directory(&self.git_dir, &git_dir, self.owner_uid)
+            && self.repository.path() == git_dir
+            && fs::symlink_metadata(git_dir.join("commondir")).is_err_and(|error| {
+                error.kind() == std::io::ErrorKind::NotFound
+            })
+            // These are direct children of the just-checked .git directory;
+            // retain the no-follow file check without walking root ancestors
+            // twice more for every reservation.
+            && read_bounded_regular_bytes(&git_dir.join("config"))
+                .is_ok_and(|current| current.as_ref() == Some(&self.config))
+            // libgit2 caches packed references by a filesystem stamp. Exact
+            // bytes also catch in-place edits that preserve size and mtime.
+            && read_bounded_regular_bytes(&git_dir.join("packed-refs"))
+                .is_ok_and(|current| current == self.packed_refs)
+    }
+
+    fn fresh_objects(&self) -> crate::Result<(Repository, Option<Oid>)> {
+        // A Repository retains decoded objects. Reusing those objects could
+        // conceal a removed/corrupt blob while HEAD is unchanged. Use the
+        // discovered reference location but an empty object cache per row.
+        let head = match self.repository.head() {
+            Ok(head) => Some(
+                head.target()
+                    .ok_or_else(|| invalid("unresolved archive HEAD"))?,
+            ),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let objects = self.repository.commondir().join("objects");
+        // A missing alternate is silently ignored by libgit2. The primary
+        // archive object directory must still exist, including for an unborn
+        // HEAD, before any publication can be considered.
+        if !fs::metadata(&objects)?.is_dir() {
+            return Err(invalid("archive object directory is not a directory"));
+        }
+        let Some(objects) = objects.to_str() else {
+            return Err(invalid("archive object directory is not UTF-8"));
+        };
+        let odb = git2::Odb::new_ext(self.repository.object_format())?;
+        odb.add_disk_alternate(objects)?;
+        Ok((Repository::from_odb(odb)?, head))
+    }
+}
+
+impl PassVerification {
+    fn for_batch() -> Self {
+        Self {
+            reuse: true,
+            ..Self::default()
+        }
+    }
+
+    /// The reservation file in HEAD.
+    fn committed(
+        &self,
+        repo: &Repository,
+        tree: Option<&git2::Tree<'_>>,
+        relative: &str,
+    ) -> crate::Result<Option<Artifact>> {
+        if self.reuse {
+            committed_artifact_in(&self.directories, repo, tree, relative)
+        } else {
+            committed_artifact(repo, tree, relative)
+        }
+    }
+
+    fn repository(&mut self, root: &Path) -> crate::Result<(Repository, Option<Oid>)> {
+        #[cfg(unix)]
+        {
+            if self.reuse
+                && self
+                    .repository
+                    .as_ref()
+                    .is_some_and(|cached| cached.matches(root))
+            {
+                return self
+                    .repository
+                    .as_ref()
+                    .expect("matched repository")
+                    .fresh_objects();
+            }
+            self.repository = None;
+        }
+        self.project = None;
+        #[cfg(test)]
+        {
+            self.discoveries += 1;
+        }
+        let repository = Repository::open(root)?;
+        #[cfg(unix)]
+        let repository = if self.reuse {
+            match PassRepository::capture(repository, root) {
+                Ok(cached) => {
+                    let result = cached.fresh_objects();
+                    self.repository = Some(cached);
+                    return result;
+                }
+                Err(repository) => repository,
+            }
+        } else {
+            repository
+        };
+        let head = match repository.head() {
+            Ok(head) => Some(
+                head.target()
+                    .ok_or_else(|| invalid("unresolved archive HEAD"))?,
+            ),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok((repository, head))
+    }
+
+    fn verify_project(
+        &mut self,
+        repo: &Repository,
+        tree: Option<&git2::Tree<'_>>,
+        path: &Path,
+        relative: &str,
+        source: &ReleaseSource,
+    ) -> crate::Result<()> {
+        let working = read_verification_bytes(path)?;
+        let committed = committed_verification_bytes(repo, tree, relative)?;
+        if self.project.as_ref().is_some_and(|cached| {
+            cached.path == path
+                && cached.slug == source.project_slug
+                && cached.human_key == source.artifact["project"]
+                && cached.working == working
+                && cached.committed == committed
+        }) {
+            return Ok(());
+        }
+        self.project = None;
+        #[cfg(test)]
+        {
+            self.project_decodes += 1;
+        }
+        for bytes in [working.as_ref(), committed.as_ref()].into_iter().flatten() {
+            let metadata: Value = serde_json::from_slice(bytes)?;
+            if !metadata.is_object()
+                || metadata["slug"] != source.project_slug
+                || metadata["human_key"] != source.artifact["project"]
+            {
+                return Err(invalid(
+                    "archived project identity conflicts with reservation source; preserved",
+                ));
+            }
+        }
+        if self.reuse {
+            self.project = Some(VerifiedProject {
+                path: path.to_path_buf(),
+                slug: source.project_slug.clone(),
+                human_key: source.artifact["project"].clone(),
+                working,
+                committed,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn read_verification_bytes(path: &Path) -> crate::Result<Option<Vec<u8>>> {
+    if crate::path_existing_prefix_has_symlink(path)? {
+        return Err(invalid("reservation verification path contains a symlink"));
+    }
+    read_bounded_regular_bytes(path)
+}
+
+fn read_bounded_regular_bytes(path: &Path) -> crate::Result<Option<Vec<u8>>> {
+    let file = match mcp_agent_mail_core::disk::open_regular_file_no_follow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_ARTIFACT_BYTES as u64 {
+        return Err(invalid(
+            "reservation verification file exceeds the byte bound",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ARTIFACT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(invalid(
+            "reservation verification file exceeds the byte bound",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn committed_verification_bytes(
+    repo: &Repository,
+    tree: Option<&git2::Tree<'_>>,
+    path: &str,
+) -> crate::Result<Option<Vec<u8>>> {
+    let Some(tree) = tree else { return Ok(None) };
+    let entry = match tree.get_path(Path::new(path)) {
+        Ok(entry) => entry,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if entry.kind() != Some(ObjectType::Blob) || !matches!(entry.filemode(), 0o100644 | 0o100755) {
+        return Err(invalid("committed project metadata is not a regular file"));
+    }
+    let (size, kind) = repo.odb()?.read_header(entry.id())?;
+    if kind != ObjectType::Blob || size > MAX_ARTIFACT_BYTES {
+        return Err(invalid("committed project metadata exceeds the byte bound"));
+    }
+    let bytes = repo.find_blob(entry.id())?.content().to_vec();
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(invalid("committed project metadata exceeds the byte bound"));
+    }
+    Ok(Some(bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn publish_release(
     cx: &Cx,
     pool: &DbPool,
     config: &Config,
     original: &ReleaseSource,
     targets: ReleaseTargets,
+    admission: ReleaseAdmission<'_>,
     attempted: &mut bool,
     archive_state: &mut ReservationArchiveState,
+    verification: &mut PassVerification,
 ) -> Result<bool, ReleaseFailure> {
     // Pool checkout may wait for capacity or connection validation. Never
     // retain the global archive fence while waiting: a current borrower may
@@ -733,10 +1203,40 @@ fn publish_release(
     let mut conn = Some(conn);
     // Keep typed admission failures until the scheduler has distinguished
     // retryable contention from conflicting source/archive evidence.
-    let mutation = repair_lock::try_begin_at(cx, &config.storage_root)?;
-    let archive = crate::ensure_archive(config, &original.project_slug)?;
+    let fence = match admission {
+        ReleaseAdmission::Immediate => repair_lock::try_admit(cx),
+        // Only retained debt requests a cooperative turn. Ordinary discovery
+        // and request-path closeout still refuse a busy fence immediately.
+        // Preserve checkout-before-fence ordering; this source connection is
+        // retained for at most the bounded admission wait, never an unbounded
+        // fence lock. The live release is reread after admission below.
+        ReleaseAdmission::RetainedRetry(stop) => {
+            repair_lock::admit_retry(|| stop.load(Ordering::Acquire) || cx.checkpoint().is_err())
+        }
+    }
+    .map_err(ReleaseFailure::publication_admission)?;
+    // A verified release must not look like a physical mutation to readers
+    // of the archive epoch. Retain exclusion continuously, but stamp the two
+    // epoch edges only for cold setup or an actual publication. The prepared
+    // open never creates paths, even if the project moved under us.
+    let mut verification_fence = Some(fence);
+    let mut mutation = None;
+    let mut begin_mutation = || -> crate::Result<()> {
+        if let Some(held) = verification_fence.take() {
+            mutation = Some(held.begin(&config.storage_root)?);
+        }
+        Ok(())
+    };
+    let archive = match crate::open_prepared_reservation_archive(config, &original.project_slug) {
+        Ok(archive) => archive,
+        Err(StorageError::LockContention { .. }) => {
+            begin_mutation()?;
+            crate::ensure_archive(config, &original.project_slug)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut source_transient = false;
-    let result = repair_lock::with_repair_lock(cx, &archive, || {
+    let result = repair_lock::with_release_verification_lock(cx, &archive, || {
         // A source captured before checkout or lock admission is not enough:
         // re-read the current generation and release under the archive locks.
         let source = read_source_connection(
@@ -752,63 +1252,21 @@ fn publish_release(
                 "reservation source/generation changed before publication; deferred",
             ));
         }
-        let root = crate::archive_project_root_checked(&archive)?;
         let repo_root = crate::archive_repo_root_checked(&archive)?;
-        let repo = Repository::open(repo_root)?;
-        let tree = head_tree(&repo)?;
-        let project_path = root.join("project.json");
-        let project_rel = crate::rel_path_cached(&archive.canonical_repo_root, &project_path)?;
-        for metadata in [
-            read_artifact(&project_path)?,
-            committed_artifact(&repo, tree.as_ref(), &project_rel)?,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if metadata.value["slug"] != original.project_slug
-                || metadata.value["human_key"] != original.artifact["project"]
-            {
-                return Err(invalid(
-                    "archived project identity conflicts with reservation source; preserved",
-                ));
-            }
-        }
-        let dir = root.join("file_reservations");
-        let stable = dir.join(reservation_artifact_filename(
-            original.generation.as_deref(),
-            original.id,
-        ));
-        let mut paths = vec![(stable, false)];
-        if targets == ReleaseTargets::WithOwnedAliases {
-            let digest = hex::encode(Sha1::digest(
-                original.artifact["path_pattern"]
-                    .as_str()
-                    .expect("source path")
-                    .as_bytes(),
-            ));
-            paths.push((dir.join(format!("{digest}.json")), true));
-            // Only the history reconciler visits reusable aliases, checking
-            // their current owner. A closeout replay never writes these paths.
-            if original.generation.is_some() {
-                paths.push((dir.join(format!("id-{}.json", original.id)), true));
-            }
-        }
-        let project = surviving_project_path(&archive, &repo, tree.as_ref(), original, &paths)?;
-        let mut targets = Vec::new();
-        for (path, optional) in paths {
-            if let Some(target) = prepare_target(
-                &archive,
-                &repo,
-                tree.as_ref(),
-                original,
-                path,
-                optional,
-                project.as_deref(),
-                archive_state,
-            )? {
-                targets.push(target);
-            }
-        }
+        let (repo, head) = verification.repository(repo_root)?;
+        let tree = head
+            .map(|head| repo.find_object(head, None)?.peel_to_tree())
+            .transpose()?;
+        let targets = prepare_release_targets(
+            &archive,
+            &repo,
+            tree.as_ref(),
+            original,
+            targets,
+            archive_state,
+            verification,
+        )?
+        .targets;
         if targets.iter().all(|target| {
             target.committed_matches
                 && target
@@ -849,6 +1307,9 @@ fn publish_release(
                 ));
             }
         }
+        // Transfer the already-held fence to the native mutation guard. Never
+        // unlock, reacquire, or wait for a publisher while holding the project.
+        begin_mutation()?;
         *attempted = true;
         for target in &targets {
             if target
@@ -888,6 +1349,7 @@ fn publish_release(
         Ok(true)
     });
     drop(mutation);
+    drop(verification_fence);
     if source_transient {
         // Both archive locks are released before closing a failed reader.
         // Healthy readers (including source conflicts) remain reusable.
@@ -1000,8 +1462,10 @@ pub fn reconcile_released_reservation(
         config,
         &source,
         ReleaseTargets::StableOnly,
+        ReleaseAdmission::Immediate,
         &mut false,
         &mut archive_state,
+        &mut PassVerification::default(),
     );
     drop(write_activity);
     log_release_decision(&source, &archive_state, &result);
@@ -1025,9 +1489,15 @@ fn log_release_decision(
 ///
 /// A pass selects at most 32 IDs and attempts at most four publications across
 /// retained retries, unexpired releases and finite history. Retries consume at
-/// most eight selected IDs and two write attempts, leaving both scan lanes a
-/// write slot. With no retry work the original two-priority/two-history split
-/// remains. Duplicate scan IDs cannot bypass retry cooldown or publish twice.
+/// most eight selected IDs and two writes. The checkpointed maintenance owner
+/// also caps retained retries at two bounded fence admissions (50 ms each),
+/// leaving both scan lanes a write slot. With no retry work the original
+/// two-priority/two-history split remains. Duplicate scan IDs cannot bypass
+/// retry cooldown or publish twice. Retained maintenance retries register for
+/// the same cooperative execution opportunities as message repair; contention never
+/// authorizes breaking a live fence or discarding unrepaired release debt.
+/// A busy global fence ends the pass after retaining the first blocked ID.
+/// Further passes probe that fence before revisiting any ID while it is held.
 ///
 /// A bounded FIFO retains transient archive failures until reread from live
 /// source; a full queue stops fresh scan advancement rather than evicting debt.
@@ -1197,8 +1667,10 @@ mod tests {
                     &worker_config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut false,
                     &mut ReservationArchiveState::default(),
+                    &mut PassVerification::default(),
                 )
             });
             let pending = pending_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -1763,11 +2235,15 @@ mod tests {
             .unwrap();
             assert_eq!(report.repaired, 1);
             assert_eq!(report.deferred, 0);
+            assert_eq!(report.verified_releases, 0);
             let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(value["released_ts"], source.artifact["released_ts"]);
             assert_eq!(value["operator_note"], "preserve this note");
             let repo = Repository::open(&config.storage_root).unwrap();
             let head = repo.head().unwrap().target().unwrap();
+            let epoch_path = repo.path().join(crate::ARCHIVE_EPOCH_FILE_NAME);
+            let before = crate::archive_mutation_epoch();
+            let token = fs::read(&epoch_path).unwrap();
             let again = reconcile_reservation_releases(
                 cx,
                 pool,
@@ -1777,8 +2253,27 @@ mod tests {
             )
             .unwrap();
             assert_eq!(again.unchanged, 1);
+            assert_eq!(again.verified_releases, 1);
             assert_eq!(again.repaired, 0);
             assert_eq!(repo.head().unwrap().target().unwrap(), head);
+            assert_eq!(crate::archive_mutation_epoch(), before);
+            assert_eq!(fs::read(&epoch_path).unwrap(), token);
+
+            // A later pass must still promote its verification fence when
+            // the working artifact disappears underneath the same HEAD.
+            fs::rename(&path, path.with_extension("held")).unwrap();
+            let restored = reconcile_reservation_releases(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!((restored.repaired, restored.verified_releases), (1, 0));
+            assert_eq!(read_artifact(&path).unwrap().unwrap().value, value);
+            assert!(crate::archive_mutation_epoch() > before);
+            assert_ne!(fs::read(&epoch_path).unwrap(), token);
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             let rows = conn
                 .query_sync(
@@ -1795,10 +2290,9 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_project_release_keeps_the_real_archived_path() {
+    fn reconstructed_slug_path_keeps_the_real_reservation_artifact_path() {
         fixture(|cx, pool, config| {
             let source = read_source(cx, pool, 401).unwrap().unwrap();
-            assert_eq!(source.artifact["project"], "/project");
             let (path, _) = seed_artifact(config, &source, "aabb", false);
             let mut value = read_artifact(&path).unwrap().unwrap().value;
             let run = || {
@@ -1819,7 +2313,6 @@ mod tests {
             assert_eq!((report.repaired, report.deferred), (0, 1));
             assert_eq!(fs::read(&path).unwrap(), conflicting);
 
-            // "/Project" slugifies to the placeholder's slug.
             value["project"] = json!("/Project");
             fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
             let report = run();
@@ -1828,47 +2321,6 @@ mod tests {
             assert_eq!(written["project"], "/Project");
             assert_eq!(written["released_ts"], source.artifact["released_ts"]);
             assert_eq!(written["operator_note"], "preserve this note");
-            let report = run();
-            assert_eq!((report.repaired, report.deferred), (0, 0));
-
-            let digest = path.with_file_name(format!(
-                "{}.json",
-                hex::encode(Sha1::digest(
-                    source.artifact["path_pattern"].as_str().unwrap().as_bytes()
-                ))
-            ));
-            fs::rename(&path, &digest).unwrap();
-            // Drop the committed stable copy too, leaving the digest as the
-            // only evidence of the real path.
-            let repo_root = crate::ensure_archive(config, "project").unwrap().repo_root;
-            let repo = Repository::open(&repo_root).unwrap();
-            let relative = path
-                .canonicalize()
-                .unwrap_or_else(|_| path.clone())
-                .strip_prefix(repo_root.canonicalize().unwrap())
-                .unwrap()
-                .to_path_buf();
-            let mut index = repo.index().unwrap();
-            index.remove_path(&relative).unwrap();
-            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-            index.write().unwrap();
-            let parent = repo.head().unwrap().peel_to_commit().unwrap();
-            let signature = git2::Signature::now("test", "test@example.invalid").unwrap();
-            repo.commit(
-                Some("HEAD"),
-                &signature,
-                &signature,
-                "lose stable copy",
-                &tree,
-                &[&parent],
-            )
-            .unwrap();
-            let report = run();
-            assert_eq!((report.repaired, report.deferred), (1, 0));
-            assert_eq!(
-                read_artifact(&path).unwrap().unwrap().value["project"],
-                "/Project"
-            );
         });
     }
 
@@ -1889,6 +2341,7 @@ mod tests {
             .unwrap();
             assert_eq!(report.deferred, 1);
             assert_eq!(report.repaired, 0);
+            assert_eq!(report.verified_releases, 0);
             assert_eq!(fs::read(&foreign).unwrap(), foreign_bytes);
             assert_eq!(fs::read(&current).unwrap(), conflict_bytes);
             fs::rename(&current, current.with_extension("held")).unwrap();
@@ -1925,8 +2378,10 @@ mod tests {
                     config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut false,
                     &mut ReservationArchiveState::default(),
+                    &mut PassVerification::default(),
                 )
                 .unwrap_err()
                 .to_string()
@@ -2122,6 +2577,7 @@ mod tests {
             .unwrap();
             assert_eq!(first.scanned, 32);
             assert_eq!(first.unchanged, 32);
+            assert_eq!(first.verified_releases, 0);
             assert_eq!(first.repaired, 0);
             assert_eq!(cursor.history.after, 32);
             assert!(

@@ -2,7 +2,7 @@
 //!
 //! Mirrors the Python `share.py` bundle pipeline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -88,17 +88,134 @@ impl Default for BundleExportConfig {
     }
 }
 
-/// An attachment path as a published bundle may record it: relative archive
-/// paths as they are, an absolute host path as its file name only.
-fn publishable_attachment_path(path: &str) -> String {
+/// An attachment path as a published bundle may record it: an absolute host
+/// path as its file name only, and a path in the archive without the project's
+/// slug unless that is one of `slugs`, those the bundle publishes. The scrub
+/// shortens a slug that spells out the project's path.
+fn publishable_attachment_path(path: &str, slugs: &HashSet<String>) -> String {
     let as_path = Path::new(path);
     if as_path.is_absolute() {
-        as_path.file_name().map_or_else(
+        return as_path.file_name().map_or_else(
             || "attachment".to_string(),
             |name| name.to_string_lossy().into_owned(),
-        )
-    } else {
-        path.to_string()
+        );
+    }
+    if let Some((slug, in_project)) = path
+        .strip_prefix("projects/")
+        .and_then(|in_archive| in_archive.split_once('/'))
+        && !slugs.contains(slug)
+    {
+        return in_project.to_string();
+    }
+    path.to_string()
+}
+
+/// Where attachments are stored, by message id and position in its list, when
+/// the snapshot records only the path that a shared copy may show.
+pub type AttachmentSources = HashMap<(i64, usize), String>;
+
+/// The path an attachment is recorded under, which locates its file.
+fn recorded_attachment_path(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    obj.get("path")
+        .or_else(|| obj.get("original_path"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn snapshot_slugs(conn: &Conn) -> ShareResult<HashSet<String>> {
+    Ok(conn
+        .query_sync("SELECT slug FROM projects", &[])
+        .map_err(|e| ShareError::Sqlite {
+            message: format!("SELECT projects.slug failed: {e}"),
+        })?
+        .iter()
+        .filter_map(|row| row.get_named("slug").ok())
+        .collect())
+}
+
+/// Up to 500 messages with attachments, in the order of their ids.
+///
+/// The id stands in the text as a number: beside other conditions the engine
+/// walks to a bound one from the first row.
+fn messages_with_attachments(conn: &Conn, after_id: i64) -> ShareResult<Vec<sqlmodel_core::Row>> {
+    conn.query_sync(
+        &format!(
+            "SELECT id, attachments \
+             FROM messages \
+             WHERE attachments != '[]' AND attachments != '' AND id > {after_id} \
+             ORDER BY id ASC LIMIT 500"
+        ),
+        &[],
+    )
+    .map_err(|e| ShareError::Sqlite {
+        message: format!("SELECT messages failed: {e}"),
+    })
+}
+
+fn store_attachments(conn: &Conn, message_id: i64, attachments: &[Value]) -> ShareResult<()> {
+    let json = crate::encode_json(&attachments, "attachment manifest serialization failed")?;
+    conn.execute_sync(
+        "UPDATE messages SET attachments = ? WHERE id = ?",
+        &[SqlValue::Text(json), SqlValue::BigInt(message_id)],
+    )
+    .map_err(|e| ShareError::Sqlite {
+        message: format!("UPDATE attachments failed: {e}"),
+    })?;
+    Ok(())
+}
+
+/// Leave only attachment paths in the snapshot that a shared copy may show,
+/// and return those this replaced, which the bundler needs to find the files.
+///
+/// The snapshot must be scrubbed already, and still be rebuilt afterwards: then
+/// nothing rendered from it can show the old paths, and none of its pages keeps
+/// them as unused bytes.
+pub(crate) fn publish_attachment_paths(snapshot_path: &Path) -> ShareResult<AttachmentSources> {
+    let snapshot_path = crate::require_real_share_sqlite_path(snapshot_path)?;
+    let conn =
+        Conn::open_file(snapshot_path.display().to_string()).map_err(|e| ShareError::Sqlite {
+            message: format!("cannot open snapshot: {e}"),
+        })?;
+    let slugs = snapshot_slugs(&conn)?;
+    let unreadable = |e: &dyn std::fmt::Display| ShareError::Validation {
+        message: format!("message attachments cannot be published: {e}"),
+    };
+    let mut sources = AttachmentSources::new();
+    let mut last_id = i64::MIN;
+    loop {
+        let rows = messages_with_attachments(&conn, last_id)?;
+        if rows.is_empty() {
+            return Ok(sources);
+        }
+        for row in &rows {
+            last_id = row.get_named("id").map_err(|e| unreadable(&e))?;
+            let stored: String = row.get_named("attachments").map_err(|e| unreadable(&e))?;
+            let mut attachments: Vec<Value> =
+                serde_json::from_str(&stored).map_err(|e| unreadable(&e))?;
+            let known = sources.len();
+            for (index, attachment) in attachments.iter_mut().enumerate() {
+                let Some(obj) = attachment.as_object_mut() else {
+                    continue;
+                };
+                let Some(source) = recorded_attachment_path(obj) else {
+                    continue;
+                };
+                let mut replaced = false;
+                for key in ["path", "original_path"] {
+                    if let Some(Value::String(path)) = obj.get_mut(key) {
+                        let published = publishable_attachment_path(path, &slugs);
+                        replaced |= published != *path;
+                        *path = published;
+                    }
+                }
+                if replaced {
+                    sources.insert((last_id, index), source);
+                }
+            }
+            if sources.len() > known {
+                store_attachments(&conn, last_id, &attachments)?;
+            }
+        }
     }
 }
 
@@ -159,6 +276,28 @@ pub fn bundle_attachments(
     detach_threshold: usize,
     allow_absolute_paths: bool,
 ) -> ShareResult<AttachmentManifest> {
+    bundle_attachments_from(
+        snapshot_path,
+        &AttachmentSources::new(),
+        output_dir,
+        storage_root,
+        inline_threshold,
+        detach_threshold,
+        allow_absolute_paths,
+    )
+}
+
+/// [`bundle_attachments`] for a snapshot whose attachment paths were shortened
+/// for publication; `sources` says where those files are.
+fn bundle_attachments_from(
+    snapshot_path: &Path,
+    sources: &AttachmentSources,
+    output_dir: &Path,
+    storage_root: &Path,
+    inline_threshold: usize,
+    detach_threshold: usize,
+    allow_absolute_paths: bool,
+) -> ShareResult<AttachmentManifest> {
     use base64::Engine;
 
     let snapshot_path = crate::require_real_share_sqlite_path(snapshot_path)?;
@@ -174,6 +313,7 @@ pub fn bundle_attachments(
             message: format!("messages table not accessible: {e}"),
         })?;
 
+    let published_slugs = snapshot_slugs(&conn)?;
     let attachments_dir = output_dir.join("attachments");
     let mut stats = AttachmentStats {
         inline: 0,
@@ -189,18 +329,7 @@ pub fn bundle_attachments(
 
     let mut last_id = 0i64;
     loop {
-        let rows = conn
-            .query_sync(
-                "SELECT id, attachments \
-                 FROM messages \
-                 WHERE attachments != '[]' AND attachments != '' AND id > ? \
-                 ORDER BY id ASC LIMIT 500",
-                &[SqlValue::BigInt(last_id)],
-            )
-            .map_err(|e| ShareError::Sqlite {
-                message: format!("SELECT messages failed: {e}"),
-            })?;
-
+        let rows = messages_with_attachments(&conn, last_id)?;
         if rows.is_empty() {
             break;
         }
@@ -216,17 +345,16 @@ pub fn bundle_attachments(
             };
 
             let mut updated = false;
-            for att in &mut attachments {
+            for (index, att) in attachments.iter_mut().enumerate() {
                 let Some(obj) = att.as_object_mut() else {
                     continue;
                 };
 
                 // Try to resolve the source file path
-                let original_path = obj
-                    .get("path")
-                    .or_else(|| obj.get("original_path"))
-                    .and_then(|v| v.as_str())
-                    .map(std::string::ToString::to_string);
+                let original_path = sources
+                    .get(&(msg_id, index))
+                    .cloned()
+                    .or_else(|| recorded_attachment_path(obj));
 
                 let Some(orig_path_str) = &original_path else {
                     continue;
@@ -235,7 +363,9 @@ pub fn bundle_attachments(
                 // (allowed with ALLOW_ABSOLUTE_ATTACHMENT_PATHS) would publish
                 // the host's directory layout, so only its file name is kept.
                 // `orig_path_str` still locates the file.
-                let published_path = original_path.as_deref().map(publishable_attachment_path);
+                let published_path = original_path
+                    .as_deref()
+                    .map(|path| publishable_attachment_path(path, &published_slugs));
 
                 let media_type = obj
                     .get("media_type")
@@ -392,15 +522,7 @@ pub fn bundle_attachments(
 
             // Write back updated attachments
             if updated {
-                let new_json =
-                    crate::encode_json(&attachments, "attachment manifest serialization failed")?;
-                conn.execute_sync(
-                    "UPDATE messages SET attachments = ? WHERE id = ?",
-                    &[SqlValue::Text(new_json), SqlValue::BigInt(msg_id)],
-                )
-                .map_err(|e| ShareError::Sqlite {
-                    message: format!("UPDATE attachments failed: {e}"),
-                })?;
+                store_attachments(&conn, msg_id, &attachments)?;
                 attachments_rewritten = true;
             }
         }
@@ -664,8 +786,9 @@ pub fn export_bundle_from_snapshot_context(
             config.detach_attachment_threshold,
         );
 
-        let attachment_manifest = bundle_attachments(
+        let attachment_manifest = bundle_attachments_from(
             &context.snapshot_path,
+            &context.attachment_sources,
             staged_output_dir,
             storage_root,
             config.inline_attachment_threshold,
@@ -806,20 +929,6 @@ pub fn package_directory_as_zip(source_dir: &Path, destination: &Path) -> ShareR
     }
     entries.sort();
 
-    let staging_parent = dest.parent().unwrap_or(&source);
-    let staging_dir = tempfile::Builder::new()
-        .prefix(".bundle-zip.")
-        .tempdir_in(staging_parent)?;
-    let staged_zip_name = dest
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("bundle.zip"));
-    let staged_zip_path = staging_dir.path().join(staged_zip_name);
-
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_zip_path)?;
-    let mut zip = zip::ZipWriter::new(file);
     let fixed_time = DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
         .map_err(|e| ShareError::Io(std::io::Error::other(e.to_string())))?;
     let options = SimpleFileOptions::default()
@@ -827,37 +936,50 @@ pub fn package_directory_as_zip(source_dir: &Path, destination: &Path) -> ShareR
         .compression_level(Some(9))
         .last_modified_time(fixed_time);
 
-    for relative_path in &entries {
-        let full_path = source.join(relative_path);
-        let resolved = full_path.canonicalize().map_err(|e| {
-            ShareError::Io(std::io::Error::other(format!(
-                "Failed to canonicalize ZIP source path {}: {e}",
-                full_path.display()
-            )))
-        })?;
-        if !resolved.starts_with(&source) {
-            return Err(ShareError::Io(std::io::Error::other(format!(
-                "Refusing to include path outside ZIP source: {relative_path}"
-            ))));
+    crate::publish_new_file(&dest, |file| {
+        let mut zip = zip::ZipWriter::new(file);
+        for relative_path in &entries {
+            let full_path = source.join(relative_path);
+            let resolved = full_path.canonicalize().map_err(|e| {
+                std::io::Error::other(format!(
+                    "Failed to canonicalize ZIP source path {}: {e}",
+                    full_path.display()
+                ))
+            })?;
+            if !resolved.starts_with(&source) {
+                return Err(std::io::Error::other(format!(
+                    "Refusing to include path outside ZIP source: {relative_path}"
+                )));
+            }
+            if !resolved.is_file() {
+                return Err(std::io::Error::other(format!(
+                    "Refusing to include non-file ZIP entry: {relative_path}"
+                )));
+            }
+
+            let mode = file_mode(&resolved);
+            let file_options = options.unix_permissions(mode);
+
+            zip.start_file(relative_path.clone(), file_options)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let mut f = std::fs::File::open(&resolved)?;
+            std::io::copy(&mut f, &mut zip)?;
         }
-        if !resolved.is_file() {
-            return Err(ShareError::Io(std::io::Error::other(format!(
-                "Refusing to include non-file ZIP entry: {relative_path}"
-            ))));
+
+        zip.finish()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(())
+    })
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::other(format!(
+                "Cannot overwrite existing archive {}",
+                dest.display()
+            ))
+        } else {
+            error
         }
-
-        let mode = file_mode(&resolved);
-        let file_options = options.unix_permissions(mode);
-
-        zip.start_file(relative_path.clone(), file_options)
-            .map_err(|e| ShareError::Io(std::io::Error::other(e.to_string())))?;
-        let mut f = std::fs::File::open(&resolved)?;
-        std::io::copy(&mut f, &mut zip)?;
-    }
-
-    zip.finish()
-        .map_err(|e| ShareError::Io(std::io::Error::other(e.to_string())))?;
-    std::fs::rename(&staged_zip_path, &dest)?;
+    })?;
     Ok(dest)
 }
 
@@ -1333,7 +1455,7 @@ fn write_output_bytes(output_dir: &Path, relative_path: &str, data: &[u8]) -> st
             destination.display()
         )));
     }
-    std::fs::write(destination, data)
+    crate::replace_file(&destination, |file| std::io::Write::write_all(file, data))
 }
 
 fn copy_file_into_output(
@@ -1356,7 +1478,11 @@ fn copy_file_into_output(
             destination.display()
         )));
     }
-    std::fs::copy(source, destination).map(|_| ())
+    crate::replace_file(&destination, |file| {
+        let mut source = std::fs::File::open(source)?;
+        std::io::copy(&mut source, file)?;
+        file.set_permissions(source.metadata()?.permissions())
+    })
 }
 
 fn hex_sha256(data: &[u8]) -> String {
@@ -2362,11 +2488,22 @@ mod tests {
         );
         assert!(att.contains("merger-notes.txt"), "{att}");
 
-        // Relative archive paths are recorded as they are.
-        assert_eq!(
-            publishable_attachment_path("attachments/ab/x.webp"),
-            "attachments/ab/x.webp"
-        );
+        // Archive paths are recorded as they are, unless they name a slug that
+        // the scrub has shortened.
+        let slugs = HashSet::from(["acme".to_string()]);
+        for (path, published) in [
+            ("attachments/ab/x.webp", "attachments/ab/x.webp"),
+            (
+                "projects/acme/attachments/x.webp",
+                "projects/acme/attachments/x.webp",
+            ),
+            (
+                "projects/home-alice-clients-acme/attachments/x.webp",
+                "attachments/x.webp",
+            ),
+        ] {
+            assert_eq!(publishable_attachment_path(path, &slugs), published);
+        }
     }
 
     #[test]
@@ -3537,6 +3674,7 @@ mod tests {
             },
             scrub_summary: test_scrub_summary(),
             fts_enabled: false,
+            attachment_sources: AttachmentSources::new(),
         };
 
         let err = export_bundle_from_snapshot_context(
@@ -3588,6 +3726,7 @@ mod tests {
             },
             scrub_summary: test_scrub_summary(),
             fts_enabled: false,
+            attachment_sources: AttachmentSources::new(),
         };
 
         let err = export_bundle_from_snapshot_context(

@@ -1720,6 +1720,7 @@ mod tests {
                 commit_enqueued_total: commit_drained + 5,
                 commit_drained_total: commit_drained,
                 commit_errors_total: 0,
+                commit_retired_requests_total: 0,
                 commit_sync_fallbacks_total: 0,
                 commit_pending_requests: 5,
                 commit_soft_cap: 8192,
@@ -1727,6 +1728,7 @@ mod tests {
                 commit_over_80_since_us: 0,
                 commit_queue_latency_us: make_histogram(300, 1500, 4000),
                 commit_queue_latency_recent_us: RecentHistogramSnapshot::default(),
+                commit_queue_overdue_recent_us: RecentHistogramSnapshot::default(),
 
                 needs_reindex_total: 0,
 

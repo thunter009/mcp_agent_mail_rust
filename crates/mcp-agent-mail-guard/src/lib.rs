@@ -674,7 +674,7 @@ def get_staged_files():
 # The scan is now ONE `git rev-list | git diff-tree --stdin` pipeline per
 # pushed ref, parsed as it streams, and it is bounded three ways:
 #
-#   AGENT_MAIL_GUARD_PUSH_MAX_COMMITS   commits listed per ref     (default 2000)
+#   AGENT_MAIL_GUARD_PUSH_MAX_COMMITS   unadmitted commits per ref (default 2000)
 #   AGENT_MAIL_GUARD_PUSH_MAX_PATHS     path records read per ref  (default 100000)
 #   AGENT_MAIL_GUARD_PUSH_TIMEOUT_SECS  wall clock for the scan    (default 120)
 #
@@ -767,11 +767,15 @@ def _kill_quietly(proc):
     except OSError:
         pass
 
-def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=None, strict=False):
+def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=None, strict=False,
+                       max_commits=None, max_walk=None):
     """Stream `git rev-list ... | git diff-tree --stdin` into `files`.
 
-    Returns (records, capped, timed_out). Both git processes are killed the
-    moment the record cap or the deadline is reached. A segfault-shaped exit
+    Returns (records, path_capped, timed_out, commit_capped, walk_capped).
+    Admission is checked before charging the inspection cap; every OID still
+    counts toward the separate history-walk cap. At either commit bound only
+    rev-list is stopped, so diff-tree can finish the already forwarded input.
+    Both git processes are killed at the path cap or deadline. A segfault-shaped exit
     is retried the way _run_git_with_retry() retries; any other failure of
     either process is a fail_closed() exit.
     """
@@ -789,6 +793,7 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
          "-m" if strict else "--cc", "--stdin"]
     )
     rev_list_args = _git_argv(rev_list_args)
+    filter_commits = admissions is not None or max_commits is not None or max_walk is not None
     scan_env = _guard_git_env()
     if strict:
         # Read the immutable object's real parents even if a concurrent fetch
@@ -799,16 +804,17 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
     for attempt in range(len(delays) + 1):
         left = _seconds_left(deadline)
         if left is not None and left <= 0:
-            return 0, False, True
+            return 0, False, True, False, False
         scratch = set()
         parser = _NameStatusStream(scratch, max_paths, strict)
+        commit_capped = walk_capped = False
         rev_list = subprocess.Popen(
             rev_list_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=scan_env,
         )
         try:
             diff_tree = subprocess.Popen(
-                diff_tree_args, stdin=subprocess.PIPE if admissions else rev_list.stdout,
+                diff_tree_args, stdin=subprocess.PIPE if filter_commits else rev_list.stdout,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=scan_env,
             )
         except Exception:
@@ -817,15 +823,28 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
             raise
         filter_errors = []
         filter_thread = None
-        if admissions:
+        if filter_commits:
             def _forward_unadmitted():
+                nonlocal commit_capped, walk_capped
+                walked = inspected = 0
                 try:
                     for line in rev_list.stdout:
                         oid = line.strip().decode("ascii")
                         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
                             raise ValueError("invalid commit object ID")
-                        if not admissions.admitted(oid):
-                            diff_tree.stdin.write(line)
+                        walked += 1
+                        if max_walk is not None and walked > max_walk:
+                            walk_capped = True
+                            _kill_quietly(rev_list)
+                            break
+                        if admissions is not None and admissions.admitted(oid):
+                            continue
+                        inspected += 1
+                        if max_commits is not None and inspected > max_commits:
+                            commit_capped = True
+                            _kill_quietly(rev_list)
+                            break
+                        diff_tree.stdin.write(line)
                     diff_tree.stdin.close()
                 except BaseException as exc:
                     filter_errors.append(str(exc))
@@ -883,17 +902,17 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
 
         if parser.capped:
             files.update(scratch)
-            return parser.records, True, False
-        if diff_tree_rc == 0 and rev_list_rc == 0:
+            return parser.records, True, False, commit_capped, walk_capped
+        if diff_tree_rc == 0 and (rev_list_rc == 0 or commit_capped or walk_capped):
             if filter_errors:
                 fail_closed("mcp-agent-mail: commit admission filtering failed")
             if strict and (parser._tail or parser._paths_left):
                 raise ValueError("incomplete committed-path record")
             files.update(scratch)
-            return parser.records, False, False
+            return parser.records, False, False, commit_capped, walk_capped
         if expired.is_set():
             files.update(scratch)
-            return parser.records, False, True
+            return parser.records, False, True, commit_capped, walk_capped
         if (_is_segfault_rc(diff_tree_rc) or _is_segfault_rc(rev_list_rc)) and attempt < len(delays):
             sleep_s = delays[attempt] * _random.uniform(0.75, 1.25)
             sys.stderr.write(
@@ -911,7 +930,7 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
             "mcp-agent-mail: guard failed to inspect pushed commit paths: "
             + (diff_tree_err or "git diff-tree exited with status %d" % diff_tree_rc)
         )
-    return 0, False, False  # unreachable: the loop returns or exits
+    return 0, False, False, False, False  # unreachable: the loop returns or exits
 
 def get_push_files(admissions=None):
     """Get (paths, unchecked) for the push (for pre-push).
@@ -922,6 +941,9 @@ def get_push_files(admissions=None):
     files = set()
     unchecked = []
     max_commits = push_scan_bound(PUSH_MAX_COMMITS_ENV, PUSH_MAX_COMMITS_DEFAULT)
+    # Valid receipts do not consume the inspection allowance, but a history
+    # made entirely of admitted commits must still have a finite walk budget.
+    max_walk = None if max_commits is None else max(10 * max_commits, 20000)
     max_paths = push_scan_bound(PUSH_MAX_PATHS_ENV, PUSH_MAX_PATHS_DEFAULT)
     timeout = push_scan_bound(PUSH_TIMEOUT_ENV, PUSH_TIMEOUT_SECS_DEFAULT)
     deadline = None if timeout is None else _time.monotonic() + timeout
@@ -953,39 +975,27 @@ def get_push_files(admissions=None):
                 rev_args = ["%s..%s" % (remote_sha, local_sha)]
                 what = "push %s..%s" % (remote_sha[:12], local_sha[:12])
 
-            # Bound 1: how many commits, without walking past the cap. `-n`
-            # stops the walk itself, so this is cheap on any history size.
-            count_args = ["git", "rev-list", "--count"]
-            if max_commits is not None:
-                count_args += ["-n", str(max_commits + 1)]  # stops the walk right past the cap
-            res = _run_git_with_retry(
-                count_args + rev_args,
-                capture_output=True, text=True, timeout=_seconds_left(deadline),
+            # Probe one extra OID to distinguish a completed walk from a
+            # truncated one, independently of how many receipts are valid.
+            list_args = ["git", "rev-list"]
+            if max_walk is not None:
+                list_args += ["-n", str(max_walk + 1)]
+            records, capped, timed_out, commit_capped, walk_capped = _scan_push_commits(
+                list_args + rev_args, files, max_paths, deadline,
+                admissions=admissions, max_commits=max_commits, max_walk=max_walk,
             )
-            if res.returncode != 0:
-                detail = (res.stderr or "").strip()
-                if not detail:
-                    detail = "git rev-list exited with status %d" % res.returncode
-                fail_closed(
-                    "mcp-agent-mail: guard failed to enumerate pushed commits: " + detail
-                )
-            count = int((res.stdout or "").strip() or "0")
-            if count == 0:
-                continue
-            inspect = count
-            if max_commits is not None and count > max_commits:
-                inspect = max_commits
+            if commit_capped:
                 unchecked.append(
-                    "%s has more than %d commits; only the newest %d were inspected "
-                    "(raise %s)" % (what, max_commits, max_commits, PUSH_MAX_COMMITS_ENV)
+                    "%s has more than %d commits without valid admission; only the newest %d "
+                    "unadmitted commits were inspected (raise %s)"
+                    % (what, max_commits, max_commits, PUSH_MAX_COMMITS_ENV)
                 )
-
-            # Bounds 2 and 3: one streamed pipeline, capped on records read and
-            # on the shared deadline.
-            records, capped, timed_out = _scan_push_commits(
-                ["git", "rev-list", "-n", str(inspect)] + rev_args, files, max_paths, deadline,
-                admissions=admissions,
-            )
+            if walk_capped:
+                unchecked.append(
+                    "%s: the history walk stopped after %d commits, including admitted commits "
+                    "(raise %s; the history bound is max(10 * commit bound, 20000))"
+                    % (what, max_walk, PUSH_MAX_COMMITS_ENV)
+                )
             if capped:
                 unchecked.append(
                     "%s: the path scan stopped after %d path records (raise %s)"
@@ -1001,7 +1011,7 @@ def get_push_files(admissions=None):
         raise
     except subprocess.TimeoutExpired:
         unchecked.append(
-            "the scan ran out of its %ds budget while counting pushed commits (raise %s)"
+            "the scan ran out of its %ds budget while enumerating pushed commits (raise %s)"
             % (timeout, PUSH_TIMEOUT_ENV)
         )
     except Exception as exc:
@@ -1112,8 +1122,8 @@ class _AdmissionStore:
             if checked_binding is not None and self.binding != checked_binding:
                 raise ValueError("project/archive authority changed after commit inspection")
             # Retained handles prevent inode reuse from disguising replacement.
-            # Repeated receipt checks walk only these few directories, never
-            # the archive's reservation population once per pushed commit.
+            # A push reads each receipt relative to the retained directory
+            # and revalidates these authority paths at the scan boundary.
             for path_key, identity_key in (
                     ("repository", "repository_identity"),
                     ("project", "project_identity"),
@@ -1190,9 +1200,12 @@ class _AdmissionStore:
     def _name(self, oid):
         return self.prefix + "-" + oid + ".json"
 
-    def admitted(self, oid):
+    def admitted(self, oid, *, defer_namespace_check=False):
+        # Only a bounded push scan can defer validation. A standalone lookup
+        # must never trust a receipt after its authority has been replaced.
         try:
-            self._check_namespace()
+            if not defer_namespace_check:
+                self._check_namespace()
             raw = _read_regular(self._name(oid), ADMISSION_MAX_BYTES, self.fd, private=True)
             record = json.loads(raw)
             payload = record["payload"]
@@ -1200,7 +1213,8 @@ class _AdmissionStore:
                      and payload["complete"] is True and payload["mode"] == "block"
                      and hmac.compare_digest(record["mac"], hmac.new(
                          self.key, _json_bytes(payload), hashlib.sha256).hexdigest()))
-            self._check_namespace()
+            if not defer_namespace_check:
+                self._check_namespace()
             return valid
         except Exception:
             # Unavailable or substituted evidence never exempts the commit.
@@ -1222,6 +1236,19 @@ class _PushAdmissions:
         self.initialized = False
         self.store = None
         self.excluded = False
+        self.scanning = False
+
+    def __enter__(self):
+        self.scanning = True
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.scanning = False
+        try:
+            if exc_type is None:
+                self.verify_exclusions()
+        finally:
+            self.close()
 
     def admitted(self, oid):
         if not self.initialized:
@@ -1232,7 +1259,8 @@ class _PushAdmissions:
                 self.store = _AdmissionStore(archive_root=archive)
             except (Exception, SystemExit):
                 self.store = None
-        admitted = self.store is not None and self.store.admitted(oid)
+        admitted = self.store is not None and self.store.admitted(
+            oid, defer_namespace_check=self.scanning)
         self.excluded = self.excluded or admitted
         return admitted
 
@@ -1271,12 +1299,12 @@ def admit_committed_head():
         timeout = push_scan_bound(PUSH_TIMEOUT_ENV, PUSH_TIMEOUT_SECS_DEFAULT)
         deadline = None if timeout is None else _time.monotonic() + timeout
         files = set()
-        _, capped, expired = _scan_push_commits(
+        _, capped, expired, commit_capped, walk_capped = _scan_push_commits(
             ["git", "rev-list", "--no-walk", oid], files,
             push_scan_bound(PUSH_MAX_PATHS_ENV, PUSH_MAX_PATHS_DEFAULT), deadline,
             strict=True,
         )
-        if capped or expired:
+        if capped or expired or commit_capped or walk_capped:
             raise ValueError("the complete commit inspection exceeded its scan bound")
         reservations, archive = get_active_reservations(strict=True)
         repo = get_repo_root()
@@ -2154,12 +2182,10 @@ def main():
 
     unchecked = []
     if HOOK_NAME == "pre-push":
-        admissions = _PushAdmissions()
-        try:
+        # Every excluded commit remains provisional until the context
+        # revalidates the pinned directories, even on an all-admitted push.
+        with _PushAdmissions() as admissions:
             files_to_check, unchecked = get_push_files(admissions)
-            admissions.verify_exclusions()
-        finally:
-            admissions.close()
     else:
         files_to_check = get_staged_files()
 
@@ -2802,6 +2828,7 @@ fn check_path_conflicts(
     // Map glob index back to reservation record for conflict reporting.
     let mut builder = GlobSetBuilder::new();
     let mut active_indices: Vec<&FileReservationRecord> = Vec::with_capacity(reservations.len());
+    let mut unevaluable_reservation = None;
 
     for res in reservations {
         if res.exclusive && !res.agent_name.eq_ignore_ascii_case(self_agent) {
@@ -2818,9 +2845,13 @@ fn check_path_conflicts(
                 }
                 Err(err) => {
                     eprintln!(
-                        "[agent-mail guard] warning: invalid glob pattern '{}' in reservation by {}: {err}",
+                        "[agent-mail guard] warning: cannot evaluate glob pattern '{}' in reservation by {}: {err}; treating as a conflict",
                         res.normalized_pattern, res.agent_name
                     );
+                    // Match the installed hook's fail-closed contract. An active
+                    // foreign exclusive lease cannot become permission to edit
+                    // merely because its pattern cannot be compiled.
+                    unevaluable_reservation.get_or_insert(res);
                 }
             }
         }
@@ -2843,10 +2874,13 @@ fn check_path_conflicts(
 
         // Check if path matches any reservation pattern
         let matches = glob_set.matches(&normalized);
-        if !matches.is_empty() {
-            // Report the first match
-            let idx = matches[0];
-            let res = active_indices[idx];
+        if let Some(res) = matches
+            .first()
+            .map(|&idx| active_indices[idx])
+            .or(unevaluable_reservation)
+        {
+            // Prefer a proven match when available; otherwise preserve the
+            // identity of the lease whose scope could not be evaluated.
             conflicts.push(GuardConflict {
                 path: path.clone(),
                 pattern: res.path_pattern.clone(),
@@ -2985,7 +3019,7 @@ fn is_real_directory(path: &Path) -> bool {
 /// suppresses an active artifact. Historical active artifacts left by recovery
 /// therefore block until expiry or authoritative archive-normalize quarantine.
 fn scan_reservation_artifacts(reservations_dir: &Path) -> GuardResult<Vec<serde_json::Value>> {
-    let mut candidates = Vec::new();
+    let mut artifacts = Vec::new();
 
     let entries = std::fs::read_dir(reservations_dir)?;
     for entry in entries {
@@ -3002,18 +3036,60 @@ fn scan_reservation_artifacts(reservations_dir: &Path) -> GuardResult<Vec<serde_
         {
             continue;
         }
+        artifacts.push(path);
+    }
 
+    let threads = artifacts
+        .len()
+        .div_ceil(ARTIFACTS_PER_SCAN_THREAD)
+        .clamp(1, MAX_SCAN_THREADS);
+    let share = artifacts.len().div_ceil(threads).max(1);
+    let (own, others) = artifacts.split_at(share.min(artifacts.len()));
+    Ok(std::thread::scope(|scope| {
+        let workers: Vec<_> = others
+            .chunks(share)
+            .map(|files| {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || read_unreleased_artifacts(files));
+                (files, worker)
+            })
+            .collect();
+        let mut candidates = read_unreleased_artifacts(own);
+        for (files, worker) in workers {
+            candidates.extend(worker.map_or_else(
+                // No thread to be had: every file must still be checked.
+                |_| read_unreleased_artifacts(files),
+                |worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                },
+            ));
+        }
+        candidates
+    }))
+}
+
+/// The archive keeps every reservation ever made, and each check reads them all.
+/// When the files are not in the page cache, nearly all of that time is spent
+/// waiting for one small file after another, so a few threads help on any host.
+/// Four read 43,200 uncached files three times as fast as one; eight were no
+/// faster.
+const MAX_SCAN_THREADS: usize = 4;
+const ARTIFACTS_PER_SCAN_THREAD: usize = 512;
+
+/// The records in `files` that are not marked released.
+fn read_unreleased_artifacts(files: &[PathBuf]) -> Vec<serde_json::Value> {
+    let mut candidates = Vec::new();
+    for path in files {
         // Defend against arbitrary large files in the archive causing OOM in the pre-commit hook.
-        let metadata = entry.metadata().ok();
-        if let Some(meta) = &metadata
-            && meta.len() > 1024 * 1024
-        {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.len() > 1024 * 1024) {
             // 1MB limit for reservation JSON
             continue;
         }
 
         // Skip unreadable files and invalid JSON.
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -3027,7 +3103,7 @@ fn scan_reservation_artifacts(reservations_dir: &Path) -> GuardResult<Vec<serde_
         }
         candidates.push(val);
     }
-    Ok(candidates)
+    candidates
 }
 
 /// Read active file reservations from the archive's `file_reservations/` directory.
@@ -4819,6 +4895,63 @@ mod tests {
         }
     }
 
+    /// An older lease on the same path is over, but it can be marked released
+    /// long after the newer one was granted.
+    #[test]
+    fn an_older_release_never_covers_a_newer_grant_on_the_same_path() {
+        let td = tempfile::TempDir::new().expect("tempdir");
+        let dir = td.path().join("file_reservations");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let write = |id: i64, holder: &str, created: &str, released: Option<&str>| {
+            let lease = serde_json::json!({
+                "id": id, "db_generation": "aabb", "agent": holder,
+                "path_pattern": "main.rs", "exclusive": true, "created_ts": created,
+                "expires_ts": "2099-01-01T00:00:00Z", "released_ts": released,
+            });
+            std::fs::write(dir.join(format!("id-{id}-gaabb.json")), lease.to_string())
+                .expect("write lease");
+        };
+        let holders = || {
+            let active = read_active_reservations_from_archive(td.path(), false).expect("read");
+            check_path_conflicts(&["main.rs".to_string()], &active, "PinkStone", false)
+                .expect("check path")
+                .into_iter()
+                .map(|conflict| conflict.holder)
+                .collect::<Vec<_>>()
+        };
+
+        write(2, "GreenLake", "2026-12-20T10:00:00Z", None);
+        for older_release in ["2026-12-20T09:00:00Z", "2026-12-20T11:00:00Z"] {
+            write(1, "BlueLake", "2026-12-20T08:00:00Z", Some(older_release));
+            assert_eq!(holders(), ["GreenLake"], "{older_release}");
+        }
+        // The archive has not heard of the older release yet: both still count.
+        write(1, "BlueLake", "2026-12-20T08:00:00Z", None);
+        let active = read_active_reservations_from_archive(td.path(), false).expect("read");
+        let mut both: Vec<_> = active
+            .iter()
+            .map(|lease| lease.agent_name.as_str())
+            .collect();
+        both.sort_unstable();
+        assert_eq!(both, ["BlueLake", "GreenLake"]);
+        // A refused path names one holder.
+        assert_eq!(holders().len(), 1);
+
+        write(
+            1,
+            "BlueLake",
+            "2026-12-20T08:00:00Z",
+            Some("2026-12-20T11:00:00Z"),
+        );
+        write(
+            2,
+            "GreenLake",
+            "2026-12-20T10:00:00Z",
+            Some("2026-12-20T12:00:00Z"),
+        );
+        assert_eq!(holders(), Vec::<String>::new());
+    }
+
     #[test]
     fn read_active_reservations_filters_correctly() {
         let td = tempfile::TempDir::new().expect("tempdir");
@@ -5297,13 +5430,92 @@ mod tests {
     }
 
     #[test]
-    fn check_path_conflicts_skips_invalid_reservation_pattern() {
-        let paths = vec!["src/main.rs".to_string()];
+    fn check_path_conflicts_fails_closed_for_invalid_reservation_pattern() {
+        let paths = vec!["src/main.rs".to_string(), "docs/readme.md".to_string()];
         let reservations = vec![reservation("src/[abc", "OtherAgent", true)];
 
         let conflicts = check_path_conflicts(&paths, &reservations, "MyAgent", false)
-            .expect("invalid reservation pattern should be ignored");
-        assert!(conflicts.is_empty());
+            .expect("unevaluable lease should produce conflicts");
+        assert_eq!(conflicts.len(), paths.len());
+        for (conflict, path) in conflicts.iter().zip(&paths) {
+            assert_eq!(&conflict.path, path);
+            assert_eq!(conflict.pattern, "src/[abc");
+            assert_eq!(conflict.holder, "OtherAgent");
+        }
+    }
+
+    #[test]
+    fn invalid_reservation_preserves_holder_shared_and_metadata_exemptions() {
+        let reservations = vec![
+            reservation("own/[abc", "MyAgent", true),
+            reservation("shared/[abc", "SharedAgent", false),
+        ];
+        let paths = vec!["src/main.rs".to_string()];
+        assert!(
+            check_path_conflicts(&paths, &reservations, "myagent", false)
+                .expect("own and shared leases are exempt")
+                .is_empty()
+        );
+
+        let foreign = vec![reservation("src/[abc", "OtherAgent", true)];
+        assert!(
+            check_path_conflicts(
+                &[
+                    ".beads/issues.jsonl".to_string(),
+                    ".BEADS/config.yaml".to_string()
+                ],
+                &foreign,
+                "MyAgent",
+                true,
+            )
+            .expect("metadata is exempt even with an unevaluable lease")
+            .is_empty()
+        );
+        assert!(matches!(
+            conflicts_for_identity(&paths, &foreign, None, false),
+            Err(GuardError::MissingAgentName)
+        ));
+    }
+
+    #[test]
+    fn archived_invalid_reservation_blocks_until_released_or_expired() {
+        let td = tempfile::TempDir::new().expect("tempdir");
+        let archive = make_archive_with_reservations(td.path());
+        let lease_path = archive.join("file_reservations/invalid.json");
+        let paths = vec!["unrelated.txt".to_string()];
+        let mut lease = serde_json::json!({
+            "path_pattern": "src/[abc",
+            "agent_name": "OtherAgent",
+            "exclusive": true,
+            "expires_ts": "2099-01-01T00:00:00Z",
+            "released_ts": null,
+        });
+        std::fs::write(&lease_path, lease.to_string()).expect("write active lease");
+        let active = read_active_reservations_from_archive(&archive, false).expect("read archive");
+        let conflicts = conflicts_for_identity(&paths, &active, Some("MyAgent"), false)
+            .expect("check active lease");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].holder, "OtherAgent");
+        assert_eq!(conflicts[0].pattern, "src/[abc");
+
+        lease["released_ts"] = serde_json::json!("2026-01-01T00:00:00Z");
+        std::fs::write(&lease_path, lease.to_string()).expect("release lease");
+        let active = read_active_reservations_from_archive(&archive, false).expect("read release");
+        assert!(
+            conflicts_for_identity(&paths, &active, Some("MyAgent"), false)
+                .expect("released lease does not block")
+                .is_empty()
+        );
+
+        lease["released_ts"] = serde_json::Value::Null;
+        lease["expires_ts"] = serde_json::json!("2000-01-01T00:00:00Z");
+        std::fs::write(&lease_path, lease.to_string()).expect("expire lease");
+        let active = read_active_reservations_from_archive(&archive, false).expect("read expiry");
+        assert!(
+            conflicts_for_identity(&paths, &active, Some("MyAgent"), false)
+                .expect("expired lease does not block")
+                .is_empty()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -6391,6 +6603,58 @@ mod tests {
         let records = read_active_reservations_from_archive(&archive, false).expect("read");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].agent_name, "ValidAgent");
+    }
+
+    #[test]
+    fn read_reservations_finds_every_active_lease_however_the_files_are_shared_out() {
+        let td = tempfile::TempDir::new().expect("tempdir");
+        let archive = td.path().join("archive");
+        let res_dir = archive.join("file_reservations");
+        std::fs::create_dir_all(&res_dir).expect("mkdir");
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+
+        // Up to and past each point where another thread joins, and past the
+        // last one, where the shares grow instead.
+        let share = ARTIFACTS_PER_SCAN_THREAD;
+        let mut written = 0;
+        let mut active = std::collections::BTreeSet::new();
+        for total in [
+            0,
+            1,
+            share,
+            share + 1,
+            2 * share + 1,
+            MAX_SCAN_THREADS * share + 3,
+        ] {
+            for number in written..total {
+                let released = number % 5 != 0;
+                let text = if number % 7 == 3 {
+                    "not json {{{".to_string()
+                } else {
+                    if !released {
+                        active.insert(format!("src/part{number}/**"));
+                    }
+                    serde_json::json!({
+                        "path_pattern": format!("src/part{number}/**"),
+                        "agent_name": "GreenCastle",
+                        "exclusive": true,
+                        "expires_ts": future,
+                        "released_ts": released.then_some("2026-01-01T00:00:00Z"),
+                    })
+                    .to_string()
+                };
+                std::fs::write(res_dir.join(format!("id-{number}.json")), text).expect("write");
+            }
+            written = total;
+
+            let records = read_active_reservations_from_archive(&archive, false).expect("read");
+            assert_eq!(records.len(), active.len(), "{total} files");
+            let found: std::collections::BTreeSet<_> = records
+                .into_iter()
+                .map(|record| record.path_pattern)
+                .collect();
+            assert_eq!(found, active, "{total} files");
+        }
     }
 
     #[test]

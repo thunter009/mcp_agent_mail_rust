@@ -145,6 +145,53 @@ mod issue353_bootstrap_tests {
         assert_eq!(DB_POOL_BOOTSTRAP_PROMOTIONS.load(Ordering::Relaxed), before);
     }
 
+    fn write_bootstrap_archive(storage_root: &std::path::Path) {
+        let project = storage_root.join("projects").join("bootstrap-recovery");
+        let messages = project.join("messages").join("2026").join("10");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"bootstrap-recovery","human_key":"/bootstrap-recovery"}"#,
+        )
+        .unwrap();
+        for name in ["Alice", "Bob"] {
+            let agent = project.join("agents").join(name);
+            std::fs::create_dir_all(&agent).unwrap();
+            std::fs::write(
+                agent.join("profile.json"),
+                serde_json::json!({
+                    "name": name, "program": "coder", "model": "test",
+                    "inception_ts": "2026-10-28T00:00:00Z",
+                    "last_active_ts": "2026-10-28T00:00:01Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            messages.join("2026-10-28T12-00-00Z__first__1.md"),
+            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gh353_missing_database_refuses_unprotected_archive_before_writer_handoff() {
+        if isolated_bootstrap_cancellation() {
+            return;
+        }
+        let (scratch, config) = mailbox();
+        write_bootstrap_archive(config.storage_root.as_ref().unwrap());
+        let error = get_db_pool_for_config(&config)
+            .map(drop)
+            .expect_err("bootstrap must refuse a legacy archive without continuity evidence");
+        let data = error.data.expect("structured bootstrap failure");
+        let detail = data["error"]["data"]["error_detail"].as_str().unwrap();
+        assert!(detail.contains("archive recovery requires explicit state-loss acceptance"));
+        assert!(!scratch.path().join("mail.sqlite3").exists());
+        assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+    }
+
     #[test]
     fn gh353_missing_database_recovers_archive_before_writer_handoff() {
         if isolated_bootstrap_cancellation() {
@@ -152,26 +199,15 @@ mod issue353_bootstrap_tests {
         }
         let (scratch, config) = mailbox();
         let storage_root = config.storage_root.as_ref().unwrap();
-        let project = storage_root.join("projects").join("bootstrap-recovery");
-        let agent = project.join("agents").join("Alice");
-        let messages = project.join("messages").join("2026").join("10");
-        std::fs::create_dir_all(&agent).unwrap();
-        std::fs::create_dir_all(&messages).unwrap();
-        std::fs::write(
-            project.join("project.json"),
-            r#"{"slug":"bootstrap-recovery","human_key":"/bootstrap-recovery"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            agent.join("profile.json"),
-            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            messages.join("2026-10-28T12-00-00Z__first__1.md"),
-            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
-        )
-        .unwrap();
+        write_bootstrap_archive(storage_root);
+        // Publish the same cursor ceiling and receipt checkpoint as startup
+        // from an independent source, leaving the live database absent.
+        let seed = scratch.path().join("seed.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&seed, storage_root).unwrap();
+        let source = mcp_agent_mail_db::CanonicalDbConn::open_file(seed.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&source, storage_root).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, storage_root).unwrap();
+        drop(source);
         let lazy = mcp_agent_mail_db::get_or_create_pool(&config).unwrap();
         let sqlite_path = scratch.path().join("mail.sqlite3");
         assert!(!sqlite_path.exists());
@@ -709,6 +745,12 @@ pub mod tool_util {
         Value::Object(object)
     }
 
+    fn pool_error_message(detail: &str) -> &'static str {
+        mcp_agent_mail_db::error::pool_setup_timeout_advice(detail).unwrap_or(
+            "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
+        )
+    }
+
     /// Build the JSON retry-context block for a spent retry budget (D3).
     fn retry_exhaustion_data(
         operation: &'static str,
@@ -792,11 +834,17 @@ pub mod tool_util {
                     }
                     mcp_agent_mail_db::DbErrorClass::PoolExhaustion => legacy_tool_error(
                         "DATABASE_POOL_EXHAUSTED",
-                        format!(
-                            "Database connection pool exhausted; the server already retried \
-                             {attempts} times over {elapsed_ms} ms. Reduce concurrent agents \
-                             or increase pool settings before retrying."
-                        ),
+                        mcp_agent_mail_db::error::pool_setup_timeout_advice(&inner_detail)
+                            .map_or_else(
+                                || format!(
+                                    "Database connection pool exhausted; the server already retried \
+                                     {attempts} times over {elapsed_ms} ms. Reduce concurrent agents \
+                                     or increase pool settings before retrying."
+                                ),
+                                |advice| format!(
+                                    "Retry budget exhausted after {attempts} attempts over {elapsed_ms} ms. {advice}"
+                                ),
+                            ),
                         true,
                         db_error_data(
                             classification,
@@ -882,6 +930,22 @@ pub mod tool_util {
                 ),
             ),
             DbError::InvalidArgument {
+                field: "session_identity_mismatch",
+                message,
+            } => legacy_tool_error(
+                "SESSION_IDENTITY_MISMATCH",
+                message.clone(),
+                false,
+                db_error_data(
+                    classification,
+                    &failure_envelope,
+                    json!({
+                        "error_detail": message,
+                        "phase": "session_authorization",
+                    }),
+                ),
+            ),
+            DbError::InvalidArgument {
                 field: field @ ("agent_credential_mismatch" | "agent_credential_unavailable"),
                 message,
             } => legacy_tool_error(
@@ -903,10 +967,17 @@ pub mod tool_util {
                 ),
             ),
             DbError::InvalidArgument {
-                field: field @ ("cross_project_contact_blocked" | "cross_project_contact_required"),
+                field:
+                    field @ ("cross_project_contact_blocked"
+                    | "cross_project_contact_required"
+                    | "local_contact_blocked"
+                    | "local_contact_required"),
                 message,
             } => legacy_tool_error(
-                if field == "cross_project_contact_blocked" {
+                if matches!(
+                    field,
+                    "cross_project_contact_blocked" | "local_contact_blocked"
+                ) {
                     "CONTACT_BLOCKED"
                 } else {
                     "CONTACT_REQUIRED"
@@ -920,6 +991,26 @@ pub mod tool_util {
                         "field": "to|cc|bcc",
                         "error_detail": message,
                         "phase": "message_admission",
+                    }),
+                ),
+            ),
+            // #404: a new link to a product whose row is gone is refused for
+            // good. A typed code keeps agents from retrying it like a transient
+            // database error.
+            DbError::InvalidArgument {
+                field: "product_deleted",
+                message,
+            } => legacy_tool_error(
+                "PRODUCT_DELETED",
+                message.clone(),
+                false,
+                db_error_data(
+                    classification,
+                    &failure_envelope,
+                    json!({
+                        "entity": "Product",
+                        "state": "deleted",
+                        "error_detail": message,
                     }),
                 ),
             ),
@@ -964,6 +1055,26 @@ pub mod tool_util {
                     }),
                 ),
             ),
+            // Nothing but a person can end this state. The text names the file
+            // and the cure; it comes first because the path in it may contain
+            // words that the classification below looks for.
+            DbError::Sqlite(ref message)
+            | DbError::Schema(ref message)
+            | DbError::Pool(ref message)
+            | DbError::Internal(ref message)
+                if message.contains(mcp_agent_mail_core::journal_io::LINKED_JOURNAL) =>
+            {
+                legacy_tool_error(
+                    "DATABASE_ERROR",
+                    format!("The mailbox cannot be opened: {message}."),
+                    false,
+                    db_error_data(
+                        classification,
+                        &failure_envelope,
+                        json!({ "error_detail": message }),
+                    ),
+                )
+            }
             DbError::Sqlite(ref message)
             | DbError::Schema(ref message)
             | DbError::Pool(ref message)
@@ -1079,9 +1190,30 @@ pub mod tool_util {
                     ),
                 )
             }
+            // A checkout can fail before a connection is admitted, e.g. when
+            // recovery state prevents opening a live read-only handle. Keep the
+            // public retry advice consistent with the database classification.
+            DbError::Pool(message)
+                if classification.class
+                    == mcp_agent_mail_db::DbErrorClass::ConnectionOrConfigError =>
+            {
+                legacy_tool_error(
+                    "DATABASE_ERROR",
+                    format!(
+                        "Database connection setup failed. Run `{}` before retrying.",
+                        classification.recommended_command
+                    ),
+                    classification.safe_to_retry,
+                    db_error_data(
+                        classification,
+                        &failure_envelope,
+                        json!({ "error_detail": message }),
+                    ),
+                )
+            }
             DbError::Pool(message) => legacy_tool_error(
                 "DATABASE_POOL_EXHAUSTED",
-                "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
+                pool_error_message(&message),
                 true,
                 db_error_data(
                     classification,
@@ -1096,19 +1228,15 @@ pub mod tool_util {
                 // errors. Keep its already-known pool classification in the
                 // wire code; do not change the classifier or retry policy.
                 // Earlier corruption/FD/lock cases retain their precedence.
-                let (error_type, display) = if classification.class
-                    == mcp_agent_mail_db::DbErrorClass::PoolExhaustion
-                {
-                    (
-                        "DATABASE_POOL_EXHAUSTED",
-                        "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
-                    )
-                } else {
-                    (
-                        "DATABASE_ERROR",
-                        "A database error occurred. This may be a transient issue - try again.",
-                    )
-                };
+                let (error_type, display) =
+                    if classification.class == mcp_agent_mail_db::DbErrorClass::PoolExhaustion {
+                        ("DATABASE_POOL_EXHAUSTED", pool_error_message(&message))
+                    } else {
+                        (
+                            "DATABASE_ERROR",
+                            "A database error occurred. This may be a transient issue - try again.",
+                        )
+                    };
                 legacy_tool_error(
                     error_type,
                     display,
@@ -1176,7 +1304,7 @@ pub mod tool_util {
                 max_overflow,
             } => legacy_tool_error(
                 "DATABASE_POOL_EXHAUSTED",
-                "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
+                pool_error_message(&message),
                 true,
                 db_error_data(
                     classification,
@@ -1776,6 +1904,18 @@ pub mod tool_util {
             .unwrap_or(false)
     }
 
+    pub(super) fn reservation_actor(
+        ctx: &McpContext,
+        agent_id: i64,
+    ) -> mcp_agent_mail_db::queries::ReservationActor {
+        use mcp_agent_mail_db::queries::ReservationActor;
+        if acts_for_operator(ctx) {
+            ReservationActor::OperatorFor(agent_id)
+        } else {
+            ReservationActor::Holder(agent_id)
+        }
+    }
+
     /// GH#334: record that the acting agent (the caller, never a recipient)
     /// was active, on the write `pool` the tool already holds. A call made
     /// through [`operator_context`] is the operator's, not the agent's.
@@ -1847,16 +1987,32 @@ pub mod tool_util {
         }
     }
 
+    /// Tools and resources must agree on the pool key. Each live reader retains
+    /// an engine worker and its own working set even after a burst subsides.
+    /// Use the same lazy four-reader limit as TUI search (GH#417). Explicit
+    /// sizing and the shared in-memory writer keep their configured shape.
+    pub(crate) fn live_read_pool_config(config: &Config) -> DbPoolConfig {
+        let mut cfg = DbPoolConfig::from_config(config);
+        if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&cfg.database_url) {
+            return cfg;
+        }
+        if config.database_pool_size.is_none() && config.database_max_overflow.is_none() {
+            cfg.min_connections = 0;
+            cfg.max_connections = 4;
+        }
+        cfg.run_migrations = false;
+        cfg.warmup_connections = 0;
+        cfg
+    }
+
     /// Open the live mailbox for a read surface without migrations, recovery,
     /// reconciliation, directory creation, or writer-generation changes.
     pub(crate) fn get_live_read_db_pool() -> McpResult<DbPool> {
-        let mut cfg = DbPoolConfig::from_env();
+        let cfg = live_read_pool_config(&Config::from_env());
         if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&cfg.database_url) {
             return get_or_create_pool(&cfg)
                 .map_err(|error| McpError::internal_error(error.to_string()));
         }
-        cfg.run_migrations = false;
-        cfg.warmup_connections = 0;
         // Shared, not per call: a per-call pool opened and closed one engine
         // connection per read, leaking a descriptor wherever the engine
         // cannot reuse it (GH#333, br-8r6dl).
@@ -2093,15 +2249,14 @@ pub mod tool_util {
             return inventory;
         }
 
-        // Do not hold the cache mutex across filesystem I/O. Cache the result
-        // only when both HEAD and worktree cleanliness remain unchanged across
-        // the full scan; a concurrent writer otherwise gets the conservative
-        // uncached behavior on this and subsequent reads.
+        // Scan outside the cache mutex. An incomplete scan must be retried on
+        // the next read even when the archive generation has not changed.
         let inventory = scan_read_archive_inventory(storage_root);
-        // ubs:ignore — archive generation metadata detects concurrent changes; it is not a cryptographic signature.
-        if inventory.parse_errors == 0
-            && clean_read_archive_signature(storage_root).as_ref() == Some(&signature_before)
-        {
+        if inventory.parse_errors != 0 {
+            return inventory;
+        }
+        // ubs:ignore — compare archive generations (writer epoch or clean Git commit) across the scan.
+        if clean_read_archive_signature(storage_root).as_ref() == Some(&signature_before) {
             cache_read_archive_inventory(signature_before, &inventory);
         }
         inventory
@@ -2171,10 +2326,7 @@ pub mod tool_util {
         };
         let (messages, max_message_id) = if present.contains("messages") {
             let rows = conn
-                .query_sync(
-                    "SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-                    &[],
-                )
+                .query_sync(mcp_agent_mail_db::pool::MESSAGE_COUNT_AND_NEWEST_SQL, &[])
                 .map_err(|err| err.to_string())?;
             let Some(row) = rows.first() else {
                 return Err("no rows returned from read message inventory query".to_string());
@@ -2288,6 +2440,15 @@ pub mod tool_util {
         /// Snapshot-local IDs cannot authorize writes to either database.
         pub(crate) fn live_sqlite_path(&self) -> Option<&str> {
             self.snapshot.is_none().then(|| self.pool.sqlite_path())
+        }
+
+        /// The acquired mailbox source, stable across private snapshot rebuilds.
+        /// This is read identity only; it does not authorize live mutations.
+        pub(crate) fn source_sqlite_path(&self) -> &Path {
+            self.snapshot.as_ref().map_or_else(
+                || Path::new(self.pool.sqlite_path()),
+                |snapshot| snapshot.source_sqlite_path(),
+            )
         }
 
         /// Missing archive receipts mean unknown state, not unread/unacknowledged.
@@ -2585,6 +2746,14 @@ pub mod tool_util {
         // the scoped path so the cache key matches the pool the SQL will
         // actually run against.
         let is_absolute = std::path::Path::new(raw_identifier).is_absolute();
+        let write_config = allow_create
+            .then(mcp_agent_mail_core::Config::get)
+            .filter(|config| pool.storage_root() == config.storage_root);
+        if is_absolute && let Some(config) = &write_config {
+            // Slug normalization can map two distinct paths onto an existing
+            // row. Check the caller's path before that lookup loses it.
+            crate::identity::require_project_mailbox(config, raw_identifier)?;
+        }
         let out = if is_absolute && allow_create {
             mcp_agent_mail_db::queries::ensure_project(ctx.cx(), pool, raw_identifier).await
         } else if is_absolute {
@@ -2595,7 +2764,16 @@ pub mod tool_util {
         };
 
         match db_outcome_to_mcp_result(out) {
-            Ok(project) => Ok(project),
+            Ok(project) => {
+                // Existing slugs (including historical split archives) must
+                // follow the same write policy as new absolute keys.
+                if let Some(config) = &write_config
+                    && project.human_key != raw_identifier
+                {
+                    crate::identity::require_project_mailbox(config, &project.human_key)?;
+                }
+                Ok(project)
+            }
             Err(e) => {
                 // Only enhance NOT_FOUND errors with fuzzy suggestions
                 let is_not_found = e
@@ -2773,7 +2951,18 @@ pub mod tool_util {
         let out = mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, project_id, name).await;
 
         match db_outcome_to_mcp_result(out) {
-            Ok(agent) => Ok(agent),
+            Ok(agent) => {
+                // Cache entries resolve names, but cannot establish a session
+                // actor's current incarnation. Another process or recovery can
+                // reuse the same id/name while a prior row remains cached.
+                // Read the canonical row before any downstream actor check;
+                // ordinary trusted-local mode keeps its cache-first path.
+                if crate::session_identity::enabled() {
+                    crate::identity::refresh_credential_agent(ctx, pool, &agent).await
+                } else {
+                    Ok(agent)
+                }
+            }
             Err(e) => {
                 // Only enhance NOT_FOUND errors with suggestions
                 let is_not_found = e
@@ -3415,6 +3604,18 @@ body
         }
 
         #[test]
+        fn db_error_to_mcp_error_preserves_session_admission_errors() {
+            let err = db_error_to_mcp_error(DbError::invalid(
+                "session_identity_mismatch",
+                "The bound agent incarnation changed.",
+            ));
+            assert_eq!(tool_error_code(&err), Some("SESSION_IDENTITY_MISMATCH"));
+            let error = &err.data.as_ref().unwrap()["error"];
+            assert_eq!(error["recoverable"], false);
+            assert_eq!(error["data"]["phase"], "session_authorization");
+        }
+
+        #[test]
         fn db_error_to_mcp_error_preserves_contact_admission_errors() {
             for (field, code) in [
                 ("cross_project_contact_blocked", "CONTACT_BLOCKED"),
@@ -3440,6 +3641,55 @@ body
                 data["error"]["data"]["db_error_classification"]["class"],
                 "pool_exhaustion"
             );
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_preserves_read_admission_refusal() {
+            let detail = "strict query-only pool connection: refusing live read-only FrankenSQLite \
+                          open for /private/mail.sqlite3 because durable recovery authority is nonclean \
+                          and cannot be fingerprinted without opening the live main inode";
+            let err = db_error_to_mcp_error(DbError::Pool(detail.into()));
+            let data = err.data.expect("expected error payload");
+            let error = &data["error"];
+            assert_eq!(error["type"], "DATABASE_ERROR");
+            assert_eq!(error["recoverable"], false);
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("am doctor health"));
+            assert!(!message.contains("pool settings"));
+            assert_eq!(error["data"]["error_detail"], detail);
+            let policy = &error["data"]["db_error_classification"];
+            assert_eq!(policy["class"], "connection_or_config_error");
+            assert_eq!(policy["safe_to_retry"], false);
+            assert_eq!(policy["blocks_edits"], true);
+        }
+
+        #[test]
+        fn live_read_pool_preserves_operator_limits_and_memory_writer() {
+            for (size, overflow) in [(Some(6), Some(2)), (Some(3), None), (None, Some(0))] {
+                let config = Config {
+                    database_url: "sqlite:///mail.sqlite3".into(),
+                    database_pool_size: size,
+                    database_max_overflow: overflow,
+                    ..Config::default()
+                };
+                let reader = live_read_pool_config(&config);
+                let writer = DbPoolConfig::from_config(&config);
+                assert_eq!(reader.min_connections, writer.min_connections);
+                assert_eq!(reader.max_connections, writer.max_connections);
+                assert_eq!(reader.warmup_connections, 0);
+                assert!(!reader.run_migrations);
+            }
+
+            let memory = Config {
+                database_url: "sqlite:///:memory:".into(),
+                ..Config::default()
+            };
+            let reader = live_read_pool_config(&memory);
+            let writer = DbPoolConfig::from_config(&memory);
+            assert_eq!(reader.min_connections, writer.min_connections);
+            assert_eq!(reader.max_connections, writer.max_connections);
+            assert_eq!(reader.run_migrations, writer.run_migrations);
+            assert_eq!(reader.warmup_connections, writer.warmup_connections);
         }
 
         #[test]
@@ -3552,6 +3802,47 @@ body
         }
 
         #[test]
+        fn db_error_to_mcp_error_distinguishes_slow_setup_from_pool_capacity() {
+            let detail = "acquire timeout: no connections available; memory connection setup started after 0ms, memory schema 11000ms, total checkout 11001ms";
+            for error in [
+                DbError::Pool(detail.into()),
+                DbError::Sqlite(detail.into()),
+                DbError::Schema(detail.into()),
+                DbError::PoolExhausted {
+                    message: detail.into(),
+                    pool_size: 1,
+                    max_overflow: 0,
+                },
+                DbError::RetryBudgetExhausted {
+                    operation: "fetch_inbox",
+                    attempts: 2,
+                    budget: 2,
+                    elapsed_ms: 22_002,
+                    inner: Box::new(DbError::Pool(detail.into())),
+                },
+            ] {
+                let exhausted = matches!(&error, DbError::RetryBudgetExhausted { .. });
+                let err = db_error_to_mcp_error(error);
+                let data = err.data.expect("pool timeout");
+                assert_eq!(data["error"]["type"], "DATABASE_POOL_EXHAUSTED");
+                assert_eq!(data["error"]["recoverable"], true);
+                let info = &data["error"]["data"];
+                assert_eq!(info["db_error_classification"]["class"], "pool_exhaustion");
+                assert!(info["error_detail"].as_str().unwrap().contains(detail));
+                assert!(err.message.contains("connection setup"));
+                assert!(!err.message.contains("increase pool"));
+                if exhausted {
+                    assert_eq!(info["retry_exhaustion"]["attempts_made"], 2);
+                    assert_eq!(info["retry_exhaustion"]["immediate_retry_useful"], false);
+                    let next = &info["failure_envelope"]["retry"]["next_action"];
+                    assert!(next.as_str().unwrap().contains("connection setup"));
+                }
+            }
+            let busy = db_error_to_mcp_error(DbError::Pool("QueuePool limit reached".into()));
+            assert!(busy.message.contains("increase pool"));
+        }
+
+        #[test]
         fn db_error_to_mcp_error_keeps_classified_query_pool_exhaustion() {
             for error in [
                 DbError::Sqlite("QueuePool limit reached".into()),
@@ -3574,6 +3865,28 @@ body
                     data["error"]["data"]["error_detail"],
                     "QueuePool limit reached"
                 );
+            }
+        }
+
+        #[test]
+        fn a_linked_recovery_journal_is_reported_with_its_cure_and_not_as_transient() {
+            let refusal = format!(
+                "sqlite init stage=archive_recovery_checkpoint failed: \
+                 /mail/locked/recovery-state/delivery-cursor.json {}, so writing it would \
+                 change that file as well. Stop the server, copy the folder",
+                mcp_agent_mail_core::journal_io::LINKED_JOURNAL
+            );
+            for error in [
+                DbError::Sqlite(refusal.clone()),
+                DbError::Pool(refusal.clone()),
+                DbError::Internal(refusal.clone()),
+            ] {
+                let error = db_error_to_mcp_error(error);
+                assert!(error.message.contains(&refusal), "{}", error.message);
+                assert!(!error.message.contains("try again"), "{}", error.message);
+                let data = error.data.expect("expected data payload");
+                assert_eq!(data["error"]["type"], "DATABASE_ERROR");
+                assert_eq!(data["error"]["recoverable"], false);
             }
         }
 
@@ -4107,82 +4420,128 @@ pub mod clusters {
     pub const BUILD_SLOTS: &str = "build_slots";
 }
 
-/// Tool name → cluster mapping used for filtering and tooling metadata.
-pub const TOOL_CLUSTER_MAP: &[(&str, &str)] = &[
-    // Infrastructure
-    ("health_check", clusters::INFRASTRUCTURE),
-    ("ensure_project", clusters::INFRASTRUCTURE),
-    ("install_precommit_guard", clusters::INFRASTRUCTURE),
-    ("uninstall_precommit_guard", clusters::INFRASTRUCTURE),
-    // Identity
-    ("register_agent", clusters::IDENTITY),
-    ("create_agent_identity", clusters::IDENTITY),
-    ("sweep_stale_agents", clusters::IDENTITY),
-    ("list_window_identities", clusters::IDENTITY),
-    ("rotate_agent_token", clusters::IDENTITY),
-    ("revoke_agent_token", clusters::IDENTITY),
-    ("retire_agent", clusters::IDENTITY),
-    ("unretire_agent", clusters::IDENTITY),
-    ("deregister_agent", clusters::IDENTITY),
-    ("whois", clusters::IDENTITY),
-    ("resolve_pane_identity", clusters::IDENTITY),
-    ("cleanup_pane_identities", clusters::IDENTITY),
-    ("list_agents", clusters::IDENTITY),
-    // Messaging
-    ("send_message", clusters::MESSAGING),
-    ("reply_message", clusters::MESSAGING),
-    ("fetch_inbox", clusters::MESSAGING),
-    ("fetch_topic", clusters::MESSAGING),
-    ("fetch_inbox_events", clusters::MESSAGING),
-    ("mark_message_read", clusters::MESSAGING),
-    ("mark_all_read", clusters::MESSAGING),
-    ("acknowledge_message", clusters::MESSAGING),
-    ("get_message_delivery_receipt", clusters::MESSAGING),
-    // Contact
-    ("request_contact", clusters::CONTACT),
-    ("respond_contact", clusters::CONTACT),
-    ("list_contacts", clusters::CONTACT),
-    ("set_contact_policy", clusters::CONTACT),
-    // File reservations
-    (
-        "check_file_reservation_conflicts",
-        clusters::FILE_RESERVATIONS,
-    ),
-    ("file_reservation_paths", clusters::FILE_RESERVATIONS),
-    ("release_file_reservations", clusters::FILE_RESERVATIONS),
-    ("renew_file_reservations", clusters::FILE_RESERVATIONS),
-    (
-        "force_release_file_reservation",
-        clusters::FILE_RESERVATIONS,
-    ),
-    // Search
-    ("search_messages", clusters::SEARCH),
-    ("summarize_thread", clusters::SEARCH),
-    ("summarize_recent", clusters::SEARCH),
-    ("fetch_summary", clusters::SEARCH),
-    // Workflow macros
-    ("macro_start_session", clusters::WORKFLOW_MACROS),
-    ("macro_prepare_thread", clusters::WORKFLOW_MACROS),
-    ("macro_file_reservation_cycle", clusters::WORKFLOW_MACROS),
-    ("macro_contact_handshake", clusters::WORKFLOW_MACROS),
-    // Product bus
-    ("ensure_product", clusters::PRODUCT_BUS),
-    ("products_link", clusters::PRODUCT_BUS),
-    ("search_messages_product", clusters::PRODUCT_BUS),
-    ("fetch_inbox_product", clusters::PRODUCT_BUS),
-    ("summarize_thread_product", clusters::PRODUCT_BUS),
-    // Build slots
-    ("acquire_build_slot", clusters::BUILD_SLOTS),
-    ("renew_build_slot", clusters::BUILD_SLOTS),
-    ("release_build_slot", clusters::BUILD_SLOTS),
-];
+/// Canonical classification of an exposed tool.
+///
+/// Filtering, instrumentation and directory placement share this descriptor.
+/// The directory's richer usage guidance remains alongside its resource.
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub cluster: &'static str,
+    pub directory_section: &'static str,
+    pub metadata: metrics::ToolMeta,
+}
+
+macro_rules! define_tool_specs {
+    ($($cluster:ident => $section:literal {
+        $($name:literal => ([$($capability:literal),* $(,)?], $complexity:literal)),+ $(,)?
+    })+) => {
+        /// The complete tool inventory and its machine-readable classification.
+        pub const TOOL_SPECS: &[ToolSpec] = &[
+            $($(ToolSpec {
+                name: $name,
+                cluster: clusters::$cluster,
+                directory_section: $section,
+                metadata: metrics::ToolMeta {
+                    capabilities: &[$($capability),*],
+                    complexity: $complexity,
+                },
+            },)+)+
+        ];
+
+        /// Tool name → cluster mapping used for filtering and instrumentation.
+        pub const TOOL_CLUSTER_MAP: &[(&str, &str)] = &[
+            $($(($name, clusters::$cluster),)+)+
+        ];
+
+        pub(crate) const TOOL_METADATA: &[(&str, metrics::ToolMeta)] = &[
+            $($(($name, metrics::ToolMeta {
+                capabilities: &[$($capability),*],
+                complexity: $complexity,
+            }),)+)+
+        ];
+    };
+}
+
+// Keep the established instrumentation order: metric indexes are shared by
+// counters, latency histograms and the instrumented tool handlers.
+define_tool_specs! {
+    INFRASTRUCTURE => "Infrastructure & Workspace Setup" {
+        "health_check" => (["infrastructure"], "low"),
+        "ensure_project" => (["infrastructure", "storage"], "low"),
+        "install_precommit_guard" => (["infrastructure", "repository"], "medium"),
+        "uninstall_precommit_guard" => (["infrastructure", "repository"], "medium"),
+    }
+    IDENTITY => "Identity & Directory" {
+        "register_agent" => (["identity"], "medium"),
+        "create_agent_identity" => (["identity"], "medium"),
+        "rotate_agent_token" => (["identity", "write"], "medium"),
+        "revoke_agent_token" => (["identity", "write"], "medium"),
+        "retire_agent" => (["identity", "write"], "medium"),
+        "unretire_agent" => (["identity", "write"], "medium"),
+        "deregister_agent" => (["identity", "write"], "medium"),
+        "whois" => (["audit", "identity"], "medium"),
+        "resolve_pane_identity" => (["identity"], "low"),
+        "cleanup_pane_identities" => (["identity"], "low"),
+        "list_agents" => (["audit", "identity"], "medium"),
+    }
+    MESSAGING => "Messaging Lifecycle" {
+        "send_message" => (["messaging", "write"], "medium"),
+        "reply_message" => (["messaging", "write"], "medium"),
+        "fetch_inbox" => (["messaging", "read"], "medium"),
+        "fetch_topic" => (["messaging", "read"], "medium"),
+        "fetch_inbox_events" => (["messaging", "read"], "medium"),
+        "mark_message_read" => (["messaging", "read"], "medium"),
+        "mark_all_read" => (["messaging", "write"], "medium"),
+        "acknowledge_message" => (["ack", "messaging"], "medium"),
+        "get_message_delivery_receipt" => (["messaging", "read"], "low"),
+    }
+    CONTACT => "Contact Governance" {
+        "request_contact" => (["contact"], "medium"),
+        "respond_contact" => (["contact"], "medium"),
+        "list_contacts" => (["audit", "contact"], "medium"),
+        "set_contact_policy" => (["configure", "contact"], "medium"),
+    }
+    FILE_RESERVATIONS => "File Reservations & Workspace Guardrails" {
+        "check_file_reservation_conflicts" => (["audit", "file_reservations", "read", "repository"], "medium"),
+        "file_reservation_paths" => (["file_reservations", "repository"], "medium"),
+        "release_file_reservations" => (["file_reservations"], "medium"),
+        "renew_file_reservations" => (["file_reservations"], "medium"),
+        "force_release_file_reservation" => (["file_reservations", "repository"], "medium"),
+    }
+    SEARCH => "Search & Summaries" {
+        "search_messages" => (["search"], "medium"),
+        "summarize_thread" => (["search", "summarization"], "medium"),
+    }
+    WORKFLOW_MACROS => "Workflow Macros" {
+        "macro_start_session" => (["file_reservations", "identity", "messaging", "workflow"], "medium"),
+        "macro_prepare_thread" => (["messaging", "summarization", "workflow"], "medium"),
+        "macro_file_reservation_cycle" => (["file_reservations", "repository", "workflow"], "medium"),
+        "macro_contact_handshake" => (["contact", "messaging", "workflow"], "medium"),
+    }
+    PRODUCT_BUS => "Product Bus" {
+        "ensure_product" => (["product"], "medium"),
+        "products_link" => (["product"], "medium"),
+        "search_messages_product" => (["search"], "medium"),
+        "fetch_inbox_product" => (["messaging", "read"], "medium"),
+        "summarize_thread_product" => (["search", "summarization"], "medium"),
+    }
+    BUILD_SLOTS => "Build Slots" {
+        "acquire_build_slot" => (["build"], "medium"),
+        "renew_build_slot" => (["build"], "medium"),
+        "release_build_slot" => (["build"], "medium"),
+    }
+}
+
+/// Look up the shared descriptor for a registered tool.
+#[must_use]
+pub fn tool_spec(tool_name: &str) -> Option<&'static ToolSpec> {
+    TOOL_SPECS.iter().find(|spec| spec.name == tool_name)
+}
 
 #[must_use]
 pub fn tool_cluster(tool_name: &str) -> Option<&'static str> {
-    TOOL_CLUSTER_MAP
-        .iter()
-        .find(|(name, _)| *name == tool_name)
-        .map(|(_, cluster)| *cluster)
+    tool_spec(tool_name).map(|spec| spec.cluster)
 }
 
 /// Shared harness for unit tests that drive tools against a private mailbox.
@@ -4190,6 +4549,24 @@ pub fn tool_cluster(tool_name: &str) -> Option<&'static str> {
 pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    /// Bare `FastMCP` routers return the handler's message on rejection. The
+    /// server's `InstrumentedTool` also serializes the structured error data.
+    /// Replay only rejected, read-only searches through their generated
+    /// handler to check both the router's text and the underlying envelope.
+    pub async fn search_refusal(
+        tool: &impl fastmcp::ToolHandler,
+        ctx: &fastmcp::McpContext,
+        arguments: serde_json::Value,
+        router_text: &str,
+    ) -> serde_json::Value {
+        let fastmcp_core::Outcome::Err(error) = tool.call_async(ctx, arguments).await else {
+            panic!("rejected search must also fail at the handler boundary");
+        };
+        assert_eq!(error.message, router_text);
+        assert_eq!(error.code, fastmcp::McpErrorCode::ToolExecutionError);
+        error.data.expect("structured search error")
+    }
 
     /// Paths of the private mailbox a test runs against.
     pub struct IsolatedMailbox {
@@ -4201,9 +4578,42 @@ pub(crate) mod test_support {
         pub storage_root: PathBuf,
     }
 
-    fn drain_archive_writes() {
-        mcp_agent_mail_storage::wbq_flush();
+    #[derive(Debug)]
+    struct ArchiveDrain {
+        wbq: mcp_agent_mail_storage::WbqFlushOutcome,
+        drained: bool,
+        stopped: bool,
+        lag: mcp_agent_mail_storage::ArchiveLagSnapshot,
+    }
+
+    impl ArchiveDrain {
+        fn quiescent(&self) -> bool {
+            matches!(
+                self.wbq,
+                mcp_agent_mail_storage::WbqFlushOutcome::Drained
+                    | mcp_agent_mail_storage::WbqFlushOutcome::PersistenceFailed
+                    | mcp_agent_mail_storage::WbqFlushOutcome::NoQueue
+            ) && self.drained
+                && self.stopped
+        }
+    }
+
+    fn drain_archive_writes() -> ArchiveDrain {
+        let wbq = mcp_agent_mail_storage::wbq_flush_status();
+        let drained = mcp_agent_mail_storage::archive_backlog_flush_blocking(
+            std::time::Duration::from_secs(10),
+        );
+        let stopped =
+            mcp_agent_mail_storage::archive_backlog_shutdown(std::time::Duration::from_secs(10));
+        // Both archive queues can enqueue commits. The retry worker must be
+        // stopped before this final flush and before its tempdir disappears.
         mcp_agent_mail_storage::flush_async_commits();
+        ArchiveDrain {
+            wbq,
+            drained,
+            stopped,
+            lag: mcp_agent_mail_storage::archive_lag_snapshot(),
+        }
     }
 
     /// Initialize the real private mailbox before a tight checkout-outage probe.
@@ -4227,13 +4637,15 @@ pub(crate) mod test_support {
     /// Run `f` with `DATABASE_URL` and `STORAGE_ROOT` pointed at a fresh
     /// tempdir (plus `extra_overrides`), serialized by `lock`.
     ///
-    /// The write-back queue and the async commit coalescer are process-global.
+    /// The write-back/retry queues and async commit coalescer are process-global.
     /// If a test's archive writes are still queued when its tempdir is removed,
     /// they fail with ENOENT after retries and set the sticky durability flag.
     /// Every later `send_message` in the same test binary then refuses with
     /// `DURABILITY_DEGRADED`, far from the test that caused it. This harness
-    /// drains both queues before the tempdir is removed, and fails the test
-    /// that degraded durability instead of an unrelated later one.
+    /// drains the queues and stops the retry generation before the tempdir is
+    /// removed, and fails the test that degraded durability instead of an
+    /// unrelated later one. A new mailbox explicitly recovers its generation;
+    /// active-owner protection is never bypassed to switch test roots.
     pub fn with_isolated_mailbox<T>(
         lock: &Mutex<()>,
         label: &str,
@@ -4264,7 +4676,7 @@ pub(crate) mod test_support {
         ];
         overrides.extend_from_slice(extra_overrides);
 
-        let (result, stats, degraded) =
+        let (result, stats, degraded, before, after) =
             mcp_agent_mail_core::config::with_process_env_overrides_for_test(&overrides, || {
                 // Settle whatever an earlier test (possibly from a module that
                 // does not use this harness) left queued, so any degradation
@@ -4273,17 +4685,38 @@ pub(crate) mod test_support {
                 // so clearing the flag before taking the serializer could wipe
                 // a degradation another module's running test just caused.
                 mcp_agent_mail_storage::wbq_start();
-                drain_archive_writes();
+                let before = drain_archive_writes();
                 mcp_agent_mail_storage::clear_durability_degraded();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mailbox)));
-                drain_archive_writes();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert!(
+                        before.quiescent(),
+                        "{label} could not settle the previous archive generation: {before:?}"
+                    );
+                    mcp_agent_mail_storage::archive_backlog_recover(
+                        &mcp_agent_mail_core::Config::get(),
+                    );
+                    f(&mailbox)
+                }));
+                let after = drain_archive_writes();
                 let stats = mcp_agent_mail_storage::wbq_stats();
                 let degraded = mcp_agent_mail_storage::durability_degraded();
                 mcp_agent_mail_storage::clear_durability_degraded();
-                (result, stats, degraded)
+                (result, stats, degraded, before, after)
             });
         mcp_agent_mail_core::Config::reset_cached();
-        drop(temp);
+        let cleanup_succeeded = after.quiescent()
+            && !degraded
+            && after.lag.dropped_total == before.lag.dropped_total
+            && after.lag.dead_lettered_total == before.lag.dead_lettered_total;
+        if cleanup_succeeded {
+            drop(temp);
+        } else {
+            let retained = temp.keep();
+            eprintln!(
+                "{label}: retained mailbox {} because archive cleanup failed or was incomplete: {after:?}",
+                retained.display()
+            );
+        }
 
         match result {
             Ok(value) => {
@@ -4291,9 +4724,66 @@ pub(crate) mod test_support {
                     !degraded,
                     "{label} test degraded WBQ durability (its own archive writes failed): {stats:?}"
                 );
+                assert!(
+                    after.quiescent(),
+                    "{label} test left archive work pending or running: {after:?}"
+                );
+                assert_eq!(
+                    (after.lag.dropped_total, after.lag.dead_lettered_total),
+                    (before.lag.dropped_total, before.lag.dead_lettered_total),
+                    "{label} test lost archive retry work (dropped, dead-lettered): {after:?}"
+                );
                 value
             }
             Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    #[test]
+    fn isolated_mailbox_settles_retry_workers_on_return_and_unwind() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let signals = tempfile::tempdir().expect("fixture lifecycle signals");
+        let overrides = [
+            ("NOTIFICATIONS_ENABLED", "1"),
+            ("NOTIFICATIONS_DEBOUNCE_MS", "0"),
+            (
+                "NOTIFICATIONS_SIGNALS_DIR",
+                signals.path().to_str().unwrap(),
+            ),
+        ];
+        for (agent, should_panic) in [("BlueLake", false), ("RedFox", true), ("GreenStone", false)]
+        {
+            let result = std::panic::catch_unwind(|| {
+                with_isolated_mailbox(&LOCK, "retry worker lifecycle", &overrides, |_| {
+                    let config = mcp_agent_mail_core::Config::get();
+                    let queued = mcp_agent_mail_storage::archive_backlog_push(
+                        mcp_agent_mail_storage::WriteOp::NotificationSignal {
+                            config,
+                            project_slug: "fixture-lifecycle".to_string(),
+                            agent_name: agent.to_string(),
+                            metadata: None,
+                        },
+                    );
+                    assert_eq!(queued, mcp_agent_mail_storage::ArchiveBacklogPush::Queued);
+                    assert!(!should_panic, "expected fixture unwind");
+                });
+            });
+            if should_panic {
+                let panic = result.expect_err("fixture must preserve the original panic");
+                assert_eq!(
+                    panic.downcast_ref::<&str>(),
+                    Some(&"expected fixture unwind")
+                );
+            } else {
+                result.expect("each new mailbox must own and drain its retry generation");
+            }
+            assert!(
+                signals
+                    .path()
+                    .join(format!("projects/fixture-lifecycle/agents/{agent}.signal"))
+                    .is_file(),
+                "cleanup must materialize queued work even while unwinding"
+            );
         }
     }
 }
@@ -4354,6 +4844,28 @@ mod tests {
                 "tool_cluster({name}) should match TOOL_CLUSTER_MAP"
             );
         }
+    }
+
+    #[test]
+    fn tool_specs_have_unique_complete_classifications() {
+        let mut names = std::collections::BTreeSet::new();
+        let mut sections = std::collections::BTreeMap::new();
+        for spec in TOOL_SPECS {
+            assert!(names.insert(spec.name), "duplicate tool: {}", spec.name);
+            assert!(!spec.metadata.capabilities.is_empty(), "{}", spec.name);
+            assert!(
+                matches!(spec.metadata.complexity, "low" | "medium" | "high"),
+                "{} has invalid complexity",
+                spec.name
+            );
+            if let Some(section) = sections.insert(spec.cluster, spec.directory_section) {
+                assert_eq!(section, spec.directory_section, "{}", spec.cluster);
+            }
+        }
+        assert_eq!(names.len(), 47);
+        assert_eq!(sections.len(), 9);
+        assert_eq!(TOOL_CLUSTER_MAP.len(), names.len());
+        assert_eq!(metrics::TOOL_META_MAP.len(), names.len());
     }
 
     // -- patterns_overlap tests --

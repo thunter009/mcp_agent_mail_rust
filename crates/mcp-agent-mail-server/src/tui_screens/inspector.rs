@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use super::DeepLinkTarget;
 use super::dashboard::format_event;
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
-use crate::tui_events::{MailEvent, MailEventKind};
+use crate::tui_events::{MailEvent, MailEventKind, ToolCallOutcome};
 
 // ──────────────────────────────────────────────────────────────────────
 // Correlation links — extractable navigable references
@@ -76,7 +76,8 @@ pub fn extract_links(event: &MailEvent) -> Vec<CorrelationLink> {
             if let Some(a) = agent {
                 push(
                     format!("Agent: {a}"),
-                    DeepLinkTarget::AgentByName(a.clone()),
+                    DeepLinkTarget::AgentByName(a.clone())
+                        .in_project(project.as_deref().unwrap_or_default()),
                 );
             }
             push(
@@ -107,17 +108,17 @@ pub fn extract_links(event: &MailEvent) -> Vec<CorrelationLink> {
             );
             push(
                 format!("From: {from}"),
-                DeepLinkTarget::AgentByName(from.clone()),
+                DeepLinkTarget::AgentByName(from.clone()).in_project(project),
             );
             for recipient in to {
                 push(
                     format!("To: {recipient}"),
-                    DeepLinkTarget::AgentByName(recipient.clone()),
+                    DeepLinkTarget::AgentByName(recipient.clone()).in_project(project),
                 );
             }
             push(
                 format!("Thread: {thread_id}"),
-                DeepLinkTarget::ThreadById(thread_id.clone()),
+                DeepLinkTarget::ThreadById(thread_id.clone()).in_project(project),
             );
             push(format!("Message: #{id}"), DeepLinkTarget::MessageById(*id));
         }
@@ -130,7 +131,7 @@ pub fn extract_links(event: &MailEvent) -> Vec<CorrelationLink> {
             );
             push(
                 format!("Agent: {agent}"),
-                DeepLinkTarget::AgentByName(agent.clone()),
+                DeepLinkTarget::AgentByName(agent.clone()).in_project(project),
             );
         }
 
@@ -141,7 +142,7 @@ pub fn extract_links(event: &MailEvent) -> Vec<CorrelationLink> {
             );
             push(
                 format!("Agent: {name}"),
-                DeepLinkTarget::AgentByName(name.clone()),
+                DeepLinkTarget::AgentByName(name.clone()).in_project(project),
             );
         }
 
@@ -185,7 +186,8 @@ pub fn build_quick_actions(event: &MailEvent) -> Vec<QuickAction> {
     let mut actions: Vec<QuickAction> = links
         .iter()
         .map(|link| {
-            let (prefix, entity_name) = match &link.target {
+            let (target, project) = link.target.scope();
+            let (prefix, entity_name) = match target {
                 DeepLinkTarget::AgentByName(name) => ("agent", name.as_str()),
                 DeepLinkTarget::ThreadById(id) => ("thread", id.as_str()),
                 DeepLinkTarget::ToolByName(name) => ("tool", name.as_str()),
@@ -198,7 +200,9 @@ pub fn build_quick_actions(event: &MailEvent) -> Vec<QuickAction> {
                 DeepLinkTarget::ComposeToAgent(agent) => ("compose", agent.as_str()),
                 DeepLinkTarget::ReplyToMessage(id) => ("reply", &*format!("{id}")),
                 DeepLinkTarget::SearchFocused(query) => ("search", query.as_str()),
+                DeepLinkTarget::InProject(slug, _) => ("project", slug.as_str()),
             };
+            let entity_name = super::scoped_name(entity_name, project.unwrap_or_default());
             let id = format!("quick:{prefix}:{entity_name}");
             let label = format!("Go to {}", link.label);
             let description = format!("Navigate to {prefix} view");
@@ -220,12 +224,14 @@ pub fn build_quick_actions(event: &MailEvent) -> Vec<QuickAction> {
 fn build_macro_actions(event: &MailEvent, links: &[CorrelationLink], out: &mut Vec<QuickAction>) {
     // Thread macro: view all messages in thread.
     for link in links {
-        if let DeepLinkTarget::ThreadById(thread_id) = &link.target {
+        let (target, project) = link.target.scope();
+        if let DeepLinkTarget::ThreadById(thread_id) = target {
+            let scoped = super::scoped_name(thread_id, project.unwrap_or_default());
             out.push(QuickAction {
-                id: format!("macro:view_thread:{thread_id}"),
+                id: format!("macro:view_thread:{scoped}"),
                 label: format!("View messages in {thread_id}"),
                 description: "Open Thread Explorer focused on this thread".to_string(),
-                target: DeepLinkTarget::ThreadById(thread_id.clone()),
+                target: link.target.clone(),
             });
         }
     }
@@ -233,21 +239,24 @@ fn build_macro_actions(event: &MailEvent, links: &[CorrelationLink], out: &mut V
     // Agent macros: fetch inbox, view reservations, view in explorer.
     let mut agent_seen = std::collections::HashSet::new();
     for link in links {
-        if let DeepLinkTarget::AgentByName(name) = &link.target {
+        let (target, project) = link.target.scope();
+        if let DeepLinkTarget::AgentByName(name) = target {
             if !agent_seen.insert(name.clone()) {
                 continue;
             }
+            let project = project.unwrap_or_default();
+            let scoped = super::scoped_name(name, project);
             out.push(QuickAction {
-                id: format!("macro:fetch_inbox:{name}"),
+                id: format!("macro:fetch_inbox:{scoped}"),
                 label: format!("Fetch inbox for {name}"),
                 description: "Open Explorer filtered to this agent's messages".to_string(),
-                target: DeepLinkTarget::ExplorerForAgent(name.clone()),
+                target: DeepLinkTarget::ExplorerForAgent(name.clone()).in_project(project),
             });
             out.push(QuickAction {
-                id: format!("macro:view_reservations:{name}"),
+                id: format!("macro:view_reservations:{scoped}"),
                 label: format!("View reservations for {name}"),
                 description: "Open Reservations screen filtered to this agent".to_string(),
-                target: DeepLinkTarget::ReservationByAgent(name.clone()),
+                target: DeepLinkTarget::ReservationByAgent(name.clone()).in_project(project),
             });
         }
     }
@@ -327,19 +336,22 @@ pub fn remediation_hints(event: &MailEvent) -> Vec<RemediationHint> {
         }
 
         MailEvent::ToolCallEnd {
-            result_preview,
+            outcome,
             duration_ms,
             queries,
             ..
         } => {
-            if let Some(preview) = result_preview {
-                let lower = preview.to_ascii_lowercase();
-                if lower.contains("error") || lower.contains("not found") {
-                    hints.push(RemediationHint {
-                        summary: "Tool returned an error",
-                        action: "Check tool parameters and project/agent existence",
-                    });
-                }
+            // A successful result may well contain the word "error".
+            match outcome {
+                ToolCallOutcome::Ok => {}
+                ToolCallOutcome::Refused => hints.push(RemediationHint {
+                    summary: "The server refused this call",
+                    action: "Check tool parameters and project/agent existence",
+                }),
+                ToolCallOutcome::Failed => hints.push(RemediationHint {
+                    summary: "The call failed with a server error",
+                    action: "Check the server log and System Health",
+                }),
             }
             if *duration_ms > 2000 {
                 hints.push(RemediationHint {
@@ -386,6 +398,7 @@ pub fn render_inspector(
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Inspector")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let p = Paragraph::new("(select an event)").block(block);
@@ -461,6 +474,7 @@ pub fn render_inspector(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border));
     let p = Paragraph::new(full_text).block(block);
@@ -974,6 +988,10 @@ mod tests {
 
     // ── Correlation link tests ────────────────────────────────────
 
+    fn agent_in(name: &str, project: &str) -> DeepLinkTarget {
+        DeepLinkTarget::AgentByName(name.into()).in_project(project)
+    }
+
     #[test]
     fn extract_links_tool_call_start() {
         let event = MailEvent::tool_call_start(
@@ -988,10 +1006,7 @@ mod tests {
             links[0].target,
             DeepLinkTarget::ProjectBySlug("my-proj".into())
         );
-        assert_eq!(
-            links[1].target,
-            DeepLinkTarget::AgentByName("RedFox".into())
-        );
+        assert_eq!(links[1].target, agent_in("RedFox", "my-proj"));
         assert_eq!(
             links[2].target,
             DeepLinkTarget::ToolByName("send_message".into())
@@ -1027,10 +1042,7 @@ mod tests {
             links[0].target,
             DeepLinkTarget::ProjectBySlug("proj".into())
         );
-        assert_eq!(
-            links[1].target,
-            DeepLinkTarget::AgentByName("BlueLake".into())
-        );
+        assert_eq!(links[1].target, agent_in("BlueLake", "proj"));
         assert_eq!(
             links[2].target,
             DeepLinkTarget::ToolByName("fetch_inbox".into())
@@ -1055,21 +1067,12 @@ mod tests {
             links[0].target,
             DeepLinkTarget::ProjectBySlug("my-project".into())
         );
-        assert_eq!(
-            links[1].target,
-            DeepLinkTarget::AgentByName("RedFox".into())
-        );
-        assert_eq!(
-            links[2].target,
-            DeepLinkTarget::AgentByName("BlueLake".into())
-        );
-        assert_eq!(
-            links[3].target,
-            DeepLinkTarget::AgentByName("GoldHawk".into())
-        );
+        assert_eq!(links[1].target, agent_in("RedFox", "my-project"));
+        assert_eq!(links[2].target, agent_in("BlueLake", "my-project"));
+        assert_eq!(links[3].target, agent_in("GoldHawk", "my-project"));
         assert_eq!(
             links[4].target,
-            DeepLinkTarget::ThreadById("thread-1".into())
+            DeepLinkTarget::ThreadById("thread-1".into()).in_project("my-project")
         );
         assert_eq!(links[5].target, DeepLinkTarget::MessageById(42));
     }
@@ -1089,7 +1092,7 @@ mod tests {
         let links = extract_links(&event);
         let agent_links = links
             .iter()
-            .filter(|l| matches!(&l.target, DeepLinkTarget::AgentByName(n) if n == "RedFox"))
+            .filter(|l| l.target == agent_in("RedFox", "p"))
             .count();
         assert_eq!(agent_links, 1, "duplicate agent links should be suppressed");
     }
@@ -1109,10 +1112,7 @@ mod tests {
             links[0].target,
             DeepLinkTarget::ProjectBySlug("my-proj".into())
         );
-        assert_eq!(
-            links[1].target,
-            DeepLinkTarget::AgentByName("RedFox".into())
-        );
+        assert_eq!(links[1].target, agent_in("RedFox", "my-proj"));
     }
 
     #[test]
@@ -1124,10 +1124,7 @@ mod tests {
             links[0].target,
             DeepLinkTarget::ProjectBySlug("proj".into())
         );
-        assert_eq!(
-            links[1].target,
-            DeepLinkTarget::AgentByName("BlueLake".into())
-        );
+        assert_eq!(links[1].target, agent_in("BlueLake", "proj"));
     }
 
     #[test]
@@ -1139,10 +1136,7 @@ mod tests {
             links[0].target,
             DeepLinkTarget::ProjectBySlug("proj".into())
         );
-        assert_eq!(
-            links[1].target,
-            DeepLinkTarget::AgentByName("RedFox".into())
-        );
+        assert_eq!(links[1].target, agent_in("RedFox", "proj"));
     }
 
     #[test]
@@ -1181,10 +1175,7 @@ mod tests {
             resolve_link(&event, 1),
             Some(DeepLinkTarget::ProjectBySlug("proj".into()))
         );
-        assert_eq!(
-            resolve_link(&event, 2),
-            Some(DeepLinkTarget::AgentByName("RedFox".into()))
-        );
+        assert_eq!(resolve_link(&event, 2), Some(agent_in("RedFox", "proj")));
         assert_eq!(
             resolve_link(&event, 3),
             Some(DeepLinkTarget::ToolByName("send_message".into()))
@@ -1261,7 +1252,7 @@ mod tests {
         // First two are navigation
         assert!(actions[0].id.contains("project:"));
         assert!(actions[0].label.contains("Go to"));
-        assert!(actions[1].id.contains("agent:GoldHawk"));
+        assert!(actions[1].id.contains("agent:GoldHawk@proj1"));
         // Last two are macros
         assert!(actions[2].id.starts_with("macro:"));
         assert!(actions[3].id.starts_with("macro:"));
@@ -1369,20 +1360,33 @@ mod tests {
     }
 
     #[test]
-    fn hints_tool_error_in_preview() {
-        let event = MailEvent::tool_call_end(
-            "send_message",
-            100,
-            Some("Error: agent not found".to_string()),
-            5,
-            1.2,
-            vec![],
-            None,
-            None,
+    fn hints_follow_how_the_call_ended_and_not_the_word_error() {
+        let hints = |outcome| {
+            remediation_hints(
+                &MailEvent::tool_call_end(
+                    "fetch_inbox",
+                    100,
+                    Some("Error: agent not found".to_string()),
+                    5,
+                    1.2,
+                    vec![],
+                    None,
+                    None,
+                )
+                .with_outcome(outcome),
+            )
+        };
+        assert_eq!(hints(ToolCallOutcome::Ok), [] as [RemediationHint; 0]);
+        assert!(
+            hints(ToolCallOutcome::Refused)[0]
+                .summary
+                .contains("refused")
         );
-        let hints = remediation_hints(&event);
-        assert_ne!(hints, [] as [RemediationHint; 0]);
-        assert!(hints[0].summary.contains("error"));
+        assert!(
+            hints(ToolCallOutcome::Failed)[0]
+                .summary
+                .contains("server error")
+        );
     }
 
     #[test]
@@ -1466,15 +1470,15 @@ mod tests {
             "no fake summarize macro: {ids:?}"
         );
         assert!(
-            ids.contains(&"macro:view_thread:thread-1"),
+            ids.contains(&"macro:view_thread:thread-1@my-project"),
             "missing view thread macro: {ids:?}"
         );
         assert!(
-            ids.contains(&"macro:fetch_inbox:RedFox"),
+            ids.contains(&"macro:fetch_inbox:RedFox@my-project"),
             "missing fetch inbox macro: {ids:?}"
         );
         assert!(
-            ids.contains(&"macro:view_reservations:RedFox"),
+            ids.contains(&"macro:view_reservations:RedFox@my-project"),
             "missing view reservations macro: {ids:?}"
         );
         assert!(
@@ -1499,7 +1503,7 @@ mod tests {
             "missing tool history macro: {ids:?}"
         );
         assert!(
-            ids.contains(&"macro:fetch_inbox:RedFox"),
+            ids.contains(&"macro:fetch_inbox:RedFox@proj"),
             "missing fetch inbox macro for tool agent: {ids:?}"
         );
     }
@@ -1548,11 +1552,11 @@ mod tests {
         let ids: Vec<&str> = actions.iter().map(|a| a.id.as_str()).collect();
 
         assert!(
-            ids.contains(&"macro:fetch_inbox:BlueLake"),
+            ids.contains(&"macro:fetch_inbox:BlueLake@my-proj"),
             "reservation agent should get fetch_inbox macro: {ids:?}"
         );
         assert!(
-            ids.contains(&"macro:view_reservations:BlueLake"),
+            ids.contains(&"macro:view_reservations:BlueLake@my-proj"),
             "reservation agent should get view_reservations macro: {ids:?}"
         );
     }

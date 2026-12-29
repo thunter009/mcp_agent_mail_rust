@@ -21,11 +21,13 @@ use asupersync::time::wall_now;
 #[cfg(test)]
 use fastmcp_core::block_on;
 use mcp_agent_mail_core::config::Config;
+#[cfg(test)]
+use mcp_agent_mail_db::get_or_create_pool;
 use mcp_agent_mail_db::models::{AgentRow, ProjectRow};
 use mcp_agent_mail_db::pool::DbPool;
 use mcp_agent_mail_db::search_planner::TextFieldScope;
 use mcp_agent_mail_db::timestamps::{micros_to_iso, micros_to_naive, now_micros};
-use mcp_agent_mail_db::{DbPoolConfig, get_or_create_pool, queries};
+use mcp_agent_mail_db::{DbPoolConfig, queries};
 use mcp_agent_mail_storage::{self as storage, ensure_archive_root};
 use serde::{Deserialize, Serialize};
 
@@ -54,79 +56,20 @@ impl Budget {
     }
 }
 
-/// Dispatch a mail UI request to the correct handler.
+/// Render one page of a static export from `snapshot` alone.
 ///
-/// Returns `Some(html_or_json_string)` if the route was handled, `None` for unrecognized paths.
-/// Returns `Err(status, message)` for errors.
-///
-/// `method` should be `"GET"` or `"POST"`.
-/// `body` is the raw request body (only relevant for POST requests).
-pub fn dispatch(
+/// Returns `None` for a path no page handles and `Err((status, message))` on
+/// failure. Neither the configured mailbox nor its Git archive is opened, so a
+/// page cannot show anything the snapshot left out. Archive pages read Git and
+/// are therefore not available here.
+pub fn render_export_page(
     path: &str,
     query: &str,
-    method: &str,
-    body: &str,
+    snapshot: &DbPool,
 ) -> Result<Option<String>, (u16, String)> {
-    // Standalone callers (including static export) retain a real 30-second
-    // budget. The live HTTP server calls `dispatch_live_with_cx` with its own
-    // timeout-linked context so cancellation crosses the blocking boundary.
     let cx = crate::runtime_request_cx(Budget::with_deadline_secs(30));
-    dispatch_with_cx(path, query, method, body, &cx)
-}
-
-/// Dispatch a standalone mail UI request with the caller's cancellation context.
-///
-/// Offline/static-export callers may construct a read pool or an archive
-/// snapshot. Live HTTP requests use [`dispatch_live_with_cx`] so initialization
-/// remains owned by server startup.
-pub fn dispatch_with_cx(
-    path: &str,
-    query: &str,
-    method: &str,
-    body: &str,
-    cx: &Cx,
-) -> Result<Option<String>, (u16, String)> {
-    // Archive routes read Git directly and must remain available when the
-    // SQLite index cannot be opened. Their method/input checks run here too.
     let sub = path.strip_prefix("/mail").unwrap_or(path);
-    if sub.starts_with("/archive/") {
-        return render_archive_route(sub, query, method);
-    }
-
-    // GH#184: standalone consumers may share a process with an existing
-    // server pool — reuse it for BOTH reads and writes instead of
-    // bootstrapping a fresh observability pool per GET request. A second
-    // in-process `DbPool::new` on the live file
-    // re-runs the entire startup init (integrity probes, WAL checkpoint,
-    // recovery) and can block outright against the live pool's engine-level
-    // coordination — exactly the wedge that took the whole HTTP surface
-    // down. The observability read pool (with its archive-snapshot fallback)
-    // remains the GET path when no live pool exists in this process
-    // (CLI/static-export contexts and tests).
-    let cached_live_owner = mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env());
-    let read_pool_owner = if method == "GET" && cached_live_owner.is_none() {
-        open_mail_ui_read_pool()?
-    } else {
-        None
-    };
-    let live_pool_owner = if cached_live_owner.is_some() {
-        cached_live_owner
-    } else if method == "GET" && read_pool_owner.is_some() {
-        None
-    } else {
-        Some(get_pool()?)
-    };
-    let live_pool = live_pool_owner.as_ref().unwrap_or_else(|| {
-        read_pool_owner
-            .as_ref()
-            .map(crate::ObservabilityDbPool::pool)
-            .expect("GET requests with no live pool fallback must already have a read pool")
-    });
-    let read_pool = read_pool_owner
-        .as_ref()
-        .map_or(live_pool, crate::ObservabilityDbPool::pool);
-
-    dispatch_database_route(sub, query, method, body, cx, read_pool, live_pool)
+    dispatch_database_route(sub, query, "GET", "", &cx, snapshot, snapshot)
 }
 
 /// Dispatch against the initialized pool already owned by the live server.
@@ -190,18 +133,11 @@ fn dispatch_database_route(
     }
 }
 
-fn open_mail_ui_read_pool() -> Result<Option<crate::ObservabilityDbPool>, (u16, String)> {
+/// The configured mailbox, or a copy rebuilt from its archive when it lags.
+#[cfg(test)]
+fn open_observed_mailbox() -> Result<crate::ObservabilityDbPool, String> {
     let config = Config::from_env();
-    if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&config.database_url) {
-        return Ok(None);
-    }
-    crate::open_observability_db_pool(
-        &config.database_url,
-        &config.storage_root,
-        "mail ui read route",
-    )
-    .map(Some)
-    .map_err(|err| (500, format!("Mail UI read pool unavailable: {err}")))
+    crate::open_observability_db_pool(&config.database_url, &config.storage_root, "mail ui test")
 }
 
 #[cfg(test)]
@@ -561,29 +497,17 @@ first body
                 std::fs::write(archive.root.join("notes.txt"), "uncommitted working copy")
                     .expect("change working copy after commit");
 
-                let (status, _) = dispatch("/mail/projects", "", "GET", "")
+                let dispatch = |path: &str, query: &str, method: &str| {
+                    dispatch_live_with_cx(path, query, method, "", &Cx::for_testing())
+                };
+                let (status, _) = dispatch("/mail/projects", "", "GET")
                     .expect_err("database-backed route must still reject the unavailable index");
-                assert_eq!(status, 500);
+                assert_eq!(status, 503);
 
-                let payload = dispatch(
-                    "/mail/archive/browser/demo/file",
-                    "path=notes.txt",
-                    "GET",
-                    "",
-                )
-                .expect("archive file must not require a database")
-                .expect("archive file route must be handled");
+                let payload = dispatch("/mail/archive/browser/demo/file", "path=notes.txt", "GET")
+                    .expect("archive file must not require an initialized pool")
+                    .expect("archive file route must be handled");
                 assert_eq!(serde_json::from_str::<String>(&payload).unwrap(), content);
-                let live_payload = dispatch_live_with_cx(
-                    "/mail/archive/browser/demo/file",
-                    "path=notes.txt",
-                    "GET",
-                    "",
-                    &Cx::for_testing(),
-                )
-                .expect("live archive browsing must not require an initialized pool")
-                .expect("live archive file route must be handled");
-                assert_eq!(live_payload, payload);
 
                 for (path, query) in [
                     ("/mail/archive/guide", ""),
@@ -593,17 +517,14 @@ first body
                     ("/mail/archive/network", "project=demo"),
                     ("/mail/archive/time-travel", ""),
                 ] {
-                    let html = dispatch(path, query, "GET", "")
+                    let html = dispatch(path, query, "GET")
                         .unwrap_or_else(|error| panic!("{path} failed without SQLite: {error:?}"))
                         .expect("archive route must be handled");
                     assert!(!html.is_empty(), "{path} must render an archive page");
                 }
+                assert_eq!(dispatch("/mail/archive/unknown", "", "GET").unwrap(), None);
                 assert_eq!(
-                    dispatch("/mail/archive/unknown", "", "GET", "").unwrap(),
-                    None
-                );
-                assert_eq!(
-                    dispatch("/mail/archive/guide", "", "POST", "")
+                    dispatch("/mail/archive/guide", "", "POST")
                         .expect_err("archive writes remain forbidden")
                         .0,
                     405
@@ -674,11 +595,11 @@ first body
     }
 
     #[test]
-    fn unified_api_message_value_preserves_client_fields() {
+    fn unified_api_page_preserves_client_fields_and_utf8_lengths() {
         let message = UnifiedMessageAggregate {
             id: 9,
             subject: "API parity".to_string(),
-            body_md: "Body for unified inbox parity".to_string(),
+            body_md: "Réply with \"quotes\"\nand a newline".to_string(),
             created_ts: now_micros(),
             importance: "normal".to_string(),
             thread_id: "br-unified".to_string(),
@@ -688,10 +609,16 @@ first body
             recipients: BTreeSet::from(["BlueLake".to_string()]),
             recipient_read: BTreeMap::from([("BlueLake".to_string(), false)]),
             all_read: false,
-        }
-        .into_view();
-
-        let payload = unified_api_message_value(&message);
+        };
+        let expected_length = message.body_md.len();
+        let created = ts_display(message.created_ts);
+        let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
+        let encoded = encode_unified_api_page(&cx, vec![message], Some(&[])).unwrap();
+        let page: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(page["projects"], serde_json::json!([]));
+        let payload = &page["messages"][0];
+        assert_eq!(payload["body_length"], expected_length);
+        assert_eq!(payload["body_md"], "Réply with \"quotes\"\nand a newline");
         assert_eq!(payload["recipients"], "BlueLake");
         assert_eq!(payload["recipient_names"], serde_json::json!(["BlueLake"]));
         assert_eq!(
@@ -699,7 +626,7 @@ first body
             serde_json::json!({ "BlueLake": false })
         );
         assert_eq!(payload["read"], false);
-        assert_eq!(payload["created_ts"], message.created_ts);
+        assert_eq!(payload["created_ts"], created);
         assert!(
             payload["excerpt"]
                 .as_str()
@@ -708,13 +635,27 @@ first body
     }
 
     #[test]
-    fn dispatch_project_get_uses_archive_snapshot_when_live_db_is_stale() {
+    fn unified_api_page_refuses_cancelled_render_and_omits_unrequested_projects() {
+        let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
+        let encoded = encode_unified_api_page(&cx, Vec::new(), None).unwrap();
+        let page: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(page, serde_json::json!({"messages": []}));
+        cx.cancel_with(asupersync::types::CancelKind::User, Some("inbox closed"));
+        assert_eq!(
+            encode_unified_api_page(&cx, Vec::new(), None).unwrap_err(),
+            (503, "Request cancelled".to_string())
+        );
+    }
+
+    #[test]
+    fn project_page_renders_from_archive_snapshot_when_live_db_is_stale() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let html = dispatch("/mail/ahead-project", "", "GET", "")
-                .expect("dispatch should succeed")
+            let observed = open_observed_mailbox().expect("archive snapshot should open");
+            let html = render_export_page("/mail/ahead-project", "", observed.pool())
+                .expect("page should render")
                 .expect("route should return html");
             assert!(html.contains("ahead-project"), "{html}");
             assert!(html.contains("Alice"), "{html}");
@@ -760,9 +701,8 @@ first body
         let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let read_pool = open_mail_ui_read_pool()
-                .expect("archive snapshot read pool should open")
-                .expect("archive snapshot read pool should exist");
+            let read_pool =
+                open_observed_mailbox().expect("archive snapshot read pool should open");
             let project = block_on_outcome(
                 &cx,
                 queries::get_project_by_slug(&cx, read_pool.pool(), "ahead-project"),
@@ -789,36 +729,36 @@ first body
     }
 
     #[test]
-    fn dispatch_file_reservations_get_uses_archive_snapshot_when_live_db_is_stale() {
+    fn file_reservations_page_renders_from_archive_snapshot_when_live_db_is_stale() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let html = dispatch(
+            let observed = open_observed_mailbox().expect("archive snapshot should open");
+            let html = render_export_page(
                 "/mail/ahead-project/file_reservations",
                 "__static_export=1",
-                "GET",
-                "",
+                observed.pool(),
             )
-            .expect("dispatch should succeed")
+            .expect("page should render")
             .expect("file reservations route should return html");
             assert!(html.contains("ahead-project"), "{html}");
         });
     }
 
     #[test]
-    fn dispatch_file_reservations_get_accepts_presence_only_static_export_flag() {
+    fn file_reservations_page_accepts_presence_only_static_export_flag() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let html = dispatch(
+            let observed = open_observed_mailbox().expect("archive snapshot should open");
+            let html = render_export_page(
                 "/mail/ahead-project/file_reservations",
                 "__static_export",
-                "GET",
-                "",
+                observed.pool(),
             )
-            .expect("dispatch should succeed")
+            .expect("page should render")
             .expect("file reservations route should return html");
             assert!(html.contains("ahead-project"), "{html}");
         });
@@ -933,7 +873,7 @@ first body
     }
 
     #[test]
-    fn dispatch_project_get_fails_closed_when_archive_snapshot_setup_fails() {
+    fn observed_mailbox_fails_closed_when_archive_snapshot_setup_fails() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
         let tmpdir_file = dir.path().join("tmpdir-file");
@@ -955,10 +895,10 @@ first body
                 ("TMPDIR", tmpdir.as_str()),
             ],
             || {
-                let err = dispatch("/mail/ahead-project", "", "GET", "")
-                    .expect_err("dispatch should fail closed when archive snapshot setup fails");
-                assert_eq!(err.0, 500);
-                assert!(err.1.contains("Mail UI read pool unavailable"), "{}", err.1);
+                let Err(err) = open_observed_mailbox() else {
+                    panic!("a failed archive snapshot must not fall back to the stale mailbox");
+                };
+                assert!(err.contains("observability snapshot dir"), "{err}");
             },
         );
     }
@@ -1817,11 +1757,6 @@ first body
     }
 }
 
-fn get_pool() -> Result<DbPool, (u16, String)> {
-    let cfg = DbPoolConfig::from_env();
-    get_or_create_pool(&cfg).map_err(|e| (500, format!("Database error: {e}")))
-}
-
 enum DbPollError {
     Cancelled,
     PollLimit,
@@ -2246,35 +2181,38 @@ mod utility_tests {
 
     #[test]
     fn parse_mail_search_field_scope_accepts_new_and_legacy_params() {
-        assert_eq!(parse_mail_search_field_scope("field=subject"), "subject");
-        assert_eq!(parse_mail_search_field_scope("scope=body"), "body");
-        assert_eq!(parse_mail_search_field_scope("field=both"), "");
+        assert_eq!(
+            parse_mail_search_field_scope("field=subject").unwrap(),
+            "subject"
+        );
+        assert_eq!(parse_mail_search_field_scope("scope=body").unwrap(), "body");
+        assert_eq!(parse_mail_search_field_scope("field=both").unwrap(), "");
     }
 
     #[test]
     fn parse_mail_search_field_scope_ignores_cross_surface_scope_values() {
-        assert_eq!(parse_mail_search_field_scope("scope=project"), "");
-        assert_eq!(parse_mail_search_field_scope("scope=global"), "");
-        assert_eq!(parse_mail_search_field_scope("scope=product"), "");
+        assert_eq!(parse_mail_search_field_scope("scope=project").unwrap(), "");
+        assert_eq!(parse_mail_search_field_scope("scope=global").unwrap(), "");
+        assert_eq!(parse_mail_search_field_scope("scope=product").unwrap(), "");
     }
 
     #[test]
     fn mail_search_field_is_a_search_parameter_not_a_query_prefix() {
         assert_eq!(
-            mail_search_text_fields(&parse_mail_search_field_scope("field=subject")),
+            mail_search_text_fields(&parse_mail_search_field_scope("field=subject").unwrap()),
             TextFieldScope::Subject
         );
         assert_eq!(
-            mail_search_text_fields(&parse_mail_search_field_scope("scope=body")),
+            mail_search_text_fields(&parse_mail_search_field_scope("scope=body").unwrap()),
             TextFieldScope::Body
         );
         assert_eq!(
-            mail_search_text_fields(&parse_mail_search_field_scope("field=both")),
+            mail_search_text_fields(&parse_mail_search_field_scope("field=both").unwrap()),
             TextFieldScope::SubjectAndBody
         );
         // A project/product scope value is not a field scope.
         assert_eq!(
-            mail_search_text_fields(&parse_mail_search_field_scope("scope=project")),
+            mail_search_text_fields(&parse_mail_search_field_scope("scope=project").unwrap()),
             TextFieldScope::SubjectAndBody
         );
     }
@@ -2294,13 +2232,19 @@ mod utility_tests {
 
     #[test]
     fn mail_search_direction_needs_an_agent() {
-        assert_eq!(parse_mail_search_direction("direction=inbox", ""), "");
-        assert_eq!(parse_mail_search_direction("direction=outbox", ""), "");
         assert_eq!(
-            parse_mail_search_direction("direction=inbox", "BlueLake"),
+            parse_mail_search_direction("direction=inbox", "").unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_mail_search_direction("direction=outbox", "").unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_mail_search_direction("direction=inbox", "BlueLake").unwrap(),
             "inbox"
         );
-        assert_eq!(parse_mail_search_direction("q=x", "BlueLake"), "");
+        assert_eq!(parse_mail_search_direction("q=x", "BlueLake").unwrap(), "");
     }
 
     #[test]
@@ -2314,7 +2258,7 @@ mod utility_tests {
 
     #[test]
     fn parse_importance_filter_params_accepts_repeated_values() {
-        let parsed = parse_importance_filter_params("imp=urgent&imp=high");
+        let parsed = parse_importance_filter_params("imp=urgent&imp=high").unwrap();
         assert_eq!(
             parsed,
             vec![
@@ -2326,7 +2270,7 @@ mod utility_tests {
 
     #[test]
     fn parse_importance_filter_params_accepts_comma_separated_values() {
-        let parsed = parse_importance_filter_params("imp=urgent%2Chigh");
+        let parsed = parse_importance_filter_params("imp=urgent%2Chigh").unwrap();
         assert_eq!(
             parsed,
             vec![
@@ -2340,22 +2284,72 @@ mod utility_tests {
 
     #[test]
     fn parse_ack_filter_param_accepts_legacy_words() {
-        assert_eq!(parse_ack_filter_param("required"), Some(true));
-        assert_eq!(parse_ack_filter_param("not_required"), Some(false));
+        assert_eq!(parse_ack_filter_param("required").unwrap(), Some(true));
+        assert_eq!(parse_ack_filter_param("not_required").unwrap(), Some(false));
     }
 
     #[test]
     fn parse_ack_filter_param_accepts_tui_bool_aliases() {
-        assert_eq!(parse_ack_filter_param("1"), Some(true));
-        assert_eq!(parse_ack_filter_param("true"), Some(true));
-        assert_eq!(parse_ack_filter_param("0"), Some(false));
-        assert_eq!(parse_ack_filter_param("false"), Some(false));
+        assert_eq!(parse_ack_filter_param("1").unwrap(), Some(true));
+        assert_eq!(parse_ack_filter_param("true").unwrap(), Some(true));
+        assert_eq!(parse_ack_filter_param("0").unwrap(), Some(false));
+        assert_eq!(parse_ack_filter_param("false").unwrap(), Some(false));
     }
 
     #[test]
     fn parse_ack_filter_param_rejects_unknown_values() {
-        assert_eq!(parse_ack_filter_param("any"), None);
-        assert_eq!(parse_ack_filter_param("banana"), None);
+        assert_eq!(parse_ack_filter_param("any").unwrap(), None);
+        assert_eq!(parse_ack_filter_param("").unwrap(), None);
+        assert_eq!(parse_ack_filter_param("banana").unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn mail_search_rejects_invalid_facets_without_dropping_valid_values() {
+        for query in ["imp=urgent&imp=bogus", "imp=urgent%2Cbogus", "imp=%2C"] {
+            assert_eq!(parse_importance_filter_params(query).unwrap_err().0, 400);
+        }
+        for query in ["field=bogus", "field=bogus&scope=body", "scope=bogus"] {
+            assert_eq!(parse_mail_search_field_scope(query).unwrap_err().0, 400);
+        }
+        assert_eq!(
+            parse_mail_search_field_scope("field=subject&scope=bogus").unwrap(),
+            "subject",
+            "the explicit field keeps precedence over the legacy alias"
+        );
+        for agent in ["", "BlueLake"] {
+            assert_eq!(
+                parse_mail_search_direction("direction=bogus", agent)
+                    .unwrap_err()
+                    .0,
+                400
+            );
+        }
+        assert_eq!(parse_importance_filter_params("imp=").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn mail_search_date_filters_are_valid_and_inclusive() {
+        for (from, to) in [
+            ("not-a-date", ""),
+            ("", "2026-02-30"),
+            ("2026-11-28", "2026-11-27"),
+        ] {
+            assert_eq!(parse_mail_search_time_range(from, to).unwrap_err().0, 400);
+        }
+        let range = parse_mail_search_time_range("2024-02-29", "2024-02-29").unwrap();
+        let start = chrono::NaiveDate::from_ymd_opt(2024, 2, 29)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        assert_eq!(range.min_ts, Some(start));
+        assert_eq!(range.max_ts, Some(start + 86_400_000_000 - 1));
+        let empty = parse_mail_search_time_range("", "").unwrap();
+        assert!(empty.min_ts.is_none() && empty.max_ts.is_none());
+        let maximum = chrono::NaiveDate::MAX.format("%Y-%m-%d").to_string();
+        let range = parse_mail_search_time_range(&maximum, &maximum).unwrap();
+        assert!(range.max_ts.unwrap() > range.min_ts.unwrap());
     }
 
     #[test]
@@ -3506,6 +3500,7 @@ struct UnifiedMessage {
     id: i64,
     subject: String,
     body_md: String,
+    body_length: usize,
     body_html: String,
     created: String,
     created_ts: String,
@@ -3582,6 +3577,7 @@ impl UnifiedMessageAggregate {
             subject: self.subject,
             body_html: markdown::render_markdown_to_safe_html(&self.body_md),
             excerpt: body_excerpt(&self.body_md, 150),
+            body_length: self.body_md.len(),
             body_md: self.body_md,
             created_ts: created.clone(),
             created_full: ts_display_full(self.created_ts),
@@ -3599,20 +3595,6 @@ impl UnifiedMessageAggregate {
             read: self.all_read,
         }
     }
-}
-
-#[cfg(test)]
-fn collect_unified_message_aggregates(
-    cx: &Cx,
-    pool: &DbPool,
-    projects_rows: &[ProjectRow],
-    limit: usize,
-    filter_importance: Option<&str>,
-) -> Result<Vec<UnifiedMessageAggregate>, (u16, String)> {
-    if limit == 0 || projects_rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    unified::collect(cx, pool, projects_rows, limit, filter_importance).map(|page| page.messages)
 }
 
 #[cfg(test)]
@@ -3685,18 +3667,10 @@ fn render_unified_inbox(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_ascii_lowercase);
-    let projects_rows = block_on_outcome(cx, queries::list_projects(cx, pool))?;
-
-    let mut page = unified::collect(
-        cx,
-        pool,
-        &projects_rows,
-        limit,
-        normalized_filter.as_deref(),
-    )?;
+    let mut page = unified::collect(cx, pool, limit, normalized_filter.as_deref())?;
     let mut projects = Vec::new();
     let mut total_agents: usize = 0;
-    for p in &projects_rows {
+    for p in &page.projects {
         let pid = p.id.unwrap_or(0);
         let agents = page.agents.remove(&pid).unwrap_or_default();
         if agents.is_empty() {
@@ -3740,32 +3714,6 @@ fn render_unified_inbox(
 
 fn matches_importance_filter(message_importance: &str, filter_importance: Option<&str>) -> bool {
     filter_importance.is_none_or(|filter| message_importance.eq_ignore_ascii_case(filter))
-}
-
-fn unified_api_message_value(message: &UnifiedMessage) -> serde_json::Value {
-    let body_length = message.body_md.len();
-    serde_json::json!({
-        "id": message.id,
-        "subject": message.subject,
-        "body_md": message.body_md,
-        "body_html": message.body_html,
-        "body_length": body_length,
-        "excerpt": message.excerpt,
-        "created": message.created,
-        "created_ts": message.created_ts,
-        "created_full": message.created_full,
-        "created_relative": message.created_relative,
-        "importance": message.importance,
-        "thread_id": message.thread_id,
-        "thread_url": message.thread_url,
-        "sender": message.sender,
-        "recipients": message.recipients,
-        "recipient_names": message.recipient_names,
-        "recipient_read": message.recipient_read,
-        "project_slug": message.project_slug,
-        "project_name": message.project_name,
-        "read": message.read,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4279,6 +4227,119 @@ mod conversation_ui_tests {
             assert!(conversation.contains(subject));
         }
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn search_ui_preserves_valid_facets_and_refuses_broadened_results() {
+        use mcp_agent_mail_db::sqlmodel_core::Value;
+
+        let runtime = message_fixture_runtime();
+        let cx = runtime.request_cx_with_budget(Budget::with_deadline_secs(60));
+        let pool = initialized_test_pool("search-ui-filter-validation");
+        let project = block_on_outcome(
+            &cx,
+            queries::ensure_project(&cx, &pool, "/search-ui-filter-validation"),
+        )
+        .expect("project");
+        let pid = project.id.unwrap();
+        let sender = block_on_outcome(
+            &cx,
+            queries::register_agent(
+                &cx, &pool, pid, "BlueLake", "test", "test", None, None, None,
+            ),
+        )
+        .expect("sender");
+        let start = parse_date_to_micros("2026-11-27").unwrap();
+        let day = 86_400_000_000_i64;
+        let rows = [
+            ("Match at start", "urgent", true, 0),
+            ("Match at end", "urgent", true, day - 1),
+            ("Outside after", "urgent", true, day),
+            ("Outside before", "urgent", true, -1),
+            ("Wrong importance", "normal", true, 10),
+            ("Wrong acknowledgment", "urgent", false, 10),
+        ];
+        for (subject, importance, ack, offset) in rows {
+            let message = block_on_outcome(
+                &cx,
+                queries::create_message(
+                    &cx,
+                    &pool,
+                    pid,
+                    sender.id.unwrap(),
+                    subject,
+                    "Search filter boundary fixture",
+                    None,
+                    importance,
+                    ack,
+                    "[]",
+                ),
+            )
+            .expect("seed message");
+            let conn = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path())
+                .expect("independent timestamp writer");
+            conn.execute_sync(
+                "UPDATE messages SET created_ts = ? WHERE id = ?",
+                &[
+                    Value::BigInt(start + offset),
+                    Value::BigInt(message.id.unwrap()),
+                ],
+            )
+            .expect("set exact date boundary");
+        }
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("DATABASE_URL", "unsupported://search-ui-filter-validation")],
+            || {
+                let html = render_search(
+                    &cx,
+                    &pool,
+                    &project.slug,
+                    "imp=urgent&ack=1&from_date=2026-11-27&to_date=2026-11-27",
+                )
+                .expect("valid combined filters")
+                .expect("search HTML");
+                for subject in ["Match at start", "Match at end"] {
+                    assert!(html.contains(subject), "inclusive date boundary: {subject}");
+                }
+                for subject in [
+                    "Outside after",
+                    "Outside before",
+                    "Wrong importance",
+                    "Wrong acknowledgment",
+                ] {
+                    assert!(!html.contains(subject), "filter excludes {subject}");
+                }
+                assert!(
+                    html.contains("value=\"required\" checked"),
+                    "the accepted ACK alias must render its actual selected filter"
+                );
+
+                for query in [
+                    "imp=bogus",
+                    "imp=urgent&imp=bogus",
+                    "imp=urgent&ack=bogus",
+                    "imp=urgent&from_date=not-a-date",
+                    "imp=urgent&to_date=2026-02-30",
+                    "imp=urgent&from_date=2026-11-28&to_date=2026-11-27",
+                    "imp=urgent&agent=BlueLake&direction=bogus",
+                    "imp=urgent&field=bogus",
+                ] {
+                    let error = render_search(&cx, &pool, &project.slug, query)
+                        .expect_err("invalid filter must not return broader mail");
+                    assert_eq!(error.0, 400, "query={query}");
+                    assert!(!error.1.contains("Search filter boundary fixture"));
+                }
+                assert_eq!(
+                    render_search(&cx, &pool, "missing-project", "ack=bogus")
+                        .unwrap_err()
+                        .0,
+                    400,
+                    "invalid filters are refused before project lookup"
+                );
+            },
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4396,9 +4457,9 @@ struct MessageCtx {
     project: ProjectView,
     message: MessageView,
     recipients: Vec<MessageRecipientView>,
-    thread_items: Vec<MessageThreadPreview>,
-    other_thread_items: Vec<MessageThreadPreview>,
-    extra_thread_count: usize,
+    thread_count: i64,
+    other_thread_items: Vec<queries::ThreadPreviewItem>,
+    extra_thread_count: i64,
     commit_sha: Option<String>,
     static_export: bool,
 }
@@ -4423,13 +4484,6 @@ struct MessageRecipientView {
     name: String,
 }
 
-#[derive(Serialize, Clone)]
-struct MessageThreadPreview {
-    id: i64,
-    from: String,
-    subject: String,
-}
-
 fn render_message(
     cx: &Cx,
     pool: &DbPool,
@@ -4452,23 +4506,16 @@ fn render_message(
         queries::list_message_recipients_by_message(cx, pool, pid, message_id),
     )?;
     let thread_ref = queries::canonical_thread_id(current_message_id, m.thread_id.as_deref());
-    let thread_items = block_on_outcome(
+    let preview = block_on_outcome(
         cx,
-        queries::list_canonical_thread_messages(cx, pool, pid, &thread_ref, None),
-    )?
-    .into_iter()
-    .map(|item| MessageThreadPreview {
-        id: item.id,
-        from: item.from,
-        subject: item.subject,
-    })
-    .collect::<Vec<_>>();
-    let other_thread_items = thread_items
-        .iter()
-        .filter(|item| item.id != current_message_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    let extra_thread_count = other_thread_items.len().saturating_sub(5);
+        queries::canonical_thread_preview(
+            cx,
+            pool,
+            pid,
+            current_message_id,
+            m.thread_id.as_deref(),
+        ),
+    )?;
     render(
         "mail_message.html",
         MessageCtx {
@@ -4492,9 +4539,9 @@ fn render_message(
                     name: recipient.name,
                 })
                 .collect(),
-            thread_items,
-            other_thread_items,
-            extra_thread_count,
+            thread_count: preview.other_count + 1,
+            extra_thread_count: (preview.other_count - 5).max(0),
+            other_thread_items: preview.items,
             commit_sha: None,
             static_export,
         },
@@ -4748,15 +4795,28 @@ fn normalize_mail_search_field_scope(value: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_mail_search_field_scope(query: &str) -> String {
+fn invalid_mail_search_filter(field: &str, expected: &str) -> (u16, String) {
+    (
+        400,
+        format!("Invalid search filter '{field}': expected {expected}."),
+    )
+}
+
+fn parse_mail_search_field_scope(query: &str) -> Result<String, (u16, String)> {
     for key in ["field", "scope"] {
-        if let Some(raw) = extract_query_str(query, key)
-            && let Some(normalized) = normalize_mail_search_field_scope(&raw)
-        {
-            return normalized.to_string();
+        if let Some(raw) = extract_query_str(query, key) {
+            if let Some(normalized) = normalize_mail_search_field_scope(&raw) {
+                return Ok(normalized.to_string());
+            }
+            // Saved searches also use `scope` for project/product scope. It
+            // is not a text-field filter and must not override this route.
+            if key == "scope" && matches!(raw.as_str(), "project" | "product" | "global") {
+                continue;
+            }
+            return Err(invalid_mail_search_filter(key, "subject, body or both"));
         }
     }
-    String::new()
+    Ok(String::new())
 }
 
 /// The search service's field scope for a normalized `field` parameter.
@@ -4780,10 +4840,17 @@ fn normalize_mail_search_order(value: &str) -> Option<&'static str> {
 /// Inbox/Outbox are relative to an agent. With "All agents" no search path
 /// applies them, so they are not kept as a filter: the form then shows
 /// "Any", which is what the results are.
-fn parse_mail_search_direction(query: &str, agent_filter: &str) -> String {
-    extract_query_str(query, "direction")
-        .filter(|_| !agent_filter.is_empty())
-        .unwrap_or_default()
+fn parse_mail_search_direction(query: &str, agent_filter: &str) -> Result<String, (u16, String)> {
+    let direction = extract_query_str(query, "direction").unwrap_or_default();
+    match direction.as_str() {
+        "" | "any" => Ok(String::new()),
+        "inbox" | "outbox" if agent_filter.is_empty() => Ok(String::new()),
+        "inbox" | "outbox" => Ok(direction),
+        _ => Err(invalid_mail_search_filter(
+            "direction",
+            "inbox, outbox or any",
+        )),
+    }
 }
 
 fn parse_mail_search_order(query: &str) -> String {
@@ -4799,25 +4866,54 @@ fn parse_mail_search_order(query: &str) -> String {
 
 fn parse_importance_filter_params(
     query: &str,
-) -> Vec<mcp_agent_mail_db::search_planner::Importance> {
+) -> Result<Vec<mcp_agent_mail_db::search_planner::Importance>, (u16, String)> {
     let mut out = Vec::new();
     for raw_value in extract_query_str_all(query, "imp") {
         for segment in raw_value.split(',') {
             let value = segment.trim();
-            if let Some(importance) = mcp_agent_mail_db::search_planner::Importance::parse(value) {
-                out.push(importance);
-            }
+            let importance = mcp_agent_mail_db::search_planner::Importance::parse(value)
+                .ok_or_else(|| invalid_mail_search_filter("imp", "low, normal, high or urgent"))?;
+            out.push(importance);
         }
     }
-    out
+    Ok(out)
 }
 
-fn parse_ack_filter_param(value: &str) -> Option<bool> {
+fn parse_ack_filter_param(value: &str) -> Result<Option<bool>, (u16, String)> {
     match value {
-        "required" | "1" | "true" => Some(true),
-        "not_required" | "0" | "false" => Some(false),
-        _ => None,
+        "required" | "1" | "true" => Ok(Some(true)),
+        "not_required" | "0" | "false" => Ok(Some(false)),
+        "" | "any" => Ok(None),
+        _ => Err(invalid_mail_search_filter(
+            "ack",
+            "required, not_required, any, true, false, 1 or 0",
+        )),
     }
+}
+
+fn parse_mail_search_time_range(
+    from_date: &str,
+    to_date: &str,
+) -> Result<mcp_agent_mail_db::search_planner::TimeRange, (u16, String)> {
+    let min_ts = parse_date_to_micros(from_date);
+    let max_ts = parse_date_to_micros_end(to_date);
+    for (field, value, parsed) in [
+        ("from_date", from_date, min_ts),
+        ("to_date", to_date, max_ts),
+    ] {
+        if !value.is_empty() && parsed.is_none() {
+            return Err(invalid_mail_search_filter(field, "a valid YYYY-MM-DD date"));
+        }
+    }
+    if let (Some(start), Some(end)) = (min_ts, max_ts)
+        && start > end
+    {
+        return Err(invalid_mail_search_filter(
+            "from_date/to_date",
+            "from_date on or before to_date",
+        ));
+    }
+    Ok(mcp_agent_mail_db::search_planner::TimeRange { min_ts, max_ts })
 }
 
 /// Build the deep-link URL for the current search state.
@@ -4970,24 +5066,19 @@ fn render_search(
     project_slug: &str,
     query_str: &str,
 ) -> Result<Option<String>, (u16, String)> {
-    use mcp_agent_mail_db::search_planner::{
-        Direction, Importance, RankingMode, SearchQuery, TimeRange,
-    };
-
-    let p = block_on_outcome(cx, queries::get_project_by_slug(cx, pool, project_slug))?;
-    let pid = p.id.unwrap_or(0);
+    use mcp_agent_mail_db::search_planner::{Direction, Importance, RankingMode, SearchQuery};
 
     // ── Parse all query parameters ──────────────────────────────────
     let q = extract_query_str(query_str, "q").unwrap_or_default();
     let static_export = is_static_export_request(query_str);
     let limit = extract_query_int(query_str, "limit", 50);
     let order = parse_mail_search_order(query_str);
-    let field_scope = parse_mail_search_field_scope(query_str);
+    let field_scope = parse_mail_search_field_scope(query_str)?;
     let boost = extract_query_bool(query_str, "boost").unwrap_or(false);
     let cursor = extract_query_str(query_str, "cursor").unwrap_or_default();
 
     // Facets
-    let importance_filter: Vec<Importance> = parse_importance_filter_params(query_str);
+    let importance_filter: Vec<Importance> = parse_importance_filter_params(query_str)?;
     let selected_importance: Vec<String> = importance_filter
         .iter()
         .map(|importance| importance.as_str().to_string())
@@ -4995,10 +5086,23 @@ fn render_search(
 
     let agent_filter = extract_query_str(query_str, "agent").unwrap_or_default();
     let thread_filter = extract_query_str(query_str, "thread").unwrap_or_default();
-    let ack_filter = extract_query_str(query_str, "ack").unwrap_or_else(|| "any".to_string());
-    let direction_filter = parse_mail_search_direction(query_str, &agent_filter);
+    let ack_param = extract_query_str(query_str, "ack").unwrap_or_default();
+    let ack_required = parse_ack_filter_param(&ack_param)?;
+    let ack_filter = match ack_required {
+        Some(true) => "required",
+        Some(false) => "not_required",
+        None => "any",
+    }
+    .to_string();
+    let direction_filter = parse_mail_search_direction(query_str, &agent_filter)?;
     let from_date = extract_query_str(query_str, "from_date").unwrap_or_default();
     let to_date = extract_query_str(query_str, "to_date").unwrap_or_default();
+    let time_range = parse_mail_search_time_range(&from_date, &to_date)?;
+
+    // Invalid explicit facets must fail before any mailbox lookup or search.
+    // The search service cannot validate a filter that the HTTP parser dropped.
+    let p = block_on_outcome(cx, queries::get_project_by_slug(cx, pool, project_slug))?;
+    let pid = p.id.unwrap_or(0);
 
     // ── Build search query ──────────────────────────────────────────
     let has_any_filter = !q.is_empty()
@@ -5011,11 +5115,6 @@ fn render_search(
         || !to_date.is_empty();
 
     let (results, next_cursor_val) = if has_any_filter {
-        let time_range = TimeRange {
-            min_ts: parse_date_to_micros(&from_date),
-            max_ts: parse_date_to_micros_end(&to_date),
-        };
-
         let ranking = match order.as_str() {
             "time" => RankingMode::Recency,
             "oldest" => RankingMode::Oldest,
@@ -5027,8 +5126,6 @@ fn render_search(
             "outbox" => Some(Direction::Outbox),
             _ => None,
         };
-
-        let ack_required = parse_ack_filter_param(&ack_filter);
 
         let search_query = SearchQuery {
             text: q.clone(),
@@ -5099,7 +5196,13 @@ fn render_search(
 
     // ── Load saved recipes ──────────────────────────────────────────
     let opened_recipe = extract_query_str(query_str, "recipe").and_then(|id| id.parse().ok());
-    let recipes = load_recipes(&p.slug, opened_recipe);
+    // Saved searches live in the operator's own mailbox and may name other
+    // projects, so a published page never lists them.
+    let recipes = if static_export {
+        Vec::new()
+    } else {
+        load_recipes(&p.slug, opened_recipe)
+    };
 
     let result_count = results.len();
     let deep_link = build_search_deep_link(project_slug, query_str);
@@ -5566,7 +5669,7 @@ fn dispatch_project_route(
         "attachments" => render_attachments(cx, read_pool, project_slug),
         "overseer/compose" => render_overseer_compose(cx, read_pool, project_slug),
         "overseer/send" if method == "POST" => {
-            handle_overseer_send(cx, live_pool, project_slug, body)
+            handle_overseer_send(cx, live_pool, &Config::get(), project_slug, body)
         }
         _ if rest.starts_with("inbox/") => {
             let agent_rest = rest.strip_prefix("inbox/").unwrap_or("");
@@ -5707,24 +5810,63 @@ fn render_api_unified_inbox(
     let messages = unified::collect_messages(cx, pool, limit, normalized_filter.as_deref())
         .map_err(|(status, msg)| (status, format!("unified inbox aggregation failed: {msg}")))?;
 
-    let mut result = serde_json::json!({ "messages": messages.into_iter().map(|message| unified_api_message_value(&message.into_view())).collect::<Vec<_>>() });
-    if include_projects {
-        let proj_list: Vec<serde_json::Value> = projects
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "id": p.id.unwrap_or(0),
-                    "slug": p.slug,
-                    "human_key": p.human_key,
-                    "created_at": ts_display(p.created_at),
-                })
-            })
-            .collect();
-        result["projects"] = serde_json::json!(proj_list);
-    }
+    encode_unified_api_page(
+        cx,
+        messages,
+        include_projects.then_some(projects.as_slice()),
+    )
+    .map(Some)
+}
 
-    let json = serde_json::to_string(&result).map_err(|e| (500, format!("JSON error: {e}")))?;
-    Ok(Some(json))
+/// Render directly into the response buffer. Retain only one message's
+/// rendered Markdown and recipient views at a time, even on the 1,000-row route.
+fn encode_unified_api_page(
+    cx: &Cx,
+    messages: Vec<UnifiedMessageAggregate>,
+    projects: Option<&[ProjectRow]>,
+) -> Result<String, (u16, String)> {
+    use serde::Serializer as _;
+    use serde::ser::SerializeSeq as _;
+
+    let checkpoint = || {
+        cx.checkpoint()
+            .map_err(|_| DbPollError::Cancelled.into_http_error())
+    };
+    let json_error = |error: serde_json::Error| (500, format!("JSON error: {error}"));
+    let mut output = br#"{"messages":"#.to_vec();
+    let mut encoder = serde_json::Serializer::new(&mut output);
+    let mut sequence = encoder
+        .serialize_seq(Some(messages.len()))
+        .map_err(json_error)?;
+    for message in messages {
+        checkpoint()?;
+        sequence
+            .serialize_element(&message.into_view())
+            .map_err(json_error)?;
+    }
+    sequence.end().map_err(json_error)?;
+    if let Some(projects) = projects {
+        output.extend_from_slice(br#","projects":"#);
+        let mut encoder = serde_json::Serializer::new(&mut output);
+        let mut sequence = encoder
+            .serialize_seq(Some(projects.len()))
+            .map_err(json_error)?;
+        for project in projects {
+            checkpoint()?;
+            sequence
+                .serialize_element(&serde_json::json!({
+                    "id": project.id.unwrap_or(0),
+                    "slug": project.slug,
+                    "human_key": project.human_key,
+                    "created_at": ts_display(project.created_at),
+                }))
+                .map_err(json_error)?;
+        }
+        sequence.end().map_err(json_error)?;
+    }
+    checkpoint()?;
+    output.push(b'}');
+    String::from_utf8(output).map_err(|error| (500, format!("JSON encoding error: {error}")))
 }
 
 fn render_api_project_agents(
@@ -6315,22 +6457,33 @@ fn handle_mark_read(
         }
     }
 
-    let mut marked_count = 0i64;
-    let mut already_read_count = 0i64;
-    for mid in &unique_message_ids {
-        let request_started = now_micros();
-        match block_on_outcome(cx, queries::mark_message_read(cx, pool, aid, *mid)) {
-            Ok(read_ts) => {
-                if read_ts >= request_started {
-                    marked_count += 1;
-                } else {
-                    already_read_count += 1;
-                }
-            }
-            Err((404, _)) => {} // Not a recipient in this inbox; skip.
-            Err(e) => return Err(e),
-        }
-    }
+    // One transaction and one recovery publication for the whole selection,
+    // as `fetch_inbox` records a page: one per message took 11 s for 500.
+    // Messages that are not in this inbox are skipped.
+    let recorded = block_on_outcome(
+        cx,
+        std::future::ready(mcp_agent_mail_db::sync::mark_inbox_read_batch_sync_if_live(
+            cx,
+            pool,
+            aid,
+            &unique_message_ids,
+            &unique_message_ids,
+            &|| true,
+        )),
+    );
+    // The receipts can be committed even when their publication failed.
+    pool.invalidate_mailbox_inbox_stats(aid);
+    let marked_count = recorded?.map_or(0, |batch| batch.message_ids.len());
+    let read_count = block_on_outcome(cx, async {
+        pool.acquire(cx)
+            .await
+            .map_err(|error| mcp_agent_mail_db::DbError::Sqlite(error.to_string()))
+            .and_then(|conn| {
+                mcp_agent_mail_db::sync::count_read_messages(&conn, aid, &unique_message_ids)
+                    .map_or_else(asupersync::Outcome::Err, asupersync::Outcome::Ok)
+            })
+    })?;
+    let already_read_count = read_count.saturating_sub(marked_count);
 
     json_ok(&serde_json::json!({
         "success": true,
@@ -6420,11 +6573,12 @@ fn parse_overseer_body(body: &str) -> Result<OverseerPayload, (u16, String)> {
     if intent != OVERSEER_SEND_INTENT {
         return Err(err("Missing or invalid overseer send intent"));
     }
-    if payload
-        .get("broadcast")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    // Only an explicit "no" passes: `"true"` or `1` asks for a broadcast too,
+    // and must not turn into a delivery to the named recipients alone.
+    if !matches!(
+        payload.get("broadcast"),
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+    ) {
         return Err(err(
             "Broadcast delivery is intentionally unsupported; choose explicit recipients",
         ));
@@ -6517,6 +6671,7 @@ fn parse_overseer_body(body: &str) -> Result<OverseerPayload, (u16, String)> {
 fn handle_overseer_send(
     cx: &Cx,
     pool: &DbPool,
+    config: &Config,
     project_slug: &str,
     body: &str,
 ) -> Result<Option<String>, (u16, String)> {
@@ -6533,29 +6688,43 @@ fn handle_overseer_send(
     let p = block_on_outcome(cx, queries::get_project_by_slug(cx, pool, project_slug))?;
     let pid = p.id.unwrap_or(0);
 
-    // Ensure HumanOverseer agent exists.
-    // Uses insert_system_agent (no name validation) because "HumanOverseer"
-    // is not in the adjective+noun vocabulary enforced by register_agent.
-    let overseer = block_on_outcome(
-        cx,
-        queries::insert_system_agent(
+    // Everything that can refuse the message comes before the first write, so
+    // a refused one leaves nothing behind, not even the sender.
+    if let Some(thread_id) = parsed.thread_id.as_deref() {
+        let checked = spin_block_on(
             cx,
-            pool,
-            pid,
-            OVERSEER_AGENT_NAME,
-            "WebUI",
-            "Human",
-            "Human operator providing guidance and oversight to agents",
-        ),
-    )?;
-    let overseer_id = overseer.id.unwrap_or(0);
+            mcp_agent_mail_tools::messaging::validate_explicit_thread_id_for_send(
+                cx, pool, pid, thread_id,
+            ),
+        )
+        .map_err(DbPollError::into_http_error)?;
+        if let Err(error) = checked {
+            let refused = mcp_agent_mail_tools::mcp_error_is_client_refusal(&error);
+            return json_err(if refused { 400 } else { 503 }, &error.message);
+        }
+    }
 
-    // Resolve valid recipient agent IDs.
+    // Resolve recipients to their registered names. Two spellings of one
+    // agent are one delivery.
     let mut valid: Vec<(String, i64)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
+    let mut inactive: Vec<String> = Vec::new();
     for name in &parsed.recipients {
         match block_on_outcome(cx, queries::get_agent(cx, pool, pid, name)) {
-            Ok(a) => valid.push((name.clone(), a.id.unwrap_or(0))),
+            Ok(agent) => {
+                let agent_id = agent.id.unwrap_or(0);
+                let gone = agent.retired_at.is_some()
+                    || block_on_outcome(
+                        cx,
+                        queries::get_agent_deregistered_at(cx, pool, agent_id),
+                    )?
+                    .is_some();
+                if gone {
+                    inactive.push(agent.name);
+                } else if !valid.iter().any(|(_, id)| *id == agent_id) {
+                    valid.push((agent.name, agent_id));
+                }
+            }
             Err((404, _)) => missing.push(name.clone()),
             Err(err) => return Err(err),
         }
@@ -6570,6 +6739,33 @@ fn handle_overseer_send(
             ),
         );
     }
+    if !inactive.is_empty() {
+        return json_err(
+            400,
+            &format!(
+                "Retired or deregistered recipient(s) cannot receive messages: {}",
+                inactive.join(", ")
+            ),
+        );
+    }
+
+    // Ensure HumanOverseer agent exists.
+    // Uses insert_system_agent (no name validation) because "HumanOverseer"
+    // is not in the adjective+noun vocabulary enforced by register_agent.
+    let request_started = now_micros();
+    let overseer = block_on_outcome(
+        cx,
+        queries::insert_system_agent(
+            cx,
+            pool,
+            pid,
+            OVERSEER_AGENT_NAME,
+            "WebUI",
+            "Human",
+            "Human operator providing guidance and oversight to agents",
+        ),
+    )?;
+    let overseer_id = overseer.id.unwrap_or(0);
 
     // Build recipients slice for the DB call.
     let recipient_pairs: Vec<(i64, &str)> = valid.iter().map(|(_, id)| (*id, "to")).collect();
@@ -6592,6 +6788,14 @@ fn handle_overseer_send(
     )?;
 
     let valid_names: Vec<String> = valid.iter().map(|(n, _)| n.clone()).collect();
+    mcp_agent_mail_tools::messaging::publish_overseer_message(
+        config,
+        &p,
+        &overseer,
+        overseer.inception_ts >= request_started,
+        &valid_names,
+        &msg,
+    );
     let created = ts_display(msg.created_ts);
     let thread_id = parsed.thread_id.clone().unwrap_or_default();
     tracing::warn!(
@@ -6821,9 +7025,9 @@ mod fresh_eyes_regression_tests {
             message_id,
         )));
 
-        let projects = outcome_ok(block_on(queries::list_projects(&cx, &pool)));
-        let aggregates = collect_unified_message_aggregates(&cx, &pool, &projects, 10, None)
-            .expect("aggregation should succeed");
+        let aggregates = unified::collect(&cx, &pool, 10, None)
+            .expect("aggregation should succeed")
+            .messages;
 
         assert_eq!(
             aggregates.len(),
@@ -6908,9 +7112,9 @@ mod fresh_eyes_regression_tests {
             &[(sender.id.expect("sender id"), "to")],
         )));
 
-        let projects = outcome_ok(block_on(queries::list_projects(&cx, &pool)));
-        let aggregates = collect_unified_message_aggregates(&cx, &pool, &projects, 10, None)
-            .expect("aggregation should succeed");
+        let aggregates = unified::collect(&cx, &pool, 10, None)
+            .expect("aggregation should succeed")
+            .messages;
         let root_aggregate = aggregates
             .iter()
             .find(|aggregate| aggregate.id == root_id)
@@ -6966,10 +7170,9 @@ mod fresh_eyes_regression_tests {
             &[(recipient.id.expect("recipient id"), "to")],
         )));
 
-        let projects = outcome_ok(block_on(queries::list_projects(&cx, &pool)));
-        let aggregates =
-            collect_unified_message_aggregates(&cx, &pool, &projects, 10, Some("high"))
-                .expect("filtered aggregation should succeed");
+        let aggregates = unified::collect(&cx, &pool, 10, Some("high"))
+            .expect("filtered aggregation should succeed")
+            .messages;
 
         assert_eq!(
             aggregates.len(),
@@ -7218,6 +7421,81 @@ mod fresh_eyes_regression_tests {
         assert_eq!(second_json["already_read_count"], 1);
         assert_eq!(second_json["requested_count"], 1);
         assert_eq!(second_json["unique_requested_count"], 1);
+    }
+
+    #[test]
+    fn handle_mark_read_records_direct_and_shared_mail_and_skips_other_inboxes() {
+        let runtime = message_fixture_runtime();
+        let cx = runtime.request_cx_with_budget(Budget::with_deadline_secs(30));
+        let pool = make_test_pool("mail-ui-mark-read-lanes");
+        let project = outcome_ok(block_on(queries::ensure_project(
+            &cx,
+            &pool,
+            "/tmp/mail-ui-mark-read-lanes",
+        )));
+        let project_id = project.id.expect("project id");
+        let agent = |name: &str| {
+            outcome_ok(block_on(queries::register_agent(
+                &cx, &pool, project_id, name, "test", "test", None, None, None,
+            )))
+            .id
+            .expect("agent id")
+        };
+        let (sender, viewer, peer) = (agent("RedFox"), agent("BlueLake"), agent("GreenStone"));
+        let send = |to: Option<i64>| {
+            let recipients: Vec<_> = to.map(|id| (id, "to")).into_iter().collect();
+            outcome_ok(block_on(queries::create_message_with_recipients_topic(
+                &cx,
+                &pool,
+                project_id,
+                sender,
+                "Mark read lanes",
+                "Body",
+                None,
+                None,
+                None,
+                "normal",
+                true,
+                "[]",
+                &recipients,
+                to.is_none().then_some("to"),
+            )))
+            .id
+            .expect("message id")
+        };
+        let (direct, shared, seen, foreign) = (
+            send(Some(viewer)),
+            send(None),
+            send(Some(viewer)),
+            send(Some(peer)),
+        );
+        outcome_ok(block_on(queries::mark_message_read(
+            &cx, &pool, viewer, seen,
+        )));
+
+        let body = serde_json::json!({ "message_ids": [foreign, shared, seen, direct, 999_999] })
+            .to_string();
+        for (marked, already_read) in [(2, 1), (0, 3)] {
+            let payload = handle_mark_read(&cx, &pool, &project.slug, "BlueLake", &body)
+                .expect("mark-read succeeds")
+                .expect("JSON response");
+            let response: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(response["marked_count"], marked, "{response}");
+            assert_eq!(response["already_read_count"], already_read, "{response}");
+            assert_eq!(response["unique_requested_count"], 5, "{response}");
+        }
+        let unread = |agent_id| {
+            outcome_ok(block_on(queries::fetch_inbox_unread(
+                &cx, &pool, project_id, agent_id, false, None, 100,
+            )))
+            .len()
+        };
+        assert_eq!(unread(viewer), 0);
+        assert_eq!(unread(peer), 2, "only the viewer's own copies are read");
+        let unacked = outcome_ok(block_on(queries::fetch_unacked_for_agent(
+            &cx, &pool, project_id, viewer, 100,
+        )));
+        assert_eq!(unacked.len(), 3, "reading never acknowledges mail");
     }
 
     #[test]
@@ -7724,14 +8002,19 @@ mod overseer_form_validation_tests {
     #[test]
     fn parse_overseer_body_rejects_broadcast_flag() {
         let mut body = valid_body(json!(["BlueLake"]));
-        body["broadcast"] = json!(true);
-        let body = body.to_string();
-        let (status, msg) = parse_err_message(&body);
-        assert_eq!(status, 400);
-        assert_eq!(
-            msg,
-            "Broadcast delivery is intentionally unsupported; choose explicit recipients"
-        );
+        for asked in [json!(true), json!("true"), json!(1), json!(["all"])] {
+            body["broadcast"] = asked;
+            let (status, msg) = parse_err_message(&body.to_string());
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(
+                msg,
+                "Broadcast delivery is intentionally unsupported; choose explicit recipients"
+            );
+        }
+        for declined in [json!(false), json!(null)] {
+            body["broadcast"] = declined;
+            assert!(parse_overseer_body(&body.to_string()).is_ok(), "{body}");
+        }
     }
 
     #[test]
@@ -7807,8 +8090,18 @@ mod overseer_form_validation_tests {
         assert_eq!(msg, "Message body is required");
     }
 
+    /// The mailbox of a test pool, with its signal files beside its archive.
+    fn overseer_config(pool: &DbPool) -> Config {
+        Config {
+            storage_root: pool.storage_root().to_path_buf(),
+            notifications_enabled: true,
+            notifications_signals_dir: pool.storage_root().with_extension("signals"),
+            ..Config::default()
+        }
+    }
+
     #[test]
-    fn handle_overseer_send_requires_all_recipients_to_exist() {
+    fn a_refused_overseer_message_leaves_nothing_behind() {
         let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
         let pool = make_test_pool("mail-ui-overseer-missing-recipient");
         let project = outcome_ok(block_on(queries::ensure_project(
@@ -7820,16 +8113,69 @@ mod overseer_form_validation_tests {
         outcome_ok(block_on(queries::register_agent(
             &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
         )));
+        let retired = outcome_ok(block_on(queries::register_agent(
+            &cx, &pool, project_id, "RedFox", "test", "test", None, None, None,
+        )));
+        outcome_ok(block_on(queries::set_agent_retired_at(
+            &cx,
+            &pool,
+            retired.id.expect("agent id"),
+            Some(now_micros()),
+        )));
+        let config = overseer_config(&pool);
 
-        let mut body = valid_body(json!(["BlueLake", "MissingAgent"]));
-        body["confirm_multiple"] = json!(true);
-        let (status, payload) = handle_overseer_send(&cx, &pool, &project.slug, &body.to_string())
-            .expect_err("unknown recipient should fail");
-        assert_eq!(status, 400);
+        for (recipients, thread_id, reason) in [
+            (
+                json!(["BlueLake", "MissingAgent"]),
+                "br-123",
+                "Unknown recipient(s): MissingAgent",
+            ),
+            (
+                json!(["BlueLake", "RedFox"]),
+                "br-123",
+                "cannot receive messages: RedFox",
+            ),
+            // A reply would strip the space and land in another thread.
+            (json!(["BlueLake"]), "br 123", "Invalid thread_id"),
+            (json!(["BlueLake"]), "424242", "reserved for reply-seeded"),
+        ] {
+            let mut body = valid_body(recipients);
+            body["thread_id"] = json!(thread_id);
+            let (status, payload) =
+                handle_overseer_send(&cx, &pool, &config, &project.slug, &body.to_string())
+                    .expect_err("the message is refused");
+            assert_eq!(status, 400, "{payload}");
+            assert!(payload.contains(reason), "unexpected payload: {payload}");
+        }
         assert!(
-            payload.contains("Unknown recipient(s): MissingAgent"),
-            "unexpected payload: {payload}"
+            matches!(
+                block_on(queries::get_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    OVERSEER_AGENT_NAME
+                )),
+                Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. })
+            ),
+            "a refused message registers no sender"
         );
+        assert!(!config.notifications_signals_dir.exists());
+    }
+
+    /// Every file below `root`.
+    fn files_below(root: &Path) -> Vec<String> {
+        let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read archive directory") {
+                let path = entry.expect("archive entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        files
     }
 
     #[test]
@@ -7858,11 +8204,13 @@ mod overseer_form_validation_tests {
             None,
         )));
 
-        let mut body = valid_body(json!(["BlueLake", "GreenCastle"]));
+        // The registered spelling is what the archive and the reply use.
+        let mut body = valid_body(json!(["bluelake", "GreenCastle"]));
         body["subject"] = json!("Human override");
         body["body_md"] = json!("Pause and inspect the failing deployment.");
         body["reason"] = json!("deployment rollback");
-        let payload = handle_overseer_send(&cx, &pool, &project.slug, &body.to_string())
+        let config = overseer_config(&pool);
+        let payload = handle_overseer_send(&cx, &pool, &config, &project.slug, &body.to_string())
             .expect("overseer send should succeed")
             .expect("route should return json");
         let parsed: serde_json::Value =
@@ -7902,5 +8250,37 @@ mod overseer_form_validation_tests {
             blue.id, green.id,
             "test setup should use distinct recipients"
         );
+
+        storage::wbq_flush();
+        assert!(storage::archive_backlog_flush_blocking(
+            Duration::from_secs(20)
+        ));
+        let files = files_below(&config.storage_root.join("projects").join(&project.slug));
+        assert!(
+            files
+                .iter()
+                .any(|file| file.ends_with("agents/HumanOverseer/profile.json")),
+            "{files:?}"
+        );
+        let copy = format!("__{message_id}.md");
+        for place in [
+            "/messages/",
+            "/agents/BlueLake/inbox/",
+            "/agents/GreenCastle/inbox/",
+        ] {
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.contains(place) && file.ends_with(&copy)),
+                "no archived copy in {place}: {files:?}"
+            );
+        }
+        let signals = files_below(&config.notifications_signals_dir);
+        for name in ["BlueLake.signal", "GreenCastle.signal"] {
+            assert!(
+                signals.iter().any(|file| file.ends_with(name)),
+                "{signals:?}"
+            );
+        }
     }
 }

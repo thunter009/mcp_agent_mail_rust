@@ -10,20 +10,33 @@ use crate::CanonicalDbConn;
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
 use crate::recovery_state::{
-    AgentIdentity, ContactRecord, Manifest, ProjectIdentity, ReceiptRecord, RecoveryRecord,
+    AgentIdentity, ContactRecord, Manifest, ProductLinkRecord, ProductRecord, ProjectIdentity,
+    ReceiptRecord, RecoveryRecord, ThreadAssignmentRecord,
 };
 use fs2::FileExt as _;
 use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sqlmodel_core::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const CURSOR_DIRECTORY: &str = "recovery-state";
-const CURSOR_FILE: &str = "delivery-cursor.json";
-const CURSOR_LOCK: &str = "delivery-cursor.lock";
+pub(crate) const CURSOR_FILE: &str = "delivery-cursor.json";
+pub(crate) const CURSOR_LOCK: &str = "delivery-cursor.lock";
 const MAX_CURSOR_BYTES: u64 = 4096;
+
+/// How far beyond its own cursor a server's poll raises the ceiling. Recovery
+/// needs only an upper bound, so the unused rest costs nothing but numbers.
+pub const POLLED_CURSOR_HEADROOM: i64 = 1024;
+
+#[derive(Clone, Copy)]
+enum CursorLockPolicy {
+    Request,
+    Checkpoint,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,14 +75,38 @@ fn read_ceiling(directory: &JournalDirectory) -> DbResult<Option<i64>> {
 ///
 /// The global ceiling is monotonic across database generations and concurrent
 /// readers. A failed write is an error, never an unprotected successful read.
+/// Lock contention returns a retryable error immediately: a polling request
+/// must not occupy its synchronous worker while another publisher finishes.
 pub fn record_issued_cursor(storage_root: &Path, cursor: i64) -> DbResult<()> {
     if cursor == 0 {
         return Ok(());
     }
-    record_cursor_ceiling(storage_root, cursor)
+    record_cursor_ceiling(storage_root, cursor, 0, CursorLockPolicy::Request)
 }
 
-fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
+/// [`record_issued_cursor`] for a server whose agents poll all the time.
+///
+/// Under traffic nearly every poll sees a new event. With an exact ceiling each
+/// one needs the exclusive lock and a synced file, and is refused when another
+/// poll is there first. Reserving a block ahead leaves them the shared lock.
+pub fn record_polled_cursor(storage_root: &Path, cursor: i64) -> DbResult<()> {
+    if cursor == 0 {
+        return Ok(());
+    }
+    record_cursor_ceiling(
+        storage_root,
+        cursor,
+        POLLED_CURSOR_HEADROOM,
+        CursorLockPolicy::Request,
+    )
+}
+
+fn record_cursor_ceiling(
+    storage_root: &Path,
+    cursor: i64,
+    headroom: i64,
+    lock_policy: CursorLockPolicy,
+) -> DbResult<()> {
     if cursor < 0 {
         return Err(error("cannot archive a negative delivery cursor"));
     }
@@ -78,25 +115,63 @@ fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
         .open_file(CURSOR_LOCK, JournalFileMode::Lock)
         .map_err(error)?;
     let started = Instant::now();
+    // Renew a block at half its length, while a busy lock costs no poll its
+    // answer: the cursor is still protected.
+    let suffices = |ceiling: i64| ceiling >= cursor && ceiling - cursor >= headroom / 2;
+    let mut protected = false;
+    // Most polls repeat a cursor that an earlier call already made durable.
+    // A shared lock admits these readers together, but never exposes a rename
+    // while its writer is still syncing the directory. Do not upgrade in place:
+    // another publisher may advance the ceiling before exclusive admission.
+    match fs2::FileExt::try_lock_shared(&lock) {
+        Ok(()) => {
+            directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
+            let ceiling = read_ceiling(&directory)?;
+            if ceiling.is_some_and(suffices) {
+                return Ok(());
+            }
+            protected = ceiling.is_some_and(|ceiling| ceiling >= cursor);
+            fs2::FileExt::unlock(&lock).map_err(error)?;
+        }
+        Err(cause) if cursor_lock_contended(&cause) => {
+            // Another poll renews the block. Its rename may not be durable yet,
+            // but its contents are: once this poll has synced the directory
+            // itself, whichever ceiling it read protects the cursor.
+            if headroom > 0 && read_ceiling(&directory)?.is_some_and(|ceiling| ceiling >= cursor) {
+                directory.sync().map_err(error)?;
+                directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
+                return Ok(());
+            }
+        }
+        Err(cause) => return Err(error(cause)),
+    }
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => break,
+            Err(cause) if cursor_lock_contended(&cause) && protected => return Ok(()),
             Err(cause)
-                if cause.kind() == std::io::ErrorKind::WouldBlock
+                if cursor_lock_contended(&cause)
+                    && matches!(lock_policy, CursorLockPolicy::Checkpoint)
                     && started.elapsed() < Duration::from_secs(2) =>
             {
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(cause) if cursor_lock_contended(&cause) => {
+                return Err(DbError::ResourceBusy(
+                    "delivery cursor publication is busy; retry without advancing the cursor"
+                        .to_string(),
+                ));
             }
             Err(cause) => return Err(error(cause)),
         }
     }
     directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
-    if read_ceiling(&directory)?.is_some_and(|ceiling| ceiling >= cursor) {
+    if read_ceiling(&directory)?.is_some_and(suffices) {
         return Ok(());
     }
     let ceiling = CursorCeiling {
         schema_version: 1,
-        issued_through: cursor,
+        issued_through: cursor.saturating_add(headroom),
     };
     directory
         .atomic_write(CURSOR_FILE, |file| {
@@ -110,6 +185,11 @@ fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
         [format!("{CURSOR_DIRECTORY}/{CURSOR_FILE}")],
     );
     Ok(())
+}
+
+fn cursor_lock_contended(cause: &std::io::Error) -> bool {
+    cause.kind() == std::io::ErrorKind::WouldBlock
+        || cause.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// Protect cursors issued by an older version before this version first serves
@@ -133,7 +213,7 @@ pub fn checkpoint_cursor(conn: &impl SyncQuery, storage_root: &Path) -> DbResult
         .ok_or_else(|| error("delivery ceiling query returned no row"))?
         .get_named::<i64>("ceiling")
         .map_err(error)?;
-    record_cursor_ceiling(storage_root, ceiling)?;
+    record_cursor_ceiling(storage_root, ceiling, 0, CursorLockPolicy::Checkpoint)?;
     // An earlier process may have synced the witness and exited before its
     // asynchronous Git publication. Requeue the existing file on startup even
     // when this database has no larger cursor to publish.
@@ -228,8 +308,13 @@ fn reset_archive_cursors(conn: &CanonicalDbConn, storage_root: &Path) -> DbResul
 
 #[derive(Debug, Default)]
 pub(crate) struct RestoredState {
+    /// Distinct receipt keys (direct or shared, message, agent) replayed.
     pub receipts: usize,
+    /// Distinct directed contact pairs replayed.
     pub contacts: usize,
+    pub products: usize,
+    pub product_links: usize,
+    pub product_state_complete: bool,
     pub checkpoint_present: bool,
     pub checkpoint_complete: bool,
     pub cursor_reset_floor: Option<i64>,
@@ -275,9 +360,131 @@ fn resolve_agent(conn: &CanonicalDbConn, agent: &AgentIdentity) -> DbResult<i64>
     rows[0].get_named("id").map_err(error)
 }
 
+/// Preserve stable product identity even when readable salvage remapped IDs.
+/// Archive-only replay also retains the original numeric ID. UID/name collisions
+/// cannot turn a product bus into a different set of linked projects.
+fn restore_product(
+    conn: &CanonicalDbConn,
+    product: &ProductRecord,
+    preserve_id: bool,
+) -> DbResult<(i64, bool)> {
+    if product.id <= 0 || product.product_uid.trim().is_empty() || product.name.trim().is_empty() {
+        return Err(error("product record has an invalid identity"));
+    }
+    let rows = conn
+        .query_sync(
+            "SELECT id, product_uid, name, created_at FROM products \
+             WHERE product_uid = ? OR name = ? LIMIT 2",
+            &[
+                Value::Text(product.product_uid.clone()),
+                Value::Text(product.name.clone()),
+            ],
+        )
+        .map_err(error)?;
+    if let Some(row) = rows.first() {
+        let id: i64 = row.get_named("id").map_err(error)?;
+        if rows.len() != 1
+            || row.get_named::<String>("product_uid").map_err(error)? != product.product_uid
+            || row.get_named::<String>("name").map_err(error)? != product.name
+            || row.get_named::<i64>("created_at").map_err(error)? != product.created_at
+            || (preserve_id && id != product.id)
+        {
+            return Err(error(format!(
+                "product identity disagrees for {}",
+                product.product_uid
+            )));
+        }
+        return Ok((id, false));
+    }
+    if preserve_id {
+        let occupied = conn
+            .query_sync(
+                "SELECT 1 FROM products WHERE id = ?",
+                &[Value::BigInt(product.id)],
+            )
+            .map_err(error)?;
+        if !occupied.is_empty() {
+            return Err(error(format!(
+                "product numeric identity {} is already occupied",
+                product.id
+            )));
+        }
+        conn.execute_sync(
+            "INSERT INTO products(id, product_uid, name, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(product.id),
+                Value::Text(product.product_uid.clone()),
+                Value::Text(product.name.clone()),
+                Value::BigInt(product.created_at),
+            ],
+        )
+        .map_err(error)?;
+        Ok((product.id, true))
+    } else {
+        conn.execute_sync(
+            "INSERT INTO products(product_uid, name, created_at) VALUES (?, ?, ?)",
+            &[
+                Value::Text(product.product_uid.clone()),
+                Value::Text(product.name.clone()),
+                Value::BigInt(product.created_at),
+            ],
+        )
+        .map_err(error)?;
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM products WHERE product_uid = ?",
+                &[Value::Text(product.product_uid.clone())],
+            )
+            .map_err(error)?;
+        let id = rows
+            .first()
+            .ok_or_else(|| error("restored product is missing"))?
+            .get_named("id")
+            .map_err(error)?;
+        Ok((id, true))
+    }
+}
+
+fn restore_product_link(
+    conn: &CanonicalDbConn,
+    link: &ProductLinkRecord,
+    preserve_id: bool,
+) -> DbResult<(bool, bool)> {
+    let project_id = resolve_project(conn, &link.project)?;
+    if preserve_id && project_id != link.project.id {
+        return Err(error("product link project numeric identity disagrees"));
+    }
+    let (product_id, new_product) = restore_product(conn, &link.product, preserve_id)?;
+    let previous = conn
+        .query_sync(
+            "SELECT created_at FROM product_project_links WHERE product_id = ? AND project_id = ?",
+            &[Value::BigInt(product_id), Value::BigInt(project_id)],
+        )
+        .map_err(error)?;
+    if let Some(row) = previous.first() {
+        if previous.len() != 1
+            || row.get_named::<i64>("created_at").map_err(error)? != link.created_at
+        {
+            return Err(error("product-project link creation identity disagrees"));
+        }
+        return Ok((new_product, false));
+    }
+    conn.execute_sync(
+        "INSERT INTO product_project_links(product_id, project_id, created_at) VALUES (?, ?, ?)",
+        &[
+            Value::BigInt(product_id),
+            Value::BigInt(project_id),
+            Value::BigInt(link.created_at),
+        ],
+    )
+    .map_err(error)?;
+    Ok((new_product, true))
+}
+
 fn resolve_receipt_message(
     conn: &CanonicalDbConn,
     project: i64,
+    agent: i64,
     receipt: &ReceiptRecord,
 ) -> DbResult<i64> {
     let mut messages = conn
@@ -292,13 +499,28 @@ fn resolve_receipt_message(
         )
         .map_err(error)?;
     if messages.is_empty() {
-        // Canonical message IDs can collide across generations. Reconstruction
-        // retains such messages under a fresh ID; accept exactly one matching
-        // stable identity.
+        // Reconstructed IDs can change, and distinct messages can share the
+        // same coarse headers. A remapped message must also have been
+        // delivered through the recipient or project mailbox in the receipt.
+        let (delivery, endpoint) = if receipt.shared {
+            (
+                "JOIN project_mailbox_deliveries d ON d.message_id = m.id AND d.project_id = ?",
+                project,
+            )
+        } else {
+            (
+                "JOIN message_recipients d ON d.message_id = m.id AND d.agent_id = ?",
+                agent,
+            )
+        };
         messages = conn
             .query_sync(
-                "SELECT id FROM messages WHERE project_id = ? AND created_ts = ? AND subject = ?",
+                &format!(
+                    "SELECT m.id AS id FROM messages m {delivery} \
+                     WHERE m.project_id = ? AND m.created_ts = ? AND m.subject = ? LIMIT 2"
+                ),
                 &[
+                    Value::BigInt(endpoint),
                     Value::BigInt(project),
                     Value::BigInt(receipt.message_created_ts),
                     Value::Text(receipt.message_subject.clone()),
@@ -306,21 +528,47 @@ fn resolve_receipt_message(
             )
             .map_err(error)?;
     }
-    if messages.len() != 1 {
-        return Err(error(format!(
+    match messages.as_slice() {
+        [message] => message.get_named("id").map_err(error),
+        [] => Err(error(format!(
             "receipt message {} is missing or its archived identity changed",
             receipt.message_id
-        )));
+        ))),
+        _ => Err(error(format!(
+            "receipt message {} matches multiple archived deliveries",
+            receipt.message_id
+        ))),
     }
-    messages[0].get_named("id").map_err(error)
 }
 
-fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<()> {
+/// Return whether the receipt supplies a new row or a previously absent field.
+fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<bool> {
     let project = resolve_project(conn, &receipt.message_project)?;
     let agent = resolve_agent(conn, &receipt.agent)?;
-    let message_id = resolve_receipt_message(conn, project, receipt)?;
+    let message_id = resolve_receipt_message(conn, project, agent, receipt)?;
     let read = receipt.read_ts.map_or(Value::Null, Value::BigInt);
     let ack = receipt.ack_ts.map_or(Value::Null, Value::BigInt);
+    let table = if receipt.shared {
+        "project_mailbox_receipts"
+    } else {
+        "message_recipients"
+    };
+    let previous = conn
+        .query_sync(
+            &format!(
+                "SELECT read_ts, ack_ts FROM {table} WHERE message_id = ? AND agent_id = ? LIMIT 1"
+            ),
+            &[Value::BigInt(message_id), Value::BigInt(agent)],
+        )
+        .map_err(error)?;
+    let contributes = if let Some(row) = previous.first() {
+        let current_read = row.get_named::<Option<i64>>("read_ts").map_err(error)?;
+        let current_ack = row.get_named::<Option<i64>>("ack_ts").map_err(error)?;
+        (receipt.read_ts.is_some() && current_read.is_none())
+            || (receipt.ack_ts.is_some() && current_ack.is_none())
+    } else {
+        true
+    };
     if receipt.shared {
         let deliveries = conn
             .query_sync(
@@ -340,13 +588,7 @@ fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<
         )
         .map_err(error)?;
     } else {
-        let recipients = conn
-            .query_sync(
-                "SELECT 1 FROM message_recipients WHERE message_id = ? AND agent_id = ?",
-                &[Value::BigInt(message_id), Value::BigInt(agent)],
-            )
-            .map_err(error)?;
-        if recipients.is_empty() {
+        if previous.is_empty() {
             return Err(error("receipt has no matching archived recipient"));
         }
         conn.execute_sync(
@@ -356,13 +598,14 @@ fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<
         )
         .map_err(error)?;
     }
-    Ok(())
+    Ok(contributes)
 }
 
 fn restore_contact(
     conn: &CanonicalDbConn,
     contact: ContactRecord,
     preserve_salvage: bool,
+    versions: &mut BTreeMap<(i64, i64), i64>,
 ) -> DbResult<()> {
     let status = contact.status.trim().to_ascii_lowercase();
     if !matches!(status.as_str(), "pending" | "approved" | "blocked") {
@@ -372,6 +615,17 @@ fn restore_contact(
     let to_project = resolve_project(conn, &contact.to.project)?;
     let from = resolve_agent(conn, &contact.from)?;
     let to = resolve_agent(conn, &contact.to)?;
+    // All records belong to the one selected database generation. Source
+    // AUTOINCREMENT IDs order deleted/recreated links independently of clocks
+    // and archive directory iteration. Equal IDs still accept later deltas.
+    // Validate every identity above even when this older lifetime is skipped.
+    let key = (contact.from.id, contact.to.id);
+    if versions
+        .get(&key)
+        .is_some_and(|version| *version > contact.id)
+    {
+        return Ok(());
+    }
     let preserve_salvage = if preserve_salvage {
         " WHERE NOT EXISTS (SELECT 1 FROM temp.am_recovery_salvaged_contacts s \
          WHERE s.a_project_id = excluded.a_project_id AND s.a_agent_id = excluded.a_agent_id \
@@ -395,6 +649,227 @@ fn restore_contact(
             Value::BigInt(contact.created_ts),
             Value::BigInt(contact.updated_ts),
             contact.expires_ts.map_or(Value::Null, Value::BigInt),
+        ],
+    )
+    .map_err(error)?;
+    versions.insert(key, contact.id);
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct PendingStateRestored {
+    pub direct_receipts: usize,
+    pub shared_receipts: usize,
+}
+
+/// Merge pending coordination snapshots after ordinary readable-source rows.
+/// Existing live contact decisions win; otherwise a queued decision becomes
+/// source authority before the later archive replay. Resolve embedded stable
+/// identities because retention may have removed the source rows and numeric
+/// IDs may have been remapped. All writes belong to the candidate transaction.
+pub(crate) fn restore_pending_state(
+    source: &impl SyncQuery,
+    candidate: &CanonicalDbConn,
+    recovery: &crate::recovery_state::PendingStateRecovery,
+) -> DbResult<PendingStateRestored> {
+    let mut restored = PendingStateRestored::default();
+    let mut contact_versions = BTreeMap::new();
+    crate::recovery_state::visit_pending_state(source, recovery, |record| {
+        match record {
+            RecoveryRecord::Receipt(receipt) => {
+                if restore_receipt(candidate, &receipt)? {
+                    if receipt.shared {
+                        restored.shared_receipts += 1;
+                    } else {
+                        restored.direct_receipts += 1;
+                    }
+                }
+            }
+            RecoveryRecord::Contact(contact) => {
+                let from_project = resolve_project(candidate, &contact.from.project)?;
+                let to_project = resolve_project(candidate, &contact.to.project)?;
+                let from = resolve_agent(candidate, &contact.from)?;
+                let to = resolve_agent(candidate, &contact.to)?;
+                let existing = candidate
+                    .query_sync(
+                        "SELECT 1 FROM agent_links WHERE a_project_id = ? AND a_agent_id = ? \
+                         AND b_project_id = ? AND b_agent_id = ? LIMIT 1",
+                        &[
+                            Value::BigInt(from_project),
+                            Value::BigInt(from),
+                            Value::BigInt(to_project),
+                            Value::BigInt(to),
+                        ],
+                    )
+                    .map_err(error)?;
+                // Source inspection enforces one pending version per pair.
+                // Existing candidate rows therefore came from live salvage.
+                if existing.is_empty() {
+                    restore_contact(candidate, contact, false, &mut contact_versions)?;
+                }
+            }
+            RecoveryRecord::Product(product) => {
+                restore_product(candidate, &product, false)?;
+            }
+            RecoveryRecord::ProductLink(link) => {
+                restore_product_link(candidate, &link, false)?;
+            }
+            RecoveryRecord::Project(_)
+            | RecoveryRecord::Agent(_)
+            | RecoveryRecord::ThreadAssignment(_) => {
+                return Err(error("unexpected record in coordination recovery outbox"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(restored)
+}
+
+fn assignment_message_body(record: &ThreadAssignmentRecord, body: String) -> Option<String> {
+    if hex::encode(Sha256::digest(body.as_bytes())) == record.message_body_sha256 {
+        return Some(body);
+    }
+    let restored = format!("{}{body}", record.message_body_prefix);
+    (hex::encode(Sha256::digest(restored.as_bytes())) == record.message_body_sha256)
+        .then_some(restored)
+}
+
+fn resolve_assignment_message(
+    conn: &CanonicalDbConn,
+    project: i64,
+    sender: i64,
+    record: &ThreadAssignmentRecord,
+) -> DbResult<(i64, String, Option<String>)> {
+    let params = [
+        Value::BigInt(project),
+        Value::BigInt(sender),
+        Value::BigInt(record.message_created_ts),
+        Value::Text(record.message_subject.clone()),
+        Value::BigInt(record.message_id),
+    ];
+    let select = "SELECT id, body_md, thread_id FROM messages \
+                  WHERE project_id = ? AND sender_id = ? AND created_ts = ? AND subject = ?";
+    let exact = conn
+        .query_sync(&format!("{select} AND id = ?"), &params)
+        .map_err(error)?;
+    if let Some(row) = exact.first()
+        && let Some(body) =
+            assignment_message_body(record, row.get_named("body_md").map_err(error)?)
+    {
+        return Ok((
+            record.message_id,
+            body,
+            row.get_named("thread_id").map_err(error)?,
+        ));
+    }
+    // A canonical ID can collide with a different archived generation. Accept
+    // one complete matching identity; never assign a move by numeric ID alone.
+    // Imported messages can share coarse headers. Check every candidate's
+    // body, holding only one page of bodies, until uniqueness is decided.
+    let scan = format!("{select} AND id >= ? ORDER BY id LIMIT 4");
+    let mut params = params;
+    let mut next_id = Some(i64::MIN);
+    let mut matched = None;
+    while let Some(first_id) = next_id {
+        params[4] = Value::BigInt(first_id);
+        let rows = conn.query_sync(&scan, &params).map_err(error)?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let id = row.get_named::<i64>("id").map_err(error)?;
+            next_id = id.checked_add(1);
+            if id == record.message_id {
+                continue; // The exact-ID lookup already ruled out this body.
+            }
+            if let Some(body) =
+                assignment_message_body(record, row.get_named("body_md").map_err(error)?)
+            {
+                if matched.is_some() {
+                    return Err(error("thread assignment message identity is ambiguous"));
+                }
+                matched = Some((id, body, row.get_named("thread_id").map_err(error)?));
+            }
+        }
+    }
+    matched.ok_or_else(|| {
+        error(format!(
+            "thread assignment message {} is absent or changed",
+            record.message_id
+        ))
+    })
+}
+
+/// Replay a versioned logical overlay after the original messages. Used by
+/// both archive-only replay and readable-salvage merge in their transactions.
+pub(crate) fn restore_thread_assignment(
+    conn: &CanonicalDbConn,
+    mut record: ThreadAssignmentRecord,
+) -> DbResult<()> {
+    let project = resolve_project(conn, &record.message_project)?;
+    let sender = resolve_agent(conn, &record.sender)?;
+    let sender_project = resolve_project(conn, &record.sender.project)?;
+    let (message, body, current_thread) =
+        resolve_assignment_message(conn, project, sender, &record)?;
+    record.message_id = message;
+    record.message_project.id = project;
+    record.sender.id = sender;
+    record.sender.project.id = sender_project;
+    let existing = conn
+        .query_sync(
+            "SELECT assignment_json FROM message_thread_assignments WHERE message_id = ?",
+            &[Value::BigInt(message)],
+        )
+        .map_err(error)?;
+    if let Some(existing) = existing.first() {
+        let raw: String = existing.get_named("assignment_json").map_err(error)?;
+        let previous = crate::recovery_state::decode_thread_assignment(&raw)?;
+        let mut identity = previous.clone();
+        identity.thread_id.clone_from(&record.thread_id);
+        identity.revision = record.revision;
+        let original = previous.original_thread_id.as_deref();
+        let normalized_original =
+            original.and_then(crate::reconstruct::sanitize_reconstructed_thread_id);
+        if identity != record
+            || (current_thread.as_deref() != Some(previous.thread_id.as_str())
+                && current_thread.as_deref() != original
+                && current_thread != normalized_original)
+        {
+            return Err(error(
+                "thread assignment conflicts with recovered message identity or current state",
+            ));
+        }
+        if previous.revision == record.revision && previous.thread_id != record.thread_id {
+            return Err(error(
+                "same thread assignment revision has conflicting targets",
+            ));
+        }
+        if previous.revision > record.revision {
+            record = previous;
+        }
+    } else {
+        let original = record.original_thread_id.as_deref();
+        let normalized_original =
+            original.and_then(crate::reconstruct::sanitize_reconstructed_thread_id);
+        let normalized_target =
+            crate::reconstruct::sanitize_reconstructed_thread_id(&record.thread_id);
+        if current_thread.as_deref() != original
+            && current_thread != normalized_original
+            && current_thread.as_deref() != Some(record.thread_id.as_str())
+            && current_thread != normalized_target
+        {
+            return Err(error(
+                "thread assignment cannot overwrite an unexplained thread change",
+            ));
+        }
+    }
+    crate::recovery_state::store_thread_assignment(conn, &record)?;
+    conn.execute_sync(
+        "UPDATE messages SET thread_id = ?, body_md = ? WHERE id = ?",
+        &[
+            Value::Text(record.thread_id),
+            Value::Text(body),
+            Value::BigInt(message),
         ],
     )
     .map_err(error)?;
@@ -429,7 +904,13 @@ pub(crate) fn restore(
     let publication_before = crate::recovery_state::read_revision_witness(storage_root)
         .ok()
         .flatten();
-    let manifest = crate::recovery_state::visit_records(storage_root, |record| {
+    let mut contact_versions = BTreeMap::new();
+    // A baseline row and a later per-key delta (or a republished outbox
+    // snapshot of the same row) describe ONE receipt or contact. Count keys,
+    // not records, so the reported totals match the restored rows.
+    let mut receipt_keys = BTreeSet::new();
+    let mut contact_keys = BTreeSet::new();
+    let records = crate::recovery_state::visit_records_with_inventory(storage_root, |record| {
         match record {
             RecoveryRecord::Project(project) => {
                 let recovered_id = resolve_project(conn, &project)?;
@@ -455,21 +936,41 @@ pub(crate) fn restore(
             }
             RecoveryRecord::Receipt(receipt) => {
                 restore_receipt(conn, &receipt)?;
-                restored.receipts += 1;
+                receipt_keys.insert((receipt.shared, receipt.message_id, receipt.agent.id));
             }
             RecoveryRecord::Contact(contact) => {
-                restore_contact(conn, contact, !reset_cursors)?;
-                restored.contacts += 1;
+                let key = (contact.from.id, contact.to.id);
+                restore_contact(conn, contact, !reset_cursors, &mut contact_versions)?;
+                contact_keys.insert(key);
+            }
+            RecoveryRecord::ThreadAssignment(assignment) => {
+                restore_thread_assignment(conn, assignment)?;
+            }
+            RecoveryRecord::Product(product) => {
+                let (_, inserted) = restore_product(conn, &product, reset_cursors)?;
+                restored.products += usize::from(inserted);
+            }
+            RecoveryRecord::ProductLink(link) => {
+                let (product_inserted, link_inserted) =
+                    restore_product_link(conn, &link, reset_cursors)?;
+                restored.products += usize::from(product_inserted);
+                restored.product_links += usize::from(link_inserted);
             }
         }
         Ok(())
     })?;
+    restored.receipts = receipt_keys.len();
+    restored.contacts = contact_keys.len();
+    let (manifest, inventory) = records.unzip();
     if manifest.as_ref() != expected_manifest {
         return Err(error(
             "active checkpoint changed between identity discovery and state replay",
         ));
     }
     restored.checkpoint_present = manifest.is_some();
+    restored.product_state_complete = manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.product_state_complete);
     let publication_after = crate::recovery_state::read_revision_witness(storage_root)
         .ok()
         .flatten();
@@ -478,6 +979,18 @@ pub(crate) fn restore(
             before.matches_manifest(manifest) && publication_after.as_ref() == Some(before)
         })
     });
+    restored.product_state_complete &= restored.checkpoint_complete;
+    if restored.checkpoint_complete
+        && !publication_before.as_ref().is_some_and(|before| {
+            inventory
+                .as_ref()
+                .is_some_and(|inventory| before.matches_inventory(inventory))
+        })
+    {
+        return Err(error(
+            "incremental recovery records differ from the completed publication",
+        ));
+    }
     if reset_cursors {
         restored.cursor_reset_floor = reset_archive_cursors(conn, storage_root)?;
     } else {
@@ -502,6 +1015,7 @@ mod tests {
             if migration.id.starts_with("v25_")
                 || migration.id == "v33_project_scoped_inbox_delivery_events"
                 || migration.id.starts_with("v34_")
+                || migration.id == "v40_inbox_delivery_cursor_seek"
             {
                 conn.execute_raw(&migration.up).unwrap();
             }
@@ -525,12 +1039,261 @@ mod tests {
     }
 
     #[test]
+    fn pending_state_salvage_resolves_remapped_receipt_and_contact_identities() {
+        let source = mailbox();
+        for migration in crate::schema::schema_migrations_base() {
+            if migration.id.starts_with("v38_trg_recovery_")
+                || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_SKIP_MIGRATION
+            {
+                for sql in crate::schema::migration_sql_statements(&migration) {
+                    source.execute_raw(sql).unwrap();
+                }
+            }
+        }
+        source
+            .execute_raw(
+                "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=4000; \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(4001,41,'to',11); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             VALUES(4001,121,333,444); \
+             INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+             status,reason,created_ts,updated_ts) \
+             VALUES(93,41,120,41,121,'blocked','queued decision',10,7)",
+            )
+            .unwrap();
+        let recovery = crate::recovery_state::inspect_pending_state_source(&source).unwrap();
+        let candidate = empty_mailbox();
+        candidate.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(7,'project','/project',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(1120,7,'Alice','test','test',1,1),(1121,7,'Bob','test','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(6000,7,1120,'first','body',10),(6001,7,1120,'second','body',11), \
+                   (7000,7,1121,'first','another recipient',10), \
+                   (7001,7,1120,'second','direct only',11); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) \
+             VALUES(6000,1121,'to'),(6001,1121,'to'),(7000,1120,'to'),(7001,1121,'to'); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(6001,7,'to',11); BEGIN IMMEDIATE"
+        ).unwrap();
+        let restored = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!((restored.direct_receipts, restored.shared_receipts), (1, 1));
+        // Two compatible deliveries remain ambiguous. Identity resolution
+        // must fail even if only one candidate already has read timestamps.
+        for (extra_delivery, source_id) in [
+            (
+                "INSERT INTO message_recipients(message_id,agent_id,kind) \
+                 VALUES(7000,1121,'to')",
+                4000,
+            ),
+            (
+                "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                 VALUES(7001,7,'to',11)",
+                4001,
+            ),
+        ] {
+            candidate.execute_raw("SAVEPOINT ambiguous").unwrap();
+            candidate.execute_raw(extra_delivery).unwrap();
+            let Err(ambiguity) = restore_pending_state(&source, &candidate, &recovery) else {
+                panic!("multiple compatible deliveries must refuse receipt replay");
+            };
+            assert!(ambiguity.to_string().contains(&format!(
+                "receipt message {source_id} matches multiple archived deliveries"
+            )));
+            candidate
+                .execute_raw("ROLLBACK TO ambiguous; RELEASE ambiguous")
+                .unwrap();
+        }
+        let repeated = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!((repeated.direct_receipts, repeated.shared_receipts), (0, 0));
+        candidate
+            .execute_raw("UPDATE message_recipients SET ack_ts=NULL WHERE message_id=6000")
+            .unwrap();
+        let filled_direct = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!(
+            (filled_direct.direct_receipts, filled_direct.shared_receipts),
+            (1, 0)
+        );
+        candidate
+            .execute_raw("UPDATE project_mailbox_receipts SET read_ts=NULL WHERE message_id=6001")
+            .unwrap();
+        let filled_shared = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!(
+            (filled_shared.direct_receipts, filled_shared.shared_receipts),
+            (0, 1)
+        );
+        candidate.execute_raw("COMMIT").unwrap();
+        for (table, message, read, ack) in [
+            ("message_recipients", 6000, 111, 222),
+            ("project_mailbox_receipts", 6001, 333, 444),
+        ] {
+            let rows = candidate
+                .query_sync(
+                    &format!(
+                        "SELECT agent_id,read_ts,ack_ts FROM {table} WHERE message_id={message}"
+                    ),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("agent_id").unwrap(), 1121);
+            assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read);
+            assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack);
+        }
+        let rows = candidate
+            .query_sync(
+                "SELECT a_project_id,a_agent_id,b_project_id,b_agent_id,status FROM agent_links",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("a_project_id").unwrap(), 7);
+        assert_eq!(rows[0].get_named::<i64>("a_agent_id").unwrap(), 1120);
+        assert_eq!(rows[0].get_named::<i64>("b_project_id").unwrap(), 7);
+        assert_eq!(rows[0].get_named::<i64>("b_agent_id").unwrap(), 1121);
+        assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+        assert!(
+            candidate
+                .query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recreated_contact_lifetimes_restore_latest_archived_decision() {
+        for newer_baseline in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = mailbox();
+            let (baseline_id, baseline_status, baseline_time) = if newer_baseline {
+                (94, "blocked", 7)
+            } else {
+                (93, "approved", 100)
+            };
+            source.execute_raw(&format!(
+                "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 VALUES({baseline_id},41,120,41,121,'{baseline_status}','baseline',1,{baseline_time})"
+            )).unwrap();
+            let manifest =
+                crate::recovery_state::ensure_checkpoint(&source, directory.path()).unwrap();
+            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121).unwrap();
+            let (later_id, later_status, later_time) = if newer_baseline {
+                // Model a delayed historical snapshot for the deleted link.
+                // Its old ID must not gain authority from traversal order.
+                (93, "approved", 100)
+            } else {
+                (94, "pending", 20)
+            };
+            source.execute_raw(&format!(
+                "DELETE FROM agent_links; \
+                 INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 VALUES({later_id},41,120,41,121,'{later_status}','incremental',2,{later_time})"
+            )).unwrap();
+            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121).unwrap();
+            if !newer_baseline {
+                // Updates within the winning lifetime remain ordered by the
+                // baseline/incremental protocol, even when the clock rolls back.
+                source
+                    .execute_raw("UPDATE agent_links SET status='blocked',updated_ts=7 WHERE id=94")
+                    .unwrap();
+                crate::recovery_state::persist_contact(&source, directory.path(), 120, 121)
+                    .unwrap();
+            }
+            let candidate = mailbox();
+            let restored = restore(&candidate, directory.path(), true, Some(&manifest)).unwrap();
+            assert!(restored.checkpoint_complete);
+            let rows = candidate
+                .query_sync("SELECT status,updated_ts FROM agent_links", &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+            assert_eq!(rows[0].get_named::<i64>("updated_ts").unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn contact_lifetimes_ignore_visit_order_but_validate_every_identity() {
+        let project = ProjectIdentity {
+            id: 41,
+            slug: "project".to_string(),
+            human_key: "/project".to_string(),
+        };
+        let blocked = ContactRecord {
+            id: 94,
+            from: AgentIdentity {
+                id: 120,
+                name: "Alice".to_string(),
+                project: project.clone(),
+            },
+            to: AgentIdentity {
+                id: 121,
+                name: "Bob".to_string(),
+                project,
+            },
+            status: "blocked".to_string(),
+            reason: "latest".to_string(),
+            created_ts: 2,
+            updated_ts: 7,
+            expires_ts: None,
+        };
+        let mut older = blocked.clone();
+        older.id = 93;
+        older.status = "approved".to_string();
+        older.updated_ts = 100;
+        // Force both consumer orders independently of filesystem iteration.
+        // The newer lifetime wins even though its timestamp moved backwards.
+        for records in [[older.clone(), blocked.clone()], [blocked.clone(), older]] {
+            let candidate = mailbox();
+            let mut versions = BTreeMap::new();
+            for record in records {
+                restore_contact(&candidate, record, false, &mut versions).unwrap();
+            }
+            let rows = candidate
+                .query_sync("SELECT status,updated_ts FROM agent_links", &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+            assert_eq!(rows[0].get_named::<i64>("updated_ts").unwrap(), 7);
+        }
+
+        let candidate = mailbox();
+        let mut versions = BTreeMap::new();
+        restore_contact(&candidate, blocked.clone(), false, &mut versions).unwrap();
+        let mut invalid_older = blocked;
+        invalid_older.id = 93;
+        invalid_older.from.name = "WrongIdentity".to_string();
+        assert!(restore_contact(&candidate, invalid_older, false, &mut versions).is_err());
+        let rows = candidate
+            .query_sync("SELECT status FROM agent_links", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+    }
+
+    #[test]
     fn issued_cursor_ceiling_is_durable_and_never_moves_backwards() {
         let directory = tempfile::tempdir().unwrap();
         std::thread::scope(|scope| {
             for cursor in [100, 90_000, 400, 12_000, 1] {
                 let root = directory.path();
-                scope.spawn(move || record_issued_cursor(root, cursor).unwrap());
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    loop {
+                        match record_issued_cursor(root, cursor) {
+                            Ok(()) => break,
+                            Err(DbError::ResourceBusy(_)) => {
+                                assert!(
+                                    started.elapsed() < Duration::from_secs(5),
+                                    "cursor {cursor} did not publish after contention cleared"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("cursor {cursor} publication failed: {error}"),
+                        }
+                    }
+                });
             }
         });
         let state = JournalDirectory::open(directory.path(), CURSOR_DIRECTORY, false).unwrap();
@@ -538,6 +1301,151 @@ mod tests {
         record_issued_cursor(directory.path(), 2).unwrap();
         assert_eq!(read_ceiling(&state).unwrap(), Some(90_000));
         assert!(record_issued_cursor(directory.path(), -1).is_err());
+    }
+
+    #[test]
+    fn polls_share_an_existing_cursor_ceiling_but_cannot_advance_it_under_a_reader() {
+        let root = tempfile::tempdir().unwrap();
+        record_issued_cursor(root.path(), 500).unwrap();
+        let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+        let reader = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+        fs2::FileExt::lock_shared(&reader).unwrap();
+        record_issued_cursor(root.path(), 499).unwrap();
+        record_issued_cursor(root.path(), 500).unwrap();
+        assert!(matches!(
+            record_issued_cursor(root.path(), 501),
+            Err(DbError::ResourceBusy(_))
+        ));
+        assert_eq!(read_ceiling(&state).unwrap(), Some(500));
+        drop(reader);
+        record_issued_cursor(root.path(), 501).unwrap();
+        assert_eq!(read_ceiling(&state).unwrap(), Some(501));
+    }
+
+    #[test]
+    fn cursor_poll_publication_refuses_contention_without_waiting() {
+        for (exclusive, cursor) in [(false, 501), (true, 500), (true, 501)] {
+            let root = tempfile::tempdir().unwrap();
+            record_issued_cursor(root.path(), 500).unwrap();
+            let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+            let before =
+                std::fs::read(root.path().join(CURSOR_DIRECTORY).join(CURSOR_FILE)).unwrap();
+            let owner = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+            if exclusive {
+                owner.lock_exclusive().unwrap();
+            } else {
+                fs2::FileExt::lock_shared(&owner).unwrap();
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let result = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    send.send(record_issued_cursor(root.path(), cursor))
+                        .unwrap();
+                });
+                // The owner remains locked until a request returns. The old
+                // two-second retry loop cannot complete within this budget.
+                let result = receive.recv_timeout(Duration::from_secs(1));
+                drop(owner);
+                worker.join().unwrap();
+                result.expect("a contended cursor poll must release its worker immediately")
+            });
+            let error = result.expect_err("no cursor can be issued through the occupied lock");
+            assert!(matches!(error, DbError::ResourceBusy(_)));
+            assert_eq!(error.error_code(), "RESOURCE_BUSY");
+            assert!(error.is_recoverable());
+            assert_eq!(
+                std::fs::read(root.path().join(CURSOR_DIRECTORY).join(CURSOR_FILE)).unwrap(),
+                before,
+                "refused publication must leave the durable ceiling unchanged"
+            );
+            record_issued_cursor(root.path(), cursor).unwrap();
+            assert_eq!(read_ceiling(&state).unwrap(), Some(cursor));
+        }
+    }
+
+    #[test]
+    fn polls_reserve_cursors_ahead_and_renew_the_block_without_refusing_anyone() {
+        let root = tempfile::tempdir().unwrap();
+        record_polled_cursor(root.path(), 500).unwrap();
+        let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+        let end = 500 + POLLED_CURSOR_HEADROOM;
+        assert_eq!(read_ceiling(&state).unwrap(), Some(end));
+
+        // Another poll at work, reading or renewing: every cursor of the block
+        // is still served.
+        for renewing in [false, true] {
+            let other = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+            if renewing {
+                other.lock_exclusive().unwrap();
+            } else {
+                fs2::FileExt::lock_shared(&other).unwrap();
+            }
+            for cursor in [1, 501, 500 + POLLED_CURSOR_HEADROOM / 2 + 1, end] {
+                record_polled_cursor(root.path(), cursor)
+                    .unwrap_or_else(|error| panic!("{cursor}, renewing={renewing}: {error}"));
+                assert_eq!(read_ceiling(&state).unwrap(), Some(end), "{cursor}");
+            }
+            assert!(matches!(
+                record_polled_cursor(root.path(), end + 1),
+                Err(DbError::ResourceBusy(_))
+            ));
+        }
+
+        // Alone again: the first half changes nothing, the second renews.
+        let half = 500 + POLLED_CURSOR_HEADROOM / 2;
+        record_polled_cursor(root.path(), half).unwrap();
+        assert_eq!(read_ceiling(&state).unwrap(), Some(end));
+        record_polled_cursor(root.path(), half + 1).unwrap();
+        let renewed = half + 1 + POLLED_CURSOR_HEADROOM;
+        assert_eq!(read_ceiling(&state).unwrap(), Some(renewed));
+
+        // Recovery starts above everything a poll may have been given.
+        let floor = reset_archive_cursors(&mailbox(), root.path())
+            .unwrap()
+            .unwrap();
+        assert!(floor > renewed);
+    }
+
+    #[test]
+    fn startup_cursor_checkpoint_waits_for_publication_admission() {
+        let root = tempfile::tempdir().unwrap();
+        record_issued_cursor(root.path(), 500).unwrap();
+        let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+        let owner = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+        owner.lock_exclusive().unwrap();
+        let (started_send, started_receive) = std::sync::mpsc::channel();
+        let (result_send, result_receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let source = empty_mailbox();
+                source
+                    .execute_raw(
+                        "INSERT INTO sqlite_sequence(name,seq) VALUES('inbox_delivery_events',501)",
+                    )
+                    .unwrap();
+                started_send.send(()).unwrap();
+                result_send
+                    .send(checkpoint_cursor(&source, root.path()))
+                    .unwrap();
+            });
+            let started = started_receive.recv_timeout(Duration::from_secs(5));
+            let before_release = result_receive.recv_timeout(Duration::from_millis(50));
+            drop(owner);
+            worker.join().unwrap();
+            started.expect("checkpoint worker started");
+            assert!(
+                matches!(
+                    before_release,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "startup checkpoint must retain its bounded wait for the publisher"
+            );
+            result_receive
+                .recv_timeout(Duration::from_secs(1))
+                .expect("checkpoint finished after admission")
+                .expect("checkpoint publication succeeded");
+        });
+        assert_eq!(read_ceiling(&state).unwrap(), Some(501));
     }
 
     #[test]
@@ -850,6 +1758,70 @@ mod tests {
         }
     }
 
+    /// One lost profile used to make the whole archive unrecoverable: mail that
+    /// named the agent created it under a new number, which the checkpoint then
+    /// refused, with or without `--allow-state-loss`.
+    #[test]
+    fn a_lost_profile_keeps_its_agents_number_and_needs_explicit_acceptance() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        archive(&root);
+        let source = directory.path().join("original.sqlite3");
+        crate::reconstruct::reconstruct_from_archive(&source, &root).unwrap();
+        let conn = CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+        checkpoint_cursor(&conn, &root).unwrap();
+        crate::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        drop(conn);
+
+        let profile = root.join("projects/project/agents/Bob/profile.json");
+        let aside = directory.path().join("lost-profile.json");
+        for (case, contents) in [
+            ("complete", None),
+            ("missing", Some(None)),
+            ("damaged", Some(Some("{\"name\":\"Bo"))),
+        ] {
+            if let Some(replacement) = contents {
+                std::fs::copy(&profile, &aside).unwrap();
+                std::fs::remove_file(&profile).unwrap();
+                if let Some(replacement) = replacement {
+                    std::fs::write(&profile, replacement).unwrap();
+                }
+            }
+            let rebuilt = directory.path().join(format!("{case}.sqlite3"));
+            let stats = crate::reconstruct::reconstruct_from_archive(&rebuilt, &root)
+                .unwrap_or_else(|error| panic!("{case}: the archive must stay readable: {error}"));
+            let conn = CanonicalDbConn::open_file(rebuilt.to_str().unwrap()).unwrap();
+            let bob = conn
+                .query_sync(
+                    "SELECT a.id, a.program FROM agents a \
+                     JOIN message_recipients r ON r.agent_id = a.id \
+                     WHERE a.name = 'Bob' AND r.message_id = 4000",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(bob.len(), 1, "{case}");
+            assert_eq!(bob[0].get_named::<i64>("id").unwrap(), 121, "{case}");
+            let program = bob[0].get_named::<String>("program").unwrap();
+            if contents.is_none() {
+                assert_eq!(program, "test");
+                assert_eq!(stats.recorded_agents_without_profile, 0);
+                stats
+                    .require_recovery_state()
+                    .expect("a complete archive recovers by itself");
+                continue;
+            }
+            assert_eq!(program, "unknown", "{case}");
+            assert_eq!(stats.recorded_agents_without_profile, 1, "{case}");
+            let refusal = stats
+                .require_recovery_state()
+                .expect_err("lost settings need an operator's acceptance")
+                .to_string();
+            assert!(refusal.contains("archived profile is missing"), "{refusal}");
+            assert!(refusal.contains("--allow-state-loss"), "{refusal}");
+            std::fs::copy(&aside, &profile).unwrap();
+        }
+    }
+
     #[test]
     fn archive_checkpoint_cannot_authorize_skipped_unread_message() {
         let directory = tempfile::tempdir().unwrap();
@@ -1029,6 +2001,350 @@ mod tests {
             assert_eq!(reconstructed_receipt_state(&candidate), (2, None, None));
             std::fs::write(&revision, &complete_revision).unwrap();
         }
+    }
+
+    #[test]
+    fn sealed_archive_rejects_missing_and_stale_receipts_and_contact_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        archive(&root);
+        let source = directory.path().join("original.sqlite3");
+        crate::reconstruct::reconstruct_from_archive(&source, &root).unwrap();
+        let conn = CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+        conn.execute_raw(
+            "UPDATE message_recipients SET read_ts=100 WHERE message_id=4000 AND agent_id=121; \
+             INSERT INTO agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+             VALUES(41,120,41,121,'approved','initial',10,20);",
+        )
+        .unwrap();
+        let manifest = crate::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        record_issued_cursor(&root, 70_000).unwrap();
+        crate::recovery_state::persist_receipts(&conn, &root, 121, &[4000]).unwrap();
+        crate::recovery_state::persist_contact(&conn, &root, 120, 121).unwrap();
+        let generation = root
+            .join(CURSOR_DIRECTORY)
+            .join(format!("g{}", manifest.generation));
+        let record_path = |prefix: &str| {
+            std::fs::read_dir(&generation)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(prefix)
+                })
+                .unwrap()
+        };
+        let direct_path = record_path("receipt-");
+        let contact_path = record_path("contact-");
+        let stale_direct = std::fs::read(&direct_path).unwrap();
+        let stale_contact = std::fs::read(&contact_path).unwrap();
+        conn.execute_raw(
+            "UPDATE message_recipients SET ack_ts=200 WHERE message_id=4000 AND agent_id=121; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(4001,121,300,400); \
+             UPDATE agent_links SET status='blocked',reason='latest block',updated_ts=15;",
+        )
+        .unwrap();
+        crate::recovery_state::persist_receipts(&conn, &root, 121, &[4000, 4001]).unwrap();
+        crate::recovery_state::persist_contact(&conn, &root, 120, 121).unwrap();
+        let shared_path = std::fs::read_dir(&generation)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path != &direct_path
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("receipt-")
+            })
+            .unwrap();
+        let revision_path = root.join(CURSOR_DIRECTORY).join("read-revision.json");
+        let complete_revision = std::fs::read(&revision_path).unwrap();
+        drop(conn);
+        std::fs::rename(&source, directory.path().join("quarantined.sqlite3")).unwrap();
+
+        let complete = directory.path().join("complete.sqlite3");
+        let stats = crate::reconstruct::reconstruct_from_archive(&complete, &root).unwrap();
+        stats.require_recovery_state().unwrap();
+        assert!(stats.has_receipt_state());
+        assert_eq!(
+            reconstructed_receipt_state(&complete),
+            (2, Some(200), Some(400))
+        );
+        let probe = CanonicalDbConn::open_file(complete.to_str().unwrap()).unwrap();
+        let contacts = probe
+            .query_sync(
+                "SELECT status FROM agent_links WHERE a_agent_id=120 AND b_agent_id=121",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            contacts[0].get_named::<String>("status").unwrap(),
+            "blocked"
+        );
+        drop(probe);
+
+        for (label, path, stale) in [
+            ("missing-direct", &direct_path, None),
+            ("missing-shared", &shared_path, None),
+            ("missing-block", &contact_path, None),
+            ("stale-direct", &direct_path, Some(stale_direct.as_slice())),
+            (
+                "stale-approval",
+                &contact_path,
+                Some(stale_contact.as_slice()),
+            ),
+        ] {
+            let current = std::fs::read(path).unwrap();
+            std::fs::rename(
+                path,
+                directory.path().join(format!("{label}-preserved.json")),
+            )
+            .unwrap();
+            if let Some(bytes) = stale {
+                std::fs::write(path, bytes).unwrap();
+            }
+            let candidate = directory.path().join(format!("{label}.sqlite3"));
+            let failure = crate::reconstruct::reconstruct_from_archive(&candidate, &root)
+                .expect_err("a surviving completed witness cannot authorize a damaged record set");
+            assert!(
+                failure
+                    .to_string()
+                    .contains("record count or contents differ"),
+                "{label}: {failure}"
+            );
+            assert_eq!(
+                std::fs::read(&revision_path).unwrap(),
+                complete_revision,
+                "read-only reconstruction preserves the original completed evidence",
+            );
+            std::fs::write(path, current).unwrap();
+        }
+
+        // Version 1 has no inventory evidence. Its valid history is still
+        // inspectable, but it cannot authorize receipt filters or promotion.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&complete_revision).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.insert("schema_version".to_string(), serde_json::json!(1));
+        fields.remove("inventory");
+        fields.remove("pending_record");
+        std::fs::write(&revision_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let legacy_candidate = directory.path().join("legacy.sqlite3");
+        let stats = crate::reconstruct::reconstruct_from_archive(&legacy_candidate, &root).unwrap();
+        assert_eq!(
+            reconstructed_receipt_state(&legacy_candidate),
+            (2, Some(200), Some(400))
+        );
+        assert!(stats.recovery_checkpoint_present);
+        assert!(!stats.recovery_checkpoint_complete);
+        assert!(!stats.has_receipt_state());
+        assert!(stats.require_recovery_state().is_err());
+        std::fs::write(&revision_path, complete_revision).unwrap();
+        let restored = directory.path().join("restored.sqlite3");
+        crate::reconstruct::reconstruct_from_archive(&restored, &root)
+            .unwrap()
+            .require_recovery_state()
+            .unwrap();
+    }
+
+    #[test]
+    fn archive_only_rebuild_replays_thread_moves_without_rewriting_original_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        archive(&root);
+        let message_file = root.join("projects/project/messages/2026/11/message-4000.md");
+        let original = std::fs::read(&message_file).unwrap();
+        let source = directory.path().join("source.sqlite3");
+        crate::reconstruct::reconstruct_from_archive(&source, &root).unwrap();
+        let conn = CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+        crate::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        record_issued_cursor(&root, 70_000).unwrap();
+        for (old, target) in [(None, "review"), (Some("review"), "review:phase 2")] {
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            crate::recovery_state::record_thread_assignment(&conn, 4000, old, target).unwrap();
+            conn.execute_sync(
+                "UPDATE messages SET thread_id = ? WHERE id = 4000",
+                &[Value::Text(target.into())],
+            )
+            .unwrap();
+            conn.execute_raw("COMMIT").unwrap();
+            crate::recovery_state::persist_thread_assignment(&conn, &root, 4000).unwrap();
+        }
+        drop(conn);
+        std::fs::rename(&source, directory.path().join("quarantined.sqlite3")).unwrap();
+        let rebuilt = directory.path().join("rebuilt.sqlite3");
+        let stats = crate::reconstruct::reconstruct_from_archive(&rebuilt, &root).unwrap();
+        stats.require_recovery_state().unwrap();
+        let conn = CanonicalDbConn::open_file(rebuilt.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT m.thread_id, t.assignment_json FROM messages m \
+             JOIN message_thread_assignments t ON t.message_id = m.id WHERE m.id = 4000",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0].get_named::<String>("thread_id").unwrap(),
+            "review:phase 2"
+        );
+        let assignment = crate::recovery_state::decode_thread_assignment(
+            &rows[0].get_named::<String>("assignment_json").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(assignment.original_thread_id, None);
+        assert_eq!(assignment.revision, 2);
+        assert_eq!(std::fs::read(&message_file).unwrap(), original);
+        let next = crate::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        assert_eq!(next.thread_assignments, 1);
+    }
+
+    #[test]
+    fn readable_salvage_preserves_a_newer_thread_assignment_than_the_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        archive(&root);
+        let source = directory.path().join("source.sqlite3");
+        crate::reconstruct::reconstruct_from_archive(&source, &root).unwrap();
+        let conn = CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+        crate::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        record_issued_cursor(&root, 70_000).unwrap();
+        conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+        crate::recovery_state::record_thread_assignment(&conn, 4000, None, "published").unwrap();
+        conn.execute_raw("UPDATE messages SET thread_id = 'published' WHERE id = 4000; COMMIT")
+            .unwrap();
+        crate::recovery_state::persist_thread_assignment(&conn, &root, 4000).unwrap();
+        conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+        crate::recovery_state::record_thread_assignment(
+            &conn,
+            4000,
+            Some("published"),
+            "newer-committed",
+        )
+        .unwrap();
+        conn.execute_raw(
+            "UPDATE messages SET thread_id = 'newer-committed' WHERE id = 4000; COMMIT",
+        )
+        .unwrap();
+        drop(conn);
+
+        let rebuilt = directory.path().join("rebuilt.sqlite3");
+        let stats = crate::reconstruct::reconstruct_from_archive_with_private_salvage(
+            &rebuilt, &root, &source,
+        )
+        .unwrap();
+        stats.require_recovery_state().unwrap();
+        let conn = CanonicalDbConn::open_file(rebuilt.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync("SELECT thread_id FROM messages WHERE id = 4000", &[])
+            .unwrap();
+        assert_eq!(
+            rows[0].get_named::<String>("thread_id").unwrap(),
+            "newer-committed"
+        );
+    }
+
+    #[test]
+    fn thread_assignment_replay_restores_proven_body_prefix_and_refuses_reused_identity() {
+        let source = mailbox();
+        source
+            .execute_raw(
+                "UPDATE messages SET body_md = char(10) || char(13) || 'body' WHERE id = 4000",
+            )
+            .unwrap();
+        source.execute_raw("BEGIN IMMEDIATE").unwrap();
+        crate::recovery_state::record_thread_assignment(&source, 4000, None, "destination")
+            .unwrap();
+        source
+            .execute_raw("UPDATE messages SET thread_id = 'destination' WHERE id = 4000; COMMIT")
+            .unwrap();
+        let rows = source
+            .query_sync(
+                "SELECT assignment_json FROM message_thread_assignments WHERE message_id = 4000",
+                &[],
+            )
+            .unwrap();
+        let assignment = crate::recovery_state::decode_thread_assignment(
+            &rows[0].get_named::<String>("assignment_json").unwrap(),
+        )
+        .unwrap();
+        let target = mailbox();
+        restore_thread_assignment(&target, assignment.clone()).unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT thread_id, body_md FROM messages WHERE id = 4000",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0].get_named::<String>("thread_id").unwrap(),
+            "destination"
+        );
+        assert_eq!(rows[0].get_named::<String>("body_md").unwrap(), "\n\rbody");
+        let remapped = mailbox();
+        remapped
+            .execute_raw("UPDATE messages SET body_md = 'unrelated generation' WHERE id = 4000")
+            .unwrap();
+        for (id, body) in [
+            (4100, "first unrelated body"),
+            (4200, "second unrelated body"),
+            (4300, "third unrelated body"),
+            (5000, "body"),
+            (i64::MAX, "body"),
+        ] {
+            remapped
+                .execute_sync(
+                    "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                     SELECT ?,project_id,sender_id,subject,?,created_ts FROM messages WHERE id = 4000",
+                    &[Value::BigInt(id), Value::Text(body.to_string())],
+                )
+                .unwrap();
+        }
+        let ambiguity = restore_thread_assignment(&remapped, assignment.clone()).unwrap_err();
+        assert!(ambiguity.to_string().contains("identity is ambiguous"));
+        assert!(
+            remapped
+                .query_sync("SELECT message_id FROM message_thread_assignments", &[])
+                .unwrap()
+                .is_empty()
+        );
+        remapped
+            .execute_sync(
+                "UPDATE messages SET body_md = 'different final body' WHERE id = ?",
+                &[Value::BigInt(i64::MAX)],
+            )
+            .unwrap();
+        restore_thread_assignment(&remapped, assignment.clone()).unwrap();
+        let rows = remapped
+            .query_sync(
+                "SELECT id,thread_id FROM messages WHERE id IN (4000,5000) ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0].get_named::<Option<String>>("thread_id").unwrap(),
+            None
+        );
+        assert_eq!(
+            rows[1].get_named::<String>("thread_id").unwrap(),
+            "destination"
+        );
+        let ledger = remapped
+            .query_sync("SELECT message_id FROM message_thread_assignments", &[])
+            .unwrap();
+        assert_eq!(ledger[0].get_named::<i64>("message_id").unwrap(), 5000);
+        let mismatched = mailbox();
+        mismatched
+            .execute_raw("UPDATE messages SET body_md = 'unrelated message' WHERE id = 4000")
+            .unwrap();
+        assert!(restore_thread_assignment(&mismatched, assignment).is_err());
+        assert!(
+            mismatched
+                .query_sync("SELECT message_id FROM message_thread_assignments", &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

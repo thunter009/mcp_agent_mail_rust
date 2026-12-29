@@ -19,11 +19,6 @@ use crate::{DbConn, DbError, DbPool};
 
 const HYDRATE_BATCH: usize = 256;
 const SHARED_PAGE_SIZE: usize = 128;
-const DIRECT_PAGE_SQL: &str = "SELECT message_id, kind, read_ts, ack_ts \
-    FROM message_recipients WHERE agent_id = ? ORDER BY message_id ASC LIMIT 256";
-const DIRECT_NEXT_SQL: &str = "SELECT message_id, kind, read_ts, ack_ts \
-    FROM message_recipients WHERE agent_id = ? AND message_id > ? \
-    ORDER BY message_id ASC LIMIT 256";
 const ACK_HEADER_COLUMNS: &str = "id, project_id, sender_id, created_ts, ack_required";
 
 // Retain the previous relational definition only as a test oracle. Production
@@ -264,35 +259,12 @@ fn read_with_options(
     if cx.checkpoint().is_err() {
         return cancelled(cx);
     }
-    if i64::try_from(limit).is_err() {
-        return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
-    }
-    if limit == 0 {
-        return Outcome::Ok(Vec::new());
-    }
     let checked = CancellableRead {
         connection: conn,
         cx,
         interrupted: Cell::new(false),
     };
-    let result = inbox::with_snapshot(&checked, || {
-        // Reuse the public shared-schema proof rather than interpreting a
-        // failed query as an empty mailbox. A partial upgrade or a view in
-        // place of either table cannot publish a direct-only success.
-        let shared = shared_deliveries_available(&checked, project_id)?;
-        let mut selected = direct_window(&checked, project_id, agent_id, limit, options.before_ts)?;
-        if shared {
-            extend_shared_window(
-                &checked,
-                project_id,
-                agent_id,
-                limit,
-                options.before_ts,
-                &mut selected,
-            )?;
-        }
-        hydrate(&checked, project_id, selected, options)
-    });
+    let result = read_window(&checked, project_id, agent_id, limit, options);
     if checked.interrupted.get() || cx.checkpoint().is_err() {
         return cancelled(cx);
     }
@@ -303,6 +275,58 @@ fn read_with_options(
         }
         Err(error) => Outcome::Err(error),
     }
+}
+
+/// Fetch oldest pending acknowledgements on an already admitted connection.
+/// The inclusive cutoff applies before merging and limiting both delivery lanes.
+pub fn read_metadata_from_conn(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    limit: usize,
+    before_ts: i64,
+) -> Result<Vec<UnackedInboxRow>, DbError> {
+    read_window(
+        conn,
+        project_id,
+        agent_id,
+        limit,
+        ReadOptions {
+            before_ts: Some(before_ts),
+            include_bodies: false,
+        },
+    )
+}
+
+fn read_window(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    limit: usize,
+    options: ReadOptions,
+) -> Result<Vec<UnackedInboxRow>, DbError> {
+    i64::try_from(limit).map_err(|_| DbError::invalid("limit", "limit exceeds i64::MAX"))?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    inbox::with_snapshot(conn, || {
+        // Reuse the public shared-schema proof rather than interpreting a
+        // failed query as an empty mailbox. A partial upgrade or a view in
+        // place of either table cannot publish a direct-only success.
+        let shared = shared_deliveries_available(conn, project_id)?;
+        let mut selected = direct_window(conn, project_id, agent_id, limit, options.before_ts)?;
+        if shared {
+            extend_shared_window(
+                conn,
+                project_id,
+                agent_id,
+                limit,
+                options.before_ts,
+                &mut selected,
+            )?;
+        }
+        hydrate(conn, project_id, selected, options)
+    })
 }
 
 fn shared_deliveries_available(conn: &impl SyncQuery, project_id: i64) -> Result<bool, DbError> {
@@ -363,25 +387,10 @@ fn direct_window(
     let mut after = None;
     let mut window = OldestWindow::new();
     loop {
-        let (sql, params) = after.map_or_else(
-            || (DIRECT_PAGE_SQL, vec![Value::BigInt(agent_id)]),
-            |id| {
-                (
-                    DIRECT_NEXT_SQL,
-                    vec![Value::BigInt(agent_id), Value::BigInt(id)],
-                )
-            },
-        );
-        let rows = conn.query_sync(sql, &params).map_err(db_error)?;
-        if rows.len() > HYDRATE_BATCH {
-            return Err(DbError::Internal(
-                "pending acknowledgement receipt page exceeded its bound".into(),
-            ));
-        }
-        let finished = rows.len() < HYDRATE_BATCH;
+        let rows = inbox::receipt_page(conn, agent_id, after)?;
+        let finished = rows.len() < inbox::PAGE_SIZE;
         let mut pending = BTreeMap::new();
-        for row in rows {
-            let id = row.get_named::<i64>("message_id").map_err(db_error)?;
+        for (id, row) in rows {
             if after.is_some_and(|previous| id <= previous) {
                 return Err(DbError::Internal(
                     "pending acknowledgement receipt cursor did not advance".into(),
@@ -461,33 +470,12 @@ fn keyed_receipts(
     agent_id: i64,
 ) -> Result<BTreeMap<i64, Row>, DbError> {
     let mut out = BTreeMap::new();
-    // The current inbox reader uses eight literal integer keys to retain the
-    // pinned engine's composite-index plan. Names/projections are constants;
-    // identities and cutoffs never interpolate user-provided text.
-    for chunk in ids.chunks(8) {
-        let keys = chunk
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT {columns} FROM {table} WHERE message_id IN ({keys}) AND agent_id = ? LIMIT 9"
-        );
-        let rows = conn
-            .query_sync(&sql, &[Value::BigInt(agent_id)])
-            .map_err(db_error)?;
-        if rows.len() > chunk.len() {
+    for row in inbox::shared_receipt_rows(conn, table, columns, ids, agent_id)? {
+        let id = row.get_named::<i64>("message_id").map_err(db_error)?;
+        if out.insert(id, row).is_some() {
             return Err(DbError::Internal(
-                "pending acknowledgement receipt lookup exceeded its bound".into(),
+                "duplicate pending acknowledgement receipt".into(),
             ));
-        }
-        for row in rows {
-            let id = row.get_named::<i64>("message_id").map_err(db_error)?;
-            if !chunk.contains(&id) || out.insert(id, row).is_some() {
-                return Err(DbError::Internal(
-                    "unrequested or duplicate pending acknowledgement receipt".into(),
-                ));
-            }
         }
     }
     Ok(out)
@@ -690,7 +678,8 @@ fn hydrate(
         "'' AS body_md"
     };
     let columns = format!(
-        "id, project_id, sender_id, thread_id, topic, reply_to, subject, {body}, \
+        "id, project_id, sender_id, thread_id, topic, \
+         CAST(json_extract(archive_metadata_json, '$.reply_to') AS INTEGER) AS reply_to, subject, {body}, \
          importance, ack_required, created_ts, recipients_json, attachments"
     );
     for chunk in ids.chunks(HYDRATE_BATCH) {
@@ -767,6 +756,7 @@ fn hydrate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::inbox::{RECIPIENT_NEXT_SQL, RECIPIENT_PAGE_SQL};
     use std::cell::RefCell;
     use std::future::Future;
 
@@ -1201,7 +1191,7 @@ mod tests {
         impl SyncQuery for Interrupt<'_> {
             fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
                 let rows = self.conn.query_sync(sql, params)?;
-                if sql == DIRECT_PAGE_SQL && !self.fired.replace(true) {
+                if sql == RECIPIENT_PAGE_SQL && !self.fired.replace(true) {
                     self.cx.set_cancel_requested(true);
                 }
                 Ok(rows)
@@ -1266,7 +1256,7 @@ mod tests {
         impl SyncQuery for Racing<'_> {
             fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
                 let rows = self.reader.query_sync(sql, params)?;
-                if sql == DIRECT_PAGE_SQL && !self.committed.replace(true) {
+                if sql == RECIPIENT_PAGE_SQL && !self.committed.replace(true) {
                     self.writer.execute_raw(
                         "BEGIN IMMEDIATE; UPDATE messages SET body_md='peer body' WHERE id=3; \
                          UPDATE project_mailbox_receipts SET ack_ts=999 WHERE message_id=3 AND agent_id=2; \
@@ -1458,10 +1448,18 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .filter(|(sql, _, _)| sql == DIRECT_NEXT_SQL)
+                .filter(|(sql, _, _)| sql == RECIPIENT_NEXT_SQL)
                 .count()
                 >= 2
         );
+        assert!(
+            calls
+                .iter()
+                .any(|(sql, _, _)| sql == inbox::RECIPIENT_NEXT_COUNT_SQL)
+        );
+        assert!(calls.iter().all(|(sql, _, _)| {
+            !sql.contains("FROM message_recipients WHERE agent_id = ?") || !sql.contains("ORDER BY")
+        }));
         assert!(calls.iter().all(|(sql, _, rows)| !sql.contains("JOIN")
             && !sql.contains("UNION")
             && *rows <= HYDRATE_BATCH));
@@ -1574,7 +1572,7 @@ mod tests {
         impl SyncQuery for CancelSecondPage<'_> {
             fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
                 let rows = self.conn.query_sync(sql, params)?;
-                if sql == DIRECT_PAGE_SQL || sql == DIRECT_NEXT_SQL {
+                if sql == RECIPIENT_PAGE_SQL || sql == RECIPIENT_NEXT_SQL {
                     self.pages.set(self.pages.get() + 1);
                     if self.pages.get() == 2 {
                         self.cx.set_cancel_requested(true);
@@ -1622,7 +1620,7 @@ mod tests {
         impl SyncQuery for Duplicate<'_> {
             fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
                 let mut rows = self.0.query_sync(sql, params)?;
-                if sql == DIRECT_PAGE_SQL && !rows.is_empty() {
+                if sql == RECIPIENT_PAGE_SQL && !rows.is_empty() {
                     rows.extend(self.0.query_sync(sql, params)?);
                 }
                 Ok(rows)

@@ -1,7 +1,7 @@
 //! Contacts screen — cross-agent contact links and policy display.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,7 @@ use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
 use crate::tui_events::{ContactSummary, MailEvent};
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    operator_result, operator_task, operator_tool_context,
+    operator_reason, operator_result, operator_task, operator_tool_context,
 };
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::generate_contact_graph_mermaid;
@@ -152,6 +152,7 @@ impl StatusFilter {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct ContactsScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     contacts: Vec<ContactSummary>,
     sort_col: usize,
@@ -195,7 +196,7 @@ pub struct ContactsScreen {
     /// Latest `db_stats` generation that this screen has actually rebuilt from.
     applied_db_stats_gen: u64,
     /// Tracks the last query/view inputs that produced the current contacts list.
-    last_query_signature: Option<ContactsQuerySignature>,
+    last_view_options: Option<ContactsViewOptions>,
     /// Serialize responses while the worker owns an authorization change.
     pending_response: Option<PendingContactResponse>,
 }
@@ -236,7 +237,7 @@ struct ContactResponseUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ContactsQuerySignature {
+struct ContactsViewOptions {
     filter: String,
     status_filter: StatusFilter,
     sort_col: usize,
@@ -247,6 +248,7 @@ impl ContactsScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             contacts: Vec::new(),
             sort_col: COL_UPDATED,
@@ -275,13 +277,13 @@ impl ContactsScreen {
             db_context_unavailable: false,
             db_context_banner: super::POLLER_DB_WAITING_BANNER,
             applied_db_stats_gen: 0,
-            last_query_signature: None,
+            last_view_options: None,
             pending_response: None,
         }
     }
 
-    fn current_query_signature(&self) -> ContactsQuerySignature {
-        ContactsQuerySignature {
+    fn view_options(&self) -> ContactsViewOptions {
+        ContactsViewOptions {
             filter: self.filter.clone(),
             status_filter: self.status_filter,
             sort_col: self.sort_col,
@@ -291,11 +293,11 @@ impl ContactsScreen {
 
     fn rebuild_from_state(&mut self, state: &TuiSharedState) {
         let (db, db_stats_gen) = state.db_stats_snapshot_with_generation();
-        let query_signature = self.current_query_signature();
+        let view_options = self.view_options();
         let preserve_stale = db.contact_links > 0
             && db.contacts_list.is_empty()
             && !self.contacts.is_empty()
-            && self.last_query_signature.as_ref() == Some(&query_signature);
+            && self.last_view_options.as_ref() == Some(&view_options);
         let total_rows = if preserve_stale {
             db.contact_links
         } else {
@@ -350,6 +352,24 @@ impl ContactsScreen {
             filter
         };
 
+        // The selection stays on its contact, not on its row: the next key may
+        // approve or block it.
+        if let Some(row) = self.table_state.selected {
+            let link = |contact: &ContactSummary| {
+                (
+                    contact.from_project_slug.clone(),
+                    contact.from_agent.clone(),
+                    contact.to_project_slug.clone(),
+                    contact.to_agent.clone(),
+                )
+            };
+            let same = self
+                .contacts
+                .get(row)
+                .map(link)
+                .and_then(|selected| rows.iter().position(|other| link(other) == selected));
+            self.table_state.selected = same.or_else(|| Some(row.min(rows.len().checked_sub(1)?)));
+        }
         self.contacts = rows;
         let recent_events = state.recent_events(GRAPH_EVENTS_WINDOW);
         self.layout_graph(&recent_events);
@@ -380,17 +400,7 @@ impl ContactsScreen {
             auth_enabled: cfg.auth_enabled,
         });
 
-        // Clamp selection
-        if let Some(sel) = self.table_state.selected
-            && sel >= self.contacts.len()
-        {
-            self.table_state.selected = if self.contacts.is_empty() {
-                None
-            } else {
-                Some(self.contacts.len() - 1)
-            };
-        }
-        self.last_query_signature = Some(query_signature);
+        self.last_view_options = Some(view_options);
         self.applied_db_stats_gen = db_stats_gen;
     }
 
@@ -532,9 +542,26 @@ impl ContactsScreen {
                     && !self.show_mermaid_panel
                     && let Some(agent) = self.selected_graph_agent()
                 {
-                    return Cmd::msg(MailScreenMsg::DeepLink(DeepLinkTarget::AgentByName(
-                        agent.to_string(),
-                    )));
+                    // One node stands for every agent of that name.
+                    let projects: std::collections::BTreeSet<&str> = self
+                        .contacts
+                        .iter()
+                        .flat_map(|contact| {
+                            [
+                                (&contact.from_agent, &contact.from_project_slug),
+                                (&contact.to_agent, &contact.to_project_slug),
+                            ]
+                        })
+                        .filter(|(name, _)| *name == agent)
+                        .map(|(_, project)| project.as_str())
+                        .collect();
+                    let project = match projects.first() {
+                        Some(project) if projects.len() == 1 => project,
+                        _ => "",
+                    };
+                    return Cmd::msg(MailScreenMsg::DeepLink(
+                        DeepLinkTarget::AgentByName(agent.to_string()).in_project(project),
+                    ));
                 }
             }
             KeyCode::Char('g') => {
@@ -662,7 +689,7 @@ impl ContactsScreen {
                 accept,
                 None,
             ))
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| operator_reason(&err))?;
             let status = if accept { "approved" } else { "blocked" };
             let summary = format!("{} → {} {status}", link.from_agent, link.to_agent);
             let data = serde_json::to_value(ContactResponseUpdate { link, accept })
@@ -680,6 +707,15 @@ impl Default for ContactsScreen {
 
 impl MailScreen for ContactsScreen {
     fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event {
+            self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.contacts.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            );
+        }
         let Event::Key(key) = event else {
             return Cmd::None;
         };
@@ -720,6 +756,7 @@ impl MailScreen for ContactsScreen {
 
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 20 {
             return;
         }
@@ -915,11 +952,15 @@ impl MailScreen for ContactsScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let is = |wanted: &str, name: &str, project: &str| {
+            let (wanted, in_project) = super::split_scoped_name(wanted);
+            wanted == name && (in_project.is_empty() || in_project == project)
+        };
         if let DeepLinkTarget::ContactByPair(from, to) = target
-            && let Some(pos) = self
-                .contacts
-                .iter()
-                .position(|c| c.from_agent == *from && c.to_agent == *to)
+            && let Some(pos) = self.contacts.iter().position(|contact| {
+                is(from, &contact.from_agent, &contact.from_project_slug)
+                    && is(to, &contact.to_agent, &contact.to_project_slug)
+            })
         {
             self.table_state.selected = Some(pos);
             return true;
@@ -990,7 +1031,8 @@ impl MailScreen for ContactsScreen {
         let selected_idx = self.table_state.selected?;
         let contact = self.contacts.get(selected_idx)?;
 
-        let actions = contacts_actions(&contact.from_agent, &contact.to_agent, &contact.status);
+        let to_agent = super::scoped_name(&contact.to_agent, &contact.to_project_slug);
+        let actions = contacts_actions(&contact.from_agent, &to_agent, &contact.status);
 
         // Anchor row is the selected row + header offset
         #[allow(clippy::cast_possible_truncation)]
@@ -1380,6 +1422,7 @@ impl ContactsScreen {
         let inner = block.inner(area);
         block.render(area, frame);
 
+        self.hits.detail(inner);
         let Some(selected_idx) = self.table_state.selected else {
             crate::tui_panel_helpers::render_empty_state(
                 frame,
@@ -1510,11 +1553,32 @@ impl ContactsScreen {
 
         let header = Row::new(header_cells).style(Style::default().bold());
 
+        // Without its project, the same pair of names in two projects looks
+        // like one contact listed twice.
+        let ambiguous = names_in_several_projects(&self.contacts);
+        let percent = if narrow {
+            38
+        } else if wide {
+            18
+        } else {
+            22
+        };
+        let name_width = usize::from(area.width.saturating_sub(2)) * percent / 100;
+        let name_cell = |name: &str, project: &str| {
+            if ambiguous.contains(name) {
+                super::name_with_project(name, project, name_width.saturating_sub(1))
+            } else {
+                name.to_string()
+            }
+        };
+
         let rows: Vec<Row> = self
             .contacts
             .iter()
             .enumerate()
             .map(|(i, contact)| {
+                let from_cell = name_cell(&contact.from_agent, &contact.from_project_slug);
+                let to_cell = name_cell(&contact.to_agent, &contact.to_project_slug);
                 let status_style = status_color(&contact.status);
                 let row_style = if Some(i) == self.table_state.selected {
                     Style::default().fg(tp.selection_fg).bg(tp.selection_bg)
@@ -1523,20 +1587,15 @@ impl ContactsScreen {
                 };
 
                 if narrow {
-                    Row::new([
-                        contact.from_agent.clone(),
-                        contact.to_agent.clone(),
-                        contact.status.clone(),
-                    ])
-                    .style(row_style)
+                    Row::new([from_cell, to_cell, contact.status.clone()]).style(row_style)
                 } else if wide {
                     let updated_str = format_relative_ts(contact.updated_ts);
                     let expires_str = contact
                         .expires_ts
                         .map_or_else(|| "never".to_string(), format_relative_ts);
                     Row::new([
-                        contact.from_agent.clone(),
-                        contact.to_agent.clone(),
+                        from_cell,
+                        to_cell,
                         contact.status.clone(),
                         truncate_str(&contact.reason, 20),
                         updated_str,
@@ -1549,8 +1608,8 @@ impl ContactsScreen {
                         .expires_ts
                         .map_or_else(|| "never".to_string(), format_relative_ts);
                     Row::new([
-                        contact.from_agent.clone(),
-                        contact.to_agent.clone(),
+                        from_cell,
+                        to_cell,
                         contact.status.clone(),
                         updated_str,
                         expires_str,
@@ -1566,6 +1625,7 @@ impl ContactsScreen {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
+        let inner = block.inner(area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
@@ -1573,7 +1633,23 @@ impl ContactsScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
     }
+}
+
+/// The agent names that these contacts use in more than one project.
+fn names_in_several_projects(contacts: &[ContactSummary]) -> HashSet<&str> {
+    let mut projects: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for contact in contacts {
+        for (name, project) in [
+            (&contact.from_agent, &contact.from_project_slug),
+            (&contact.to_agent, &contact.to_project_slug),
+        ] {
+            projects.entry(name).or_default().insert(project);
+        }
+    }
+    projects.retain(|_, projects| projects.len() > 1);
+    projects.into_keys().collect()
 }
 
 fn build_graph_flow_metrics(contacts: &[ContactSummary], events: &[MailEvent]) -> GraphFlowMetrics {
@@ -1956,6 +2032,43 @@ mod tests {
     }
 
     #[test]
+    fn contacts_of_two_projects_with_the_same_names_can_be_told_apart() {
+        let state = test_state();
+        let contact = |from: &str, to: &str, project: &str| ContactSummary {
+            from_agent: from.into(),
+            from_project_slug: project.into(),
+            to_agent: to.into(),
+            to_project_slug: project.into(),
+            status: "approved".into(),
+            ..ContactSummary::default()
+        };
+        let mut screen = ContactsScreen::new();
+        screen.contacts = vec![
+            contact("BlueLake", "GreenStone", "data-journey-station"),
+            contact("BlueLake", "GreenStone", "data-journey-harbour"),
+            contact("RedFox", "AmberElk", "data-journey-harbour"),
+        ];
+        for width in [76, 100, 118, 160] {
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = ftui::Frame::new(width, 20, &mut pool);
+            screen.view(&mut frame, Rect::new(0, 0, width, 20), &state);
+            let text = ftui_harness::buffer_to_text(&frame.buffer);
+            let row = |name: &str| -> Vec<&str> {
+                text.lines()
+                    .filter(|line| line.contains(name) && line.contains("approved"))
+                    .collect()
+            };
+            let [station, harbour] = row("GreenStone")[..] else {
+                panic!("two rows at width {width}:\n{text}");
+            };
+            assert!(station.contains("tion]"), "width {width}:\n{text}");
+            assert!(harbour.contains("bour]"), "width {width}:\n{text}");
+            assert_eq!(row("RedFox").len(), 1, "width {width}:\n{text}");
+            assert!(!text.contains("RedFox ["), "width {width}:\n{text}");
+        }
+    }
+
+    #[test]
     fn action_menu_contact_answers_reach_the_mailbox() {
         use crate::tui_screens::{
             complete_operator_task, expect_operator_result, seed_operator_test_project,
@@ -2122,6 +2235,48 @@ mod tests {
     }
 
     #[test]
+    fn the_selection_stays_on_its_contact_when_the_rows_move() {
+        let contact = |to: &str, updated_ts| ContactSummary {
+            from_agent: "BlueLake".to_string(),
+            to_agent: to.to_string(),
+            from_project_slug: "alpha".to_string(),
+            to_project_slug: "alpha".to_string(),
+            status: "approved".to_string(),
+            updated_ts,
+            ..ContactSummary::default()
+        };
+        let state = test_state();
+        let mut screen = ContactsScreen::new();
+        let show = |screen: &mut ContactsScreen, contacts: Vec<ContactSummary>| {
+            state.update_db_stats(crate::tui_events::DbStatSnapshot {
+                contact_links: contacts.len() as u64,
+                contacts_list: contacts,
+                ..crate::tui_events::DbStatSnapshot::default()
+            });
+            screen.rebuild_from_state(&state);
+        };
+        // Newest first.
+        show(
+            &mut screen,
+            vec![contact("RedFox", 3), contact("GoldHawk", 2)],
+        );
+        screen.table_state.selected = Some(1);
+        show(
+            &mut screen,
+            vec![
+                contact("RedFox", 3),
+                contact("GoldHawk", 2),
+                contact("AmberElk", 4),
+            ],
+        );
+        assert_eq!(screen.contacts[0].to_agent, "AmberElk");
+        let row = screen.table_state.selected.unwrap();
+        assert_eq!(screen.contacts[row].to_agent, "GoldHawk");
+        show(&mut screen, vec![contact("RedFox", 3)]);
+        assert_eq!(screen.table_state.selected, Some(0));
+    }
+
+    #[test]
     fn new_screen_has_defaults() {
         let screen = ContactsScreen::new();
         assert_eq!(screen.contacts, [] as [ContactSummary; 0]);
@@ -2235,6 +2390,50 @@ mod tests {
     }
 
     #[test]
+    fn a_link_selects_the_contact_of_its_projects() {
+        use crate::tui_action_menu::ActionKind;
+
+        let contact = |from: &str, to: &str| ContactSummary {
+            from_agent: "BlueLake".into(),
+            to_agent: "RedFox".into(),
+            from_project_slug: from.into(),
+            to_project_slug: to.into(),
+            status: "approved".into(),
+            ..Default::default()
+        };
+        let mut screen = ContactsScreen::new();
+        screen.contacts = vec![
+            contact("harbour", "harbour"),
+            contact("station", "station"),
+            contact("harbour", "station"),
+        ];
+        for (from, to, row) in [
+            ("BlueLake@station", "RedFox@station", Some(1)),
+            ("BlueLake@harbour", "RedFox@station", Some(2)),
+            ("BlueLake@harbour", "RedFox@harbour", Some(0)),
+            ("BlueLake@station", "RedFox@harbour", None),
+        ] {
+            screen.table_state.selected = None;
+            let link = DeepLinkTarget::ContactByPair(from.into(), to.into());
+            assert_eq!(screen.receive_deep_link(&link), row.is_some());
+            assert_eq!(screen.table_state.selected, row, "{from} {to}");
+        }
+
+        screen.table_state.selected = Some(1);
+        let (actions, _, _) = screen.contextual_actions().expect("menu for a row");
+        assert!(actions.iter().any(|entry| matches!(
+            &entry.action,
+            ActionKind::DeepLink(target) if target.label() == "Agent RedFox in station"
+        )));
+        // The answer to a request still goes by the plain names.
+        assert!(actions.iter().any(|entry| matches!(
+            &entry.action,
+            ActionKind::ConfirmThenExecute { operation, .. }
+                if operation == "block_contact:BlueLake:RedFox"
+        )));
+    }
+
+    #[test]
     fn deep_link_unknown_contact() {
         let mut screen = ContactsScreen::new();
         let handled =
@@ -2281,6 +2480,22 @@ mod tests {
         let _ = status_color("pending");
         let _ = status_color("blocked");
         let _ = status_color("unknown");
+    }
+
+    #[test]
+    fn mouse_selects_rendered_contact() {
+        let mut screen = ContactsScreen::new();
+        screen.contacts = ["RedLake", "BlueFox"]
+            .into_iter()
+            .map(|name| ContactSummary {
+                from_agent: name.into(),
+                to_agent: "GoldHill".into(),
+                ..Default::default()
+            })
+            .collect();
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &test_state(), "BlueFox", |s| {
+            s.table_state.selected
+        });
     }
 
     #[test]

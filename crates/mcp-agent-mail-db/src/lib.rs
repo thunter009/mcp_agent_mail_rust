@@ -6,6 +6,89 @@
 //! - Schema migrations
 //! - Search V3 retrieval integration (frankensearch lexical/semantic/hybrid)
 //!
+//! # Embedded access for an authenticated actor
+//!
+//! A host can supply its own [`DbPool`] and `asupersync::Cx` without starting
+//! an MCP server. Use the proof-bearing operations when acting for an agent:
+//!
+//! - [`queries::authenticate_mailbox_actor`] validates the current identity.
+//! - [`queries::create_message_with_recipients_with_actor_proof`] sends to
+//!   explicit recipients in the same project, enforcing contact policy.
+//! - [`queries::reply_message_with_actor_proof`] replies to a visible parent,
+//!   preserving its thread and exact immediate-parent lineage.
+//! - [`queries::fetch_inbox_with_actor_proof`] reads that agent's inbox.
+//! - [`queries::list_thread_messages_with_actor_proof`] reads visible thread
+//!   messages, applying visibility before the result limit.
+//! - [`queries::mark_message_read_with_actor_proof`] records a read receipt,
+//!   preserving the first read timestamp without acknowledging delivery.
+//! - [`queries::acknowledge_message_with_actor_proof`] acknowledges delivery.
+//! - [`queries::create_file_reservations_with_actor_proof`] and
+//!   [`queries::release_reservations_with_actor_proof`] operate on its leases.
+//!
+//! Each operation rechecks the proof and active lifecycle in the transaction
+//! that reads or changes the data, including before an idempotent replay.
+//! An earlier successful authentication is never a cached authorization.
+//! Inbox and thread reads remove blind-copy metadata for non-senders.
+//!
+//! Use [`queries::MessageSenderProof::Token`] for a registration credential.
+//! Its `Session` variant is for an identity already authenticated by the host;
+//! accepting arbitrary client-provided session fields would defeat that trust
+//! boundary. Existing query entry points without a proof remain trusted host
+//! primitives.
+//!
+//! ```no_run
+//! use asupersync::{Cx, Outcome};
+//! use mcp_agent_mail_db::{DbError, DbPool, queries};
+//!
+//! async fn read_agent_inbox(
+//!     cx: &Cx,
+//!     pool: &DbPool,
+//!     project_id: i64,
+//!     agent_id: i64,
+//!     agent_name: &str,
+//!     registration_token: &str,
+//! ) -> Outcome<Vec<queries::InboxRow>, DbError> {
+//!     let proof = queries::MessageSenderProof::Token(queries::AgentCredentialProof {
+//!         project_id,
+//!         agent_name,
+//!         registration_token,
+//!     });
+//!     queries::fetch_inbox_with_actor_proof(
+//!         cx, pool, project_id, agent_id, None, 50, true, proof,
+//!     )
+//!     .await
+//! }
+//! ```
+//!
+//! For keyed send, reply, acknowledgement and reservation requests, the host
+//! supplies an [`IdempotencyClaim`] whose fingerprint covers the normalized
+//! arguments. Use the canonical tool name (`send_message`, `reply_message`,
+//! `acknowledge_message` or `file_reservation_paths`); the authenticated entry
+//! point isolates its stored keys by actor and from ordinary tool requests.
+//! A replay describes the original database result, not renewed authority to
+//! publish an old lease.
+//! When reconstruction has a readable source database, it preserves live
+//! `mailbox/send_message`, `mailbox/reply_message`,
+//! `mailbox/file_reservation_paths` and versioned `mailbox/acknowledge_message`
+//! receipts. It proves actor ownership and incarnation while remapping actor-key
+//! prefixes and result identities.
+//! Opaque client suffixes and fingerprints are preserved, including empty
+//! values already accepted by these database entry points. Send and reservation
+//! fingerprints must use request identities that survive database row remapping.
+//! Replies also prove the same immutable immediate parent and stored lineage;
+//! the numeric parent ID supplied in the original request must stay unchanged.
+//! Acknowledgements also prove the same immutable message and exact direct or
+//! shared delivery receipt; their numeric request message ID must stay unchanged.
+//! Earlier acknowledgement tuples contain only timestamps and cannot prove that
+//! identity, so a live tuple refuses reconstruction instead of losing its retry
+//! protection. Archive-only reconstruction cannot recover these retry receipts.
+//!
+//! These are database operations. Applications that promise archive-backed
+//! durability must also integrate the `mcp-agent-mail-storage` publication and
+//! recovery paths; a committed reservation row alone does not prove that the
+//! pre-commit guard can see its archive artifact.
+//!
+//!
 //! # Timestamp Convention
 //!
 //! All timestamps are stored as `i64` (microseconds since Unix epoch) internally.
@@ -58,6 +141,7 @@ pub mod message_context;
 pub mod migrate;
 pub mod models;
 pub mod never_written_pages;
+pub mod overview;
 #[path = "pool_registry.rs"]
 pub mod pool;
 #[path = "pool.rs"]
@@ -69,6 +153,7 @@ pub mod query_assistance;
 pub mod query_plan_diagnostics;
 pub mod reconstruct;
 mod reconstruct_delivery;
+mod reconstruct_idempotency;
 pub mod reconstruct_state;
 pub mod recovery_breaker;
 pub mod recovery_retention;
@@ -101,6 +186,7 @@ pub mod snapshot;
 pub mod sync;
 #[cfg(feature = "tantivy-engine")]
 pub mod tantivy_schema;
+mod turn_queue;
 pub mod wal_classify;
 pub mod write_barrier;
 

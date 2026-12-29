@@ -7,7 +7,6 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
-use ftui::PackedRgba;
 use ftui::text::Text;
 use ftui::text::{Line, Span};
 pub use ftui_extras::markdown::{MarkdownRenderer, MarkdownTheme, is_likely_markdown};
@@ -23,6 +22,39 @@ fn sanitize_body(body: &str) -> String {
     // Terminal rendering does not evaluate <script> tags, and ftui's OSC 8
     // rendering handles control character sanitization.
     body.to_string()
+}
+
+/// Whether an object in `json` has the key under which `serde_json` 1.0.151 reads a
+/// string as further JSON, each time with a fresh nesting limit (RUSTSEC-2026-0650).
+///
+/// A few dozen such levels overflow the stack and end the process, so text from others
+/// that has this key must not be parsed into a `Value`. fastmcp 0.13 requires exactly
+/// that `serde_json`; the check can go once a fastmcp with 1.0.157 or later is in use.
+pub(crate) fn has_raw_value_key(json: &[u8]) -> bool {
+    const KEY: &str = "$serde_json::private::RawValue";
+    let mut rest = json;
+    while let Some(start) = rest.iter().position(|&byte| byte == b'"') {
+        rest = &rest[start..];
+        let mut end = 1;
+        loop {
+            match rest.get(end) {
+                Some(b'"') => break,
+                Some(b'\\') => end += 2,
+                Some(_) => end += 1,
+                None => return false,
+            }
+        }
+        let (string, after) = rest.split_at(end + 1);
+        rest = after;
+        // Quoted, and with at most six bytes for an escaped character.
+        if (KEY.len() + 2..=6 * KEY.len() + 2).contains(&string.len())
+            && after.trim_ascii_start().first() == Some(&b':')
+            && serde_json::from_slice::<String>(string).is_ok_and(|key| key == KEY)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Render a message body with auto-detected markdown support.
@@ -195,7 +227,12 @@ impl JsonTreeViewState {
         }
 
         self.body_hash = Some(body_hash);
-        self.parsed_value = serde_json::from_str::<serde_json::Value>(body.trim()).ok();
+        // The body is another agent's text: see `has_raw_value_key`.
+        self.parsed_value = if has_raw_value_key(body.as_bytes()) {
+            None
+        } else {
+            serde_json::from_str::<serde_json::Value>(body.trim()).ok()
+        };
         self.expanded_paths.clear();
         self.cursor = 0;
         if self.parsed_value.is_some() {
@@ -324,13 +361,6 @@ fn stable_hash<T: Hash>(value: T) -> u64 {
     hasher.finish()
 }
 
-const JSON_KEY_FG: PackedRgba = PackedRgba::rgb(17, 168, 205);
-const JSON_STRING_FG: PackedRgba = PackedRgba::rgb(13, 188, 121);
-const JSON_NUMBER_FG: PackedRgba = PackedRgba::rgb(229, 229, 16);
-const JSON_BOOL_FG: PackedRgba = PackedRgba::rgb(188, 63, 188);
-const JSON_NULL_FG: PackedRgba = PackedRgba::rgb(120, 120, 120);
-const JSON_PUNCT_FG: PackedRgba = PackedRgba::rgb(180, 180, 190);
-
 #[allow(clippy::needless_pass_by_value)]
 fn flatten_json_rows(
     value: &serde_json::Value,
@@ -429,6 +459,7 @@ fn build_json_tree_line(
     expandable: bool,
     expanded: bool,
 ) -> Line<'static> {
+    let tp = crate::tui_theme::TuiThemePalette::current();
     let mut spans: Vec<Span<'static>> = Vec::new();
     if depth > 0 {
         spans.push(Span::raw("  ".repeat(depth)));
@@ -440,7 +471,7 @@ fn build_json_tree_line(
     };
     spans.push(Span::styled(
         marker.to_string(),
-        ftui::Style::default().fg(JSON_PUNCT_FG),
+        ftui::Style::default().fg(tp.json_punctuation),
     ));
     if let Some(label) = key_label {
         let rendered_label = if label.starts_with('[') {
@@ -450,26 +481,26 @@ fn build_json_tree_line(
         };
         spans.push(Span::styled(
             rendered_label,
-            ftui::Style::default().fg(JSON_KEY_FG),
+            ftui::Style::default().fg(tp.json_key),
         ));
         spans.push(Span::styled(
             ": ".to_string(),
-            ftui::Style::default().fg(JSON_PUNCT_FG),
+            ftui::Style::default().fg(tp.json_punctuation),
         ));
     } else {
         spans.push(Span::styled(
             "root: ".to_string(),
-            ftui::Style::default().fg(JSON_PUNCT_FG),
+            ftui::Style::default().fg(tp.json_punctuation),
         ));
     }
 
     let value_style = match value {
-        serde_json::Value::String(_) => ftui::Style::default().fg(JSON_STRING_FG),
-        serde_json::Value::Number(_) => ftui::Style::default().fg(JSON_NUMBER_FG),
-        serde_json::Value::Bool(_) => ftui::Style::default().fg(JSON_BOOL_FG),
-        serde_json::Value::Null => ftui::Style::default().fg(JSON_NULL_FG),
+        serde_json::Value::String(_) => ftui::Style::default().fg(tp.json_string),
+        serde_json::Value::Number(_) => ftui::Style::default().fg(tp.json_number),
+        serde_json::Value::Bool(_) => ftui::Style::default().fg(tp.json_literal),
+        serde_json::Value::Null => ftui::Style::default().fg(tp.text_muted),
         serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-            ftui::Style::default().fg(JSON_PUNCT_FG)
+            ftui::Style::default().fg(tp.json_punctuation)
         }
     };
     spans.push(Span::styled(value_preview.to_string(), value_style));
@@ -1386,6 +1417,20 @@ Thanks!";
         let mut state = JsonTreeViewState::default();
         assert!(!state.sync_body("not-json"));
         assert!(state.selected_copy_payload().is_none());
+    }
+
+    #[test]
+    fn json_tree_leaves_a_body_nested_inside_raw_value_strings_as_text() {
+        let mut body = "1".to_string();
+        for _ in 0..80 {
+            let text = format!("{}{body}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let mut state = JsonTreeViewState::default();
+        assert!(!state.sync_body(&body));
+        assert!(state.sync_body(r#"{"quoted":"$serde_json::private::RawValue"}"#));
     }
 
     #[test]

@@ -25,7 +25,7 @@ use mcp_agent_mail_core::conformal::ConformalPredictor;
 use mcp_agent_mail_core::evidence_ledger::evidence_ledger;
 
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
-use crate::tui_events::MailEvent;
+use crate::tui_events::{MailEvent, ToolCallOutcome};
 use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
 use mcp_agent_mail_core::evidence_ledger::EvidenceLedgerEntry;
 
@@ -335,6 +335,7 @@ struct AnomalyEvent {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct ToolMetricsScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     tool_map: HashMap<String, ToolStats>,
     sorted_tools: Vec<String>,
@@ -387,6 +388,7 @@ impl ToolMetricsScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             tool_map: HashMap::new(),
             sorted_tools: Vec::new(),
@@ -457,16 +459,15 @@ impl ToolMetricsScreen {
             if let MailEvent::ToolCallEnd {
                 tool_name,
                 duration_ms,
+                outcome,
                 ..
             } = event
             {
-                // `result_preview` is only populated for successful tool outcomes, so
-                // it cannot be treated as an authoritative error signal here.
                 let cp = self
                     .tool_map
                     .entry(tool_name.clone())
                     .or_insert_with(|| ToolStats::new(tool_name.clone()))
-                    .record(*duration_ms, false);
+                    .record(*duration_ms, *outcome == ToolCallOutcome::Failed);
 
                 // Handle change-point detection.
                 if let Some(tcp) = cp {
@@ -898,10 +899,10 @@ impl ToolMetricsScreen {
         ];
 
         let block = Block::default()
-            .title("Tool Metrics")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
+        let inner = block.inner(table_area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
@@ -909,6 +910,7 @@ impl ToolMetricsScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, table_area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
     }
 
     /// Render the widget dashboard view.
@@ -1080,6 +1082,7 @@ impl ToolMetricsScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Latency Distribution (p50/p95/p99)")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
@@ -1155,6 +1158,7 @@ impl ToolMetricsScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Top Tools by Call Count")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
@@ -1174,6 +1178,7 @@ impl ToolMetricsScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Change Points (BOCPD)")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let inner = block.inner(area);
@@ -1207,6 +1212,7 @@ impl ToolMetricsScreen {
         let inner = block.inner(area);
         block.render(area, frame);
 
+        self.hits.detail(inner);
         let Some(selected_idx) = self.table_state.selected else {
             crate::tui_panel_helpers::render_empty_state(
                 frame,
@@ -1407,6 +1413,17 @@ impl Default for ToolMetricsScreen {
 
 impl MailScreen for ToolMetricsScreen {
     fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event
+            && self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.sorted_tools.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            )
+        {
+            self.sync_focused_event();
+        }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -1561,6 +1578,7 @@ impl MailScreen for ToolMetricsScreen {
     }
 
     fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 30 {
             return;
         }
@@ -1903,6 +1921,17 @@ mod tests {
         let tool_stats = &screen.tool_map["send_message"];
         assert_eq!(tool_stats.calls, 1);
         assert_eq!(tool_stats.errors, 0);
+
+        // How the call ended decides; a refusal is the caller's mistake.
+        for outcome in [ToolCallOutcome::Refused, ToolCallOutcome::Failed] {
+            let ended =
+                MailEvent::tool_call_end("send_message", 42, None, 1, 0.5, vec![], None, None);
+            let _ = state.push_event(ended.with_outcome(outcome));
+        }
+        screen.ingest_events(&state);
+        let tool_stats = &screen.tool_map["send_message"];
+        assert_eq!(tool_stats.calls, 3);
+        assert_eq!(tool_stats.errors, 1);
     }
 
     #[test]
@@ -1958,6 +1987,24 @@ mod tests {
         let handled = screen.receive_deep_link(&DeepLinkTarget::ToolByName("fetch_inbox".into()));
         assert!(handled);
         assert_eq!(screen.table_state.selected, Some(1));
+    }
+
+    #[test]
+    fn mouse_selects_tool_and_updates_focused_event() {
+        let mut screen = ToolMetricsScreen::new();
+        for tool in ["alpha", "beta"] {
+            screen.sorted_tools.push(tool.into());
+            screen
+                .tool_map
+                .insert(tool.into(), ToolStats::new(tool.into()));
+        }
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &test_state(), "beta", |s| {
+            s.table_state.selected
+        });
+        assert!(matches!(
+            screen.focused_event(),
+            Some(MailEvent::ToolCallEnd { tool_name, .. }) if tool_name == "beta"
+        ));
     }
 
     #[test]

@@ -230,6 +230,14 @@ const MAX_CONFLICT_CHECK_SNAPSHOT_ROWS: usize = 10_000;
 const MAX_CONFLICT_HOLDERS_PER_PATH: usize = 50;
 const MAX_CONFLICT_HOLDERS_TOTAL: usize = 1_000;
 
+/// Whether a project-relative conflict probe can be evaluated by the matcher.
+#[must_use]
+pub fn valid_reservation_conflict_pattern(normalized: &str) -> bool {
+    !normalized.is_empty()
+        && invalid_file_reservation_pattern(normalized).is_none()
+        && CompiledPattern::cached(normalized).is_matchable()
+}
+
 fn validate_conflict_check_paths(paths: &[String]) -> McpResult<()> {
     if paths.is_empty() {
         return Err(legacy_tool_error(
@@ -385,7 +393,7 @@ fn dispatch_reservation_archive_write_inner(
         // the disk-critical skip above.
         mcp_agent_mail_storage::DirectArchiveWrite::Failed(error) => {
             let failure = ReservationArchivePublicationError::WriteFailed(error.to_string());
-            if reservation_op_is_terminal_release(&op) {
+            if reservation_op_may_be_queued(&op) {
                 tracing::warn!(
                     error = %error,
                     "{context}; synchronous release-artifact write failed; enqueueing for background retry"
@@ -395,8 +403,9 @@ fn dispatch_reservation_archive_write_inner(
                 tracing::warn!(
                     error = %error,
                     "{context}; synchronous reservation archive write failed; \
-                     leaving the artifact to reconcile-on-read (a queued stale-active \
-                     rewrite could shadow a newer release)"
+                     leaving the artifact to reconcile-on-read (a queued write could \
+                     shadow a newer release, or lacks the database generation it is \
+                     published under)"
                 );
             }
             Err(failure)
@@ -412,8 +421,8 @@ fn dispatch_reservation_archive_write_cancellable(
     dispatch_reservation_archive_write_inner(op, context, Some(ctx))
 }
 
-/// Is every record in this archive op a TERMINAL release artifact (`released_ts`
-/// present and non-null)?
+/// Is every record in this archive op a TERMINAL release artifact
+/// (`released_ts` present and non-null) that storage can still publish later?
 ///
 /// Terminal release artifacts are safe to re-emit from the write-behind queue at
 /// any later time: `file_reservations.id` is `INTEGER PRIMARY KEY AUTOINCREMENT`
@@ -421,7 +430,12 @@ fn dispatch_reservation_archive_write_cancellable(
 /// make a queued release stale. Any op carrying
 /// an ACTIVE record (grant/renew/reconcile heals) is NOT safe to queue after a
 /// failed direct write — see `dispatch_reservation_archive_write_inner`.
-fn reservation_op_is_terminal_release(op: &mcp_agent_mail_storage::WriteOp) -> bool {
+///
+/// Storage refuses a revisioned record without its database generation for
+/// good. Queued, that one refusal is an unverifiable lost write, and the server
+/// turns away all mail until it is restarted (br-x6ufn). The reconcile pass
+/// writes the artifact from the database instead.
+fn reservation_op_may_be_queued(op: &mcp_agent_mail_storage::WriteOp) -> bool {
     match op {
         mcp_agent_mail_storage::WriteOp::FileReservation { reservations, .. } => {
             !reservations.is_empty()
@@ -429,6 +443,11 @@ fn reservation_op_is_terminal_release(op: &mcp_agent_mail_storage::WriteOp) -> b
                     record
                         .get("released_ts")
                         .is_some_and(|value| !value.is_null())
+                        && (record.get("db_generation").is_some()
+                            || record
+                                .get("revision")
+                                .and_then(Value::as_i64)
+                                .is_none_or(|revision| revision <= 0))
                 })
         }
         _ => false,
@@ -502,8 +521,10 @@ fn stamp_db_generation(value: &mut Value, db_generation: Option<&str>) {
 }
 
 /// Best-effort read of this database's generation token for stamping reservation
-/// archive artifacts. Returns `None` (legacy naming) on any error — a missing
-/// generation must never fail a reservation mutation.
+/// archive artifacts. Returns `None` on any error, cancellation included — a
+/// missing generation must never fail a reservation mutation. A release reads it
+/// before its transaction: that can commit after the request was cancelled, and
+/// the archive accepts no release without its generation (br-x6ufn).
 async fn fetch_db_generation(ctx: &McpContext, pool: &mcp_agent_mail_db::DbPool) -> Option<String> {
     match mcp_agent_mail_db::queries::db_generation_id(ctx.cx(), pool).await {
         asupersync::Outcome::Ok(value) => value,
@@ -952,10 +973,13 @@ fn reconcile_released_reservation_archive(
 }
 
 fn path_looks_absolute(input: &str) -> bool {
-    if input.starts_with("//") {
-        return false;
-    }
-    if std::path::Path::new(input).is_absolute() || input.starts_with("~/") || input == "~" {
+    let input = input.trim();
+    if input.starts_with('/')
+        || input.starts_with('\\')
+        || std::path::Path::new(input).is_absolute()
+        || input.starts_with("~/")
+        || input == "~"
+    {
         return true;
     }
 
@@ -966,13 +990,46 @@ fn path_looks_absolute(input: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-fn relativize_path(project_root: &str, path: &str) -> Option<String> {
+/// Resolve a reservation path or glob lexically within the registered project root.
+///
+/// Rooted spellings must be classified before collapsing their separators, or
+/// `///project/src` can evade a lease on `src` as the unrelated `project/src`.
+#[must_use]
+pub fn relativize_path(project_root: &str, path: &str) -> Option<String> {
     fn normalize_parts(input: &str) -> Option<Vec<&str>> {
+        let bytes = input.as_bytes();
+        let protected_parts =
+            usize::from(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+        #[cfg(windows)]
+        let protected_parts = match std::path::Path::new(input).components().next() {
+            Some(std::path::Component::Prefix(prefix)) => {
+                // A UNC share is a volume root, not a directory that `..`
+                // can remove. Verbatim namespaces do not interpret dot
+                // components, so refuse them instead of changing their target.
+                if prefix.kind().is_verbatim()
+                    && input
+                        .split(['/', '\\'])
+                        .any(|part| matches!(part, "." | ".."))
+                {
+                    return None;
+                }
+                prefix
+                    .as_os_str()
+                    .to_str()?
+                    .split(['/', '\\'])
+                    .filter(|part| !part.is_empty())
+                    .count()
+            }
+            _ => protected_parts,
+        };
         let mut parts = Vec::new();
         for piece in input.split(['/', '\\']) {
             match piece {
                 "" | "." => {}
                 ".." => {
+                    if parts.len() <= protected_parts {
+                        return None;
+                    }
                     parts.pop()?;
                 }
                 other => parts.push(other),
@@ -981,13 +1038,53 @@ fn relativize_path(project_root: &str, path: &str) -> Option<String> {
         Some(parts)
     }
 
-    let expanded_path = expand_tilde(path).to_string_lossy().into_owned();
-    let expanded_root = expand_tilde(project_root).to_string_lossy().into_owned();
+    let expanded_path = expand_tilde(path.trim()).to_string_lossy().into_owned();
+    let expanded_root = expand_tilde(project_root.trim())
+        .to_string_lossy()
+        .into_owned();
+
+    // A drive-relative spelling depends on that drive's ambient working
+    // directory. It is neither a project-relative path nor an absolute witness.
+    let bytes = expanded_path.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !bytes
+            .get(2)
+            .is_some_and(|byte| matches!(byte, b'/' | b'\\'))
+    {
+        return None;
+    }
 
     let path_is_absolute = path_looks_absolute(&expanded_path);
 
     let path_parts = normalize_parts(&expanded_path)?;
     if path_is_absolute {
+        if !path_looks_absolute(&expanded_root) {
+            return None;
+        }
+        // Windows root-relative paths must not inherit the process's current
+        // drive, and a local volume must not be confused with a UNC share.
+        #[cfg(windows)]
+        {
+            let prefix = |value: &str| {
+                std::path::Path::new(value).components().next().and_then(
+                    |component| match component {
+                        std::path::Component::Prefix(prefix) => Some(
+                            prefix
+                                .as_os_str()
+                                .to_string_lossy()
+                                .replace('\\', "/")
+                                .to_ascii_lowercase(),
+                        ),
+                        _ => None,
+                    },
+                )
+            };
+            if prefix(&expanded_path) != prefix(&expanded_root) {
+                return None;
+            }
+        }
         let root_parts = normalize_parts(&expanded_root)?;
         if path_parts.len() < root_parts.len() {
             return None;
@@ -1067,6 +1164,16 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
+/// Follow only the registered project root; the activity walker still rejects
+/// symlinks inside that root so a reservation cannot inspect outside files.
+fn reservation_resolve_workspace_root(project_human_key: &str) -> Option<PathBuf> {
+    let workspace = std::fs::canonicalize(project_human_key).ok()?;
+    std::fs::metadata(&workspace)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|_| workspace)
+}
+
 async fn reservation_pattern_activity_for_project(
     ctx: &McpContext,
     project_human_key: &str,
@@ -1084,10 +1191,12 @@ async fn reservation_pattern_activity_for_project(
         if !keep_going() {
             return (false, unknown());
         }
-        let workspace = PathBuf::from(&project_human_key);
-        if !std::fs::symlink_metadata(&workspace).is_ok_and(|meta| meta.is_dir()) {
+        // Resolve only the registered workspace root. Compatibility symlinks
+        // for renamed projects are valid; descendant symlinks remain rejected
+        // by the filesystem activity walker to prevent escapes from the root.
+        let Some(workspace) = reservation_resolve_workspace_root(&project_human_key) else {
             return (false, unknown());
-        }
+        };
         // Use exactly the probe's normalization. Legacy paths such as "./ "
         // and "./ ." otherwise become an empty probe or a directory glob that
         // cannot match root-relative descendants.
@@ -1337,8 +1446,8 @@ fn mcp_error_supports_release_intent(error: &McpError) -> bool {
 /// identities, or persist a voluntary-release intent on failure. The caller
 /// supplies the last activity actually seen by its liveness decision. Newer
 /// durable activity invalidates that decision even when it predates dispatch.
-/// Exact observed leases, heartbeat, mail activity and reaper exemption are
-/// checked again inside the authoritative writer transaction.
+/// Project and holder identity, newer grants, exact observed leases, heartbeat,
+/// mail activity and reaper exemption are checked again in the writer.
 #[allow(clippy::too_many_lines)]
 pub async fn release_reservations_for_inactive_agent(
     ctx: &McpContext,
@@ -1425,18 +1534,18 @@ pub async fn release_reservations_for_inactive_agent(
     #[cfg(test)]
     tests::after_automatic_release_snapshot().await;
     ensure_request_live(ctx)?;
-    // ATC has already evaluated inactivity using its current calibrated policy.
-    // Zero thresholds preserve that policy's timing while the original proposal
-    // timestamp and exact observations prohibit newer database activity.
+    let db_generation = fetch_db_generation(ctx, &pool).await;
+    // Bind the writer to this exact target and the original inference cutoff.
+    // The durable heartbeat alone can predate an imported grant.
     let released_ids = db_outcome_to_mcp_result(
-        queries::release_stale_reservations_if_live(
+        queries::release_atc_reservations_if_live(
             ctx.cx(),
             &pool,
-            project_id,
+            &project,
+            &holder,
             &candidates,
             decision_timestamp_micros,
-            0,
-            0,
+            last_observed_activity_micros,
             &|| ctx.ensure_live().is_ok(),
         )
         .await,
@@ -1447,7 +1556,6 @@ pub async fn release_reservations_for_inactive_agent(
     let released_rows = db_outcome_to_mcp_result(
         queries::get_reservations_by_ids(ctx.cx(), &pool, &released_ids).await,
     )?;
-    let db_generation = fetch_db_generation(ctx, &pool).await;
     dispatch_release_archive_write(
         ctx,
         &project,
@@ -1507,7 +1615,7 @@ async fn replay_single_release_intent(
     // Shared recovery admits only full-hash-verified release records and
     // validates the bounded journal snapshot before replay mutates the database.
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
-    let project = resolve_project(ctx, pool, &intent.project_key)
+    let project = resolve_existing_project(ctx, pool, &intent.project_key)
         .await
         .map_err(release_intent_replay_error)?;
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
@@ -1527,7 +1635,7 @@ async fn replay_single_release_intent(
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
     let agent_id = agent.id.unwrap_or(0);
     let ids_to_release = if normalized_paths.is_some() || intent.file_reservation_ids.is_some() {
-        let existing_rows = match mcp_agent_mail_db::queries::list_unreleased_file_reservations(
+        let mut existing_rows = match mcp_agent_mail_db::queries::list_unreleased_file_reservations(
             ctx.cx(),
             pool,
             project_id,
@@ -1545,23 +1653,38 @@ async fn replay_single_release_intent(
                 return Err((format!("panicked: {}", panic.message()), true));
             }
         };
-        let mut ids = Vec::new();
-        for reservation in existing_rows {
-            if renewal_filter_matches(
-                &reservation,
+        if normalized_paths.is_none()
+            && let Some(ids) = intent.file_reservation_ids.as_deref()
+        {
+            // A previous partial replay may have released the selecting row
+            // before recording completion. Its original path still identifies
+            // older siblings, but a pre-intent release or newer selector
+            // must never acquire authority over another held path.
+            let selected = mcp_agent_mail_db::queries::get_release_replay_selectors(
+                ctx.cx(),
+                pool,
+                project_id,
                 agent_id,
-                normalized_paths.as_deref(),
-                intent.file_reservation_ids.as_deref(),
-            ) && let Some(id) = reservation.id
-            {
-                ids.push(id);
-            }
+                ids,
+                intent.created_ts,
+            )
+            .await;
+            existing_rows
+                .extend(db_outcome_to_mcp_result(selected).map_err(release_intent_replay_error)?);
         }
-        Some(ids)
+        Some(select_release_reservation_ids(
+            &existing_rows,
+            project_id,
+            agent_id,
+            normalized_paths.as_deref(),
+            intent.file_reservation_ids.as_deref(),
+            Some(intent.created_ts),
+        ))
     } else {
         None
     };
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
+    let db_generation = fetch_db_generation(ctx, pool).await;
 
     // A durable release expresses the leases held when it was queued, not a
     // standing instruction to release this agent's future work. Enforce its
@@ -1591,7 +1714,6 @@ async fn replay_single_release_intent(
         }
     };
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
-    let db_generation = fetch_db_generation(ctx, pool).await;
     dispatch_release_archive_write(
         ctx,
         &project,
@@ -1720,10 +1842,10 @@ fn renewal_filter_matches(
                 matched = true;
                 break;
             }
-            // Match the same overlap semantics used by reservation conflict detection,
-            // so narrower literals can target broader held globs and vice versa.
+            // Preserve supported symmetric scope filters, but do not let a
+            // conservative conflict fallback widen a renewal or release.
             if mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(pat)
-                .overlaps(&row_pattern)
+                .overlaps_for_selection(&row_pattern)
             {
                 matched = true;
                 break;
@@ -1734,6 +1856,60 @@ fn renewal_filter_matches(
         }
     }
     true
+}
+
+/// A release uses supplied paths as its scope; IDs select exact held paths
+/// only when paths are absent. Selecting one legacy duplicate releases its
+/// same-path siblings, never another holder or project. Replay also bounds
+/// both the selecting row and every target by the original intent timestamp.
+///
+/// Replay may include an ID's terminal row after a partial apply, so it remains
+/// a selector only if its release happened at or after the intent was queued.
+fn select_release_reservation_ids(
+    rows: &[mcp_agent_mail_db::FileReservationRow],
+    project_id: i64,
+    agent_id: i64,
+    paths: Option<&[String]>,
+    reservation_ids: Option<&[i64]>,
+    created_at_or_before: Option<i64>,
+) -> Vec<i64> {
+    let in_scope = |row: &mcp_agent_mail_db::FileReservationRow| {
+        row.project_id == project_id
+            && row.agent_id == agent_id
+            && created_at_or_before.is_none_or(|cutoff| row.created_ts <= cutoff)
+    };
+    let selected_paths = if paths.is_none() {
+        reservation_ids.map(|ids| {
+            let ids: HashSet<_> = ids.iter().copied().collect();
+            rows.iter()
+                .filter(|row| in_scope(row))
+                .filter(|row| row.id.is_some_and(|id| ids.contains(&id)))
+                .filter(|row| {
+                    row.released_ts.is_none_or(|ts| ts <= 0)
+                        || created_at_or_before.is_some_and(|cutoff| {
+                            row.released_ts.is_some_and(|released| released >= cutoff)
+                        })
+                })
+                .map(|row| row.path_pattern.as_str())
+                .collect::<HashSet<_>>()
+        })
+    } else {
+        None
+    };
+    let mut ids = rows
+        .iter()
+        .filter(|row| in_scope(row))
+        .filter(|row| renewal_filter_matches(row, agent_id, paths, None))
+        .filter(|row| {
+            selected_paths
+                .as_ref()
+                .is_none_or(|selected| selected.contains(row.path_pattern.as_str()))
+        })
+        .filter_map(|row| row.id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn collect_previous_expiries(
@@ -2005,11 +2181,7 @@ pub async fn check_file_reservation_conflicts(
                 json!({"fail_closed": true, "do_not_edit": paths}),
             ));
         };
-        let compiled = CompiledPattern::cached(&normalized);
-        if normalized.is_empty()
-            || invalid_file_reservation_pattern(&normalized).is_some()
-            || !compiled.is_matchable()
-        {
+        if !valid_reservation_conflict_pattern(&normalized) {
             return Err(legacy_tool_error(
                 "INVALID_PATH_PATTERN",
                 format!("Malformed conflict-check path pattern: {path:?}"),
@@ -2643,7 +2815,7 @@ async fn file_reservation_paths_with_pool(
                 ctx.cx(),
                 &pool,
                 project_id,
-                agent_id,
+                crate::tool_util::reservation_actor(ctx, agent_id),
                 &paths_to_grant,
                 ttl,
                 is_exclusive,
@@ -2671,7 +2843,7 @@ async fn file_reservation_paths_with_pool(
                 ctx.cx(),
                 &pool,
                 project_id,
-                agent_id,
+                crate::tool_util::reservation_actor(ctx, agent_id),
                 &paths_to_grant,
                 ttl,
                 is_exclusive,
@@ -2790,7 +2962,7 @@ async fn file_reservation_paths_with_pool(
                             ctx.cx(),
                             &pool,
                             project_id,
-                            agent_id,
+                            crate::tool_util::reservation_actor(ctx, agent_id),
                             &[],
                             ttl,
                             is_exclusive,
@@ -3107,53 +3279,18 @@ pub async fn release_file_reservations(
             }
             other => db_outcome_to_mcp_result(other)?,
         };
-        let selected_rows = existing_rows
-            .iter()
-            .filter(|res| {
-                renewal_filter_matches(
-                    res,
-                    agent_id,
-                    normalized_paths.as_deref(),
-                    // Paths describe the release scope. When present they must
-                    // not be narrowed by a stale/incomplete ID list, or a
-                    // release-by-path call can report success while siblings
-                    // still block peers.
-                    normalized_paths
-                        .is_none()
-                        .then_some(file_reservation_ids.as_deref())
-                        .flatten(),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        // A historical retry could leave several active rows for the same
-        // `(agent, path_pattern)`. An ID is a selector for a held path, not
-        // permission to leave its active siblings behind.
-        let mut ids = if file_reservation_ids.is_some() {
-            let selected_paths = selected_rows
-                .iter()
-                .map(|res| res.path_pattern.as_str())
-                .collect::<HashSet<_>>();
-            existing_rows
-                .iter()
-                .filter(|res| {
-                    renewal_filter_matches(res, agent_id, None, None)
-                        && selected_paths.contains(res.path_pattern.as_str())
-                })
-                .filter_map(|res| res.id)
-                .collect::<Vec<_>>()
-        } else {
-            selected_rows
-                .iter()
-                .filter_map(|res| res.id)
-                .collect::<Vec<_>>()
-        };
-        ids.sort_unstable();
-        ids.dedup();
-        Some(ids)
+        Some(select_release_reservation_ids(
+            &existing_rows,
+            project_id,
+            agent_id,
+            normalized_paths.as_deref(),
+            file_reservation_ids.as_deref(),
+            None,
+        ))
     } else {
         None
     };
+    let db_generation = fetch_db_generation(ctx, &pool).await;
 
     // Perform the DB release (returns the actual updated rows)
     let released_rows = match mcp_agent_mail_db::queries::release_reservations(
@@ -3182,8 +3319,10 @@ pub async fn release_file_reservations(
         other => db_outcome_to_mcp_result(other)?,
     };
 
+    #[cfg(test)]
+    tests::after_release_commit().await;
+
     // Update archive artifacts for the released items
-    let db_generation = fetch_db_generation(ctx, &pool).await;
     dispatch_release_archive_write(
         ctx,
         &project,
@@ -3333,7 +3472,7 @@ pub async fn renew_file_reservations(
             ctx.cx(),
             &pool,
             project_id,
-            agent_id,
+            crate::tool_util::reservation_actor(ctx, agent_id),
             extend,
             None, // Pass IDs only now that we've resolved globs in the tool layer
             Some(&ids_to_renew),
@@ -3659,6 +3798,7 @@ pub async fn force_release_file_reservation(
     #[cfg(test)]
     tests::after_force_release_activity().await;
     ensure_request_live(ctx)?;
+    let db_generation = fetch_db_generation(ctx, &pool).await;
     let released_count = if is_expired {
         db_outcome_to_mcp_result(
             mcp_agent_mail_db::queries::force_release_reservation(
@@ -3728,7 +3868,6 @@ pub async fn force_release_file_reservation(
     let released_iso = micros_to_iso(released_ts);
 
     if released_count > 0 {
-        let db_generation = fetch_db_generation(ctx, &pool).await;
         let res_json = released_reservation_artifact_json(
             &project.human_key,
             &holder_agent_name,
@@ -4084,6 +4223,41 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
+    #[test]
+    fn stale_reservation_probe_resolves_symlinked_workspace_root() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "am-stale-workspace-{}-{}",
+            std::process::id(),
+            RESERVATION_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real = scratch.join("renamed");
+        let alias = scratch.join("old-name");
+        std::fs::create_dir_all(&real).expect("create workspace");
+        symlink(&real, &alias).expect("create compatibility symlink");
+
+        assert_eq!(
+            reservation_resolve_workspace_root(alias.to_str().expect("utf-8 path")),
+            Some(std::fs::canonicalize(&real).expect("canonical root"))
+        );
+        assert!(
+            reservation_resolve_workspace_root(
+                scratch.join("missing").to_str().expect("utf-8 path")
+            )
+            .is_none()
+        );
+        let file = real.join("file.txt");
+        std::fs::write(&file, b"not a workspace").expect("create file");
+        assert!(reservation_resolve_workspace_root(file.to_str().expect("utf-8 path")).is_none());
+
+        std::fs::remove_file(file).expect("remove test file");
+        std::fs::remove_file(alias).expect("remove test symlink");
+        std::fs::remove_dir(real).expect("remove test workspace");
+        std::fs::remove_dir(scratch).expect("remove test scratch directory");
+    }
+
     static RESERVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
     static RESERVATION_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -4099,6 +4273,8 @@ mod tests {
         static AFTER_FORCE_RELEASE_ACTIVITY: std::cell::RefCell<Option<ReservationInterleaving>> =
             const { std::cell::RefCell::new(None) };
         static AFTER_AUTOMATIC_RELEASE_SNAPSHOT: std::cell::RefCell<Option<ReservationInterleaving>> =
+            const { std::cell::RefCell::new(None) };
+        static AFTER_RELEASE_COMMIT: std::cell::RefCell<Option<ReservationInterleaving>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -4118,6 +4294,13 @@ mod tests {
 
     pub(super) async fn after_automatic_release_snapshot() {
         let action = AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(Option::take);
+        if let Some(action) = action {
+            action.await;
+        }
+    }
+
+    pub(super) async fn after_release_commit() {
+        let action = AFTER_RELEASE_COMMIT.with_borrow_mut(Option::take);
         if let Some(action) = action {
             action.await;
         }
@@ -4293,6 +4476,7 @@ mod tests {
                         AFTER_RESERVATION_CONFLICT.with_borrow_mut(|hook| *hook = None);
                         AFTER_FORCE_RELEASE_ACTIVITY.with_borrow_mut(|hook| *hook = None);
                         AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| *hook = None);
+                        AFTER_RELEASE_COMMIT.with_borrow_mut(|hook| *hook = None);
                     }
                 }
                 let _clear_hooks = ClearHooks;
@@ -5670,22 +5854,35 @@ mod tests {
                         other => panic!("before snapshot failed: {other:?}"),
                     };
                 let ctx = McpContext::new(cx.clone(), 1);
+                let mut paths = vec![
+                    "src/main.rs".to_string(),
+                    "src/**".to_string(),
+                    "docs/guide/readme.md".to_string(),
+                    "config/app.toml".to_string(),
+                    "own/file.rs".to_string(),
+                    "expired/file.rs".to_string(),
+                    "released/file.rs".to_string(),
+                    "shared/file.rs".to_string(),
+                    "free/file.rs".to_string(),
+                ];
+                paths.extend([
+                    format!("  {}/src/main.rs  ", project.human_key),
+                    format!("{}/src/main.rs", project.human_key).replace('/', "\\"),
+                ]);
+                // POSIX repeated leading separators name the same rooted file.
+                // They must deduplicate to the existing conflict, never certify
+                // an unrelated project-prefixed path as clear (GH#416).
+                #[cfg(not(windows))]
+                paths.extend([
+                    format!("/{}/src/main.rs", project.human_key),
+                    format!("//{}/src/main.rs", project.human_key),
+                ]);
                 let response: ReservationConflictCheckResponse = serde_json::from_str(
                     &check_file_reservation_conflicts(
                         &ctx,
                         project_key,
                         "bluelake".to_string(),
-                        vec![
-                            "src/main.rs".to_string(),
-                            "src/**".to_string(),
-                            "docs/guide/readme.md".to_string(),
-                            "config/app.toml".to_string(),
-                            "own/file.rs".to_string(),
-                            "expired/file.rs".to_string(),
-                            "released/file.rs".to_string(),
-                            "shared/file.rs".to_string(),
-                            "free/file.rs".to_string(),
-                        ],
+                        paths,
                     )
                     .await
                     .expect("conflict check"),
@@ -6233,11 +6430,12 @@ mod tests {
     }
 
     #[test]
-    fn terminal_release_classifier_gates_the_queued_fallback() {
+    fn only_publishable_terminal_releases_may_be_queued() {
         // Only ops whose EVERY record is a terminal release (released_ts present,
         // non-null) may fall back to the write-behind queue after a failed direct
         // write: a queued ACTIVE record drained later would resurrect a
-        // stale-active artifact over a newer direct-written release.
+        // stale-active artifact over a newer direct-written release. A revision
+        // without its database generation is refused by storage for good.
         let fr_op = |records: Vec<Value>| mcp_agent_mail_storage::WriteOp::FileReservation {
             project_slug: "proj".to_string(),
             config: Config::get(),
@@ -6246,22 +6444,85 @@ mod tests {
         let active = json!({"id": 1, "agent": "GreenCastle", "path_pattern": "src/**"});
         let active_null_release = json!({"id": 1, "released_ts": null});
         let released = json!({"id": 1, "released_ts": "2026-07-05T00:00:00.000000Z"});
+        let with = |revision: i64, generation: Option<&str>| {
+            let mut record = released.clone();
+            record["revision"] = json!(revision);
+            stamp_db_generation(&mut record, generation);
+            record
+        };
 
-        assert!(reservation_op_is_terminal_release(&fr_op(vec![
-            released.clone()
+        assert!(reservation_op_may_be_queued(&fr_op(vec![released.clone()])));
+        assert!(reservation_op_may_be_queued(&fr_op(vec![with(0, None)])));
+        assert!(reservation_op_may_be_queued(&fr_op(vec![with(
+            1,
+            Some("ab12")
+        )])));
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![with(1, None)])));
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![
+            with(1, Some("ab12")),
+            with(1, None)
         ])));
-        assert!(!reservation_op_is_terminal_release(&fr_op(vec![
-            active.clone()
-        ])));
-        assert!(!reservation_op_is_terminal_release(&fr_op(vec![
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![active.clone()])));
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![
             active_null_release
         ])));
         // A mixed batch carries an active record -> not safe to queue.
-        assert!(!reservation_op_is_terminal_release(&fr_op(vec![
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![
             released, active
         ])));
         // An empty op has nothing terminal about it.
-        assert!(!reservation_op_is_terminal_release(&fr_op(Vec::new())));
+        assert!(!reservation_op_may_be_queued(&fr_op(Vec::new())));
+    }
+
+    #[test]
+    fn a_release_that_outlives_its_request_reaches_the_archive() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/release-outlives-request-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let agent =
+                    register_agent(&cx, &pool, project.id.expect("project id"), "GreenCastle")
+                        .await;
+                let ctx = McpContext::new(cx.clone(), 1);
+                let granted =
+                    keyed_reservation_response(&ctx, &project_key, &agent.name, &["held.rs"], None)
+                        .await;
+                let id = granted["granted"][0]["id"].as_i64().expect("lease id");
+                let generation = fetch_db_generation(&ctx, &pool).await.expect("generation");
+
+                let request = Cx::for_testing();
+                let cancelled = request.clone();
+                AFTER_RELEASE_COMMIT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::pin(
+                        async move { cancelled.set_cancel_requested(true) },
+                    ));
+                });
+                let _ = release_file_reservations(
+                    &McpContext::new(request, 2),
+                    project_key,
+                    agent.name.clone(),
+                    None,
+                    Some(vec![id]),
+                )
+                .await;
+                assert!(AFTER_RELEASE_COMMIT.with_borrow(Option::is_none));
+
+                mcp_agent_mail_storage::wbq_flush();
+                assert!(!mcp_agent_mail_storage::durability_degraded());
+                let path = Config::get()
+                    .storage_root
+                    .join("projects")
+                    .join(&project.slug)
+                    .join("file_reservations")
+                    .join(format!("id-{id}-g{generation}.json"));
+                let artifact: Value =
+                    serde_json::from_slice(&std::fs::read(path).expect("release artifact"))
+                        .expect("artifact JSON");
+                assert_eq!(artifact["id"], id);
+                assert!(artifact["released_ts"].is_string(), "{artifact}");
+            });
+        });
     }
 
     #[test]
@@ -7579,6 +7840,11 @@ mod tests {
                 let (paths, ids) = match filter {
                     "all" => (None, None),
                     "paths" => (Some(vec!["src/**".to_string()]), None),
+                    "paths_and_stale_ids" => (
+                        Some(vec!["src/**".to_string()]),
+                        Some(vec![original_ids[2]]),
+                    ),
+                    "paths_and_empty_ids" => (Some(vec!["src/**".to_string()]), Some(vec![])),
                     "ids" => (None, Some(original_ids[..2].to_vec())),
                     other => panic!("unexpected filter {other}"),
                 };
@@ -7729,6 +7995,16 @@ mod tests {
                 assert_eq!(remaining.len(), expected_ids.len());
             });
         });
+    }
+
+    #[test]
+    fn replay_release_intent_preserves_path_scope_with_stale_ids() {
+        assert_release_replay_preserves_later_same_agent_leases("paths_and_stale_ids");
+    }
+
+    #[test]
+    fn replay_release_intent_preserves_path_scope_with_empty_ids() {
+        assert_release_replay_preserves_later_same_agent_leases("paths_and_empty_ids");
     }
 
     #[test]
@@ -8090,6 +8366,109 @@ mod tests {
         assert_eq!(
             relativize_path(root, "/project/../project/src/main.rs"),
             Some("src/main.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn relativize_path_preserves_rooted_authority() {
+        for path in [
+            "/project/src/main.rs",
+            "\\project\\src\\main.rs",
+            "  /project/src/main.rs  ",
+        ] {
+            assert_eq!(
+                relativize_path(" /project ", path),
+                Some("src/main.rs".to_string()),
+                "rooted alias: {path:?}"
+            );
+        }
+        for path in [
+            "//outside/private.txt",
+            "\\outside\\private.txt",
+            "C:src/main.rs",
+            "C:",
+        ] {
+            assert_eq!(relativize_path("/project", path), None, "{path:?}");
+        }
+        assert_eq!(relativize_path("project", "/project/src/main.rs"), None);
+        assert_eq!(
+            relativize_path("C:/project", "D:/project/src/main.rs"),
+            None
+        );
+        assert_eq!(
+            relativize_path("C:/project", "C:\\project\\src\\main.rs"),
+            Some("src/main.rs".to_string())
+        );
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "//server/share/project/src/main.rs"
+            ),
+            Some("src/main.rs".to_string())
+        );
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "//other/share/project/src/main.rs"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn rooted_posix_reservation_aliases_share_conflict_and_filter_identity() {
+        for path in [
+            "//project/src/main.rs",
+            "///project/src/main.rs",
+            "  ///project/src/main.rs  ",
+        ] {
+            assert_eq!(
+                relativize_path("/project", path),
+                Some("src/main.rs".to_string()),
+                "{path:?}"
+            );
+            assert_eq!(
+                normalize_filter_paths("/project", Some(vec![path.to_string()]))
+                    .expect("rooted release/renew filter"),
+                Some(vec!["src/main.rs".to_string()])
+            );
+            assert!(
+                detect_suspicious_file_reservation(path).is_some(),
+                "new grants must keep their project-relative-only policy: {path:?}"
+            );
+        }
+        assert_eq!(
+            relativize_path("/project", "///project-other/src/main.rs"),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn rooted_windows_reservation_paths_cannot_inherit_ambient_drive_authority() {
+        assert_eq!(
+            relativize_path("C:/project", "\\project\\src\\main.rs"),
+            None
+        );
+        assert_eq!(relativize_path("C:/project", "C:src/main.rs"), None);
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "\\server\\share\\project\\src\\main.rs"
+            ),
+            None
+        );
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "\\\\server\\share\\..\\share\\project\\src\\main.rs"
+            ),
+            None
+        );
+        assert_eq!(
+            relativize_path("\\\\?\\C:\\project", "\\\\?\\C:\\project\\src\\..\\main.rs"),
+            None
         );
     }
 
@@ -8713,18 +9092,8 @@ mod tests {
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let peer_ctx =
                         McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(
-                        &holder_ctx,
-                        project_id,
-                        holder.id.unwrap(),
-                        &holder.name,
-                    );
-                    crate::session_identity::bind(
-                        &peer_ctx,
-                        project_id,
-                        peer.id.unwrap(),
-                        &peer.name,
-                    );
+                    crate::session_identity::bind(&holder_ctx, &holder);
+                    crate::session_identity::bind(&peer_ctx, &peer);
                     let grant = keyed_reservation_response(
                         &holder_ctx,
                         &project.human_key,
@@ -8790,11 +9159,13 @@ mod tests {
                         Outcome::Err(error) => error,
                         other => panic!("competing writer must exhaust the release: {other:?}"),
                     };
+                    // The selection before it only reads, so the release
+                    // itself is the first to meet the held lock.
                     assert!(
                         matches!(
                             &error,
                             DbError::RetryBudgetExhausted {
-                                operation: "release_reservations_select",
+                                operation: "release_reservations_by_ids",
                                 attempts: 1,
                                 budget: 1,
                                 ..
@@ -9191,8 +9562,14 @@ mod tests {
                     // The helper already creates this root. Require its exact
                     // private authority before constructing either mailbox pool.
                     std::fs::create_dir_all(&storage_root).expect("private outage archive root");
+                    // A seed checkpoint belongs to the live mailbox. Sharing
+                    // it would make the empty outage DB look like data loss
+                    // before the test ever gets to exhaust its only slot.
+                    let live_root = tmp.path().join("live-archive");
+                    std::fs::create_dir(&live_root).expect("private live archive root");
                     let pool = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
                         database_url: mailbox.database_url.clone(),
+                        storage_root: Some(live_root),
                         ..mcp_agent_mail_db::DbPoolConfig::default()
                     })
                     .expect("independent live mailbox");
@@ -9280,12 +9657,7 @@ mod tests {
                             1,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::session_identity::bind(
-                            &bound,
-                            project_id,
-                            alice.id.unwrap(),
-                            &alice.name,
-                        );
+                        crate::session_identity::bind(&bound, &alice);
                         assert_eq!(
                             crate::session_identity::session_bindings(&bound).is_empty(),
                             !enabled
@@ -9449,13 +9821,8 @@ mod tests {
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let bob_ctx =
                         McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(
-                        &alice_ctx,
-                        project_id,
-                        alice.id.unwrap(),
-                        &alice.name,
-                    );
-                    crate::session_identity::bind(&bob_ctx, project_id, bob.id.unwrap(), &bob.name);
+                    crate::session_identity::bind(&alice_ctx, &alice);
+                    crate::session_identity::bind(&bob_ctx, &bob);
                     let conn = pool.acquire(&cx).await.into_result().expect("connection");
                     conn.execute_sync(
                         "CREATE TRIGGER reject_test_release BEFORE UPDATE ON file_reservations \
@@ -9602,6 +9969,244 @@ mod tests {
                         .is_empty(),
                     "successfully replayed intents should not be replayed again"
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn replay_release_intent_does_not_recreate_a_missing_project() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let config = Config::get();
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/removed-release-project-{}", unique_suffix());
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let before = conn
+                    .query_sync("SELECT COUNT(*) AS n FROM projects", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("n")
+                    .unwrap();
+                drop(conn);
+                append_release_intent(
+                    &config,
+                    &project_key,
+                    "BlueLake",
+                    Some(vec!["src/**".into()]),
+                    None,
+                    "injected_db_unavailable",
+                    "database unavailable",
+                )
+                .expect("queue release for absent project");
+                let ctx = McpContext::new(cx.clone(), 1);
+                replay_queued_release_intents(&ctx, &pool, &config).await;
+                replay_queued_release_intents(&ctx, &pool, &config).await;
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let after = conn
+                    .query_sync("SELECT COUNT(*) AS n FROM projects", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("n")
+                    .unwrap();
+                assert_eq!(after, before, "a closeout cannot recreate a project");
+                assert_eq!(
+                    read_queued_release_intents(&config).unwrap(),
+                    [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn replay_release_intent_rejects_ambiguous_terminal_selectors() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let config = Config::get();
+                let pool = get_db_pool().expect("db pool");
+                let project = ensure_project(
+                    &cx,
+                    &pool,
+                    &format!("/tmp/release-selector-authority-{}", unique_suffix()),
+                )
+                .await;
+                let project_id = project.id.unwrap();
+                let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let agent_id = agent.id.unwrap();
+                let future = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+                let post_cutoff = future.to_string();
+                let cases = [
+                    ("NULL", Some(0), false),
+                    ("1", Some(future), false),
+                    (post_cutoff.as_str(), Some(1), false),
+                    ("'garbage'", None, false),
+                    ("'none'", None, true),
+                    ("NULL", Some(future), true),
+                ];
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let mut selectors = Vec::new();
+                let mut siblings = Vec::new();
+                for (index, (base, ledger, eligible)) in cases.into_iter().enumerate() {
+                    conn.execute_raw(&format!(
+                        "INSERT INTO file_reservations \
+                         (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES \
+                         ({project_id}, {agent_id}, 'src/authority-{index}.rs', 1, 'selector', 1, {future}, {base}), \
+                         ({project_id}, {agent_id}, 'src/authority-{index}.rs', 1, 'sibling', 1, {future}, NULL)"
+                    ))
+                    .unwrap();
+                    let rows = conn.query_sync(
+                        "SELECT id, reason FROM file_reservations WHERE project_id = ? AND path_pattern = ?",
+                        &[
+                            SqlValue::BigInt(project_id),
+                            SqlValue::Text(format!("src/authority-{index}.rs")),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(rows.len(), 2);
+                    for row in rows {
+                        let id = row.get_named::<i64>("id").unwrap();
+                        if row.get_named::<String>("reason").unwrap() == "selector" {
+                            selectors.push(id);
+                            if let Some(released) = ledger {
+                                conn.execute_sync(
+                                    "INSERT INTO file_reservation_releases(reservation_id, released_ts) VALUES (?, ?)",
+                                    &[SqlValue::BigInt(id), SqlValue::BigInt(released)],
+                                )
+                                .unwrap();
+                            }
+                        } else {
+                            siblings.push((id, eligible));
+                        }
+                    }
+                }
+                drop(conn);
+                append_release_intent(
+                    &config,
+                    &project.human_key,
+                    &agent.name,
+                    None,
+                    Some(selectors),
+                    "injected_db_unavailable",
+                    "database unavailable",
+                )
+                .unwrap();
+                let ctx = McpContext::new(cx.clone(), 1);
+                replay_queued_release_intents(&ctx, &pool, &config).await;
+                let ids = siblings.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let rows = queries::get_reservations_by_ids(&cx, &pool, &ids)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(rows.len(), cases.len());
+                for row in rows {
+                    let eligible = siblings
+                        .iter()
+                        .find(|(id, _)| Some(*id) == row.id)
+                        .unwrap()
+                        .1;
+                    assert_eq!(
+                        row.released_ts.is_some_and(|ts| ts > 0),
+                        eligible,
+                        "{row:?}"
+                    );
+                }
+                assert_eq!(
+                    read_queued_release_intents(&config).unwrap(),
+                    [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn replay_release_intent_finishes_old_siblings_after_partial_apply() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let config = Config::get();
+                let pool = get_db_pool().expect("db pool");
+                let project = ensure_project(
+                    &cx,
+                    &pool,
+                    &format!("/tmp/release-siblings-{}", unique_suffix()),
+                )
+                .await;
+                let project_id = project.id.unwrap();
+                let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let agent_id = agent.id.unwrap();
+                let selected = create_test_reservation(
+                    &cx,
+                    &pool,
+                    project_id,
+                    agent_id,
+                    "src/held.rs",
+                    3600,
+                    true,
+                )
+                .await;
+                let selected_id = selected.id.unwrap();
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                conn.execute_sync(
+                    "INSERT INTO file_reservations \
+                     (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     SELECT project_id, agent_id, path_pattern, \"exclusive\", 'legacy sibling', created_ts, expires_ts \
+                     FROM file_reservations WHERE id = ?",
+                    &[SqlValue::BigInt(selected_id)],
+                )
+                .unwrap();
+                drop(conn);
+                append_release_intent(
+                    &config,
+                    &project.human_key,
+                    &agent.name,
+                    None,
+                    Some(vec![selected_id]),
+                    "injected_db_unavailable",
+                    "database unavailable",
+                )
+                .unwrap();
+                let intent = read_queued_release_intents(&config).unwrap().remove(0);
+                queries::release_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    agent_id,
+                    None,
+                    Some(&[selected_id]),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                conn.execute_sync(
+                    "INSERT INTO file_reservations \
+                     (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     VALUES (?, ?, 'src/held.rs', 1, 'future sibling', ?, ?)",
+                    &[
+                        SqlValue::BigInt(project_id),
+                        SqlValue::BigInt(agent_id),
+                        SqlValue::BigInt(intent.created_ts + 1),
+                        SqlValue::BigInt(selected.expires_ts),
+                    ],
+                )
+                .unwrap();
+                drop(conn);
+                let ctx = McpContext::new(cx.clone(), 1);
+                replay_queued_release_intents(&ctx, &pool, &config).await;
+                let active = queries::get_active_reservations(&cx, &pool, project_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(active.len(), 1, "the old sibling must be released");
+                assert_eq!(active[0].reason, "future sibling");
+                assert!(active[0].created_ts > intent.created_ts);
+                assert_eq!(
+                    read_queued_release_intents(&config).unwrap(),
+                    [] as [crate::degraded_intents::QueuedReleaseIntentView; 0]
+                );
+                replay_queued_release_intents(&ctx, &pool, &config).await;
+                let remaining = queries::get_active_reservations(&cx, &pool, project_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(remaining.len(), 1);
+                assert_eq!(remaining[0].id, active[0].id);
             });
         });
     }
@@ -9782,10 +10387,18 @@ mod tests {
     }
 
     #[test]
-    fn unc_path_not_flagged() {
-        // UNC paths (starting with //) should NOT trigger the absolute path warning
-        let warning = detect_suspicious_file_reservation("//network/share");
-        assert!(warning.is_none());
+    fn rooted_separator_aliases_are_flagged() {
+        // The former UNC exemption also admitted ///project/src as the
+        // unrelated project/src, bypassing an exclusive src lease (GH#416).
+        for path in [
+            "//network/share",
+            "///project/src",
+            "\\\\network\\share",
+            " /project/src ",
+        ] {
+            let warning = detect_suspicious_file_reservation(path).expect("rooted path warning");
+            assert!(warning.contains("absolute path"), "{path:?}: {warning}");
+        }
     }
 
     #[test]
@@ -9866,6 +10479,31 @@ mod tests {
             Some(&["src/main.rs".to_string()]),
             None,
         ));
+    }
+
+    #[test]
+    fn renewal_and_release_filters_do_not_expand_with_conservative_conflicts() {
+        let rows = [
+            reservation_row(42, 7, "src/{api/v1,api/v2}/handler.rs", 100, None),
+            reservation_row(43, 7, "src/private", 200, None),
+        ];
+        for (filter, selected_id, expiry) in [
+            ("src/private", 43, 200),
+            ("src/api/v1/handler.rs", 42, 100),
+            ("src/{api/v1,api/v2}/handler.rs", 42, 100),
+        ] {
+            let paths = [filter.to_string()];
+            assert_eq!(
+                collect_previous_expiries(&rows, 7, Some(&paths), None),
+                HashMap::from([(selected_id, expiry)]),
+                "renewal filter {filter} must retain its requested scope"
+            );
+            assert_eq!(
+                select_release_reservation_ids(&rows, 1, 7, Some(&paths), None, None),
+                [selected_id],
+                "release filter {filter} must retain its requested scope"
+            );
+        }
     }
 
     #[test]
@@ -10047,6 +10685,26 @@ mod tests {
         );
     }
 
+    fn non_git_reservation_workspace() -> tempfile::TempDir {
+        // Remote runners can put TMPDIR inside the checkout. A lease there
+        // inherits real Git history, which may exceed the activity scan budget.
+        for parent in std::iter::once(std::env::temp_dir()).chain(std::env::home_dir()) {
+            let Ok(parent) = parent.canonicalize() else {
+                continue;
+            };
+            if parent.ancestors().any(|dir| dir.join(".git").exists()) {
+                continue;
+            }
+            let workspace = tempfile::tempdir_in(parent).expect("private non-Git workspace");
+            assert!(matches!(
+                git2::Repository::discover(workspace.path()),
+                Err(error) if error.code() == git2::ErrorCode::NotFound
+            ));
+            return workspace;
+        }
+        panic!("reservation tests need a temporary directory outside any Git checkout");
+    }
+
     fn force_release_history_fixture(tail: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("workspace");
         let target = dir.path().join("target.rs");
@@ -10206,7 +10864,7 @@ mod tests {
     fn force_release_directory_lease_preserves_recent_nested_rename() {
         for recent_rename in [true, false] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("directory workspace");
+                let workspace = non_git_reservation_workspace();
                 let root = workspace.path().join("src");
                 let nested = root.join("nested");
                 let original = nested.join("original.rs");
@@ -10671,6 +11329,33 @@ mod tests {
                     true,
                 )
                 .await;
+                // A newer grant belonging to a peer, an expired row and a
+                // ledger-only closeout are not evidence of newer active work.
+                {
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("history writer");
+                    conn.execute_sync(
+                        "INSERT INTO file_reservations(project_id, agent_id, path_pattern, created_ts, expires_ts) \
+                         VALUES(?, ?, 'expired.rs', 2, 3), (?, ?, 'settled.rs', 2, ?)",
+                        &[
+                            SqlValue::BigInt(project_id),
+                            SqlValue::BigInt(holder_id),
+                            SqlValue::BigInt(project_id),
+                            SqlValue::BigInt(holder_id),
+                            SqlValue::BigInt(fixture.reservation.expires_ts),
+                        ],
+                    )
+                    .expect("newer historical leases");
+                    conn.execute_sync(
+                        "INSERT INTO file_reservation_releases(reservation_id, released_ts) \
+                         SELECT id, 3 FROM file_reservations WHERE project_id = ? AND agent_id = ? AND path_pattern = 'settled.rs'",
+                        &[SqlValue::BigInt(project_id), SqlValue::BigInt(holder_id)],
+                    )
+                    .expect("legacy ledger-only release");
+                }
                 let outcome = release_reservations_for_inactive_agent(
                     &McpContext::new(cx.clone(), 1),
                     &fixture.project.human_key,
@@ -10833,6 +11518,120 @@ mod tests {
                     });
                 },
             );
+        }
+    }
+
+    fn change_automatic_release_evidence(
+        conn: &mcp_agent_mail_db::DbConn,
+        change: &str,
+        project_id: i64,
+        holder_id: i64,
+        proposed_at: i64,
+    ) {
+        let project = SqlValue::BigInt(project_id);
+        let holder = SqlValue::BigInt(holder_id);
+        let (sql, params) = match change {
+            "project_key" => (
+                "UPDATE projects SET human_key = '/tmp/rebound' WHERE id = ?",
+                vec![project],
+            ),
+            "project_slug" => (
+                "UPDATE projects SET slug = 'rebound' WHERE id = ?",
+                vec![project],
+            ),
+            "project_created" => (
+                "UPDATE projects SET created_at = created_at + 1 WHERE id = ?",
+                vec![project],
+            ),
+            "holder_name" => (
+                "UPDATE agents SET name = 'GreenField' WHERE id = ?",
+                vec![holder],
+            ),
+            "holder_inception" => (
+                "UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = ?",
+                vec![holder],
+            ),
+            // A legacy grant can be newer than the last observation but
+            // older than the decision, without touching the heartbeat.
+            "legacy_grant" => (
+                "INSERT INTO file_reservations(project_id, agent_id, path_pattern, created_ts, expires_ts) \
+                 VALUES(?, ?, 'legacy.rs', 2, ?)",
+                vec![
+                    project,
+                    holder,
+                    SqlValue::BigInt(proposed_at + 3_600_000_000),
+                ],
+            ),
+            _ => unreachable!("known change"),
+        };
+        assert_eq!(
+            conn.execute_sync(sql, &params)
+                .expect("commit new evidence"),
+            1
+        );
+    }
+
+    #[test]
+    fn automatic_release_rechecks_identity_and_legacy_grants_in_writer() {
+        for change in [
+            "project_key",
+            "project_slug",
+            "project_created",
+            "holder_name",
+            "holder_inception",
+            "legacy_grant",
+        ] {
+            with_serialized_reservations(|| {
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let key = format!("/tmp/automatic-target-{}", unique_suffix());
+                    let fixture =
+                        inactive_automatic_release_fixture(&cx, &pool, &key, "held.rs").await;
+                    let project_id = fixture.project.id.unwrap();
+                    let holder_id = fixture.holder.id.unwrap();
+                    let id = fixture.reservation.id.unwrap();
+                    let proposed_at = mcp_agent_mail_db::now_micros();
+                    let writer = get_db_pool().expect("competing pool");
+                    let competing_cx = cx.clone();
+                    AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| {
+                        *hook = Some(Box::pin(async move {
+                            let conn = writer.acquire(&competing_cx).await.into_result().unwrap();
+                            change_automatic_release_evidence(
+                                &conn,
+                                change,
+                                project_id,
+                                holder_id,
+                                proposed_at,
+                            );
+                        }));
+                    });
+                    let outcome = release_reservations_for_inactive_agent(
+                        &McpContext::new(cx.clone(), 1),
+                        &fixture.project.human_key,
+                        &fixture.holder.name,
+                        proposed_at,
+                        fixture.holder.last_active_ts,
+                    )
+                    .await
+                    .expect("guarded suppression");
+                    assert!(AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow(Option::is_none));
+                    assert_eq!(
+                        outcome,
+                        AutomaticReservationRelease::Suppressed("release_evidence_changed"),
+                        "{change}"
+                    );
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                    if change == "legacy_grant" {
+                        let active = queries::get_active_reservations_for_agent(
+                            &cx, &pool, project_id, holder_id,
+                        )
+                        .await
+                        .into_result()
+                        .unwrap();
+                        assert_eq!(active.len(), 2);
+                    }
+                });
+            });
         }
     }
 
@@ -11100,7 +11899,7 @@ mod tests {
                 let workspace = if has_git {
                     force_release_history_fixture(0)
                 } else {
-                    tempfile::tempdir().expect("non-Git workspace")
+                    non_git_reservation_workspace()
                 };
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
@@ -11181,7 +11980,7 @@ mod tests {
             "cancel",
         ] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("workspace");
+                let workspace = non_git_reservation_workspace();
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
                     let fixture = inactive_force_release_fixture(

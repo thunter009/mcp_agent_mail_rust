@@ -12,6 +12,9 @@ readiness and runs the same phases:
                  send/fetch/ack/reply, delivery receipt, search, summarize,
                  resource://inbox, inbox-event cursor, broadcast refusal,
                  idempotent replay + IDEMPOTENCY_KEY_CONFLICT.
+  idle_receipt   after a clean restart, acknowledge an existing message and
+                 verify its exact recovery receipt in Git while HTTP stays
+                 live and no new message is sent.
   cross_project  a send to a contact-linked agent in another project is
                  delivered there or refused with a structured error, and never
                  creates a same-name placeholder in the sender's project.
@@ -52,6 +55,13 @@ Usage:  release_smoke.py --bin PATH [--control-bin PATH] [--control-first]
 Exit 0 only when every phase of the CANDIDATE passes. A phase that raises
 before recording a failure, or runs with looser-than-release knobs, is
 NO_VERDICT, which also fails. The control arm is recorded, never gating.
+
+The diagnostic *_intents.jsonl files start with the phase's offer count,
+attempt count, deadline and cutoff. Each remaining row contains the intent
+ID, project label, operation, last observed stage, start, end and result.
+Times are monotonic nanoseconds from the phase start. read_intent_trace()
+replays the cutoff even if a client later received a response. Unfinished
+age is measured from client offer and does not imply a server queue entry.
 """
 
 from __future__ import annotations
@@ -59,12 +69,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
-from itertools import pairwise
+from itertools import chain, pairwise
 import json
+import math
 import os
 import random
 import re
-import resource
 import select
 import signal
 import socket
@@ -145,8 +155,9 @@ ELF_MACHINES = {0x3E: "x86_64", 0xB7: "aarch64"}
 def elf_target(data: bytes) -> str | None:
     """`<arch>-static` or `<arch>-dynamic` for a little-endian ELF64 image.
 
-    install.sh ships the static musl archive on x86_64 and the glibc archive
-    elsewhere, so a receipt must say which one it measured. A PT_INTERP
+    On x86_64, install.sh ships the glibc archive where the host has glibc
+    2.28 or newer and the static musl archive elsewhere, so a receipt must say
+    which one it measured. A PT_INTERP
     program header means a dynamic loader is required.
     """
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
@@ -282,7 +293,7 @@ class ArchiveCommitSnapshot:
     once in this observation. No index refresh, repair or per-message Git spawn.
     """
 
-    def __init__(self, storage: Path, deadline: float):
+    def __init__(self, storage: Path, deadline: float, *, subtree: str = "projects"):
         self.storage = storage
         self.deadline = deadline
         self.reader: subprocess.Popen | None = None
@@ -302,7 +313,7 @@ class ArchiveCommitSnapshot:
             raise ValueError("invalid archive commit identity")
         self.algorithm = "sha1" if len(self.head) == 40 else "sha256"
         self.entries = {}
-        inventory = self.run("ls-tree", "-rz", "--full-tree", self.head, "--", "projects")
+        inventory = self.run("ls-tree", "-rz", "--full-tree", self.head, "--", subtree)
         for record in inventory.split(b"\0"):
             if not record:
                 continue
@@ -754,6 +765,7 @@ class Arm:
         return {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": str(home),
+            "TMPDIR": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_DATA_HOME": str(home / ".local/share"),
             "XDG_CACHE_HOME": str(home / ".cache"),
@@ -765,17 +777,27 @@ class Arm:
         }
 
     def start(self, *, wait_for_readiness: bool = False) -> None:
-        def soft_limit_1024() -> None:
-            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
-
+        # The swarm restarts while client threads are active. Set the limit in
+        # a fresh interpreter, then exec am into the same PID.
+        limit_then_exec = (
+            "import os, resource, sys\n"
+            "_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+            "soft = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+            "print(f'release smoke launch RLIMIT_NOFILE soft={soft} hard={hard}', "
+            "file=sys.stderr, flush=True)\n"
+            "os.execv(sys.argv[1], sys.argv[1:])\n"
+        )
         with self.server_log.open("ab") as log_file:
             self.proc = subprocess.Popen(
-                [str(self.binary), "serve-http", "--host", "127.0.0.1", "--port",
-                 str(self.port), "--no-auth", "--no-tui"],
+                [sys.executable, "-c", limit_then_exec, str(self.binary), "serve-http",
+                 "--host", "127.0.0.1", "--port", str(self.port), "--no-auth", "--no-tui"],
                 cwd=self.root, env=self.env(), stdout=log_file, stderr=log_file,
-                preexec_fn=soft_limit_1024,
             )
+        self.wait_for_http(wait_for_readiness=wait_for_readiness)
+
+    def wait_for_http(self, *, wait_for_readiness: bool) -> None:
+        """Admit a launched server using the same health and MCP handshake."""
         # Initial qualification starts with an admitted mailbox. Deliberate
         # crash and restart phases still resume as soon as HTTP is live.
         health_path = "/health/readiness" if wait_for_readiness else "/healthz"
@@ -883,6 +905,7 @@ class Arm:
                        client_threads: list[threading.Thread] | None = None) -> tuple[bool, str]:
         started = time.monotonic()
         deadline = started + bound_s
+        last_completed = None
         while True:
             active = sum(thread.is_alive() for thread in client_threads or [])
             if active:
@@ -893,6 +916,11 @@ class Arm:
             now = time.monotonic()
             detail.update(elapsed_s=round(now - started, 3), bound_s=bound_s,
                           no_mcp_requests=not active, within_bound=now <= deadline)
+            if detail.get("deadline_exceeded") or now > deadline:
+                if last_completed is not None:
+                    detail["last_completed_observation"] = last_completed
+            elif not active and detail.keys().isdisjoint(("db_error", "archive_error", "git_error")):
+                last_completed = detail
             with (self.root / "out" / "archive_convergence.jsonl").open("a") as trace:
                 trace.write(json.dumps({"ok": ok and now <= deadline, **detail}) + "\n")
             if active:
@@ -1055,6 +1083,81 @@ def phase_flow(arm: Arm, state: dict, c: list) -> dict:
     return {}
 
 
+def phase_idle_receipt(arm: Arm, state: dict, c: list) -> dict:
+    sent_error, sent = arm.call(
+        "send_message",
+        {"project_key": arm.proj1, "sender_name": state["A"], "to": [state["B"]],
+         "subject": "Idle receipt after restart", "body_md": "receipt fixture",
+         "ack_required": True},
+    )
+    mid = deliveries_id(sent)
+    if not check(c, "restart fixture message sent", not sent_error and type(mid) is int and mid > 0):
+        return {}
+    if not check(c, "server exits cleanly before receipt acknowledgment",
+                 arm.alive() and arm.kill(signal.SIGTERM) and arm.proc.returncode == 0):
+        return {}
+    arm.start(wait_for_readiness=True)
+    pid = arm.pid()
+    if not check(c, "restarted server runs the requested executable",
+                 Path(f"/proc/{pid}/exe").samefile(arm.binary)):
+        return {}
+    storage = arm.root / "storage"
+    pattern = "recovery-state/g*/receipt-*.json"
+    old_receipts = set(storage.glob(pattern))
+    ack_error, ack = arm.call(
+        "acknowledge_message",
+        {"project_key": arm.proj1, "agent_name": state["B"], "message_id": mid},
+    )
+    started = time.monotonic()
+    deadline = started + 15
+    if not check(c, "existing message acknowledged after restart",
+                 not ack_error and isinstance(ack, dict) and ack.get("acknowledged") is True
+                 and ack.get("message_id") == mid):
+        return {}
+    receipts = set(storage.glob(pattern)) - old_receipts
+    if not check(c, "acknowledgment wrote one new recovery receipt", len(receipts) == 1):
+        return {}
+    path = receipts.pop()
+    try:
+        raw = archive_file_bytes(storage, path, deadline)
+        record = json.loads(raw)["record"]
+        receipt = record["state"]
+        matches = (record["kind"] == "receipt" and receipt["message_id"] == mid
+                   and receipt["agent"]["name"] == state["B"]
+                   and type(receipt["ack_ts"]) is int)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        check(c, "acknowledgment wrote a readable recovery receipt", False, str(error))
+        return {}
+    if not check(c, "recovery receipt identifies the acknowledged message and recipient",
+                 matches):
+        return {}
+
+    # After acknowledgment, observe the archive without issuing any MCP calls.
+    head = None
+    elapsed = None
+    while arm.alive() and time.monotonic() < deadline:
+        try:
+            snapshot = ArchiveCommitSnapshot(storage, deadline, subtree="recovery-state")
+            try:
+                verified_live = snapshot.verify(path, raw) and arm.alive()
+                observed_at = time.monotonic()
+                if verified_live and observed_at <= deadline:
+                    head = snapshot.head
+                    elapsed = observed_at - started
+                    break
+            finally:
+                snapshot.close()
+        except (TimeoutError, subprocess.TimeoutExpired):
+            break
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    elapsed = round(elapsed if elapsed is not None else time.monotonic() - started, 3)
+    check(c, "exact receipt committed while idle server stays live within 15 s", head is not None,
+          {"head": head, "seconds": elapsed, "alive": arm.alive()})
+    return {"committed_head": head, "server_pid": pid, "message_id": mid,
+            "receipt_path": path.relative_to(storage).as_posix(),
+            "receipt_sha256": hashlib.sha256(raw).hexdigest(), "seconds": elapsed}
+
+
 def phase_cross_project(arm: Arm, state: dict, c: list) -> dict:
     e, _ = arm.call("ensure_project", {"human_key": arm.proj2})
     e, peer = arm.call("register_agent", {"project_key": arm.proj2, "program": "gemini-cli",
@@ -1084,6 +1187,8 @@ def phase_cross_project(arm: Arm, state: dict, c: list) -> dict:
 
 
 def storm(arm: Arm, state: dict, threads: int, per: int, deadline_s: float = 90) -> dict:
+    ledger = IntentLedger(deadline_s, SWARM_TOOL_P99_BUDGET_S)
+    state["intent_ledger"] = ledger
     acked: list = []
     errors: list = []
     lat: list = []
@@ -1091,6 +1196,7 @@ def storm(arm: Arm, state: dict, threads: int, per: int, deadline_s: float = 90)
 
     def worker(i: int) -> None:
         for j in range(per):
+            ticket = ledger.offer("proj1", "send_message")
             t0 = time.time()
             try:
                 e, s = arm.call("send_message", {
@@ -1099,6 +1205,7 @@ def storm(arm: Arm, state: dict, threads: int, per: int, deadline_s: float = 90)
                     "to": [state["B"] if i % 2 else state["A"]],
                     "subject": f"storm {i}-{j}", "body_md": "storm",
                     "thread_id": f"storm-{i}"}, timeout=deadline_s)
+                observed = time.monotonic_ns()
                 with lock:
                     if e:
                         errors.append(str(s)[:400])
@@ -1106,18 +1213,22 @@ def storm(arm: Arm, state: dict, threads: int, per: int, deadline_s: float = 90)
                         acked.append(deliveries_id(s))
                         lat.append(time.time() - t0)
             except Exception as ex:  # connection refused after SIGKILL etc.
+                ledger.finish(ticket, time.monotonic_ns(), "conn_error")
                 with lock:
                     errors.append(f"{type(ex).__name__}: {ex}"[:200])
+            else:
+                ledger.finish(ticket, observed, classify_call(e, s), s)
 
     ts = [threading.Thread(target=worker, args=(i,)) for i in range(threads)]
     for t in ts:
         t.start()
-    return {"threads": ts, "acked": acked, "errors": errors, "lat": lat}
+    return {"threads": ts, "acked": acked, "errors": errors, "lat": lat, "ledger": ledger}
 
 
 def join(st: dict) -> dict:
     for t in st["threads"]:
         t.join()
+    st["ledger"].stop()
     q = sorted(st["lat"])
     return {"acked": [a for a in st["acked"] if a is not None], "errors": st["errors"],
             "p50_s": q[len(q) // 2] if q else None, "p99_s": q[int(len(q) * 0.99)] if q else None}
@@ -1141,6 +1252,7 @@ def phase_crash(arm: Arm, state: dict, c: list) -> dict:
     killed = arm.kill_for_recovery(c)
     res = join(st)
     arm.start()
+    st["ledger"].restart_ns = time.monotonic_ns() - st["ledger"].origin
     seen: set = set()
     for agent in (state["A"], state["B"]):
         e, inbox = arm.call("fetch_inbox", {"project_key": arm.proj1, "agent_name": agent,
@@ -1167,7 +1279,223 @@ def phase_crash(arm: Arm, state: dict, c: list) -> dict:
     return extra
 
 
+# Client diagnostics are deliberately separate from release checks. Durations
+# are monotonic nanoseconds relative to the start of one load phase.
+def zero_failure_upper_95(planned: int, trials: list, *, independent: bool) -> float | None:
+    """One trial per explicitly independent, comparable host/restart block."""
+    if (independent is not True or type(planned) is not int or planned <= 0
+            or len(trials) != planned):
+        return None
+    blocks = set()
+    for host, restart, failed in trials:
+        if not host or not restart or failed is not False or (host, restart) in blocks:
+            return None
+        blocks.add((host, restart))
+    return -math.expm1(math.log(0.05) / planned)
+
+
+def deadline_interval(offered: int, on_time: int, possible: int) -> list | None:
+    if not offered:
+        return None
+    return [on_time / offered, (on_time + possible) / offered]
+
+
+def benchmark_accounting(report: dict, deadline_s: float) -> dict:
+    """Read am bench TimingResult rows, excluding warmups. An aggregate of
+    completed calls alone cannot establish the denominator or independence."""
+    if not math.isfinite(deadline_s) or deadline_s < 0:
+        raise ValueError("invalid diagnostic deadline")
+    result = {}
+    for name, timing in report.get("timings", {}).items():
+        offered = timing.get("measurement_runs")
+        failed = timing.get("measurement_failures")
+        samples = timing.get("samples_seconds")
+        if (type(offered) is not int or type(failed) is not int or failed < 0
+                or ("runs" in report and report["runs"] != offered)
+                or not isinstance(samples, list) or len(samples) + failed != offered
+                or any(type(t) not in (float, int) or not math.isfinite(t) or t < 0
+                       for t in samples)):
+            result[name] = {"interval": None, "reason": "incomplete measurement counts"}
+            continue
+        on_time = sum(t <= deadline_s for t in samples)
+        result[name] = {"offered": offered, "attempts": offered, "failed": failed,
+                        "succeeded": len(samples), "outstanding": 0, "cancelled": 0,
+                        "rejected": 0, "on_time": on_time, "possible": 0,
+                        "interval": deadline_interval(offered, on_time, 0)}
+    return {"deadline_s": deadline_s, "measurements": result,
+            "reason": None if result else "no measurement denominators",
+            "zero_failure_upper_95": None}
+
+
+def write_benchmark_accounting(case_dir: Path) -> None:
+    """Leave list output and the original baseline comparison untouched."""
+    with (case_dir / "stdout.json").open() as stream:
+        report = json.load(stream)
+    if isinstance(report, dict) and "summary" in report:
+        evidence = benchmark_accounting(report, SWARM_TOOL_P99_BUDGET_S)
+        with (case_dir / "intent_accounting.json").open("x") as stream:
+            json.dump(evidence, stream, indent=2)
+
+
+def intent_accounting(header: dict, attempts) -> dict:
+    """Replay one phase at the declared cutoff. A retry carries the original
+    intent ID and deadline. Only a witnessed terminal result resolves it."""
+    n = header.get("offered")
+    if n is None:
+        return {"offered": None, "interval": None, "reason": "missing offer count"}
+    cutoff, deadline = header.get("cutoff_ns"), header.get("deadline_ns")
+    if any(type(x) is not int or x < 0 for x in (n, cutoff, deadline, header.get("attempts"))):
+        raise ValueError("invalid intent trace header")
+    latest = {}
+    count = 0
+    losses = {"abandoned": 0, "ambiguous": 0}
+    counts = dict.fromkeys(("rejected", "succeeded", "failed", "cancelled", "outstanding"), 0)
+    for row in attempts:
+        if not isinstance(row, (list, tuple)) or len(row) != 7:
+            raise ValueError("invalid attempt row")
+        ident, project, operation, stage, start, end, outcome = row
+        if (type(ident) is not int or not 1 <= ident <= n
+                or not all(isinstance(v, str) and v for v in (project, operation, stage))
+                or type(start) is not int or not 0 <= start <= cutoff
+                or (end is None) != (outcome is None)
+                or (end is not None and (type(end) is not int or end < start
+                    or outcome not in ("rejected", "succeeded", "failed", "cancelled",
+                                       "abandoned", "ambiguous", "retry")))):
+            raise ValueError("invalid attempt")
+        offer = start
+        if ident in latest:
+            prev_project, prev_op, _, offer, prev_end, prev_outcome = latest[ident]
+            if ((project, operation) != (prev_project, prev_op)
+                    or prev_outcome not in ("abandoned", "ambiguous", "retry")
+                    or start < prev_end):
+                raise ValueError("invalid retry or duplicate terminal result")
+        if end is not None and end > cutoff:
+            end, outcome = None, None
+        if outcome in losses:
+            losses[outcome] += 1
+        latest[ident] = project, operation, stage, offer, end, outcome
+        count += 1
+    if len(latest) != n or count != header["attempts"]:
+        raise ValueError("incomplete intent trace")
+    on_time = possible = 0
+    pending = {}
+    for ident, (project, operation, stage, offer, end, outcome) in latest.items():
+        status = outcome if outcome in counts else "outstanding"
+        counts[status] += 1
+        if status == "succeeded" and end - offer <= deadline:
+            on_time += 1
+        if status != "outstanding":
+            continue
+        age = cutoff - offer
+        possible += age <= deadline
+        group = pending.setdefault((project, operation, stage), {
+            "project": project, "operation": operation, "stage": stage,
+            "count": 0, "overdue": 0, "oldest_age_ns": -1})
+        group["count"] += 1
+        group["overdue"] += age > deadline
+        if age > group["oldest_age_ns"]:
+            group.update(oldest_age_ns=age, oldest_intent=ident)
+    return {"offered": n, "attempts": count, "retries": count - n, "counts": counts,
+            "attempt_losses": losses, "on_time": on_time, "possible": possible,
+            "overdue": counts["outstanding"] - possible,
+            "interval": deadline_interval(n, on_time, possible),
+            "unfinished": sorted(pending.values(), key=lambda g: -g["oldest_age_ns"]),
+            "zero_failure_upper_95": None}  # shared daemon, correlated calls
+
+
+def read_intent_trace(path: Path) -> dict:
+    with path.open() as stream:
+        header = json.loads(next(stream, "{}"))
+        if not isinstance(header, dict):  # legacy completed-only *_calls.jsonl
+            return {"offered": None, "interval": None, "reason": "completed calls only"}
+        return intent_accounting(header, map(json.loads, stream))
+
+
+class IntentLedger:
+    """Capture offers before RPC, including clients still blocked at cutoff.
+    Each smoke call is a new intent. Never infer a retry from equal payloads."""
+
+    def __init__(self, seconds: float, deadline_s: float):
+        self.origin = time.monotonic_ns()
+        self.cutoff = round(seconds * 1_000_000_000)
+        self.deadline = round(deadline_s * 1_000_000_000)
+        self.rows = []
+        self.lock = threading.Lock()
+        self.restart_ns = None
+        self.after_cutoff = 0
+
+    def stop(self) -> None:
+        with self.lock:
+            self.cutoff = min(self.cutoff, time.monotonic_ns() - self.origin)
+
+    def offer(self, project: str, operation: str, stage: str = "client_rpc") -> int | None:
+        with self.lock:
+            start = time.monotonic_ns() - self.origin
+            if start > self.cutoff:
+                self.after_cutoff += 1
+                return None
+            ident = len(self.rows) + 1
+            self.rows.append((ident, project, operation, stage, start, None, None))
+            return ident
+
+    def finish(self, ident: int | None, observed_ns: int, outcome: str, payload=None) -> None:
+        if ident is None:
+            return
+        end = observed_ns - self.origin
+        if outcome == "ok":
+            status = "succeeded"
+        elif outcome == "conn_error":
+            status = "abandoned"
+        elif outcome == "timeout":
+            status = "ambiguous"  # the operation could have committed
+        elif (isinstance(payload, dict) and payload.get("code") == -32000
+              and str(payload.get("message", "")).startswith("Server overloaded")):
+            status = "rejected"
+        else:
+            status = "failed"
+        with self.lock:
+            key, project, operation, stage, start, _, _ = self.rows[ident - 1]
+            # Do not leak a later observation into a replay of the cutoff.
+            if end <= self.cutoff:
+                if status == "succeeded" and operation == "send_message":
+                    try:
+                        mid = deliveries_id(payload)
+                    except (KeyError, IndexError, AttributeError, TypeError):
+                        mid = None
+                    if type(mid) is not int or mid <= 0:
+                        stage, status = "unverified_receipt", "ambiguous"
+                elif status == "ambiguous":
+                    stage = "dispatch_timeout"
+                elif status == "abandoned":
+                    stage = "connection_lost"
+            self.rows[ident - 1] = (key, project, operation, stage, start, end, status)
+
+    def report(self, arm: Arm, phase: str) -> dict:
+        with self.lock:
+            rows = self.rows.copy()
+            cutoff = min(self.cutoff, time.monotonic_ns() - self.origin)
+            after_cutoff = self.after_cutoff
+        header = {"offered": len(rows), "attempts": len(rows), "cutoff_ns": cutoff,
+                  "deadline_ns": self.deadline, "arm": arm.name, "phase": phase,
+                  "host": socket.gethostname(), "block": arm.root.name,
+                  "offers_after_cutoff": after_cutoff,
+                  "restart_ns": self.restart_ns}
+        path = arm.root / "out" / f"{phase}_intents.jsonl"
+        try:
+            with path.open("x") as stream:
+                for row in chain((header,), rows):
+                    stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+            return {**header, "trace": path.name, **intent_accounting(header, rows)}
+        except (OSError, ValueError) as exc:
+            # A diagnostic failure must never replace an official phase verdict.
+            return {**header, "interval": None, "error": type(exc).__name__}
+
+
 def phase_soak(arm: Arm, state: dict, c: list) -> dict:
+    ledger = IntentLedger(SOAK_SECS, FETCH_INBOX_P99_BUDGET_S)
+    state["intent_ledger"] = ledger
+    operations = {"send": "send_message", "read": "fetch_inbox",
+                  "search": "search_messages", "health": "health_check"}
     stop = time.time() + SOAK_SECS
     counts = {"send": 0, "read": 0, "search": 0, "health": 0, "err": 0}
     read_lat: list = []
@@ -1176,6 +1504,7 @@ def phase_soak(arm: Arm, state: dict, c: list) -> dict:
 
     def loop(kind: str) -> None:
         while time.time() < stop:
+            ticket = ledger.offer("global" if kind == "health" else "proj1", operations[kind])
             t0 = time.time()
             try:
                 if kind == "send":
@@ -1192,6 +1521,8 @@ def phase_soak(arm: Arm, state: dict, c: list) -> dict:
                                                         "query": "soak", "limit": 10})
                 else:
                     e, p = arm.call("health_check", {})
+                observed = time.monotonic_ns()
+                if kind == "health":
                     time.sleep(1)
                 with lock:
                     counts["err" if e else kind] += 1
@@ -1200,11 +1531,14 @@ def phase_soak(arm: Arm, state: dict, c: list) -> dict:
                     if e and has_emfile(json.dumps(p)):
                         client_emfile.append(f"{kind}: {str(p)[:200]}")
             except Exception as ex:
+                ledger.finish(ticket, time.monotonic_ns(), "conn_error")
                 with lock:
                     counts["err"] += 1
                     if has_emfile(str(ex)):
                         client_emfile.append(f"{kind}: {ex}"[:200])
                 time.sleep(0.5)
+            else:
+                ledger.finish(ticket, observed, classify_call(e, p), p)
 
     ts = [threading.Thread(target=loop, args=(k,))
           for k in ("send", "send", "read", "read", "search", "health")]
@@ -1232,6 +1566,7 @@ def phase_soak(arm: Arm, state: dict, c: list) -> dict:
                           h.get("verdicts", {}).get("archive_db_parity", {}).get("status"))
         except Exception as ex:
             samples.append((time.time(), None, f"{type(ex).__name__}: {ex}"[:200]))
+    ledger.stop()
     for t in ts:
         t.join()
     threads_end = arm.threads()
@@ -1466,6 +1801,7 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
     restarted_t = None
     send_workload = {proj: {"shared_attempts": 0, "unique_attempts": 0,
                             "shared_ok": 0, "unique_ok": 0} for proj in projects}
+    project_labels = {proj: f"swarm{i + 1}" for i, proj in enumerate(projects)}
 
     def timed(sess: Session, tool: str, args: dict) -> tuple[bool, object] | None:
         nonlocal first_send_ack_at
@@ -1477,12 +1813,17 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
                          or args["thread_id"] == "swarm-contention-shared" else "unique")
             with lock:
                 send_workload[args["project_key"]][send_kind + "_attempts"] += 1
+        stage = "client_rpc" if sess.initialized else "initialize_and_call"
+        ticket = ledger.offer(project_labels[args["project_key"]], tool, stage)
         t0 = time.time()
         try:
             e, p = sess.call(tool, args, timeout=60)
+            observed = time.monotonic_ns()
         except Exception as ex:  # connection refused/reset (SIGKILL) or client timeout
+            observed = time.monotonic_ns()
             with lock:
                 records.append((tool, t0, time.time(), "conn_error", type(ex).__name__))
+            ledger.finish(ticket, observed, "conn_error")
             return None
         outcome = classify_call(e, p)
         code = error_code(p) if outcome != "ok" else ""
@@ -1500,6 +1841,7 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
                 kept = error_samples.setdefault(f"{tool} {code}", [])
                 if len(kept) < 3:
                     kept.append(json.dumps(p, default=str)[:600])
+        ledger.finish(ticket, observed, outcome, p)
         return e, p
 
     def agent_loop(idx: int) -> None:
@@ -1544,6 +1886,8 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
                                                 "limit": 10})
             time.sleep(rnd.uniform(0.0, 0.3))
 
+    ledger = IntentLedger(SWARM_SECS, SWARM_TOOL_P99_BUDGET_S)
+    state["intent_ledger"] = ledger
     started = time.time()
     threads = [threading.Thread(target=agent_loop, args=(k,), daemon=True)
                for k in range(len(agents))]
@@ -1568,6 +1912,7 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
                 restart_error = f"{type(error).__name__}: {error}"
                 break
             restarted_t = time.time()
+            ledger.restart_ns = time.monotonic_ns() - ledger.origin
             restarting.clear()
             segments.append([])
             continue
@@ -1581,6 +1926,7 @@ def phase_swarm(arm: Arm, state: dict, c: list, *, sparse_conflicts: bool = Fals
             unobserved += 1
     stopped = time.time()
     stop.set()
+    ledger.stop()
     clients_deadline = time.monotonic() + 120
     for t in threads:
         t.join(timeout=max(0, clients_deadline - time.monotonic()))
@@ -1674,7 +2020,8 @@ def phase_archive_contention(arm: Arm, state: dict, c: list) -> dict:
     return phase_swarm(arm, state, c, sparse_conflicts=True)
 
 
-PHASES = (("flow", phase_flow), ("cross_project", phase_cross_project),
+PHASES = (("flow", phase_flow), ("idle_receipt", phase_idle_receipt),
+          ("cross_project", phase_cross_project),
           ("storm", phase_storm), ("crash", phase_crash), ("soak", phase_soak),
           ("swarm", phase_swarm))
 
@@ -1714,6 +2061,11 @@ def run_arm(name: str, binary: Path, out: Path, *, archive_contention: bool = Fa
                 log(f"{name}: phase {phase_name} raised {extra['error'][:200]}")
             if v == "PASS" and extra.get("cannot_pass"):
                 v = "NO_VERDICT"
+            # Preserve offers even if the server fails before the phase returns.
+            # Keep diagnostic I/O out of all measured and convergence windows.
+            ledger = state.pop("intent_ledger", None)
+            if ledger is not None:
+                extra["intent_accounting"] = ledger.report(arm, phase_name)
             result["phases"][phase_name] = {"verdict": v, "checks": c, **extra}
             if not (state.get("A") and state.get("B")):
                 break  # without the flow's agents no later phase can run
@@ -1770,9 +2122,26 @@ def main() -> int:
     if args.control_first:
         schedule.reverse()
     receipt["arm_order"] = [name for name, _ in schedule]
+    # The runner always executes each configured arm once, even if the first
+    # fails. Calls within an arm share a daemon and cannot supply independent n.
+    plan = {"invocation": f"{time.time_ns()}-{os.getpid()}", "host": receipt["host"],
+            "arms": receipt["arm_order"], "repetitions": 1, "independent": False}
+    receipt["trial_plan"] = plan
+    try:
+        with (args.out / f"trial_plan_{plan['invocation']}.json").open("x") as stream:
+            json.dump(plan, stream)
+    except OSError as exc:
+        receipt["plan_write_error"] = type(exc).__name__
     for name, binary in schedule:
         receipt["arms"].append(run_arm(name, binary, args.out,
                                         archive_contention=args.archive_contention))
+    receipt["paired"] = (len(schedule) == 2 and "plan_write_error" not in receipt
+                         and all(arm.get("verdict") in ("FAIL", "PASS")
+                                 for arm in receipt["arms"]))
+    for arm in receipt["arms"]:
+        arm["zero_failure_upper_95"] = zero_failure_upper_95(
+            plan["repetitions"], [(plan["host"], plan["invocation"], arm["verdict"] != "PASS")],
+            independent=plan["independent"])
     receipt["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     receipt["loadavg_end"] = Path("/proc/loadavg").read_text().split()[:3]
     receipt["candidate_verdict"] = next(arm["verdict"] for arm in receipt["arms"]

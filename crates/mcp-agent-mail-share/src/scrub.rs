@@ -16,10 +16,13 @@ use crate::{ScrubPreset, ShareError};
 
 type Conn = DbConn;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct ProjectPathRedaction {
     original: String,
     replacement: String,
+    /// Set for a slug, which is not replaced from the middle of a word: the
+    /// project `/a/b` does not change `extra-bold`.
+    slug: Option<Regex>,
 }
 
 /// Keys to remove from attachment metadata dicts during scrubbing.
@@ -110,6 +113,8 @@ struct ScrubConfig {
     clear_ack_state: bool,
     clear_recipient_state: bool,
     drop_recipient_metadata: bool,
+    /// Remove BCC recipients, whom only the sender and they themselves may know.
+    drop_blind_copies: bool,
     clear_file_reservations: bool,
     clear_agent_links: bool,
     /// Drop the global `tool_metrics_snapshots` telemetry. This table is not
@@ -131,6 +136,7 @@ const fn preset_config(preset: ScrubPreset) -> ScrubConfig {
             clear_ack_state: true,
             clear_recipient_state: true,
             drop_recipient_metadata: false,
+            drop_blind_copies: true,
             clear_file_reservations: true,
             clear_agent_links: true,
             clear_tool_metrics: true,
@@ -144,6 +150,7 @@ const fn preset_config(preset: ScrubPreset) -> ScrubConfig {
             clear_ack_state: true,
             clear_recipient_state: false,
             drop_recipient_metadata: true,
+            drop_blind_copies: true,
             clear_file_reservations: true,
             clear_agent_links: true,
             clear_tool_metrics: true,
@@ -157,6 +164,7 @@ const fn preset_config(preset: ScrubPreset) -> ScrubConfig {
             clear_ack_state: false,
             clear_recipient_state: false,
             drop_recipient_metadata: false,
+            drop_blind_copies: false,
             clear_file_reservations: false,
             clear_agent_links: false,
             clear_tool_metrics: false,
@@ -346,10 +354,15 @@ pub fn scrub_snapshot_redacting(
             0
         };
 
-        // Standard exports preserve recipient identities but clear per-recipient
+        // Standard exports preserve the visible recipients but clear per-recipient
         // read/ack state. Strict exports must remove recipient metadata entirely
         // from the bundled database, not merely hide it in rendered HTML.
-        let recipients_cleared = if cfg.drop_recipient_metadata {
+        let blind_copies_removed = if cfg.drop_blind_copies {
+            drop_blind_copies(&conn)?
+        } else {
+            0
+        };
+        let other_recipients_cleared = if cfg.drop_recipient_metadata {
             let removed = exec_count(&conn, "DELETE FROM message_recipients", &[])?;
             if column_exists(&conn, "messages", "recipients_json")? {
                 exec_count(
@@ -380,6 +393,7 @@ pub fn scrub_snapshot_redacting(
         } else {
             0
         };
+        let recipients_cleared = blind_copies_removed + other_recipients_cleared;
 
         // Delete file reservations (child table first to satisfy FK constraint)
         let file_reservations_removed = if cfg.clear_file_reservations {
@@ -411,30 +425,21 @@ pub fn scrub_snapshot_redacting(
         }
 
         let project_path_redactions = if cfg.redact_project_paths {
-            let mut redactions = redact_project_paths(&conn)?;
-            for (slug, human_key) in scoped_out_projects {
-                if let Some(redaction) = project_path_redaction_for(slug, human_key)
-                    && !redactions.iter().any(|r| r.original == redaction.original)
-                {
-                    redactions.push(redaction);
-                }
-            }
-            redactions.sort_by_key(|redaction| std::cmp::Reverse(redaction.original.len()));
-            redactions
+            redact_project_paths(&conn, scoped_out_projects)?
         } else {
             Vec::new()
         };
         if !project_path_redactions.is_empty() {
-            redact_project_paths_in_text_column(
-                &conn,
+            for column in [
                 RedactTextColumn::AgentTaskDescription,
-                &project_path_redactions,
-            )?;
-            redact_project_paths_in_text_column(
-                &conn,
                 RedactTextColumn::SiblingSuggestionRationale,
-                &project_path_redactions,
-            )?;
+                // These cannot hold a path, but they can hold a slug.
+                RedactTextColumn::MessageThreadId,
+                RedactTextColumn::MessageTopic,
+                RedactTextColumn::MessageRecipients,
+            ] {
+                redact_project_paths_in_text_column(&conn, column, &project_path_redactions)?;
+            }
         }
 
         // Iterate messages and scrub in chunks to avoid OOM
@@ -661,6 +666,11 @@ pub fn scrub_snapshot_redacting(
                 scrub_secrets_in_text_column(&conn, RedactTextColumn::AgentTaskDescription)?;
             secrets_replaced +=
                 scrub_secrets_in_text_column(&conn, RedactTextColumn::SiblingSuggestionRationale)?;
+            // The viewer also uses the thread ID as a page name and in links.
+            secrets_replaced +=
+                scrub_secrets_in_text_column(&conn, RedactTextColumn::MessageThreadId)?;
+            secrets_replaced +=
+                scrub_secrets_in_text_column(&conn, RedactTextColumn::MessageTopic)?;
             // Sharing presets clear credentials regardless of their spelling or
             // encoding. Verify within this transaction so a refused cleanup also
             // rolls back bodies, recipients, paths, and other scrub mutations.
@@ -730,9 +740,14 @@ fn clear_private_runtime_state(
         "message_delivery_signal_receipts",
         "project_mailbox_receipts",
         "project_mailbox_deliveries",
-        // Deleting delivery events can create loss markers. Clear these last:
-        // they expose recipient activity even after the events are gone.
+        // Deleting delivery events can create loss markers. Clear these after
+        // the events: they retain recipient activity even without event rows.
         "inbox_delivery_cursor_state",
+        // Coordination mutations can enqueue complete pre-scrub snapshots.
+        // Clear their durable retry payloads after all source state is scrubbed.
+        "recovery_receipt_outbox",
+        "recovery_contact_outbox",
+        "recovery_product_outbox",
     ] {
         if table == "project_mailbox_deliveries" && !drop_recipient_metadata {
             continue;
@@ -1064,6 +1079,85 @@ pub(crate) fn refresh_derived_export_artifacts(
     Ok(())
 }
 
+/// Remove BCC recipients from an export meant for other readers.
+///
+/// The viewer lists every row of `message_recipients` as an ordinary recipient,
+/// so the deliveries go together with the names in the message itself. Returns
+/// the number of deliveries removed.
+fn drop_blind_copies(conn: &Conn) -> Result<i64, ShareError> {
+    let mut removed = 0;
+    if column_exists(conn, "message_recipients", "kind")? {
+        removed = exec_count(
+            conn,
+            "DELETE FROM message_recipients WHERE LOWER(TRIM(kind)) = 'bcc'",
+            &[],
+        )?;
+        let remaining = conn
+            .query_sync(
+                "SELECT 1 FROM message_recipients WHERE LOWER(TRIM(kind)) = 'bcc' LIMIT 1",
+                &[],
+            )
+            .map_err(|error| ShareError::Sqlite {
+                message: format!("verify blind-copy removal: {error}"),
+            })?;
+        if !remaining.is_empty() {
+            return Err(ShareError::Validation {
+                message: "blind-copy recipients were not removed; export refused".to_string(),
+            });
+        }
+    }
+    if !column_exists(conn, "messages", "recipients_json")? {
+        return Ok(removed);
+    }
+
+    let rows = conn
+        .query_sync(
+            "SELECT id, recipients_json FROM messages ORDER BY id ASC",
+            &[],
+        )
+        .map_err(|error| ShareError::Sqlite {
+            message: format!("read message recipient lists for export: {error}"),
+        })?;
+    let mut lists = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id = row
+            .get_named::<i64>("id")
+            .map_err(|_| ShareError::Validation {
+                message: "message export requires an integer identity".to_string(),
+            })?;
+        let list = row
+            .get_named::<Option<String>>("recipients_json")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        lists.push((id, list));
+    }
+    for (id, original) in lists {
+        // Store what was inspected, as for attachments: the decoded object has
+        // no shadowed duplicate `bcc` key, while the original text might.
+        let visible = match serde_json::from_str::<Value>(&original) {
+            Ok(Value::Object(mut list)) => {
+                for (key, names) in &mut list {
+                    if normalize_redact_key(key) == "bcc" {
+                        *names = Value::Array(Vec::new());
+                    }
+                }
+                Value::Object(list).to_string()
+            }
+            // No reader can use such a list, and it may still hold a name.
+            _ => empty_recipients_json(),
+        };
+        if visible != original {
+            exec_count(
+                conn,
+                "UPDATE messages SET recipients_json = ? WHERE id = ?",
+                &[SqlValue::Text(visible), SqlValue::BigInt(id)],
+            )?;
+        }
+    }
+    Ok(removed)
+}
+
 fn empty_recipients_json() -> String {
     serde_json::json!({
         "to": Vec::<String>::new(),
@@ -1082,10 +1176,71 @@ pub(crate) fn redacted_project_human_key(slug: &str) -> String {
     }
 }
 
-pub(crate) fn redact_scope_project_human_keys(scope: &mut crate::scope::ProjectScopeResult) {
+/// Name the projects in `scope`, which was read before the scrub, as the
+/// scrubbed snapshot names them.
+pub(crate) fn publish_scope_projects(
+    snapshot_path: &Path,
+    scope: &mut crate::scope::ProjectScopeResult,
+) -> Result<(), ShareError> {
+    let published = crate::scope::snapshot_projects(snapshot_path)?;
     for project in &mut scope.projects {
+        if let Some(record) = published.iter().find(|record| record.id == project.id) {
+            for identifier in &mut scope.identifiers {
+                if identifier.trim().eq_ignore_ascii_case(&project.slug) {
+                    identifier.clone_from(&record.slug);
+                }
+            }
+            project.slug.clone_from(&record.slug);
+        }
         project.human_key = redacted_project_human_key(&project.slug);
     }
+    Ok(())
+}
+
+/// The part of a slug that a shared copy may show. By default a slug is the
+/// whole path with hyphens (`home-alice-clients-acme`), which names the very
+/// directories that the path redaction hides, so only the last one is kept.
+/// `None` if the slug does not start with the project's parent directories.
+fn slug_without_parent_directories(slug: &str, human_key: &str) -> Option<String> {
+    let path = human_key.trim().trim_end_matches(['/', '\\']);
+    let (parents, _) = path.rsplit_once(['/', '\\'])?;
+    if !parents.contains(|c: char| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let rest = slug.strip_prefix(&mcp_agent_mail_core::identity::slugify(parents))?;
+    if rest.is_empty() {
+        // The last directory has no letter or digit that a slug can show.
+        return Some("project".to_string());
+    }
+    rest.strip_prefix('-')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// The slug that a shared copy uses for each of `projects` (`(slug,
+/// human_key)` in the order of their ids). Projects that would get the same one
+/// are numbered in that order, so a later project does not rename an earlier
+/// one, and `am share update` keeps the names that are already published.
+fn published_slugs(projects: &[(String, String)]) -> Vec<String> {
+    let mut taken: HashSet<String> = projects
+        .iter()
+        .map(|(slug, _)| slug.to_ascii_lowercase())
+        .collect();
+    projects
+        .iter()
+        .map(|(slug, human_key)| {
+            let Some(name) = slug_without_parent_directories(slug, human_key) else {
+                return slug.clone();
+            };
+            let mut published = name.clone();
+            let mut copies = 1;
+            while !taken.insert(published.to_ascii_lowercase()) {
+                copies += 1;
+                published = format!("{name}-{copies}");
+            }
+            published
+        })
+        .collect()
 }
 
 pub(crate) fn redact_manifest_project_identifier(identifier: &str) -> String {
@@ -1115,13 +1270,37 @@ fn project_path_redaction_for(slug: &str, human_key: &str) -> Option<ProjectPath
     Some(ProjectPathRedaction {
         original: original.to_string(),
         replacement,
+        slug: None,
     })
 }
 
-fn redact_project_paths_in_text(input: &str, redactions: &[ProjectPathRedaction]) -> String {
+fn project_slug_redaction(slug: &str, published: &str) -> Result<ProjectPathRedaction, ShareError> {
+    let pattern = format!(r"(?i)(^|[^\p{{L}}\p{{N}}]){}", regex::escape(slug));
+    Ok(ProjectPathRedaction {
+        original: slug.to_string(),
+        replacement: published.to_string(),
+        slug: Some(
+            Regex::new(&pattern).map_err(|error| ShareError::Validation {
+                message: format!("a project slug cannot be redacted: {error}"),
+            })?,
+        ),
+    })
+}
+
+fn redact_project_paths_in_text<'a>(
+    input: &str,
+    redactions: impl IntoIterator<Item = &'a ProjectPathRedaction>,
+) -> String {
     let mut out = input.to_string();
     for redaction in redactions {
-        out = out.replace(&redaction.original, &redaction.replacement);
+        out = match &redaction.slug {
+            None => out.replace(&redaction.original, &redaction.replacement),
+            Some(slug) => slug
+                .replace_all(&out, |found: &regex::Captures<'_>| {
+                    format!("{}{}", &found[1], redaction.replacement)
+                })
+                .into_owned(),
+        };
     }
     out
 }
@@ -1144,10 +1323,23 @@ fn redact_project_paths_in_value(
         Value::Object(obj) => {
             let mut redacted = serde_json::Map::new();
             for (key, val) in obj {
-                redacted.insert(
-                    key.clone(),
-                    redact_project_paths_in_value(val, depth + 1, redactions),
-                );
+                let val = match val {
+                    // An attachment's own path still has to locate the file;
+                    // `bundle::publish_attachment_paths` shortens it. Below
+                    // that, a path is text like any other.
+                    Value::String(path)
+                        if depth == 1 && matches!(key.as_str(), "path" | "original_path") =>
+                    {
+                        Value::String(redact_project_paths_in_text(
+                            path,
+                            redactions
+                                .iter()
+                                .filter(|redaction| redaction.slug.is_none()),
+                        ))
+                    }
+                    _ => redact_project_paths_in_value(val, depth + 1, redactions),
+                };
+                redacted.insert(key.clone(), val);
             }
             Value::Object(redacted)
         }
@@ -1159,6 +1351,10 @@ fn redact_project_paths_in_value(
 enum RedactTextColumn {
     AgentTaskDescription,
     SiblingSuggestionRationale,
+    MessageThreadId,
+    MessageTopic,
+    /// JSON, in which a project's shared mailbox is `project:<slug>`.
+    MessageRecipients,
 }
 
 impl RedactTextColumn {
@@ -1166,6 +1362,7 @@ impl RedactTextColumn {
         match self {
             Self::AgentTaskDescription => "agents",
             Self::SiblingSuggestionRationale => "project_sibling_suggestions",
+            Self::MessageThreadId | Self::MessageTopic | Self::MessageRecipients => "messages",
         }
     }
 
@@ -1173,6 +1370,9 @@ impl RedactTextColumn {
         match self {
             Self::AgentTaskDescription => "task_description",
             Self::SiblingSuggestionRationale => "rationale",
+            Self::MessageThreadId => "thread_id",
+            Self::MessageTopic => "topic",
+            Self::MessageRecipients => "recipients_json",
         }
     }
 
@@ -1182,6 +1382,9 @@ impl RedactTextColumn {
             Self::SiblingSuggestionRationale => {
                 "SELECT id, rationale FROM project_sibling_suggestions ORDER BY id ASC"
             }
+            Self::MessageThreadId => "SELECT id, thread_id FROM messages ORDER BY id ASC",
+            Self::MessageTopic => "SELECT id, topic FROM messages ORDER BY id ASC",
+            Self::MessageRecipients => "SELECT id, recipients_json FROM messages ORDER BY id ASC",
         }
     }
 
@@ -1191,6 +1394,9 @@ impl RedactTextColumn {
             Self::SiblingSuggestionRationale => {
                 "UPDATE project_sibling_suggestions SET rationale = ? WHERE id = ?"
             }
+            Self::MessageThreadId => "UPDATE messages SET thread_id = ? WHERE id = ?",
+            Self::MessageTopic => "UPDATE messages SET topic = ? WHERE id = ?",
+            Self::MessageRecipients => "UPDATE messages SET recipients_json = ? WHERE id = ?",
         }
     }
 }
@@ -1277,9 +1483,14 @@ fn scrub_secrets_in_text_column(conn: &Conn, target: RedactTextColumn) -> Result
     Ok(replaced)
 }
 
-fn redact_project_paths(conn: &Conn) -> Result<Vec<ProjectPathRedaction>, ShareError> {
+/// Give the snapshot's projects their published names. Returns what to replace
+/// in the text around them, longest first, including `scoped_out_projects`.
+fn redact_project_paths(
+    conn: &Conn,
+    scoped_out_projects: &[(String, String)],
+) -> Result<Vec<ProjectPathRedaction>, ShareError> {
     if !column_exists(conn, "projects", "human_key")? {
-        return Ok(Vec::new());
+        return project_redactions(scoped_out_projects, &published_slugs(scoped_out_projects));
     }
 
     let has_slug = column_exists(conn, "projects", "slug")?;
@@ -1309,12 +1520,21 @@ fn redact_project_paths(conn: &Conn) -> Result<Vec<ProjectPathRedaction>, ShareE
         })
         .collect();
 
-    let mut redactions = Vec::new();
-    for (id, slug, human_key) in projects {
-        let redacted = redacted_project_human_key(&slug);
-        if let Some(redaction) = project_path_redaction_for(&slug, &human_key) {
-            redactions.push(redaction);
+    let mut names: Vec<(String, String)> = projects
+        .iter()
+        .map(|(_, slug, human_key)| (slug.clone(), human_key.clone()))
+        .collect();
+    for scoped_out in scoped_out_projects {
+        if !names
+            .iter()
+            .any(|(_, human_key)| human_key.trim() == scoped_out.1.trim())
+        {
+            names.push(scoped_out.clone());
         }
+    }
+    let published = published_slugs(&names);
+    for ((id, slug, human_key), name) in projects.into_iter().zip(&published) {
+        let redacted = redacted_project_human_key(name);
         if human_key != redacted {
             exec_count(
                 conn,
@@ -1322,9 +1542,29 @@ fn redact_project_paths(conn: &Conn) -> Result<Vec<ProjectPathRedaction>, ShareE
                 &[SqlValue::Text(redacted), SqlValue::BigInt(id)],
             )?;
         }
+        if has_slug && slug != *name {
+            exec_count(
+                conn,
+                "UPDATE projects SET slug = ? WHERE id = ?",
+                &[SqlValue::Text(name.clone()), SqlValue::BigInt(id)],
+            )?;
+        }
+    }
+    project_redactions(&names, &published)
+}
+
+fn project_redactions(
+    projects: &[(String, String)],
+    published: &[String],
+) -> Result<Vec<ProjectPathRedaction>, ShareError> {
+    let mut redactions = Vec::new();
+    for ((slug, human_key), name) in projects.iter().zip(published) {
+        redactions.extend(project_path_redaction_for(name, human_key));
+        if slug != name {
+            redactions.push(project_slug_redaction(slug, name)?);
+        }
     }
     redactions.sort_by_key(|redaction| std::cmp::Reverse(redaction.original.len()));
-
     Ok(redactions)
 }
 
@@ -1650,6 +1890,18 @@ mod tests {
         let conn = Conn::open_file(db.display().to_string()).unwrap();
         conn.execute_raw("CREATE TABLE idempotency_keys (project_id INTEGER NOT NULL, tool TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, created_ts INTEGER NOT NULL, expires_ts INTEGER NOT NULL, PRIMARY KEY (project_id, tool, idempotency_key))").unwrap();
         conn.execute_raw("CREATE TABLE proof_gate_consumed_nonces (issuer_key TEXT NOT NULL, nonce TEXT NOT NULL, retain_until INTEGER NOT NULL, consumed_at INTEGER NOT NULL, PRIMARY KEY (issuer_key, nonce))").unwrap();
+        for table in [
+            "recovery_receipt_outbox",
+            "recovery_contact_outbox",
+            "recovery_product_outbox",
+        ] {
+            conn.execute_raw(&format!("CREATE TABLE {table}(record_json TEXT)"))
+                .unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO {table} VALUES('private state retained after source deletion')"
+            ))
+            .unwrap();
+        }
         conn.execute_raw("CREATE TABLE inbox_delivery_events (seq INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, delivered_ts INTEGER)").unwrap();
         conn.execute_raw(
             "CREATE TABLE inbox_delivery_cursor_state (
@@ -1943,6 +2195,148 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sharing_presets_never_name_a_blind_copied_agent() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            for sql in [
+                "INSERT INTO agents (id, project_id, name) VALUES (2, 1, 'BlindReader'), (3, 1, 'OpenReader')",
+                "INSERT INTO message_recipients VALUES (1, 2, 'bcc', NULL, NULL), (1, 3, 'cc', NULL, NULL)",
+                "UPDATE messages SET recipients_json = '{\"to\":[\"TestAgent\"],\"cc\":[\"OpenReader\"],\"bcc\":[\"BlindReader\"]}' WHERE id = 1",
+                // The second key hides the first from every JSON reader.
+                "INSERT INTO messages (id, project_id, sender_id, recipients_json) VALUES (2, 1, 1, '{\"to\":[\"TestAgent\"],\"cc\":[],\"bcc\":[\"BlindReader\"],\"bcc\":[]}')",
+                "INSERT INTO messages (id, project_id, sender_id, recipients_json) VALUES (3, 1, 1, '{\"bcc\":[\"BlindReader\"')",
+            ] {
+                conn.execute_raw(sql).unwrap();
+            }
+            drop(conn);
+            scrub_snapshot(&db, preset).unwrap();
+
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            let kinds: Vec<String> = conn
+                .query_sync("SELECT kind FROM message_recipients ORDER BY agent_id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("kind").unwrap())
+                .collect();
+            let lists: Vec<String> = conn
+                .query_sync("SELECT recipients_json FROM messages ORDER BY id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("recipients_json").unwrap())
+                .collect();
+            let first: Value = serde_json::from_str(&lists[0]).unwrap();
+            match preset {
+                ScrubPreset::Standard => {
+                    assert_eq!(kinds, ["to", "cc"]);
+                    assert_eq!(
+                        first,
+                        serde_json::json!({"to": ["TestAgent"], "cc": ["OpenReader"], "bcc": []})
+                    );
+                }
+                ScrubPreset::Strict => {
+                    assert!(kinds.is_empty());
+                    assert_eq!(first, serde_json::json!({"to": [], "cc": [], "bcc": []}));
+                }
+                // A private archive restores the mailbox, so it keeps them.
+                ScrubPreset::Archive => {
+                    assert_eq!(kinds, ["to", "bcc", "cc"]);
+                    assert!(lists.iter().all(|list| list.contains("BlindReader")));
+                    continue;
+                }
+            }
+            assert!(
+                !lists.iter().any(|list| list.contains("BlindReader")),
+                "{preset:?}: {lists:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blind_copy_that_cannot_be_removed_refuses_the_export() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET kind = 'bcc'; \
+                 CREATE TRIGGER keep_blind_copy BEFORE DELETE ON message_recipients \
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .unwrap();
+            drop(conn);
+            let error = scrub_snapshot(&db, preset).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("blind-copy recipients were not removed"),
+                "{error}"
+            );
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            assert_eq!(message_text(&conn, "body_md"), "Hello world");
+        }
+    }
+
+    #[test]
+    fn sharing_presets_scrub_secrets_in_thread_ids_and_topics() {
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw("ALTER TABLE messages ADD COLUMN topic TEXT")
+                .unwrap();
+            conn.execute_raw(
+                "INSERT INTO messages (id, project_id, sender_id, thread_id, topic) \
+                 VALUES (2, 1, 1, 'br-123', 'release')",
+            )
+            .unwrap();
+            conn.execute_sync(
+                "UPDATE messages SET thread_id = ?, topic = ? WHERE id = 1",
+                &[
+                    SqlValue::Text(secret.clone()),
+                    SqlValue::Text(format!("deploy-{secret}")),
+                ],
+            )
+            .unwrap();
+            drop(conn);
+            let summary = scrub_snapshot(&db, preset).unwrap();
+
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            let labels: Vec<(String, String)> = conn
+                .query_sync("SELECT thread_id, topic FROM messages ORDER BY id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row.get_named("thread_id").unwrap(),
+                        row.get_named("topic").unwrap(),
+                    )
+                })
+                .collect();
+            let expected = if preset == ScrubPreset::Archive {
+                (secret.clone(), format!("deploy-{secret}"))
+            } else {
+                assert_eq!(summary.secrets_replaced, 2);
+                ("[REDACTED]".to_string(), "deploy-[REDACTED]".to_string())
+            };
+            assert_eq!(
+                labels,
+                [expected, ("br-123".to_string(), "release".to_string())]
+            );
+        }
+    }
+
     fn seed_shared_mailbox_scrub_state(db: &Path) {
         seed_private_runtime_state(db);
         let conn = Conn::open_file(db.display().to_string()).unwrap();
@@ -2158,6 +2552,9 @@ mod tests {
                 ("proof_gate_consumed_nonces", 1),
                 ("inbox_delivery_events", 1),
                 ("inbox_delivery_cursor_state", 2),
+                ("recovery_receipt_outbox", 1),
+                ("recovery_contact_outbox", 1),
+                ("recovery_product_outbox", 1),
             ] {
                 assert_eq!(
                     count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
@@ -2191,6 +2588,113 @@ mod tests {
                 assert!(rows.iter().all(
                     |row| row.get_named::<String>("result_json").unwrap() == PRIVATE_ATTACHMENT
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_outbox_cleanup_follows_receipt_and_contact_mutations() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            seed_shared_mailbox_scrub_state(&db);
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id)
+                 VALUES(1,1,1,1,2);
+                 CREATE TRIGGER retain_changed_receipt AFTER UPDATE OF read_ts,ack_ts ON message_recipients
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('read and ack before scrub'); END;
+                 CREATE TRIGGER retain_deleted_receipt AFTER DELETE ON message_recipients
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('direct recipient before scrub'); END;
+                 CREATE TRIGGER retain_deleted_shared_receipt AFTER DELETE ON project_mailbox_receipts
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('shared reader before scrub'); END;
+                 CREATE TRIGGER retain_deleted_contact AFTER DELETE ON agent_links
+                 BEGIN INSERT INTO recovery_contact_outbox VALUES('contact before scrub'); END",
+            )
+            .unwrap();
+            drop(conn);
+            scrub_snapshot(&db, preset).unwrap();
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            for table in [
+                "recovery_receipt_outbox",
+                "recovery_contact_outbox",
+                "recovery_product_outbox",
+            ] {
+                assert_eq!(
+                    count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
+                    i64::from(preset == ScrubPreset::Archive),
+                    "preset={preset:?}, table={table}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_outbox_cleanup_refusal_rolls_back_the_entire_scrub() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            for table in [
+                "recovery_receipt_outbox",
+                "recovery_contact_outbox",
+                "recovery_product_outbox",
+            ] {
+                for ignored_delete in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let db = create_fixture_db(dir.path());
+                    seed_shared_mailbox_scrub_state(&db);
+                    let conn = Conn::open_file(db.display().to_string()).unwrap();
+                    if ignored_delete {
+                        conn.execute_raw(&format!(
+                            "CREATE TRIGGER preserve_recovery_debt BEFORE DELETE ON {table}
+                             BEGIN SELECT RAISE(IGNORE); END"
+                        ))
+                        .unwrap();
+                    } else {
+                        conn.execute_raw(&format!(
+                            "ALTER TABLE {table} RENAME TO retained_recovery_debt;
+                             CREATE VIEW {table} AS SELECT * FROM retained_recovery_debt"
+                        ))
+                        .unwrap();
+                    }
+                    drop(conn);
+                    let error = scrub_snapshot(&db, preset).unwrap_err();
+                    assert!(matches!(error, ShareError::Validation { .. }));
+                    let conn = Conn::open_file(db.display().to_string()).unwrap();
+                    for (name, expected) in [
+                        ("message_recipients", 1),
+                        ("project_mailbox_receipts", 2),
+                        ("recovery_receipt_outbox", 1),
+                        ("recovery_contact_outbox", 1),
+                        ("recovery_product_outbox", 1),
+                        ("idempotency_keys", 2),
+                    ] {
+                        assert_eq!(
+                            count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {name}"))
+                                .unwrap(),
+                            expected,
+                            "rollback preset={preset:?}, table={table}, observed={name}"
+                        );
+                    }
+                    assert_eq!(message_text(&conn, "body_md"), "Hello world");
+                    assert_eq!(
+                        message_text(&conn, "archive_metadata_json"),
+                        PRIVATE_ATTACHMENT
+                    );
+                    let receipts = conn
+                        .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                        .unwrap();
+                    assert_eq!(
+                        receipts[0].get_named::<String>("read_ts").unwrap(),
+                        "read-before"
+                    );
+                    assert_eq!(
+                        receipts[0].get_named::<String>("ack_ts").unwrap(),
+                        "ack-before"
+                    );
+                }
             }
         }
     }
@@ -3083,7 +3587,7 @@ mod tests {
         // A GitHub PAT (ghp_ + 36 chars) tucked into an agent's task_description
         // and a sibling-suggestion rationale — neither is a message field, so
         // before the fix these shipped verbatim in a shared bundle's DB.
-        let secret_token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let secret_token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
         conn.execute_raw(&format!(
             "UPDATE agents SET task_description = 'Deploy with {secret_token} to prod' WHERE id = 1"
         ))
@@ -3173,6 +3677,108 @@ mod tests {
         // Without the scoped-out list the path survives (the old behaviour).
         let kept = body_after(&[]);
         assert!(kept.contains("/home/alice/clients/acme-merger"), "{kept}");
+    }
+
+    #[test]
+    fn published_slugs_keep_only_the_last_directory() {
+        let projects = [
+            ("home-alice-clients-acme", "/home/alice/clients/acme"),
+            ("home-alice-work-acme", "/home/alice/work/Acme/"),
+            ("acme-2", "acme-2"),
+            ("c-users-alice-repo", r"C:\Users\Alice\Repo"),
+            ("opt", "/opt"),
+            ("chosen", "/home/alice/other"),
+            ("home-alice", "/home/alice/日本"),
+        ]
+        .map(|(slug, human_key)| (slug.to_string(), human_key.to_string()));
+        let names = published_slugs(&projects);
+        assert_eq!(
+            names,
+            [
+                "acme", "acme-3", "acme-2", "repo", "opt", "chosen", "project"
+            ]
+        );
+
+        // A project that is added later takes no published name away.
+        let mut later = projects.to_vec();
+        later.push(("srv-acme".to_string(), "/srv/acme".to_string()));
+        assert_eq!(published_slugs(&later)[..7], names);
+        assert_eq!(published_slugs(&later)[7], "acme-4");
+    }
+
+    #[test]
+    fn sharing_presets_publish_no_parent_directory_as_part_of_a_slug() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "UPDATE projects SET slug = 'home-alice-clients-acme', \
+                 human_key = '/home/alice/clients/acme' WHERE id = 1; \
+                 INSERT INTO projects VALUES \
+                 (2, 'home-alice-work-acme', '/home/alice/work/acme', ''); \
+                 UPDATE agents SET task_description = 'Builds home-alice-work-acme'; \
+                 UPDATE messages SET thread_id = 'home-alice-clients-acme-kickoff', \
+                 subject = 'For project:home-alice-clients-acme', \
+                 body_md = 'HOME-ALICE-CLIENTS-ACME replaces home-alice-old-plan \
+                 in _home-alice-clients-acme_v2', \
+                 recipients_json = '{\"to\":[\"project:home-alice-clients-acme\"],\"cc\":[],\"bcc\":[]}', \
+                 attachments = '[{\"type\":\"file\",\
+                 \"path\":\"projects/home-alice-clients-acme/attachments/a.webp\",\
+                 \"note\":\"from home-alice-clients-acme\"}]'",
+            )
+            .unwrap();
+
+            scrub_snapshot_redacting(
+                &db,
+                preset,
+                &[(
+                    "home-alice-old-plan".to_string(),
+                    "/home/alice/old/plan".to_string(),
+                )],
+            )
+            .unwrap();
+
+            let text = |sql: &str| {
+                conn.query_sync(sql, &[])
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get_named::<String>("v").unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let slugs = text("SELECT slug AS v FROM projects ORDER BY id");
+            let thread = text("SELECT thread_id AS v FROM messages");
+            let attachments = text("SELECT attachments AS v FROM messages").concat();
+            if preset == ScrubPreset::Archive {
+                assert_eq!(slugs, ["home-alice-clients-acme", "home-alice-work-acme"]);
+                assert_eq!(thread, ["home-alice-clients-acme-kickoff"]);
+                continue;
+            }
+            assert_eq!(slugs, ["acme", "acme-2"], "{preset}");
+            assert_eq!(thread, ["acme-kickoff"], "{preset}");
+            let rest = text(
+                "SELECT human_key AS v FROM projects UNION ALL \
+                 SELECT task_description FROM agents UNION ALL \
+                 SELECT subject || ' ' || body_md || ' ' || recipients_json FROM messages",
+            )
+            .join("\n");
+            assert!(!rest.to_lowercase().contains("alice"), "{preset}: {rest}");
+            assert!(rest.contains("For project:acme"), "{preset}: {rest}");
+            if preset == ScrubPreset::Standard {
+                assert!(rest.contains("acme replaces plan in _acme_v2"), "{rest}");
+                assert!(rest.contains(r#"{"to":["project:acme"],"#), "{rest}");
+                // The bundler reads the file from here and publishes less.
+                assert!(
+                    attachments.contains("projects/home-alice-clients-acme/attachments/a.webp"),
+                    "{attachments}"
+                );
+                assert!(attachments.contains("from acme"), "{attachments}");
+            }
+        }
     }
 
     #[test]

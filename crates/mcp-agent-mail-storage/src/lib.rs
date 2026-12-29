@@ -12,6 +12,8 @@
 //! - Notification signals
 
 pub mod boot_check;
+pub mod host_authority;
+pub mod mailbox;
 pub mod recovery;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -22,12 +24,12 @@ use std::path::{Component, Path, PathBuf};
 // `Stdio` is referenced fully-qualified in the two remaining sites
 // (lines ~1290); removed the bare `use` after bead C5 deleted the
 // read-tree shell-out.
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use git2::{ErrorCode, IndexAddOption, Repository, Signature};
+use git2::{ErrorCode, Repository, Signature};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::Digest as Sha1Digest;
@@ -612,7 +614,7 @@ fn publish_oldest_fence_wait(waits: &BTreeMap<u64, u64>) {
 /// (see [`admit_direct_publication`]).
 static DIRECT_FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Bounded message-repair admissions use the same give-way window as direct
+/// Bounded archive-repair admissions use the same give-way window as direct
 /// requests. A single unsuccessful try on each worker tick otherwise lets
 /// continuously reacquiring background writers starve deferred repair forever.
 static REPAIR_FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -665,10 +667,8 @@ impl Drop for DirectFenceWaiter {
 /// The pause is bounded even if requests or repairs keep arriving; it grants
 /// an execution opportunity without reserving the fence or a project lock.
 fn give_way_to_direct_writers() {
-    let waiting = || {
-        DIRECT_FENCE_WAITERS.load(Ordering::Acquire) != 0
-            || REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
-    };
+    let waiting =
+        || DIRECT_FENCE_WAITERS.load(Ordering::Acquire) != 0 || RepairFenceWaiter::pending();
     if !waiting() {
         return;
     }
@@ -708,6 +708,23 @@ impl FenceLease {
                 guard
             }
         };
+        Self::from_guard(guard, site)
+    }
+
+    #[track_caller]
+    fn try_acquire() -> Option<Self> {
+        let guard = match ARCHIVE_PUBLICATION_FENCE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(Self::from_guard(guard, std::panic::Location::caller()))
+    }
+
+    fn from_guard(
+        guard: std::sync::MutexGuard<'static, ()>,
+        site: &'static std::panic::Location<'static>,
+    ) -> Self {
         let thread = std::thread::current();
         *FENCE_HOLDER
             .lock()
@@ -978,8 +995,10 @@ pub fn with_archive_mutation_for_test<T>(path: &Path, action: impl FnOnce() -> T
     action()
 }
 
-/// Run a non-blocking snapshot publication check while physical archive
-/// mutations are excluded. The callback must not initiate an archive write.
+/// Wait for physical archive mutations to finish, then run a short snapshot
+/// publication check under exclusion. The callback must not initiate an
+/// archive write. Deadline-bound readers should use
+/// [`try_with_archive_snapshot_publication_fence`] instead.
 #[track_caller]
 pub fn with_archive_snapshot_publication_fence<T>(publish: impl FnOnce() -> T) -> T {
     // Latent self-deadlock guard (concurrency audit F3): the publication fence
@@ -998,6 +1017,17 @@ pub fn with_archive_snapshot_publication_fence<T>(publish: impl FnOnce() -> T) -
     );
     let _fence = FenceLease::acquire();
     publish()
+}
+
+/// Try a snapshot publication check without waiting for the archive fence.
+/// Returns `None` without running the callback when another holder owns the
+/// fence. The callback must be short and must not initiate an archive write.
+/// Keep rejected or displaced snapshot owners outside the callback so their
+/// potentially slow cleanup runs after exclusion has ended.
+#[track_caller]
+pub fn try_with_archive_snapshot_publication_fence<T>(publish: impl FnOnce() -> T) -> Option<T> {
+    let _fence = FenceLease::try_acquire()?;
+    Some(publish())
 }
 
 /// Monotonic generation advanced on entry to and exit from every physical
@@ -1446,14 +1476,55 @@ fn wbq_sender_clone(wbq: &WriteBehindQueue) -> Option<std::sync::mpsc::SyncSende
         .clone()
 }
 
-fn wbq_sender_for_enqueue(wbq: &WriteBehindQueue) -> Option<std::sync::mpsc::SyncSender<WbqMsg>> {
+/// The time one operation may spend on its admission to the queue, whether a
+/// full channel or the lifecycle gate holds it up.
+struct WbqAdmissionWait {
+    deadline: Instant,
+    backoff: Duration,
+}
+
+impl WbqAdmissionWait {
+    fn start() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_millis(Config::get().wbq_enqueue_timeout_ms),
+            backoff: Duration::from_millis(1),
+        }
+    }
+
+    /// Sleep before the next attempt. `false` means that the time is used up.
+    fn pause(&mut self) -> bool {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(self.backoff.min(remaining));
+        self.backoff = self
+            .backoff
+            .saturating_mul(2)
+            .min(Duration::from_millis(WBQ_ENQUEUE_MAX_BACKOFF_MS));
+        true
+    }
+}
+
+fn wbq_sender_for_enqueue(
+    wbq: &WriteBehindQueue,
+    wait: &mut WbqAdmissionWait,
+) -> Option<std::sync::mpsc::SyncSender<WbqMsg>> {
     // Startup shares the same lifecycle gate as restart, shutdown, and counted
-    // publication. Request admission must not wait behind a shutdown flush or
-    // restart salvage before reaching its bounded channel-send path.
-    let lifecycle = match wbq.lifecycle.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
+    // publication. Every producer holds it for an instant while it publishes,
+    // so a gate that is taken does not mean that the queue is unavailable.
+    // The wait is bounded: a request must not stay behind a shutdown flush or
+    // restart salvage.
+    let lifecycle = loop {
+        match wbq.lifecycle.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if !wait.pause() {
+                    return None;
+                }
+            }
+        }
     };
     wbq_start_locked(wbq, &lifecycle);
     wbq_sender_clone(wbq)
@@ -1617,11 +1688,22 @@ fn wbq_enqueue_with_sender(
     wbq_enqueue_with_sender_admission(sender, op_depth, op, None)
 }
 
+#[cfg(any(test, fuzzing))]
 fn wbq_enqueue_with_sender_admission(
     sender: &std::sync::mpsc::SyncSender<WbqMsg>,
     op_depth: &AtomicU64,
     op: WriteOp,
     queue: Option<&WriteBehindQueue>,
+) -> WbqEnqueueResult {
+    wbq_admit(sender, op_depth, op, queue, &mut WbqAdmissionWait::start())
+}
+
+fn wbq_admit(
+    sender: &std::sync::mpsc::SyncSender<WbqMsg>,
+    op_depth: &AtomicU64,
+    op: WriteOp,
+    queue: Option<&WriteBehindQueue>,
+    wait: &mut WbqAdmissionWait,
 ) -> WbqEnqueueResult {
     let envelope = WbqOpEnvelope {
         enqueued_at: Instant::now(),
@@ -1641,11 +1723,7 @@ fn wbq_enqueue_with_sender_admission(
                 .inc();
             // std::sync::mpsc::SyncSender does not expose a stable send_timeout; emulate with
             // try_send + bounded exponential backoff until a deadline.
-            let deadline =
-                Instant::now() + Duration::from_millis(Config::get().wbq_enqueue_timeout_ms);
             let mut cur = msg;
-            let mut backoff = Duration::from_millis(1);
-            let max_backoff = Duration::from_millis(WBQ_ENQUEUE_MAX_BACKOFF_MS);
             loop {
                 match wbq_try_send_counted(sender, op_depth, cur, queue) {
                     Ok(()) => break WbqEnqueueResult::Enqueued,
@@ -1653,16 +1731,9 @@ fn wbq_enqueue_with_sender_admission(
                         break WbqEnqueueResult::QueueUnavailable;
                     }
                     Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                        let now = Instant::now();
-                        if now >= deadline {
+                        if !wait.pause() {
                             break WbqEnqueueResult::QueueUnavailable;
                         }
-                        let remaining = deadline.saturating_duration_since(now);
-                        std::thread::sleep(backoff.min(remaining));
-                        backoff = backoff
-                            .checked_mul(2)
-                            .unwrap_or(max_backoff)
-                            .min(max_backoff);
                         cur = returned;
                     }
                 }
@@ -1697,10 +1768,11 @@ pub fn wbq_enqueue(op: WriteOp) -> WbqEnqueueResult {
     }
 
     let wbq = WBQ.get_or_init(new_write_behind_queue);
-    let Some(sender) = wbq_sender_for_enqueue(wbq) else {
+    let mut wait = WbqAdmissionWait::start();
+    let Some(sender) = wbq_sender_for_enqueue(wbq, &mut wait) else {
         return WbqEnqueueResult::QueueUnavailable;
     };
-    wbq_enqueue_with_sender_admission(&sender, wbq.op_depth.as_ref(), op, Some(wbq))
+    wbq_admit(&sender, wbq.op_depth.as_ref(), op, Some(wbq), &mut wait)
 }
 
 /// Execute a write op synchronously on the caller thread.
@@ -1729,14 +1801,7 @@ pub fn write_op_sync(op: &WriteOp) -> Result<()> {
         .storage
         .archive_direct_write_latency_us
         .record(duration_as_micros_u64(started.elapsed()));
-    // A version refusal preserves newer reservation evidence; it is not a
-    // broken Git repository and must not trigger automatic archive repair.
-    if !matches!(
-        &result,
-        Err(StorageError::ReservationPublicationConflict { .. })
-    ) {
-        note_archive_write_outcome(op, result.is_err());
-    }
+    note_archive_write_outcome(op, &result);
     if result.is_err() {
         metrics.storage.archive_direct_write_errors_total.add(1);
     }
@@ -1827,7 +1892,7 @@ fn publication_fence_available_for_repair_turn() -> bool {
 /// after the write began); every attempt checks `cancelled` first, and any
 /// other error returns at once. While it retries, the writer is registered so
 /// blocking acquirers give way to it ([`give_way_to_direct_writers`]).
-/// A waiting message repair also receives one short opening per direct
+/// A waiting archive repair also receives one short opening per direct
 /// admission. Without it, back-to-back direct requests can take every release
 /// gap even when background publishers yield to the repair.
 fn admit_direct_publication(
@@ -1840,7 +1905,7 @@ fn admit_direct_publication(
     let mut repair_turn_given = false;
     loop {
         let repair_turn_pending = !repair_turn_given
-            && REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
+            && RepairFenceWaiter::pending()
             && ARCHIVE_MUTATION_DEPTH
                 .try_with(std::cell::Cell::get)
                 .is_ok_and(|depth| depth == 0);
@@ -1849,7 +1914,7 @@ fn admit_direct_publication(
         if repair_turn_pending && !fence_busy_before_repair_turn {
             repair_turn_given = true;
             let turn_deadline = deadline.min(Instant::now() + DIRECT_WAITER_GIVE_WAY);
-            while REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0 {
+            while RepairFenceWaiter::pending() {
                 if cancelled() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
@@ -1911,7 +1976,7 @@ fn admit_direct_publication(
 /// defers the git commit to the async commit coalescer, so a reservation grant
 /// can never be coupled to another agent's archive-drain latency.
 ///
-/// `cancelled` is checked while waiting for the publication fence. Prepared
+/// `cancelled` is checked while waiting for the publication fence. Direct
 /// reservation writes also check it while waiting for the project lock and
 /// immediately before publishing staged artifacts. Supply the request's full
 /// liveness check when its transport cancellation is independent of its
@@ -1929,17 +1994,24 @@ pub fn write_op_sync_direct_with_cancel(
         config,
         reservations,
     } = op
-        && reservation_archive_prepared(config, project_slug)
     {
         if direct_write_skipped_for_disk_pressure() {
             return DirectArchiveWrite::SkippedDiskCritical;
         }
-        // A reservation stages and syncs its artifacts outside the fence and
-        // holds it only to publish (sh27). Holding it across the fsyncs and
-        // the project-lock retries made direct writes about a fifth of all
-        // fence time at swarm load (kp50). A project's first write creates
-        // directories under the blocking fence, so it keeps the bounded
-        // window of the path below.
+        // A cold project needs a bounded mutation window for initialization.
+        // Never wrap the WBQ retry loop in that window: its sleeps, staging
+        // and fsyncs would exclude every other publisher. Both admissions
+        // share one request budget, including time spent preparing the repo.
+        let prepared = reservation_archive_prepared(config, project_slug);
+        let deadline = Instant::now() + DIRECT_FENCE_ADMISSION_BUDGET;
+        let setup = if prepared {
+            None
+        } else {
+            match admit_direct_publication(&config.storage_root, deadline, &mut cancelled) {
+                Ok(guard) => Some(guard),
+                Err(error) => return DirectArchiveWrite::Failed(error),
+            }
+        };
         let started = Instant::now();
         let mut cancellation_observed = false;
         let mut observe_cancellation = || {
@@ -1948,12 +2020,23 @@ pub fn write_op_sync_direct_with_cancel(
             stopped
         };
         let mut admission = ReservationAdmission::Direct {
-            deadline: started + DIRECT_FENCE_ADMISSION_BUDGET,
+            deadline,
             cancelled: &mut observe_cancellation,
         };
-        let result = ensure_archive(config, project_slug).and_then(|archive| {
+        let result = (|| {
+            if let Some(_setup) = setup {
+                let archive = ensure_archive(config, project_slug)?;
+                if !reservations.is_empty() {
+                    let project = archive_project_root_checked(&archive)?;
+                    ensure_dir(&project.join("file_reservations"))?;
+                }
+            }
+            // Reopen after releasing setup. The same read-only checks apply
+            // if a prepared directory or repository moved in the meantime.
+            admission.check_cancelled()?;
+            let archive = open_prepared_reservation_archive(config, project_slug)?;
             write_file_reservation_records_admitted(&archive, config, reservations, &mut admission)
-        });
+        })();
         return finish_direct_write(op, started, result, cancellation_observed);
     }
     write_archive_sync_direct_with_cancel(op, cancelled, || wbq_execute_op(op, "archive-direct"))
@@ -2016,13 +2099,6 @@ fn finish_direct_write(
         .storage
         .archive_direct_write_latency_us
         .record(duration_as_micros_u64(started.elapsed()));
-    // A reservation refused for contention changed nothing and, like a refused
-    // admission of any other op, is not an archive failure.
-    let contended_reservation = matches!(op, WriteOp::FileReservation { .. })
-        && matches!(
-            &result,
-            Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
-        );
     // A request abandoning admission is not evidence that its archive failed.
     // Keep the failed-request counters, but do not let cancelled callers trip
     // the archive breaker or trigger recovery of a healthy repository. An
@@ -2034,14 +2110,8 @@ fn finish_direct_write(
             &result,
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
         );
-    if !contended_reservation
-        && !cancelled_reservation
-        && !matches!(
-            &result,
-            Err(StorageError::ReservationPublicationConflict { .. })
-        )
-    {
-        note_archive_write_outcome(op, result.is_err());
+    if !cancelled_reservation {
+        note_archive_write_outcome(op, &result);
     }
     match result {
         Ok(()) => DirectArchiveWrite::Written,
@@ -2068,8 +2138,9 @@ pub fn write_op_sync_direct(op: &WriteOp) -> DirectArchiveWrite {
 /// Publish an operator's reaper-exemption change before returning.
 ///
 /// Existing profiles retain every other field, including extension and
-/// lifecycle metadata. A missing profile is created from the caller's
-/// non-secret canonical profile. A same-value retry still repairs a missing
+/// lifecycle metadata. Restore a missing working file from its committed
+/// profile, or from the caller's non-secret profile when Git has none.
+/// A same-value retry still repairs a missing
 /// or stale artifact after a previously committed database update.
 #[must_use]
 pub fn write_agent_reaper_exemption_sync_direct(
@@ -2141,8 +2212,8 @@ const ARCHIVE_BACKLOG_MAX_BACKOFF_MS: u64 = 5_000;
 const ARCHIVE_BACKLOG_MAX_ATTEMPTS: u32 = 8;
 /// Size cap for the dead-letter ledger
 /// (`<storage_root>/doctor/backlog_dead_letter.jsonl`). Beyond this, appends
-/// are skipped (loudly) but the poisoned entry is still advanced past — the cap
-/// protects the disk, never the queue.
+/// are skipped (loudly). Journaled entries can still retire; in-memory-only
+/// entries retain their payload and yield to work that can still materialize.
 const ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Default warn/critical bounds (milliseconds) for the oldest-unmaterialized
 /// archive write age surfaced through `health_check`.
@@ -2193,8 +2264,9 @@ pub enum ArchiveBacklogPush {
     /// durable acknowledgment
     /// (br-ack-fast: "do not report queued/durable unless the journal persisted").
     QueuedEphemeral,
-    /// The backlog was at capacity; the op was dropped. The DB row remains
-    /// authoritative (parity tooling reports the drift as DB-ahead).
+    /// The backlog was at capacity, stopped, or owned by another mailbox;
+    /// the op was not admitted. The DB row remains authoritative (parity
+    /// tooling reports the drift as DB-ahead).
     Dropped,
 }
 
@@ -2346,9 +2418,18 @@ impl PersistedWriteOp {
 #[derive(Clone)]
 enum ArchiveBacklogPayload {
     Ready(Arc<WriteOp>),
-    /// Recovery retains only the path and a shared runtime configuration until
-    /// this entry reaches the front. Historical bodies stay on disk.
+    /// Journal-backed work retains only its path and runtime configuration
+    /// until this entry reaches the front. Recovery batches share one config;
+    /// live entries use this only after confirmed journal durability and keep
+    /// their originating config.
     Journal(Arc<Config>),
+    /// Materialization exhausted its retries, but no journal or durable
+    /// dead-letter record preserves the operation. Retry only recording the
+    /// evidence: newer mutable writes may run after this entry yields.
+    UnrecordedFailure {
+        op: Arc<WriteOp>,
+        error: Arc<str>,
+    },
     /// Retirement retries never need the decoded payload again.
     Released,
 }
@@ -2370,11 +2451,71 @@ struct ArchiveBacklogEntry {
     retirement: Option<ArchiveBacklogRetirement>,
 }
 
+impl ArchiveBacklogEntry {
+    fn needs_materialization(&self) -> bool {
+        self.retirement.is_none()
+            && matches!(
+                self.payload,
+                ArchiveBacklogPayload::Ready(_) | ArchiveBacklogPayload::Journal(_)
+            )
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ArchiveBacklogRetirement {
     Resolved,
     Failed,
     Corrupt,
+}
+
+/// A routing identity, not publication authority. Retained operations must
+/// never resume under a different server's mailbox configuration. Resolve
+/// existing prefixes so creating a previously absent directory or using an
+/// alias does not change the identity. Keep the database URL comparison strict
+/// rather than guess that two different databases share an archive.
+#[derive(PartialEq, Eq)]
+struct ArchiveBacklogOwner {
+    storage_root: PathBuf,
+    database_url: String,
+    signals_root: PathBuf,
+}
+
+impl ArchiveBacklogOwner {
+    fn from_config(config: &Config) -> Self {
+        fn resolved(path: &Path) -> PathBuf {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            canonicalize_with_existing_prefix(&absolute).unwrap_or(absolute)
+        }
+        Self {
+            storage_root: resolved(&config.storage_root),
+            database_url: config.database_url.clone(),
+            signals_root: resolved(&config.notifications_signals_dir),
+        }
+    }
+}
+
+struct ArchiveBacklogAdmission {
+    owner: Option<ArchiveBacklogOwner>,
+    /// Includes journal publishers and recovery batches until their entries
+    /// are queued. The mutex is never held across filesystem work.
+    publishers: usize,
+}
+
+struct ArchiveBacklogPublisher<'a> {
+    backlog: &'a ArchiveRetryBacklog,
+}
+
+impl Drop for ArchiveBacklogPublisher<'_> {
+    fn drop(&mut self) {
+        let mut admission = self
+            .backlog
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admission.publishers -= 1;
+        drop(admission);
+        self.backlog.wake.notify_all();
+    }
 }
 
 struct ArchiveRetryBacklog {
@@ -2385,6 +2526,10 @@ struct ArchiveRetryBacklog {
     owned_journals: Mutex<BTreeSet<PathBuf>>,
     drain_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     lifecycle: Mutex<()>,
+    admission: Mutex<ArchiveBacklogAdmission>,
+    stopping: AtomicBool,
+    pause: Mutex<()>,
+    wake: Condvar,
     /// Claim and admit each sorted recovery batch together. Ordinary producers
     /// do not take this gate, and no journal payload is read while it is held.
     recovery_admission: Mutex<()>,
@@ -2418,8 +2563,8 @@ enum ArchiveBacklogDrainStep {
     /// The front op exhausted its attempts or its journal could not be decoded;
     /// its evidence was quarantined and the queue advanced to the next entry.
     DeadLettered,
-    /// A completed op still owns a journal whose retirement failed. It was
-    /// rotated behind unprocessed work, so the drainer should continue now.
+    /// An op still needs journal retirement or a durable failure record. It
+    /// was rotated behind unprocessed work, so the drainer should continue now.
     RetirementDeferred,
 }
 
@@ -2430,6 +2575,13 @@ impl ArchiveRetryBacklog {
             owned_journals: Mutex::new(BTreeSet::new()),
             drain_handle: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            admission: Mutex::new(ArchiveBacklogAdmission {
+                owner: None,
+                publishers: 0,
+            }),
+            stopping: AtomicBool::new(false),
+            pause: Mutex::new(()),
+            wake: Condvar::new(),
             recovery_admission: Mutex::new(()),
             depth: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
@@ -2448,6 +2600,59 @@ impl ArchiveRetryBacklog {
         );
     }
 
+    fn admit_publisher(&self, config: &Config) -> Option<ArchiveBacklogPublisher<'_>> {
+        let requested = ArchiveBacklogOwner::from_config(config);
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stopping.load(Ordering::Acquire)
+            || admission
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner != &requested)
+        {
+            return None;
+        }
+        admission.owner.get_or_insert(requested);
+        admission.publishers += 1;
+        Some(ArchiveBacklogPublisher { backlog: self })
+    }
+
+    fn request_stop(&self) {
+        // Share the wait mutex when setting the predicate so a worker cannot
+        // miss the stop notification between checking it and going to sleep.
+        let _pause = self
+            .pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stopping.store(true, Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    fn pause_until_retry_or_stop(&self, duration: Duration) {
+        let pause = self
+            .pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wait = self
+            .wake
+            .wait_timeout_while(pause, duration, |_| !self.stopping.load(Ordering::Acquire))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    fn fully_drained(&self) -> bool {
+        let admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admission.publishers == 0 && self.reserved.load(Ordering::Relaxed) == 0 && queue.is_empty()
+    }
+
     /// Durably journal and enqueue an op. `cap` bounds the in-memory queue; on
     /// overflow the op is dropped (DB stays authoritative). The request path
     /// performs journal file sync and, on Unix, directory-ancestry sync.
@@ -2458,7 +2663,19 @@ impl ArchiveRetryBacklog {
     /// TOCTOU race).
     /// The return value reflects **actual durability**: [`ArchiveBacklogPush::Queued`]
     /// only when the journal persisted, else [`ArchiveBacklogPush::QueuedEphemeral`].
+    /// Confirmed journals carry the payload on disk rather than retaining a
+    /// second full copy in every live entry; only the front is hydrated.
     fn push(&self, op: WriteOp, cap: u64) -> ArchiveBacklogPush {
+        // Count the complete publication, not just the queued entry: shutdown
+        // must also wait for a pusher currently syncing its journal to disk.
+        let Some(_publisher) = self.admit_publisher(write_op_config(&op)) else {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                "archive retry backlog admission closed or owned by another mailbox; \
+                 archive op not admitted (DB authoritative)"
+            );
+            return ArchiveBacklogPush::Dropped;
+        };
         // Reserve a slot under the lock: count both live entries and in-flight
         // reservations against `cap` so parallel pushers serialize on the bound.
         {
@@ -2487,6 +2704,17 @@ impl ArchiveRetryBacklog {
         let journal = archive_backlog_journal_write(&op, Some(self));
         let durable = journal.as_ref().is_some_and(|journal| journal.durable);
         let journal_path = journal.map(|journal| journal.path);
+        let payload = if durable {
+            // Admission has already confirmed the complete journal's file and
+            // supported directory syncs. Reuse recovery's lazy hydration, but
+            // keep this operation's own runtime configuration rather than the
+            // current process defaults. Moving it releases the body now.
+            ArchiveBacklogPayload::Journal(Arc::new(write_op_into_config(op)))
+        } else {
+            // Even a visible post-rename candidate is insufficient when its
+            // directory durability was not confirmed. Retain the complete op.
+            ArchiveBacklogPayload::Ready(Arc::new(op))
+        };
         {
             let mut queue = self
                 .queue
@@ -2495,7 +2723,7 @@ impl ArchiveRetryBacklog {
             // Release the reservation and enqueue the real entry atomically.
             self.reserved.fetch_sub(1, Ordering::Relaxed);
             queue.push_back(ArchiveBacklogEntry {
-                payload: ArchiveBacklogPayload::Ready(Arc::new(op)),
+                payload,
                 journal_path,
                 first_enqueued_at: Instant::now(),
                 attempts: 0,
@@ -2546,6 +2774,13 @@ impl ArchiveRetryBacklog {
     /// Batching prevents newer live enqueues from splitting recovered order;
     /// it does not reorder live work already admitted before this batch.
     fn push_recovered(&self, config: &Config, files: Vec<PathBuf>) -> u64 {
+        let Some(_publisher) = self.admit_publisher(config) else {
+            tracing::warn!(
+                "archive backlog recovery admission closed or owned by another mailbox; \
+                 pending journals remain on disk"
+            );
+            return 0;
+        };
         let _admission = self
             .recovery_admission
             .lock()
@@ -2667,6 +2902,9 @@ impl ArchiveRetryBacklog {
         let op = match payload {
             ArchiveBacklogPayload::Ready(op) => op,
             ArchiveBacklogPayload::Released => return self.retire_front(),
+            ArchiveBacklogPayload::UnrecordedFailure { op, error } => {
+                return self.dead_letter_front(op, attempts.saturating_add(1), &error);
+            }
             ArchiveBacklogPayload::Journal(config) => {
                 let loaded = journal_path
                     .as_deref()
@@ -2709,7 +2947,7 @@ impl ArchiveRetryBacklog {
                 if next_attempts >= ARCHIVE_BACKLOG_MAX_ATTEMPTS {
                     // F3: a permanently-failing head must not block the queue
                     // forever. Move it to the dead-letter ledger and advance.
-                    return self.dead_letter_front(op, next_attempts, &error);
+                    return self.dead_letter_front(op, next_attempts, &error.to_string());
                 }
                 tracing::warn!(
                     error = %error,
@@ -2758,7 +2996,7 @@ impl ArchiveRetryBacklog {
             tracing::warn!(error = %error, path = ?journal_path, attempts = next_attempts, "archive backlog: recovery journal read failed; retaining it for retry");
             return ArchiveBacklogDrainStep::RetryLater(next_attempts);
         }
-        archive_backlog_dead_letter_append_record(
+        let _recorded = archive_backlog_dead_letter_append_record(
             config,
             None,
             journal_path,
@@ -2784,13 +3022,47 @@ impl ArchiveRetryBacklog {
     /// Ordering: ledger append happens BEFORE the queue pop / journal
     /// quarantine. If the process dies in between, restart replays the journal
     /// idempotently and, at worst, appends a duplicate ledger line.
+    /// Without a journal, failed ledger publication retains the full operation
+    /// under the existing queue capacity bound until its evidence is durable.
     fn dead_letter_front(
         &self,
         op: Arc<WriteOp>,
         attempts: u32,
-        error: &StorageError,
+        error: &str,
     ) -> ArchiveBacklogDrainStep {
-        archive_backlog_dead_letter_append(&op, attempts, error);
+        let recorded = archive_backlog_dead_letter_append(&op, attempts, error);
+        if !recorded {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(front) = queue.front_mut()
+                && front.journal_path.is_none()
+            {
+                front.payload = ArchiveBacklogPayload::UnrecordedFailure {
+                    op,
+                    error: Arc::from(error),
+                };
+                front.attempts = attempts;
+                if let Some(entry) = queue.pop_front() {
+                    queue.push_back(entry);
+                }
+                // Pending failure records are not fresh work. If every entry
+                // only awaits evidence publication/retirement, back off instead
+                // of rotating them in a tight loop during a disk outage.
+                let has_unprocessed = queue.iter().any(ArchiveBacklogEntry::needs_materialization);
+                tracing::warn!(
+                    attempts,
+                    "archive backlog: no durable failure record or journal; retaining the \
+                     operation in memory and retrying its dead-letter publication"
+                );
+                return if has_unprocessed {
+                    ArchiveBacklogDrainStep::RetirementDeferred
+                } else {
+                    ArchiveBacklogDrainStep::RetryLater(attempts)
+                };
+            }
+        }
         self.mark_front_for_retirement(ArchiveBacklogRetirement::Failed);
         drop(op);
         self.retire_front()
@@ -2840,7 +3112,7 @@ impl ArchiveRetryBacklog {
                 if let Some(entry) = queue.pop_front() {
                     queue.push_back(entry);
                 }
-                let has_unprocessed = queue.iter().any(|entry| entry.retirement.is_none());
+                let has_unprocessed = queue.iter().any(ArchiveBacklogEntry::needs_materialization);
                 tracing::warn!(
                     error = %error,
                     path = %path.display(),
@@ -2982,17 +3254,10 @@ impl Drop for ArchiveBacklogJournalClaim<'_> {
 /// Append a dead-lettered op to `<storage_root>/doctor/backlog_dead_letter.jsonl`
 /// (one JSON object per line: timestamp, attempts, failure reason, serialized
 /// op). Size-capped at [`ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES`]: beyond the
-/// cap the append is skipped — loudly — but the caller still advances the
-/// queue, and the entry's quarantined journal under
-/// `.archive_backlog/failed/` preserves the op regardless.
-fn archive_backlog_dead_letter_append(op: &WriteOp, attempts: u32, error: &StorageError) {
-    archive_backlog_dead_letter_append_record(
-        write_op_config(op),
-        Some(op),
-        None,
-        attempts,
-        &error.to_string(),
-    );
+/// cap the append is skipped — loudly. True confirms file and supported
+/// directory syncs, so even an entry without a journal may release its payload.
+fn archive_backlog_dead_letter_append(op: &WriteOp, attempts: u32, error: &str) -> bool {
+    archive_backlog_dead_letter_append_record(write_op_config(op), Some(op), None, attempts, error)
 }
 
 /// Undecodable journals retain their raw evidence on disk. Record the path and
@@ -3003,7 +3268,7 @@ fn archive_backlog_dead_letter_append_record(
     journal_path: Option<&Path>,
     attempts: u32,
     error: &str,
-) {
+) -> bool {
     let doctor_dir = archive_storage_root(config).join("doctor");
     let ledger_path = doctor_dir.join("backlog_dead_letter.jsonl");
     tracing::error!(
@@ -3011,30 +3276,17 @@ fn archive_backlog_dead_letter_append_record(
         attempts,
         error = %error,
         storage_root = %archive_storage_root(config).display(),
-        "archive backlog: head op failed permanently; dead-lettering it and \
-         advancing the queue (op NOT applied to the archive; DB remains \
-         authoritative — inspect the ledger and quarantined journal)"
+        "archive backlog: head op failed permanently; recording failure evidence \
+         (op NOT applied to the archive; DB remains authoritative)"
     );
     if let Err(create_error) = fs::create_dir_all(&doctor_dir) {
         tracing::error!(
             error = %create_error,
             dir = %doctor_dir.display(),
             "archive backlog: cannot create doctor dir for dead-letter ledger; \
-             op record survives only in its quarantined journal"
+             retaining operation evidence in its journal or retry queue"
         );
-        return;
-    }
-    let existing_len = fs::metadata(&ledger_path).map_or(0, |meta| meta.len());
-    if existing_len >= ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES {
-        tracing::error!(
-            ledger = %ledger_path.display(),
-            existing_len,
-            cap = ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES,
-            "archive backlog: dead-letter ledger at size cap; SKIPPING append \
-             (entry still advanced past; op record survives only in \
-             its quarantined journal — operator should rotate the ledger)"
-        );
-        return;
+        return false;
     }
     // Serialize the op fallibly BEFORE building the record: `json!` would
     // panic on a serialize error, and the drain thread must never panic here.
@@ -3046,10 +3298,10 @@ fn archive_backlog_dead_letter_append_record(
         Err(serialize_error) => {
             tracing::error!(
                 error = %serialize_error,
-                "archive backlog: dead-letter op serialize failed; op record \
-                 survives only in its quarantined journal"
+                "archive backlog: dead-letter op serialize failed; retaining \
+                 operation evidence in its journal or retry queue"
             );
-            return;
+            return false;
         }
     };
     let mut record = serde_json::json!({
@@ -3065,20 +3317,55 @@ fn archive_backlog_dead_letter_append_record(
     bytes.push(b'\n');
     let append = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&ledger_path)
         .and_then(|mut file| {
+            // Multiple processes can share this ledger. A complete record is
+            // the only durable evidence for an unjournaled operation, so tail
+            // repair and append must never interleave with another writer.
+            // Contention is retryable; do not block the single backlog drainer.
+            fs2::FileExt::try_lock_exclusive(&file)?;
+            let existing_len = file.metadata()?.len();
+            if existing_len >= ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES {
+                tracing::error!(
+                    ledger = %ledger_path.display(),
+                    existing_len,
+                    cap = ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES,
+                    "archive backlog: dead-letter ledger at size cap; SKIPPING append \
+                     (operation retained in its journal or retry queue — operator should rotate the ledger)"
+                );
+                return Err(std::io::Error::other("dead-letter ledger at size cap"));
+            }
+            // A prior short write can leave an unterminated JSON fragment.
+            // Preserve it as evidence, but never join a new complete record
+            // onto that same corrupt line and then release its only payload.
+            if existing_len > 0 {
+                file.seek(SeekFrom::End(-1))?;
+                let mut tail = [0_u8; 1];
+                file.read_exact(&mut tail)?;
+                if tail[0] != b'\n' {
+                    file.write_all(b"\n")?;
+                }
+            }
             file.write_all(&bytes)?;
             file.sync_all()
+        })
+        .and_then(|()| {
+            #[cfg(unix)]
+            archive_backlog_sync_journal_ancestry(&doctor_dir)?;
+            Ok(())
         });
     if let Err(io_error) = append {
         tracing::error!(
             error = %io_error,
             ledger = %ledger_path.display(),
-            "archive backlog: dead-letter ledger append failed; op record \
-             survives only in its quarantined journal"
+            "archive backlog: dead-letter ledger publication failed; retaining \
+             operation evidence in its journal or retry queue"
         );
+        return false;
     }
+    true
 }
 
 /// Per-process monotonic sequence for journal filenames. Combined with a
@@ -3145,17 +3432,41 @@ const fn write_op_config(op: &WriteOp) -> &Config {
     }
 }
 
-fn archive_backlog_write_tmp(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // create_new: refusing to follow/truncate an existing file turns a name
-    // collision into a loud failure instead of silently destroying another
-    // writer's in-flight journal.
+/// Preserve runtime behavior while releasing a durably journaled payload.
+fn write_op_into_config(op: WriteOp) -> Config {
+    match op {
+        WriteOp::MessageBundle { config, .. }
+        | WriteOp::AgentProfile { config, .. }
+        | WriteOp::FileReservation { config, .. }
+        | WriteOp::NotificationSignal { config, .. }
+        | WriteOp::ClearSignal { config, .. } => config,
+    }
+}
+
+/// Publish only into an unoccupied journal name. Cleanup belongs to the writer
+/// that created the temporary file: a create-new collision must leave another
+/// publisher's in-flight journal untouched.
+fn archive_backlog_publish_journal(
+    tmp_path: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+        .open(tmp_path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Close our handle before either move, including on Windows.
+    drop(file);
+    let published = written.and_then(|()| {
+        mcp_agent_mail_db::pool::rename_noreplace_preserving_source(tmp_path, final_path)
+    });
+    if published.is_err() {
+        // The existing destination is evidence too. Preserve our candidate
+        // separately, and never quarantine a temp whose creation we refused.
+        let _ = archive_backlog_quarantine_file(tmp_path, "failed");
+    }
+    published
 }
 
 struct ArchiveBacklogJournal {
@@ -3246,14 +3557,8 @@ fn archive_backlog_journal_write(
     } else {
         None
     };
-    if let Err(error) = archive_backlog_write_tmp(&tmp_path, &bytes) {
-        tracing::warn!(error = %error, "archive backlog: journal write failed; in-memory only");
-        let _ = archive_backlog_quarantine_file(&tmp_path, "failed");
-        return None;
-    }
-    if let Err(error) = fs::rename(&tmp_path, &final_path) {
-        tracing::warn!(error = %error, "archive backlog: journal rename failed; in-memory only");
-        let _ = archive_backlog_quarantine_file(&tmp_path, "failed");
+    if let Err(error) = archive_backlog_publish_journal(&tmp_path, &final_path, &bytes) {
+        tracing::warn!(error = %error, "archive backlog: journal publication failed; in-memory only");
         return None;
     }
     #[cfg(unix)]
@@ -3342,17 +3647,30 @@ fn archive_backlog_journal_resolve(path: &Path) -> std::io::Result<()> {
 }
 
 fn archive_backlog_ensure_drain(backlog: &'static ArchiveRetryBacklog) {
-    let _lifecycle = backlog
-        .lifecycle
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A completed publisher must not wait behind a shutdown join. Its entry
+    // and journal remain owned even when this attempt cannot start a worker.
+    let _lifecycle = match backlog.lifecycle.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if backlog.stopping.load(Ordering::Acquire) {
+        return;
+    }
     {
-        let handle = backlog
+        let mut handle = backlog
             .drain_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if handle.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
+        }
+        if let Some(finished) = handle.take()
+            && finished.join().is_err()
+        {
+            tracing::warn!(
+                "archive backlog: previous worker panicked; retained entries will retry"
+            );
         }
     }
     let handle = std::thread::Builder::new()
@@ -3374,6 +3692,164 @@ fn archive_backlog_ensure_drain(backlog: &'static ArchiveRetryBacklog) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
 }
 
+/// Bind startup recovery to its mailbox, or reopen a fully stopped generation.
+/// Normal repeated recovery must not reset the stop flag or replace a worker
+/// that is still exiting. Startup may wait behind an ongoing bounded shutdown.
+fn archive_backlog_prepare_recovery(
+    backlog: &ArchiveRetryBacklog,
+    config: &Config,
+) -> std::result::Result<(), &'static str> {
+    let requested = ArchiveBacklogOwner::from_config(config);
+    let _lifecycle = backlog
+        .lifecycle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut admission = backlog
+        .admission
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let different_owner = admission
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner != &requested);
+    if !backlog.stopping.load(Ordering::Acquire) {
+        if different_owner {
+            return Err("another mailbox owns the active retry backlog");
+        }
+        admission.owner = Some(requested);
+        return Ok(());
+    }
+    if admission.publishers != 0 || backlog.reserved.load(Ordering::Relaxed) != 0 {
+        return Err("previous journal publishers have not quiesced");
+    }
+    let mut handle = backlog
+        .drain_handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if handle.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        return Err("previous retry worker has not exited");
+    }
+    if different_owner
+        && (!backlog
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            || !backlog
+                .owned_journals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty())
+    {
+        // Do not drain A's in-memory operations after B acquires mailbox
+        // authority, or let A's retained debt silently consume B's capacity.
+        return Err("previous mailbox still owns pending archive work");
+    }
+    if let Some(finished) = handle.take()
+        && finished.join().is_err()
+    {
+        tracing::warn!("archive backlog: stopped worker panicked; retained entries will retry");
+    }
+    admission.owner = Some(requested);
+    backlog.stopping.store(false, Ordering::Release);
+    Ok(())
+}
+
+fn archive_backlog_kick_pending(backlog: &'static ArchiveRetryBacklog) {
+    let pending = !backlog
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty();
+    if pending {
+        archive_backlog_ensure_drain(backlog);
+    }
+}
+
+fn archive_backlog_shutdown_inner(backlog: &ArchiveRetryBacklog, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let _lifecycle = loop {
+        match backlog.lifecycle.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    };
+    backlog.request_stop();
+    loop {
+        let publishers = backlog
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publishers;
+        let mut handle = backlog
+            .drain_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if publishers == 0
+            && backlog.reserved.load(Ordering::Relaxed) == 0
+            && handle
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(finished) = handle.take()
+                && finished.join().is_err()
+            {
+                tracing::warn!(
+                    "archive backlog: worker panicked before shutdown; pending work retained"
+                );
+            }
+            return true;
+        }
+        drop(handle);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Never detach the worker or clear its stop request. Startup must
+            // observe its actual exit and all publishers before reopening.
+            return false;
+        }
+        let pause = backlog
+            .pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wait = backlog
+            .wake
+            .wait_timeout(pause, remaining.min(Duration::from_millis(10)))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Close retry admission and stop the worker within `timeout`.
+///
+/// A true result certifies that the worker and admitted journal publishers
+/// have exited; it does not mean pending work was materialized. Queued payloads
+/// and journal ownership remain intact for explicit startup recovery. Only
+/// durably journaled entries are guaranteed to survive process exit.
+///
+/// A false result means shutdown is incomplete: the lifecycle was busy or an
+/// admitted publication is still running. A blocked filesystem/publication
+/// operation cannot be preempted and may still mutate the archive or enqueue
+/// a Git commit after return. Its handle remains owned, and recovery refuses
+/// an overlapping generation. Call before the final async commit flush; that
+/// flush is only best effort when shutdown is incomplete.
+#[must_use]
+pub fn archive_backlog_shutdown(timeout: Duration) -> bool {
+    let stopped = archive_backlog_shutdown_inner(&ARCHIVE_BACKLOG, timeout);
+    if !stopped {
+        tracing::warn!(
+            "archive retry backlog shutdown incomplete; publication may still finish and \
+             enqueue commits; worker handle and journal debt remain owned"
+        );
+    }
+    stopped
+}
+
 /// Background drain loop. Single drainer, so the front entry is stable across
 /// the unlocked `write_op_sync` call (only pushes append to the back). Writer
 /// panics become failed attempts in `write_op_sync`, so they retain the journal
@@ -3387,10 +3863,12 @@ fn archive_backlog_ensure_drain(backlog: &'static ArchiveRetryBacklog) {
 /// on disk — while the git commit still batches. This runs on the backlog
 /// thread, never the request thread, so the tool reply stays decoupled.
 fn archive_backlog_drain_loop(backlog: &'static ArchiveRetryBacklog) {
-    loop {
+    while !backlog.stopping.load(Ordering::Acquire) {
         match backlog.drain_step() {
             ArchiveBacklogDrainStep::Empty => {
-                std::thread::sleep(Duration::from_millis(ARCHIVE_BACKLOG_IDLE_INTERVAL_MS));
+                backlog.pause_until_retry_or_stop(Duration::from_millis(
+                    ARCHIVE_BACKLOG_IDLE_INTERVAL_MS,
+                ));
             }
             // Materialized: loop immediately to drain the next entry with no sleep.
             // DeadLettered (F3): the poisoned head was ledgered and removed;
@@ -3402,10 +3880,11 @@ fn archive_backlog_drain_loop(backlog: &'static ArchiveRetryBacklog) {
                 let backoff = ARCHIVE_BACKLOG_DRAIN_INTERVAL_MS
                     .saturating_mul(u64::from(attempts.min(50)))
                     .min(ARCHIVE_BACKLOG_MAX_BACKOFF_MS);
-                std::thread::sleep(Duration::from_millis(backoff));
+                backlog.pause_until_retry_or_stop(Duration::from_millis(backoff));
             }
         }
     }
+    backlog.wake.notify_all();
 }
 
 /// Durably queue an archive write op for strictly-asynchronous background retry.
@@ -3438,10 +3917,31 @@ pub fn archive_backlog_push(op: WriteOp) -> ArchiveBacklogPush {
 /// recovered operation plus the bounded live queue; path metadata remains
 /// proportional to the number of pending journals. The whole recovery batch
 /// precedes subsequently admitted writes, including mutable profiles/signals.
+/// Reopens a stopped backlog only after its previous worker and publishers
+/// exit. A different mailbox cannot take over retained in-memory work. A
+/// refusal leaves retry admission with its previous owner; it does not abort
+/// the caller's server startup.
 pub fn archive_backlog_recover(config: &Config) {
+    let backlog = &*ARCHIVE_BACKLOG;
+    if let Err(reason) = archive_backlog_prepare_recovery(backlog, config) {
+        tracing::warn!(
+            reason,
+            "archive backlog: recovery refused; retry admission retains its previous owner"
+        );
+        // A valid publisher may have lost its nonblocking start attempt while
+        // recovery held the lifecycle gate, even if this recovery was refused
+        // for another mailbox. This never reopens a stopped generation.
+        archive_backlog_kick_pending(backlog);
+        return;
+    }
+    // Reopen admission even on a clean boot with no journal directory. A
+    // retained ephemeral payload may also need to resume without any files.
     let dir = archive_backlog_journal_dir_for(config);
-    let read_dir = match fs::read_dir(&dir) {
-        Ok(read_dir) => read_dir,
+    let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(read_dir) => read_dir
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect(),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
@@ -3450,24 +3950,22 @@ pub fn archive_backlog_recover(config: &Config) {
                     "archive backlog: cannot scan journal dir during recovery"
                 );
             }
-            return;
+            Vec::new()
         }
     };
-    let mut files: Vec<PathBuf> = read_dir
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
     files.sort();
 
-    let backlog = &*ARCHIVE_BACKLOG;
     let recovered = backlog.push_recovered(config, files);
     if recovered > 0 {
         tracing::warn!(
             recovered,
             "archive backlog: admitted pending journals for background recovery after restart"
         );
-        archive_backlog_ensure_drain(backlog);
     }
+    // Also kick entries already owned before the scan. A live publisher can
+    // enqueue while prepare_recovery owns the lifecycle gate, lose its start
+    // attempt, and then be correctly skipped by journal deduplication here.
+    archive_backlog_kick_pending(backlog);
 }
 
 /// Current number of entries in the archive retry backlog, including journals
@@ -3478,22 +3976,25 @@ pub fn archive_backlog_depth() -> u64 {
 }
 
 /// Block until the archive retry backlog drains to empty or the timeout elapses.
-/// Returns true if it fully drained. Test/shutdown helper.
+/// Returns true if it fully drained, including admitted journal publishers.
+/// Returns false immediately if work remains in a stopped generation; it never
+/// reopens admission. Test/shutdown helper.
 #[must_use]
 pub fn archive_backlog_flush_blocking(timeout: Duration) -> bool {
     let backlog = &*ARCHIVE_BACKLOG;
+    if backlog.fully_drained() {
+        return true;
+    }
+    if backlog.stopping.load(Ordering::Acquire) {
+        return false;
+    }
     archive_backlog_ensure_drain(backlog);
     let deadline = Instant::now() + timeout;
     loop {
-        if backlog
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
+        if backlog.fully_drained() {
             return true;
         }
-        if Instant::now() >= deadline {
+        if backlog.stopping.load(Ordering::Acquire) || Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -3541,13 +4042,12 @@ pub struct ArchiveLagSnapshot {
     /// Ops waiting in the write-behind queue channel (not yet dequeued).
     #[serde(default)]
     pub wbq_depth: u64,
-    /// Age (microseconds) of the oldest op in the batch the WBQ drain is
-    /// executing right now, 0 when no batch is in flight. The queue is FIFO, so
-    /// while a batch is in flight this is the oldest unmaterialized WBQ write.
+    /// Age (microseconds) of the oldest op in the current WBQ publication
+    /// group or retained pending work, 0 when idle. Completed groups are excluded.
     #[serde(default)]
     pub wbq_inflight_oldest_age_us: u64,
-    /// How long (microseconds) the drain has been executing its current batch,
-    /// 0 when idle. A value that keeps growing means the drain is stuck.
+    /// How long (microseconds) the drain has spent on its current publication
+    /// group, including admission waits, 0 when idle.
     #[serde(default)]
     pub wbq_inflight_execution_us: u64,
     /// How long (microseconds) queued WBQ work has waited without the drain
@@ -3585,7 +4085,7 @@ fn archive_lag_lock<'a, T>(
     }
 }
 
-/// Wall-clock µs at which the WBQ drain dequeued the batch it is executing
+/// Wall-clock µs at which the WBQ drain started the group it is executing
 /// now; 0 when no batch is in flight (br-kp1in.23).
 static WBQ_INFLIGHT_SINCE_US: AtomicU64 = AtomicU64::new(0);
 /// Wall-clock µs at which the oldest op of the in-flight WBQ batch was
@@ -3602,6 +4102,23 @@ fn wbq_mark_batch_in_flight(batch: &[WbqOpEnvelope]) {
     let now_us = now_micros_u64();
     WBQ_INFLIGHT_OLDEST_ENQUEUED_US.store(now_us.saturating_sub(oldest_age_us), Ordering::Relaxed);
     WBQ_INFLIGHT_SINCE_US.store(now_us.max(1), Ordering::Relaxed);
+}
+
+/// Keep deferred predecessors visible even while another project's group
+/// executes. Its I/O can also wait, so an end-of-pass correction is too late.
+fn wbq_mark_pending_in_flight(
+    pending: &[WbqOpEnvelope],
+    deferred_since: &HashMap<(PathBuf, String), Instant>,
+) {
+    wbq_mark_batch_in_flight(pending);
+    if let Some(since) = deferred_since.values().min() {
+        WBQ_INFLIGHT_SINCE_US.store(
+            now_micros_u64()
+                .saturating_sub(duration_as_micros_u64(since.elapsed()))
+                .max(1),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Record that the drain finished its in-flight batch.
@@ -4327,7 +4844,21 @@ fn write_op_archive_identity(op: &WriteOp) -> (PathBuf, &str) {
 /// trip. Fed from the WBQ drain loop and from the direct/synchronous write
 /// paths (br-spy9z), so a broken archive trips the breaker no matter which
 /// path is hammering it; any success on either path resets its counter.
-fn note_archive_write_outcome(op: &WriteOp, failed: bool) {
+/// Admission refusals and reservation version conflicts leave an existing
+/// failure streak untouched: they prove neither archive damage nor recovery.
+/// Callers still record durability errors and retain outstanding retry work.
+fn note_archive_write_outcome(op: &WriteOp, result: &Result<()>) {
+    let failed = match result {
+        Ok(()) => false,
+        Err(
+            StorageError::LockContention { .. }
+            | StorageError::LockTimeout(_)
+            | StorageError::GitIndexLock { .. }
+            | StorageError::ReservationPublicationConflict { .. },
+        ) => return,
+        Err(StorageError::Git(error)) if error.code() == ErrorCode::Locked => return,
+        Err(_) => true,
+    };
     let (storage_root, project_slug) = write_op_archive_identity(op);
     let archive_key = format!("{}::{}", storage_root.display(), project_slug);
     let (trip, state) = WBQ_CIRCUIT_BREAKER.record_with(
@@ -4538,12 +5069,15 @@ mod wbq_circuit_breaker_tests {
 }
 
 /// One pass over the channel while holding the receiver-slot lock.
+#[derive(Clone, Copy)]
 enum WbqRecvPass {
     /// At least one message was received; the batch/waiter state was updated.
     Work,
-    /// recv timed out with nothing pending — ack waiters and idle onward.
+    /// No new channel entry was available; retry pending admissions or idle.
     Tick,
-    /// All senders are gone; exit and run the final drain.
+    /// Pending work or a flush boundary prevented another channel read.
+    Retained,
+    /// All senders are gone; finish the retained operations before exiting.
     Disconnected,
     /// A respawn took the receiver out from under this (stale) thread — exit
     /// immediately without touching the slot again, it belongs to a successor.
@@ -4556,23 +5090,58 @@ fn wbq_drain_loop(
     channel_capacity: usize,
     drain_batch_cap: usize,
 ) {
+    wbq_drain_loop_with_profile_budget(
+        receiver_slot,
+        op_depth,
+        channel_capacity,
+        drain_batch_cap,
+        FILE_LOCK_DEFAULT_TIMEOUT,
+    );
+}
+
+fn wbq_drain_loop_with_profile_budget(
+    receiver_slot: Arc<Mutex<Option<std::sync::mpsc::Receiver<WbqMsg>>>>,
+    op_depth: Arc<AtomicU64>,
+    channel_capacity: usize,
+    drain_batch_cap: usize,
+    profile_admission_budget: Duration,
+) {
     let flush_interval = Duration::from_millis(Config::get().wbq_flush_interval_ms);
+    let drain_batch_cap = drain_batch_cap.max(1);
     let mut shutting_down = false;
+    let mut disconnected = false;
+    // A contended profile retains its original position. Later operations in
+    // that project wait behind it while other projects may use the remaining
+    // bounded slots. Deferred operations remain in queue-depth accounting;
+    // contention is neither a successful drain nor a persistence failure.
+    let mut batch: Vec<WbqOpEnvelope> = Vec::new();
+    let mut flush_waiter = None;
+    let mut deferred_since: HashMap<(PathBuf, String), Instant> = HashMap::new();
 
     loop {
-        let mut batch: Vec<WbqOpEnvelope> = Vec::new();
-        let mut flush_waiter = None;
-
         // Receive under the slot lock but execute outside it (br-b9x63): if an
         // op panics this thread, the receiver survives in the slot and the
         // respawn salvages whatever is still buffered.
-        let pass = {
+        let pass = if flush_waiter.is_some() || batch.len() >= drain_batch_cap || disconnected {
+            WbqRecvPass::Retained
+        } else {
             let guard = receiver_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.as_ref() {
                 None => WbqRecvPass::Stolen,
-                Some(rx) => match rx.recv_timeout(flush_interval) {
+                Some(rx) => match if batch.is_empty() && !shutting_down {
+                    rx.recv_timeout(flush_interval)
+                } else {
+                    rx.try_recv().map_err(|error| match error {
+                        std::sync::mpsc::TryRecvError::Empty => {
+                            std::sync::mpsc::RecvTimeoutError::Timeout
+                        }
+                        std::sync::mpsc::TryRecvError::Disconnected => {
+                            std::sync::mpsc::RecvTimeoutError::Disconnected
+                        }
+                    })
+                } {
                     Ok(first) => {
                         match first {
                             WbqMsg::Op(op) => batch.push(op),
@@ -4600,49 +5169,54 @@ fn wbq_drain_loop(
             }
         };
         match pass {
-            WbqRecvPass::Work => {}
-            WbqRecvPass::Tick => continue,
-            WbqRecvPass::Disconnected => break,
+            WbqRecvPass::Work | WbqRecvPass::Tick | WbqRecvPass::Retained => {}
+            WbqRecvPass::Disconnected => disconnected = true,
             WbqRecvPass::Stolen => return,
         }
 
-        let drained = batch.len();
-        let drained_u64 = u64::try_from(drained).unwrap_or(u64::MAX);
-
-        let depth_after = op_depth
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(drained_u64))
-            })
-            .unwrap_or(0)
-            .saturating_sub(drained_u64);
-
         let metrics = mcp_agent_mail_core::global_metrics();
-        // GH#225: commuting delta, never `set(computed)` (see enqueue path).
-        metrics.storage.wbq_depth.sub_saturating(drained_u64);
-        let cap = u64::try_from(channel_capacity).unwrap_or(u64::MAX);
-        let threshold = cap.saturating_mul(80).saturating_div(100);
-        if threshold > 0 && depth_after >= threshold {
-            if metrics.storage.wbq_over_80_since_us.load() == 0 {
-                metrics.storage.wbq_over_80_since_us.set(now_micros_u64());
-            }
-        } else {
-            metrics.storage.wbq_over_80_since_us.set(0);
-        }
-
-        if !batch.is_empty() {
-            wbq_mark_batch_in_flight(&batch);
-        }
-        let mut errors = 0usize;
+        let mut blocked_projects = HashSet::new();
         let mut idx = 0usize;
+        let mut attempted_group = false;
+        let mut made_progress = false;
         while idx < batch.len() {
             let end = wbq_message_bundle_batch_end(&batch, idx);
+            let (root, project) = write_op_archive_identity(batch[idx].op.as_ref());
+            let project_key = (root, project.to_string());
+            if blocked_projects.contains(&project_key) {
+                idx = end;
+                continue;
+            }
             let envelopes = &batch[idx..end];
-            let result = wbq_execute_envelopes(envelopes);
-            let group_failed = result.is_err();
-            let reservation_version_refused = matches!(
-                &result,
-                Err(StorageError::ReservationPublicationConflict { .. })
-            );
+            wbq_mark_pending_in_flight(&batch, &deferred_since);
+            let completed = u64::try_from(envelopes.len()).unwrap_or(u64::MAX);
+            let _ = op_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(completed))
+            });
+            metrics.storage.wbq_depth.sub_saturating(completed);
+            if attempted_group {
+                wbq_yield_between_groups();
+            }
+            attempted_group = true;
+            let (result, deferred) = wbq_execute_envelopes_admitted(envelopes, true);
+            if deferred {
+                let since = deferred_since
+                    .entry(project_key.clone())
+                    .or_insert_with(Instant::now);
+                if since.elapsed() < profile_admission_budget {
+                    // No publication began. Restore queue ownership without
+                    // counting another enqueue or a completed drain.
+                    op_depth.fetch_add(completed, Ordering::Relaxed);
+                    metrics.storage.wbq_depth.add(completed);
+                    blocked_projects.insert(project_key);
+                    idx = end;
+                    continue;
+                }
+                // Admission has exhausted the same budget as a standalone
+                // profile write. Report its real refusal through the ordinary
+                // durability path, without silently dropping accepted work.
+            }
+            deferred_since.remove(&project_key);
             for envelope in envelopes {
                 let latency_us = u64::try_from(
                     envelope
@@ -4654,7 +5228,7 @@ fn wbq_drain_loop(
                 .unwrap_or(u64::MAX);
                 metrics.storage.wbq_queue_latency_us.record(latency_us);
             }
-            if let Err(error) = result {
+            if let Err(error) = &result {
                 // Execution exhausted its retry budget or panicked. Reaching
                 // this branch means archive persistence is not confirmed — that's
                 // a durability failure that must be visible to the API gate
@@ -4665,6 +5239,7 @@ fn wbq_drain_loop(
                     .storage
                     .wbq_unrecoverable_errors_total
                     .add(unrecoverable);
+                metrics.storage.wbq_errors_total.add(unrecoverable);
                 recovery::message_reconcile::database::durability::record_failures(
                     envelopes.iter().map(|envelope| envelope.op.as_ref()),
                 );
@@ -4673,115 +5248,59 @@ fn wbq_drain_loop(
                         "[wbq-drain] batched message-bundle run failed after retries ({} ops): {error} — durability degraded, refusing further writes until operator intervention",
                         envelopes.len()
                     );
-                    errors += envelopes.len();
                 } else {
                     tracing::error!(
                         "[wbq-drain] op failed after retries: {error} — durability degraded, refusing further writes until operator intervention"
                     );
-                    errors += 1;
                 }
             }
             // Feed the per-archive circuit breaker. A run of non-retryable
             // failures on one archive trips a bounded boot-check self-heal +
             // actionable escalation instead of degrading silently; a success
             // resets that archive's counter. (br-bvq1x.9.8 Part 3)
-            // Version refusal is not Git corruption. Keep the durability
-            // failure above: a refused mixed reservation batch may include
-            // other accepted rows that still lack archive coverage.
-            if !reservation_version_refused {
-                note_archive_write_outcome(envelopes[0].op.as_ref(), group_failed);
-            }
-            idx = end;
-            if idx < batch.len() {
-                wbq_yield_between_groups();
-            }
-        }
-
-        metrics.storage.wbq_drained_total.add(drained_u64);
-        wbq_clear_batch_in_flight();
-        wbq_note_drain_progress(op_depth.load(Ordering::Relaxed));
-        metrics
-            .storage
-            .wbq_errors_total
-            .add(u64::try_from(errors).unwrap_or(u64::MAX));
-
-        if let Some(waiter) = flush_waiter {
-            let _ = waiter.try_send(wbq_persistence_status());
-        }
-
-        if shutting_down {
-            break;
-        }
-    }
-
-    // Drain any remaining messages after the loop exits, one at a time so the
-    // slot lock is never held across op execution.
-    loop {
-        let msg = {
-            let guard = receiver_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.as_ref() {
-                None => return,
-                Some(rx) => match rx.try_recv() {
-                    Ok(msg) => msg,
-                    Err(_) => break,
-                },
-            }
-        };
-        match msg {
-            WbqMsg::Op(envelope) => {
-                let depth_after = op_depth
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(1))
-                    })
-                    .unwrap_or(0)
-                    .saturating_sub(1);
-                let metrics = mcp_agent_mail_core::global_metrics();
-                // GH#225: commuting delta, never `set(computed)`.
-                metrics.storage.wbq_depth.sub_saturating(1);
-                let cap = u64::try_from(channel_capacity).unwrap_or(u64::MAX);
-                let threshold = cap.saturating_mul(80).saturating_div(100);
-                if threshold > 0 && depth_after >= threshold {
-                    if metrics.storage.wbq_over_80_since_us.load() == 0 {
-                        metrics.storage.wbq_over_80_since_us.set(now_micros_u64());
-                    }
-                } else {
-                    metrics.storage.wbq_over_80_since_us.set(0);
+            // Ordinary contention and version refusal leave this counter
+            // unchanged. Keep the durability failure above: accepted rows
+            // still need archive coverage even when no repair is warranted.
+            note_archive_write_outcome(envelopes[0].op.as_ref(), &result);
+            // One dequeue can contain many independently published groups.
+            // A slow later group must not hide earlier progress from health.
+            metrics
+                .storage
+                .wbq_drained_total
+                .add(u64::try_from(envelopes.len()).unwrap_or(u64::MAX));
+            let depth_after = op_depth.load(Ordering::Relaxed);
+            let cap = u64::try_from(channel_capacity).unwrap_or(u64::MAX);
+            let threshold = cap.saturating_mul(80).saturating_div(100);
+            if threshold > 0 && depth_after >= threshold {
+                if metrics.storage.wbq_over_80_since_us.load() == 0 {
+                    metrics.storage.wbq_over_80_since_us.set(now_micros_u64());
                 }
+            } else {
+                metrics.storage.wbq_over_80_since_us.set(0);
+            }
+            wbq_note_drain_progress(depth_after);
+            batch.drain(idx..end);
+            made_progress = true;
+        }
 
-                wbq_mark_batch_in_flight(std::slice::from_ref(&envelope));
-                let r = wbq_execute_envelopes(std::slice::from_ref(&envelope));
-                let latency_us = u64::try_from(
-                    envelope
-                        .enqueued_at
-                        .elapsed()
-                        .as_micros()
-                        .min(u128::from(u64::MAX)),
-                )
-                .unwrap_or(u64::MAX);
-                metrics.storage.wbq_queue_latency_us.record(latency_us);
-                metrics.storage.wbq_drained_total.inc();
-                wbq_clear_batch_in_flight();
-                wbq_note_drain_progress(op_depth.load(Ordering::Relaxed));
-                if let Err(error) = r {
-                    // Same exhausted-retry semantics as the main drain
-                    // branch — failures here are also rows the API
-                    // accepted but never persisted. #122.
-                    metrics.storage.wbq_errors_total.inc();
-                    metrics.storage.wbq_unrecoverable_errors_total.inc();
-                    recovery::message_reconcile::database::durability::record_failures(
-                        std::iter::once(envelope.op.as_ref()),
-                    );
-                    tracing::error!(
-                        "[wbq-drain post-shutdown] op failed after retries: {error} — row will not persist"
-                    );
-                }
+        if batch.is_empty() {
+            wbq_clear_batch_in_flight();
+            if let Some(waiter) = flush_waiter.take() {
+                let _ = waiter.try_send(wbq_persistence_status());
             }
-            WbqMsg::Flush(done_tx) => {
-                let _ = done_tx.try_send(wbq_persistence_status());
+            // Shutdown drains everything already buffered, including writes
+            // beyond a flush. Do not wait for new arrivals once it is empty.
+            if disconnected || (shutting_down && matches!(pass, WbqRecvPass::Tick)) {
+                break;
             }
-            WbqMsg::Shutdown => {} // already shutting down
+        } else {
+            // Other projects may keep advancing while this profile remains
+            // blocked. Retain its age in health instead of letting unrelated
+            // progress hide the outstanding materialization debt.
+            wbq_mark_pending_in_flight(&batch, &deferred_since);
+            if !made_progress {
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
 }
@@ -4912,23 +5431,46 @@ fn wbq_yield_between_groups() {
 }
 
 /// Keep an archive-writer panic inside its group, after mutation and project
-/// guards have unwound. A dequeued batch is no longer in the receiver slot or
-/// queue-depth count, so respawning a dead drain cannot salvage it. Returning
+/// guards have unwound. A dequeued batch is no longer in the receiver slot,
+/// so respawning a dead drain cannot salvage it. Returning
 /// an error instead sends EVERY op in the possibly partially written group
 /// through the normal durability ledger while later groups keep draining.
 /// Panics are not retried here; deterministic failures must not spin forever.
+#[cfg(test)]
 fn wbq_execute_envelopes(envelopes: &[WbqOpEnvelope]) -> Result<()> {
-    std::panic::catch_unwind(|| match envelopes {
-        [] => Ok(()),
-        [envelope] => wbq_execute_op(&envelope.op, "wbq-drain"),
-        _ => wbq_execute_message_bundle_batch(envelopes),
+    wbq_execute_envelopes_admitted(envelopes, false).0
+}
+
+/// A profile refusal is deferrable only before publication starts. The marker
+/// is set by project admission itself, never inferred from an arbitrary write
+/// error that may follow a partially published profile.
+fn wbq_execute_envelopes_admitted(
+    envelopes: &[WbqOpEnvelope],
+    defer_profiles: bool,
+) -> (Result<()>, bool) {
+    std::panic::catch_unwind(|| {
+        let mut deferred = false;
+        let result = match envelopes {
+            [] => Ok(()),
+            [envelope] if defer_profiles => wbq_execute_op_admitted(
+                &envelope.op,
+                "wbq-drain",
+                &mut ProfileAdmission::Defer(&mut deferred),
+            ),
+            [envelope] => wbq_execute_op(&envelope.op, "wbq-drain"),
+            _ => wbq_execute_message_bundle_batch(envelopes),
+        };
+        (result, deferred)
     })
     .unwrap_or_else(|_| {
         // The panic hook already records the panic. Do not copy an arbitrary
         // payload (which may contain message content) into storage diagnostics.
-        Err(StorageError::Io(std::io::Error::other(
-            "archive write panicked; the affected operations require reconciliation",
-        )))
+        (
+            Err(StorageError::Io(std::io::Error::other(
+                "archive write panicked; the affected operations require reconciliation",
+            ))),
+            false,
+        )
     })
 }
 
@@ -5019,6 +5561,14 @@ fn wbq_execute_message_bundle_batch_inner(envelopes: &[WbqOpEnvelope]) -> Result
 }
 
 fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
+    wbq_execute_op_admitted(op, log_context, &mut ProfileAdmission::Wait)
+}
+
+fn wbq_execute_op_admitted(
+    op: &WriteOp,
+    log_context: &'static str,
+    profile_admission: &mut ProfileAdmission<'_>,
+) -> Result<()> {
     // Blocking admission always takes the publication fence before project
     // locks. Immutable message writers may prepare under the project locks
     // first, but only TRY the fence there: on contention they release both
@@ -5032,24 +5582,33 @@ fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
     // other's, the swarm-scale p99 of ~25 s.
     // Immutable messages release their window during retry backoff; every
     // attempt rechecks canonical identity under its project lock.
-    // Mutable profiles/signals retain one window across retries so an older
-    // failed write cannot interleave with and replace a newer publication.
-    let _mutation = if matches!(
+    // Keep mutable writes ordered across retries. Profiles transfer ownership
+    // of their window here only after both project locks have been acquired.
+    // A busy project must not pin the global fence while waiting to start.
+    let mut mutation = if matches!(
         op,
-        WriteOp::FileReservation { .. } | WriteOp::MessageBundle { .. }
+        WriteOp::NotificationSignal { .. } | WriteOp::ClearSignal { .. }
     ) {
-        None
-    } else {
         Some(ArchiveMutationGuard::begin_at(write_op_storage_root(op)))
+    } else {
+        None
     };
     let mut attempts = 0;
     loop {
-        let result = wbq_execute_op_inner(op);
+        let result = wbq_execute_op_inner_admitted(op, &mut mutation, profile_admission);
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
                 attempts += 1;
-                if attempts >= 3 {
+                // A profile already spent its project admission budget, or
+                // must defer because its caller owns the publication window.
+                // Never sleep on a project refusal while retaining that fence.
+                let profile_busy = matches!(op, WriteOp::AgentProfile { .. })
+                    && matches!(
+                        &e,
+                        StorageError::LockContention { .. } | StorageError::LockTimeout(_)
+                    );
+                if attempts >= 3 || profile_busy {
                     return Err(e);
                 }
                 match &e {
@@ -5071,7 +5630,16 @@ fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
     }
 }
 
-fn wbq_execute_op_inner(op: &WriteOp) -> Result<()> {
+#[cfg(test)]
+fn wbq_execute_op_inner(op: &WriteOp, mutation: &mut Option<ArchiveMutationGuard>) -> Result<()> {
+    wbq_execute_op_inner_admitted(op, mutation, &mut ProfileAdmission::Wait)
+}
+
+fn wbq_execute_op_inner_admitted(
+    op: &WriteOp,
+    mutation: &mut Option<ArchiveMutationGuard>,
+    profile_admission: &mut ProfileAdmission<'_>,
+) -> Result<()> {
     #[cfg(test)]
     wbq_run_before_execute_test_hook();
 
@@ -5103,7 +5671,7 @@ fn wbq_execute_op_inner(op: &WriteOp) -> Result<()> {
             agent_json,
         } => {
             let archive = ensure_archive(config, project_slug)?;
-            write_agent_profile_with_config(&archive, config, agent_json)
+            write_agent_profile_admitted(&archive, config, agent_json, mutation, profile_admission)
         }
         WriteOp::FileReservation {
             project_slug,
@@ -5158,39 +5726,215 @@ fn wbq_execute_op_inner(op: &WriteOp) -> Result<()> {
 /// for intra-process contention (the dominant case under load).
 ///
 /// The outer `RwLock` is read-locked for lookup (hot path, concurrent) and
-/// write-locked only when creating a new project entry (cold path, once).
+/// write-locked when creating a project entry or pruning idle entries.
 type ArchiveProcessLockKey = PathBuf;
 
-static ARCHIVE_LOCK_MAP: OnceLock<OrderedRwLock<HashMap<ArchiveProcessLockKey, Arc<Mutex<()>>>>> =
-    OnceLock::new();
+const ARCHIVE_PROCESS_LOCK_CACHE_TARGET: usize = 1024;
+const ARCHIVE_PROCESS_LOCK_PRUNE_INTERVAL: usize = 128;
 
-fn archive_process_lock_for_root(root: PathBuf) -> Arc<Mutex<()>> {
-    let map = ARCHIVE_LOCK_MAP
-        .get_or_init(|| OrderedRwLock::new(LockLevel::StorageArchiveLockMap, HashMap::new()));
-    let key = root;
+/// Idle project locks are optional memoization, not lifetime-owned state. Keep
+/// hot locks reusable, but periodically retire map-only entries after the cache
+/// reaches its target. External `Arc`s include both holders and waiters: none
+/// may be evicted, even when active concurrency exceeds the target.
+struct ArchiveProcessLockCache {
+    locks: OrderedRwLock<HashMap<ArchiveProcessLockKey, Arc<Mutex<()>>>>,
+    saturated_lookups: AtomicUsize,
+}
 
-    // Fast path: read lock for existing entry.
-    {
-        let guard = map.read();
-        if let Some(lock) = guard.get(&key) {
-            return Arc::clone(lock);
+impl Default for ArchiveProcessLockCache {
+    fn default() -> Self {
+        Self {
+            locks: OrderedRwLock::new(LockLevel::StorageArchiveLockMap, HashMap::new()),
+            saturated_lookups: AtomicUsize::new(0),
         }
     }
+}
 
-    // Slow path: write lock to insert.
-    let mut guard = map.write();
-    if let Some(lock) = guard.get(&key) {
-        return Arc::clone(lock);
+impl ArchiveProcessLockCache {
+    fn get(&self, key: ArchiveProcessLockKey) -> Arc<Mutex<()>> {
+        let (existing, prune) = {
+            let guard = self.locks.read();
+            // Ordinary hot-project lookups below the target need no atomic
+            // update or exclusive map lock. Above it, count hits as well as
+            // misses so a completed concurrency burst can shed idle locks
+            // even when subsequent requests reuse one existing project.
+            let prune = guard.len() >= ARCHIVE_PROCESS_LOCK_CACHE_TARGET
+                && self
+                    .saturated_lookups
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(ARCHIVE_PROCESS_LOCK_PRUNE_INTERVAL);
+            (guard.get(&key).cloned(), prune)
+        };
+        if let Some(lock) = existing {
+            if prune {
+                Self::prune_idle(&mut self.locks.write());
+            }
+            return lock;
+        }
+
+        // Recheck under exclusive ownership: a peer may have inserted the
+        // same project after our read. Clone before pruning so this caller's
+        // future acquisition already protects the selected mutex identity.
+        let mut guard = self.locks.write();
+        let lock = Arc::clone(guard.entry(key).or_default());
+        if prune {
+            Self::prune_idle(&mut guard);
+        }
+        lock
     }
-    let lock = Arc::new(Mutex::new(()));
-    guard.insert(key, Arc::clone(&lock));
-    lock
+
+    fn prune_idle(locks: &mut HashMap<ArchiveProcessLockKey, Arc<Mutex<()>>>) {
+        // The exclusive map lock prevents a new lookup from cloning an entry
+        // between this count and removal. A holder/waiter always owns an Arc;
+        // its last reference can disappear concurrently, but cannot appear
+        // from a map-only entry while this guard is retained.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        let retained_capacity = ARCHIVE_PROCESS_LOCK_CACHE_TARGET.max(locks.len());
+        if locks.capacity() > retained_capacity.saturating_mul(2) {
+            locks.shrink_to(retained_capacity);
+        }
+        // FILE_LOCK_GENERATIONS and canonical-ID caches are independent
+        // authority witnesses. Never reset them when retiring an idle mutex.
+    }
+}
+
+static ARCHIVE_LOCK_MAP: OnceLock<ArchiveProcessLockCache> = OnceLock::new();
+
+fn archive_process_lock_for_root(root: PathBuf) -> Arc<Mutex<()>> {
+    ARCHIVE_LOCK_MAP
+        .get_or_init(ArchiveProcessLockCache::default)
+        .get(root)
 }
 
 fn archive_process_lock(archive: &ProjectArchive) -> Result<Arc<Mutex<()>>> {
     Ok(archive_process_lock_for_root(
         archive_project_root_canonical_checked(archive)?,
     ))
+}
+
+#[cfg(test)]
+mod archive_process_lock_cache_tests {
+    use super::*;
+
+    fn churn(cache: &ArchiveProcessLockCache) {
+        for index in 0..(ARCHIVE_PROCESS_LOCK_CACHE_TARGET * 3) {
+            drop(cache.get(PathBuf::from(format!("archive-cache-churn-{index}"))));
+        }
+    }
+
+    #[test]
+    fn archive_process_lock_cache_reuses_idle_hot_locks_and_bounds_churn() {
+        let cache = ArchiveProcessLockCache::default();
+        let key = PathBuf::from("hot-project");
+        let first = cache.get(key.clone());
+        let previous = Arc::downgrade(&first);
+        drop(first);
+        let reused = cache.get(key);
+        assert!(Arc::ptr_eq(&previous.upgrade().unwrap(), &reused));
+        drop(reused);
+
+        churn(&cache);
+
+        assert!(previous.upgrade().is_none(), "idle locks must retire");
+        assert!(
+            cache.locks.read().len()
+                < ARCHIVE_PROCESS_LOCK_CACHE_TARGET + ARCHIVE_PROCESS_LOCK_PRUNE_INTERVAL,
+            "sequential project churn must not grow lifetime retention"
+        );
+    }
+
+    #[test]
+    fn archive_process_lock_cache_preserves_active_entries_and_reclaims_on_hits() {
+        let cache = ArchiveProcessLockCache::default();
+        let count = ARCHIVE_PROCESS_LOCK_CACHE_TARGET * 3;
+        let held = (0..count)
+            .map(|index| cache.get(PathBuf::from(format!("active-project-{index}"))))
+            .collect::<Vec<_>>();
+        for (index, original) in held.iter().enumerate() {
+            let same = cache.get(PathBuf::from(format!("active-project-{index}")));
+            assert!(Arc::ptr_eq(original, &same));
+        }
+        let retired = Arc::downgrade(&held[1]);
+        let active = Arc::clone(&held[0]);
+        drop(held);
+
+        for _ in 0..ARCHIVE_PROCESS_LOCK_PRUNE_INTERVAL {
+            let same = cache.get(PathBuf::from("active-project-0"));
+            assert!(Arc::ptr_eq(&active, &same));
+        }
+
+        assert!(retired.upgrade().is_none());
+        let locks = cache.locks.read();
+        assert_eq!(locks.len(), 1);
+        assert!(locks.capacity() <= ARCHIVE_PROCESS_LOCK_CACHE_TARGET * 2);
+    }
+
+    #[test]
+    fn archive_process_lock_cache_keeps_holders_and_waiters_on_one_mutex() {
+        let cache = ArchiveProcessLockCache::default();
+        let key = PathBuf::from("contended-project");
+        std::thread::scope(|scope| {
+            let holder = cache.get(key.clone());
+            let guard = holder.lock().unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+            let expected = Arc::clone(&holder);
+            let waiter_key = key.clone();
+            let waiter_cache = &cache;
+            let waiter = scope.spawn(move || {
+                let lock = waiter_cache.get(waiter_key);
+                assert!(Arc::ptr_eq(&expected, &lock));
+                assert!(matches!(
+                    lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                ready_tx.send(()).unwrap();
+                let guard = lock.lock().unwrap();
+                drop(guard);
+                lock
+            });
+            let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+            if ready.is_ok() {
+                churn(&cache);
+            }
+            let peer = cache.get(key.clone());
+            let same_mutex = Arc::ptr_eq(&holder, &peer);
+            let still_held = matches!(peer.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            // Release before reporting a failed rendezvous, so a delayed
+            // waiter can never keep scope teardown behind the held mutex.
+            drop(guard);
+            let joined = waiter.join();
+
+            ready.expect("waiter reached the held mutex");
+            let waiter_lock = joined.unwrap();
+            assert!(same_mutex);
+            assert!(still_held);
+            assert!(Arc::ptr_eq(&peer, &waiter_lock));
+        });
+    }
+
+    #[test]
+    fn archive_process_lock_cache_eviction_preserves_file_lock_generations() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ArchiveProcessLockCache::default();
+        let root = directory.path().to_path_buf();
+        let cached = cache.get(root.clone());
+        let retired = Arc::downgrade(&cached);
+        let path = root.join(".archive.lock");
+        let mut first = FileLock::new(path.clone());
+        first.acquire_existing_parent().unwrap();
+        let first_generation = first.acquired_generation.unwrap();
+        first.release().unwrap();
+        drop(cached);
+
+        churn(&cache);
+        assert!(retired.upgrade().is_none());
+        let replacement = cache.get(root);
+        let _guard = replacement.lock().unwrap();
+        let mut second = FileLock::new(path);
+        second.acquire_existing_parent().unwrap();
+        assert_eq!(second.acquired_generation, Some(first_generation + 1));
+        second.release().unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5526,6 +6270,8 @@ impl Drop for ActiveProjectLockGenerationGuard {
     }
 }
 
+const FILE_LOCK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Per-project advisory file lock with stale detection.
 ///
 /// Mirrors the Python `AsyncFileLock` semantics:
@@ -5560,7 +6306,7 @@ impl FileLock {
         Self {
             path,
             metadata_path,
-            timeout: Duration::from_secs(60),
+            timeout: FILE_LOCK_DEFAULT_TIMEOUT,
             stale_timeout: Duration::from_secs(180),
             max_retries: 5,
             held: false,
@@ -6003,6 +6749,10 @@ pub struct CommitQueueStats {
     pub batch_size_histogram: BTreeMap<usize, u64>,
     pub queue_size: usize,
     pub errors: usize,
+    /// Requests transferred to the durable commit repair journal by this
+    /// process. Their working-tree files remain available for reconciliation.
+    #[serde(default)]
+    pub retired_requests: usize,
 }
 
 fn record_batch_size_samples(
@@ -6322,6 +7072,92 @@ struct CoalescerCommitFields {
     git_author_email: String,
     message: String,
     rel_paths: Vec<String>,
+    retry: CoalescerRequestRetry,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CoalescerRequestRetry {
+    /// Failures attributed to this request's artifacts or captured author.
+    failures: u32,
+    /// Isolated inconclusive failures corroborated by forward Git history.
+    ambiguous_failures: u32,
+    /// Furthest observed tip since the last repository outage. A rewind or
+    /// failed lookup cannot replace it with an earlier observation.
+    last_inconclusive_head: Option<CoalescerRetryHead>,
+    /// Published history already charged to the ambiguous failure budget.
+    /// Survives outage resets so restoring an old tip cannot charge it again.
+    charged_inconclusive_head: Option<CoalescerRetryHead>,
+    /// Repository progress before the first proven request/author failure.
+    first_failure_commits: Option<u64>,
+    /// Allocated on the first chargeable failure, before any repair handoff.
+    /// Distinguishes independently admitted requests with identical metadata.
+    repair_sequence: u64,
+    /// Frozen when the budget is exhausted; journal retries must be idempotent.
+    successful_peer_at_limit: Option<bool>,
+    /// Deferred work yields to overflow even when its failure was not proven
+    /// request-specific and therefore did not consume the retirement budget.
+    yielded: bool,
+    /// A failed individual stays a singleton on later turns so it cannot
+    /// repeatedly force healthy neighbors through batch isolation. Unattempted
+    /// outage suffixes and same-author failures retain their normal batching.
+    isolate: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalescerRetryHead {
+    Unborn,
+    Published(git2::Oid),
+}
+
+impl CoalescerRetryHead {
+    /// A failed lookup supplies no evidence. Only an explicitly unborn branch
+    /// can establish the baseline before the first successful publication.
+    fn sample(repo: &Repository) -> Option<Self> {
+        match repo.head() {
+            Ok(head) => head.target().map(Self::Published),
+            Err(error) if error.code() == ErrorCode::UnbornBranch => Some(Self::Unborn),
+            Err(_) => None,
+        }
+    }
+
+    fn advances(self, previous: Self, repo: &Repository) -> bool {
+        let Self::Published(tip) = self else {
+            return false;
+        };
+        match previous {
+            Self::Unborn => repo.find_commit(tip).is_ok(),
+            Self::Published(old) if old != tip => {
+                repo.graph_descendant_of(tip, old).unwrap_or(false)
+            }
+            Self::Published(_) => false,
+        }
+    }
+}
+
+impl CoalescerRequestRetry {
+    fn exhausted(self) -> bool {
+        self.failures.saturating_add(self.ambiguous_failures) >= COALESCER_REQUEST_FAILURE_LIMIT
+    }
+}
+
+impl CoalescerCommitFields {
+    fn after_failure(&self, scope: CoalescerFailureScope) -> Self {
+        static NEXT_REPAIR_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+        let mut request = self.clone();
+        if request.retry.repair_sequence == 0 {
+            request.retry.repair_sequence = NEXT_REPAIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        }
+        match scope {
+            CoalescerFailureScope::Unclassified => request.retry.ambiguous_failures += 1,
+            CoalescerFailureScope::Author | CoalescerFailureScope::Request => {
+                request.retry.failures += 1;
+            }
+            CoalescerFailureScope::Repository => unreachable!("outages are deferred as a group"),
+        }
+        request.retry.isolate |=
+            scope != CoalescerFailureScope::Author || request.retry.exhausted();
+        request
+    }
 }
 
 struct CoalescerSpillRepo {
@@ -6331,12 +7167,16 @@ struct CoalescerSpillRepo {
     latest_enqueued_wall: DateTime<Utc>,
     dirty_all: bool,
     paths: BTreeSet<String>,
+    /// Failed partitions retain their FIFO position across worker turns.
+    /// Together they cover exactly `paths`; new paths join at the tail.
+    retry_groups: Option<VecDeque<Vec<String>>>,
     git_author_name: String,
     git_author_email: String,
     message_first_lines: VecDeque<String>,
     message_total: u64,
 }
 
+#[derive(Clone)]
 struct CoalescerSpilledWork {
     repo_root: PathBuf,
     pending_requests: u64,
@@ -6345,6 +7185,7 @@ struct CoalescerSpilledWork {
     latest_enqueued_wall: DateTime<Utc>,
     dirty_all: bool,
     paths: Vec<String>,
+    retry_groups: Option<VecDeque<Vec<String>>>,
     git_author_name: String,
     git_author_email: String,
     message_first_lines: Vec<String>,
@@ -6354,12 +7195,17 @@ struct CoalescerSpilledWork {
 struct CoalescerCommitOutcome {
     committed_requests: u64,
     committed_commits: u64,
+    failed_attempts: u64,
     failed_requests: Vec<CoalescerCommitFields>,
+    /// Repository outages retain the unresolved suffix without charging it.
+    deferred_requests: Vec<CoalescerCommitFields>,
+    repository_failure: bool,
 }
 
 struct CoalescerSpillOutcome {
     committed_requests: u64,
     committed_commits: u64,
+    failed_attempts: u64,
     failed_work: Option<CoalescerSpilledWork>,
 }
 
@@ -6440,12 +7286,15 @@ struct RepoCommitMetrics {
     commits_total: AtomicU64,
     errors_total: AtomicU64,
     retries_total: AtomicU64,
+    retired_requests_total: AtomicU64,
     commit_latency_us_sum: AtomicU64,
     commit_latency_us_count: AtomicU64,
     max_archive_lag_us: AtomicU64,
     adaptive_flush_enabled: AtomicU64,
     adaptive_flush_target_ms: AtomicU64,
     adaptive_flush_effective_ms: AtomicU64,
+    /// Longest rest the coalescer may take here to batch requests.
+    batching_rest_ms: AtomicU64,
 }
 
 impl Default for RepoCommitMetrics {
@@ -6456,13 +7305,43 @@ impl Default for RepoCommitMetrics {
             commits_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             retries_total: AtomicU64::new(0),
+            retired_requests_total: AtomicU64::new(0),
             commit_latency_us_sum: AtomicU64::new(0),
             commit_latency_us_count: AtomicU64::new(0),
             max_archive_lag_us: AtomicU64::new(0),
             adaptive_flush_enabled: AtomicU64::new(0),
             adaptive_flush_target_ms: AtomicU64::new(DEFAULT_ARCHIVE_BATCH_MS),
             adaptive_flush_effective_ms: AtomicU64::new(DEFAULT_ARCHIVE_BATCH_MS),
+            batching_rest_ms: AtomicU64::new(DEFAULT_ARCHIVE_BATCH_MS),
         }
+    }
+}
+
+impl RepoCommitMetrics {
+    /// The part of a wait that the batching rest does not explain.
+    fn overdue_us(&self, wait_us: u64) -> u64 {
+        let rest_us = self
+            .batching_rest_ms
+            .load(Ordering::Relaxed)
+            .saturating_mul(1_000);
+        wait_us.saturating_sub(rest_us)
+    }
+
+    /// Record how long a request has waited, now that its commit is done.
+    fn record_commit_wait(&self, enqueued_at: Instant) {
+        let latency_us = u64::try_from(enqueued_at.elapsed().as_micros().min(u128::from(u64::MAX)))
+            .unwrap_or(u64::MAX);
+        let metrics = mcp_agent_mail_core::global_metrics();
+        metrics.storage.commit_queue_latency_us.record(latency_us);
+        metrics
+            .storage
+            .commit_queue_overdue_us
+            .record(self.overdue_us(latency_us));
+        self.max_archive_lag_us
+            .fetch_max(latency_us, Ordering::Relaxed);
+        self.commit_latency_us_sum
+            .fetch_add(latency_us, Ordering::Relaxed);
+        self.commit_latency_us_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -6491,6 +7370,8 @@ pub struct RepoCommitStats {
     pub commits_total: u64,
     pub errors_total: u64,
     pub retries_total: u64,
+    #[serde(default)]
+    pub retired_requests_total: u64,
     pub avg_commit_latency_us: u64,
     pub max_archive_lag_us: u64,
     pub adaptive_flush_enabled: bool,
@@ -6516,8 +7397,9 @@ pub struct CommitCoalescer {
     work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// Signal workers to shut down.
     shutdown: Arc<AtomicBool>,
-    /// Force workers to drain immediately, bypassing the time-based batch window.
-    force_flush: Arc<AtomicBool>,
+    /// Concurrent flush callers bypass the time-based batch window until the
+    /// last caller exits, including on timeout or unwind.
+    active_flushes: Arc<AtomicUsize>,
     /// Global stats (backward-compatible aggregate view).
     stats: Arc<Mutex<CommitQueueStats>>,
     pending_requests: Arc<AtomicU64>,
@@ -6525,6 +7407,44 @@ pub struct CommitCoalescer {
     _batch_sizes: Arc<Mutex<VecDeque<usize>>>,
     /// Number of worker threads spawned.
     worker_count: usize,
+}
+
+/// Result of observing both ordinary commits and recovery publication debt.
+/// Only `Drained` confirms no active work or recorded retired failures remain.
+/// Stop producers first when a final persistence boundary is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncCommitFlushStatus {
+    Drained,
+    Failed {
+        retired_requests: usize,
+    },
+    /// Every remaining recovery root was observed without a Git repository.
+    /// The observations can race repository creation; all debt is retained.
+    Deferred {
+        recovery_roots: usize,
+        retired_requests: usize,
+    },
+    /// Unknown control snapshots remain `None`, never successful completion.
+    TimedOut {
+        pending_requests: u64,
+        recovery_roots: Option<usize>,
+        retired_requests: Option<usize>,
+    },
+}
+
+struct CoalescerFlushGuard<'a>(&'a AtomicUsize);
+
+impl<'a> CoalescerFlushGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
+
+impl Drop for CoalescerFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // Coalescer defaults. Queue and worker limits still come from `Config`.
@@ -6550,9 +7470,14 @@ pub const COMMIT_COALESCER_SOFT_CAP: u64 = 8_192;
 const COALESCER_SPILL_PATH_CAP: usize = 4_096;
 const COALESCER_SPILL_MESSAGE_CAP: usize = 32;
 const COALESCER_SPILL_MESSAGE_LINE_MAX_CHARS: usize = 120;
+/// Bound failure isolation, including the first aggregate attempt, per turn.
+const COALESCER_SPILL_ATTEMPTS_PER_TURN: usize = 8;
 const COALESCER_RETRY_BACKOFF_BASE_MS: u64 = 250;
 const COALESCER_RETRY_BACKOFF_MAX_MS: u64 = 30_000;
 const COALESCER_RETRY_BACKOFF_EXP_CAP: u64 = 7;
+/// Maximum chargeable failures before handing a request to the repair journal.
+/// Outages and inconclusive passes with no peer progress spend no attempts.
+const COALESCER_REQUEST_FAILURE_LIMIT: u32 = 8;
 
 #[inline]
 fn clamp_coalescer_flush_interval(interval: Duration) -> Duration {
@@ -6621,6 +7546,9 @@ struct CoalescerAdaptiveFlushDecision {
     enabled: bool,
     target_interval: Duration,
     effective_interval: Duration,
+    /// The longest effective interval this configuration allows. Adaptive
+    /// flushing shortens the current one as requests arrive.
+    longest_interval: Duration,
 }
 
 #[inline]
@@ -6690,6 +7618,11 @@ fn coalescer_adaptive_flush_decision(
         } else {
             static_interval
         },
+        longest_interval: if adaptive_enabled {
+            max_interval
+        } else {
+            static_interval
+        },
     }
 }
 
@@ -6703,6 +7636,10 @@ fn record_coalescer_adaptive_decision(rq: &RepoQueue, decision: CoalescerAdaptiv
     );
     rq.metrics.adaptive_flush_effective_ms.store(
         duration_millis_u64(decision.effective_interval),
+        Ordering::Relaxed,
+    );
+    rq.metrics.batching_rest_ms.store(
+        duration_millis_u64(decision.longest_interval),
         Ordering::Relaxed,
     );
 }
@@ -6774,6 +7711,26 @@ fn coalescer_worker_count() -> usize {
         .clamp(2, max_workers)
 }
 
+/// Keep partially constructed pools out of archive publication. The caller can
+/// hold the publication fence while initializing this lazy pool. If a later
+/// spawn fails, rollback must join workers without waiting for that fence.
+fn coalescer_wait_for_startup(
+    ready: &AtomicBool,
+    shutdown: &AtomicBool,
+    work_cv: &(Mutex<u64>, std::sync::Condvar),
+) -> bool {
+    let (lock, wake) = work_cv;
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !ready.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+        guard = wake
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    !shutdown.load(Ordering::Acquire)
+}
+
 struct CoalescerStartup {
     handles: Vec<std::thread::JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
@@ -6813,7 +7770,8 @@ impl CommitCoalescer {
             Arc::new(Mutex::new(HashMap::new()));
         let work_cv = Arc::new((Mutex::new(0_u64), std::sync::Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let force_flush = Arc::new(AtomicBool::new(false));
+        let startup_ready = Arc::new(AtomicBool::new(false));
+        let active_flushes = Arc::new(AtomicUsize::new(0));
 
         let worker_count = coalescer_worker_count();
         let mut startup = CoalescerStartup {
@@ -6827,7 +7785,8 @@ impl CommitCoalescer {
             let w_repos = Arc::clone(&repos);
             let w_cv = Arc::clone(&work_cv);
             let w_shutdown = Arc::clone(&shutdown);
-            let w_force_flush = Arc::clone(&force_flush);
+            let w_ready = Arc::clone(&startup_ready);
+            let w_active_flushes = Arc::clone(&active_flushes);
             let w_stats = Arc::clone(&stats);
             let w_sizes = Arc::clone(&batch_sizes);
             let w_pending = Arc::clone(&pending_requests);
@@ -6840,11 +7799,14 @@ impl CommitCoalescer {
                     // lifetime. The guard's Drop decrements even on panic unwind,
                     // so a dead worker is detectable via `alive < expected`.
                     let _alive = CoalescerAliveGuard::new(&COMMIT_COALESCER_WORKERS_ALIVE);
+                    if !coalescer_wait_for_startup(&w_ready, &w_shutdown, &w_cv) {
+                        return;
+                    }
                     coalescer_pool_worker(
                         w_repos,
                         w_cv,
                         w_shutdown,
-                        w_force_flush,
+                        w_active_flushes,
                         w_stats,
                         w_sizes,
                         w_pending,
@@ -6877,12 +7839,20 @@ impl CommitCoalescer {
             repos,
             work_cv,
             shutdown,
-            force_flush,
+            active_flushes,
             stats,
             pending_requests,
             _batch_sizes: batch_sizes,
             worker_count,
         };
+        {
+            let (lock, wake) = &*startup.work_cv;
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            startup_ready.store(true, Ordering::Release);
+            wake.notify_all();
+        }
         startup.committed = true;
         coalescer
     }
@@ -6926,6 +7896,7 @@ impl CommitCoalescer {
             latest_enqueued_wall: fields.enqueued_wall,
             dirty_all: false,
             paths: BTreeSet::new(),
+            retry_groups: None,
             git_author_name: fields.git_author_name.clone(),
             git_author_email: fields.git_author_email.clone(),
             message_first_lines: VecDeque::new(),
@@ -6953,14 +7924,55 @@ impl CommitCoalescer {
         }
 
         if !entry.dirty_all {
-            for p in fields.rel_paths {
-                entry.paths.insert(p);
+            let mut new_retry_paths = Vec::new();
+            for path in fields.rel_paths {
+                if entry.retry_groups.is_some() {
+                    if entry.paths.insert(path.clone()) {
+                        new_retry_paths.push(path);
+                    }
+                } else {
+                    entry.paths.insert(path);
+                }
                 if entry.paths.len() > COALESCER_SPILL_PATH_CAP {
                     entry.dirty_all = true;
                     entry.paths.clear();
+                    entry.retry_groups = None;
                     break;
                 }
             }
+            if let Some(groups) = entry.retry_groups.as_mut()
+                && !new_retry_paths.is_empty()
+            {
+                groups.push_back(new_retry_paths);
+            }
+        }
+    }
+
+    /// Keep newly accepted requests behind any existing overflow. A worker
+    /// drains the spill after fresh regular work, so filling freshly freed
+    /// queue slots would let continuous arrivals starve older spilled paths
+    /// indefinitely. Serialize producer admission in the same
+    /// queue -> spill order used by depth repair and lag sampling.
+    fn enqueue_to_repo(rq: &RepoQueue, fields: CoalescerCommitFields, queue_cap: usize) {
+        let mut queue = rq
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let spill_pending = rq
+            .spill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inner
+            .as_ref()
+            .is_some_and(|spill| spill.pending_requests > 0);
+        if queue.len() < queue_cap && !spill_pending {
+            queue.push_back(fields);
+            rq.depth.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Keep producer admission serialized until the request is in the
+            // spill. The worker may already have claimed its previous contents;
+            // its per-repository processing guard still orders that older work.
+            Self::spill_to_repo(rq, fields);
         }
     }
 
@@ -7006,6 +8018,7 @@ impl CommitCoalescer {
             git_author_email: config.git_author_email.clone(),
             message,
             rel_paths,
+            retry: CoalescerRequestRetry::default(),
         };
 
         let pending = self
@@ -7032,26 +8045,7 @@ impl CommitCoalescer {
             metrics.storage.commit_over_80_since_us.set(0);
         }
 
-        // Try to push into the per-repo queue; spill if full.
-        let repo_queue_cap = config.coalescer_queue_cap;
-        let queue_depth = rq.depth.load(Ordering::Relaxed);
-        if queue_depth < repo_queue_cap as u64 {
-            let mut q = rq
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Re-check under lock
-            if q.len() < repo_queue_cap {
-                q.push_back(fields);
-                rq.depth.fetch_add(1, Ordering::Relaxed);
-                drop(q);
-            } else {
-                drop(q);
-                Self::spill_to_repo(&rq, fields);
-            }
-        } else {
-            Self::spill_to_repo(&rq, fields);
-        }
+        Self::enqueue_to_repo(&rq, fields, config.coalescer_queue_cap);
 
         // Wake a worker
         let (lock, cvar) = &*self.work_cv;
@@ -7064,58 +8058,55 @@ impl CommitCoalescer {
         cvar.notify_one();
     }
 
-    /// Block until all pending commits are flushed to git.
+    /// Block until this coalescer's active commit attempts drain or 30 seconds
+    /// elapse. Global recovery publication belongs to `flush_async_commits`.
     ///
-    /// Use this in tests or during graceful shutdown to ensure all queued
-    /// commits are persisted before proceeding.
+    /// Parked requests are reported separately. Their repair records survive
+    /// restart in the repository's Git directory.
     pub fn flush_sync(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        self.force_flush.store(true, Ordering::Release);
-
-        loop {
-            // Wake all workers
-            {
-                let (lock, cvar) = &*self.work_cv;
-                let mut wake_tokens = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *wake_tokens = wake_tokens
-                    .saturating_add(self.worker_count as u64)
-                    .min(self.worker_count as u64);
-                cvar.notify_all();
-            }
-
-            // Check if all repos are empty and not being processed
-            let all_empty = {
-                if self.pending_requests.load(Ordering::Relaxed) > 0 {
-                    false
-                } else {
-                    let repos = self
-                        .repos
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    repos.values().all(|rq| {
-                        rq.depth.load(Ordering::Relaxed) == 0
-                            && !rq.processing.load(Ordering::Relaxed)
-                    })
-                }
-            };
-
-            if all_empty {
-                break;
-            }
-            if Instant::now() >= deadline {
-                tracing::warn!("flush_sync timed out after 30s; some commits may still be pending");
-                break;
-            }
-
-            std::thread::sleep(Duration::from_millis(5));
+        let status =
+            wait_for_commit_flush(Some(self), Instant::now(), Duration::from_secs(30), false);
+        if status != AsyncCommitFlushStatus::Drained {
+            tracing::warn!(?status, "commit coalescer flush incomplete");
         }
-
-        self.force_flush.store(false, Ordering::Release);
     }
 
-    /// Current number of archive requests enqueued but not yet committed to git.
+    fn wake_for_flush(&self) {
+        let (lock, wake) = &*self.work_cv;
+        match lock.try_lock() {
+            Ok(mut tokens) => *tokens = self.worker_count as u64,
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                *error.into_inner() = self.worker_count as u64;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        wake.notify_all();
+    }
+
+    fn try_flush_state(&self) -> Option<(bool, usize)> {
+        let repos = match self.repos.try_lock() {
+            Ok(repos) => repos,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let drained = self.pending_requests.load(Ordering::Acquire) == 0
+            && repos.values().all(|queue| {
+                queue.depth.load(Ordering::Acquire) == 0
+                    && !queue.processing.load(Ordering::Acquire)
+            });
+        drop(repos);
+        let stats = match self.stats.try_lock() {
+            Ok(stats) => stats,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((drained, stats.retired_requests))
+    }
+
+    /// Current number of archive requests awaiting an active commit attempt.
+    /// Requests parked for operator reconciliation are counted separately in
+    /// `stats().retired_requests`; draining this counter alone does not prove
+    /// that every accepted request reached Git.
     #[must_use]
     pub fn pending_requests(&self) -> u64 {
         self.pending_requests.load(Ordering::Relaxed)
@@ -7238,6 +8229,10 @@ impl CommitCoalescer {
                         commits_total: rq.metrics.commits_total.load(Ordering::Relaxed),
                         errors_total: rq.metrics.errors_total.load(Ordering::Relaxed),
                         retries_total: rq.metrics.retries_total.load(Ordering::Relaxed),
+                        retired_requests_total: rq
+                            .metrics
+                            .retired_requests_total
+                            .load(Ordering::Relaxed),
                         avg_commit_latency_us: avg,
                         max_archive_lag_us: rq.metrics.max_archive_lag_us.load(Ordering::Relaxed),
                         adaptive_flush_enabled: rq
@@ -7305,8 +8300,7 @@ fn coalescer_repo_readiness(
         return CoalescerRepoReadiness::Ready;
     }
 
-    let mut earliest: Option<Instant> = None;
-    {
+    let mut earliest = {
         let q = rq
             .queue
             .lock()
@@ -7314,10 +8308,10 @@ fn coalescer_repo_readiness(
         if q.len() >= max_batch_size {
             return CoalescerRepoReadiness::Ready;
         }
-        if let Some(front) = q.front() {
-            earliest = Some(front.enqueued_at);
-        }
-    }
+        // Retries yield to fresh requests, so enqueue age is no longer
+        // monotonic within the queue. Preserve the oldest flush deadline.
+        q.iter().map(|request| request.enqueued_at).min()
+    };
 
     {
         let spill = rq
@@ -7417,7 +8411,7 @@ fn coalescer_pool_worker(
     repos: Arc<Mutex<HashMap<PathBuf, Arc<RepoQueue>>>>,
     work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
     shutdown: Arc<AtomicBool>,
-    force_flush: Arc<AtomicBool>,
+    active_flushes: Arc<AtomicUsize>,
     stats: Arc<Mutex<CommitQueueStats>>,
     batch_sizes: Arc<Mutex<VecDeque<usize>>>,
     pending_requests: Arc<AtomicU64>,
@@ -7427,6 +8421,8 @@ fn coalescer_pool_worker(
     // Reduce idle wakeups while keeping periodic safety probes in case a
     // notification is lost under extreme contention.
     let idle_wait = flush_interval.max(Duration::from_secs(1));
+    // The last recovery publication that left something to retry.
+    let mut unfinished_recovery: Option<Instant> = None;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
@@ -7463,7 +8459,16 @@ fn coalescer_pool_worker(
         // DB receipt/contact mutations have no dependency on the storage
         // crate. Their durable files enter Git here, including when no new
         // message arrives to wake the archive queue (GH#404).
-        publish_pending_recovery_state();
+        // A busy receipt writer must not consume the global archive fence or
+        // turn an ordinary commit backlog into a tight recovery retry loop.
+        // An idle worker also revisits retained debt on its timed wake above.
+        let retry_delay = recovery_retry_delay(
+            RECOVERY_PUBLICATION_FAILURES.load(Ordering::Relaxed),
+            active_flushes.load(Ordering::Acquire) > 0,
+        );
+        if unfinished_recovery.is_none_or(|last| last.elapsed() >= retry_delay) {
+            unfinished_recovery = publish_pending_recovery_state().then(Instant::now);
+        }
 
         // Phase 2: Pick a repo via LRS (least-recently-serviced) scheduling
         loop {
@@ -7476,7 +8481,7 @@ fn coalescer_pool_worker(
                 .system
                 .disk_pressure_level
                 .load();
-            let force_now = force_flush.load(Ordering::Acquire);
+            let force_now = active_flushes.load(Ordering::Acquire) > 0;
             let mut next_due: Option<Duration> = None;
             let chosen: Option<(PathBuf, Arc<RepoQueue>)> = {
                 let repos_guard = repos
@@ -7600,6 +8605,8 @@ fn self_process_repo(
     work_cv: &Arc<(Mutex<u64>, std::sync::Condvar)>,
 ) -> bool {
     let mut had_failure = false;
+    let mut retained_failure = false;
+    let mut repository_failure = false;
 
     // RAII guard to ensure processing flag is cleared even on panic
     struct ProcessingGuard<'a> {
@@ -7644,7 +8651,7 @@ fn self_process_repo(
 
     // Phase 3: Drain queue + spill for this repo
     let mut batch: Vec<CoalescerCommitFields> = Vec::new();
-    let queue_is_empty = {
+    let spill_is_ready = {
         let mut q = rq
             .queue
             .lock()
@@ -7676,12 +8683,16 @@ fn self_process_repo(
             );
             coalescer_depth_decrement(&rq.depth, batch.len() as u64);
         }
-        q.is_empty()
+        // Failed requests yield to fresh work, including overflow. Otherwise
+        // a queue full of retries can keep the spill waiting forever without
+        // giving this repository a chance to demonstrate commit progress.
+        q.iter()
+            .all(|request| request.retry.failures > 0 || request.retry.yielded)
     };
 
-    // Drain spill ONLY if the main queue is completely empty to preserve FIFO order.
-    // If the queue still has items, we'll get to the spill on a future iteration.
-    let spilled_work = if queue_is_empty {
+    // Fresh queue entries retain FIFO priority. Previously failed entries may
+    // not block overflow; the current batch still runs before the spill.
+    let spilled_work = if spill_is_ready {
         coalescer_drain_repo_spill(rq, repo_root)
     } else {
         None
@@ -7735,9 +8746,12 @@ fn self_process_repo(
             .drain(..chunk_size)
             .collect::<Vec<_>>();
         panic_guard.inflight_batch = Some(chunk);
-        if let Some(chunk) = panic_guard.inflight_batch.as_ref() {
+        if let Some(chunk) = panic_guard.inflight_batch.as_mut() {
+            let commits_before = rq.metrics.commits_total.load(Ordering::Relaxed);
             let outcome = coalescer_commit_batch(repo_root, chunk, stats, batch_sizes);
             let failed_requests = outcome.failed_requests;
+            let deferred_requests = outcome.deferred_requests;
+            repository_failure |= outcome.repository_failure;
 
             let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             let metrics = mcp_agent_mail_core::global_metrics();
@@ -7755,44 +8769,47 @@ fn self_process_repo(
                     .commits_total
                     .fetch_add(outcome.committed_commits, Ordering::Relaxed);
             }
-            if !failed_requests.is_empty() {
-                rq.metrics.errors_total.fetch_add(
-                    u64::try_from(failed_requests.len()).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
+            if outcome.failed_attempts > 0 {
+                // Count attempted failures, not the unattempted suffix of a
+                // batch deferred because its repository became unavailable.
+                rq.metrics
+                    .errors_total
+                    .fetch_add(outcome.failed_attempts, Ordering::Relaxed);
             }
 
             if outcome.committed_requests == chunk_len {
-                for req in chunk {
-                    let latency_us = u64::try_from(
-                        req.enqueued_at
-                            .elapsed()
-                            .as_micros()
-                            .min(u128::from(u64::MAX)),
-                    )
-                    .unwrap_or(u64::MAX);
-                    metrics.storage.commit_queue_latency_us.record(latency_us);
-                    rq.metrics
-                        .max_archive_lag_us
-                        .fetch_max(latency_us, Ordering::Relaxed);
-                    rq.metrics
-                        .commit_latency_us_sum
-                        .fetch_add(latency_us, Ordering::Relaxed);
-                    rq.metrics
-                        .commit_latency_us_count
-                        .fetch_add(1, Ordering::Relaxed);
+                for req in chunk.iter() {
+                    rq.metrics.record_commit_wait(req.enqueued_at);
                 }
             }
 
             if outcome.committed_requests > 0 {
                 rq.note_commit_progress();
                 coalescer_update_pending(pending_requests, outcome.committed_requests);
-                coalescer_note_commit_success(rq);
             }
-            if !failed_requests.is_empty() {
+            // Git outcomes now own the unresolved requests. Before doing any
+            // journal I/O, remove successful members from panic restoration
+            // and retain the updated attempt counts in the guard itself.
+            *chunk = failed_requests;
+            let mut needs_backoff = !deferred_requests.is_empty();
+            if needs_backoff {
                 had_failure = true;
+                coalescer_defer_requests(rq, deferred_requests);
+            }
+            if !chunk.is_empty() {
+                had_failure = true;
+                needs_backoff |= coalescer_retry_failed_requests(
+                    repo_root,
+                    rq,
+                    chunk,
+                    commits_before,
+                    pending_requests,
+                    stats,
+                );
+            }
+            if needs_backoff {
+                retained_failure = true;
                 coalescer_note_commit_failure(rq);
-                coalescer_requeue_requests(rq, failed_requests);
             }
         }
         panic_guard.inflight_batch = None;
@@ -7811,21 +8828,40 @@ fn self_process_repo(
         );
     }
 
+    if repository_failure {
+        if let Some(work) = panic_guard.pending_spilled.as_ref() {
+            // The spill was claimed before the queue discovered the outage.
+            // Restore it without another doomed Git attempt or backoff, and
+            // keep panic ownership until that transfer has completed.
+            coalescer_restore_spilled_work(rq, work.clone());
+        }
+        panic_guard.pending_spilled = None;
+    }
     if let Some(work) = panic_guard.pending_spilled.take() {
         panic_guard.inflight_spilled = Some(work);
     }
     if let Some(work) = panic_guard.inflight_spilled.as_ref() {
         let outcome = coalescer_commit_spilled_work(work, stats, batch_sizes);
         if let Some(failed_work) = outcome.failed_work {
-            had_failure = true;
-            rq.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-            coalescer_note_commit_failure(rq);
+            retained_failure = true;
+            if outcome.failed_attempts > 0 {
+                had_failure = true;
+                rq.metrics
+                    .errors_total
+                    .fetch_add(outcome.failed_attempts, Ordering::Relaxed);
+                coalescer_note_commit_failure(rq);
+            }
+            // Exhausting a bounded turn with only successful partitions is
+            // continuation, not a new failure. Preserve existing retry state,
+            // but do not install another backoff before attempting the rest.
             coalescer_restore_spilled_work(rq, failed_work);
         }
 
         let metrics = mcp_agent_mail_core::global_metrics();
-        if outcome.committed_requests > 0 {
+        if outcome.committed_commits > 0 || outcome.committed_requests > 0 {
             rq.note_commit_progress();
+        }
+        if outcome.committed_requests > 0 {
             metrics
                 .storage
                 .commit_drained_total
@@ -7834,26 +8870,8 @@ fn self_process_repo(
                 .drained_total
                 .fetch_add(outcome.committed_requests, Ordering::Relaxed);
 
-            let latency_us = u64::try_from(
-                work.earliest_enqueued_at
-                    .elapsed()
-                    .as_micros()
-                    .min(u128::from(u64::MAX)),
-            )
-            .unwrap_or(u64::MAX);
-            metrics.storage.commit_queue_latency_us.record(latency_us);
-            rq.metrics
-                .max_archive_lag_us
-                .fetch_max(latency_us, Ordering::Relaxed);
-            rq.metrics
-                .commit_latency_us_sum
-                .fetch_add(latency_us, Ordering::Relaxed);
-            rq.metrics
-                .commit_latency_us_count
-                .fetch_add(1, Ordering::Relaxed);
-
+            rq.metrics.record_commit_wait(work.earliest_enqueued_at);
             coalescer_update_pending(pending_requests, outcome.committed_requests);
-            coalescer_note_commit_success(rq);
         }
         if outcome.committed_commits > 0 {
             rq.metrics
@@ -7861,6 +8879,16 @@ fn self_process_repo(
                 .fetch_add(outcome.committed_commits, Ordering::Relaxed);
         }
         panic_guard.inflight_spilled = None;
+    }
+
+    // Success in one ownership lane does not resolve another lane's retained
+    // failure. In particular, a healthy spill must not erase the queue's retry
+    // deadline or keep a persistent failure at its first backoff under load.
+    // Reset only after a non-empty pass leaves no attempted failures to retry,
+    // while this worker still owns the repository. Retirements remain visible
+    // in their own counters; an empty defensive pass proves no recovery.
+    if !retained_failure && drained_count > 0 {
+        coalescer_note_commit_success(rq);
     }
 
     had_failure
@@ -7961,6 +8989,7 @@ fn coalescer_drain_repo_spill(rq: &RepoQueue, repo_root: &Path) -> Option<Coales
         latest_enqueued_wall: repo.latest_enqueued_wall,
         dirty_all: repo.dirty_all,
         paths: repo.paths.into_iter().collect(),
+        retry_groups: repo.retry_groups,
         git_author_name: repo.git_author_name,
         git_author_email: repo.git_author_email,
         message_first_lines: repo.message_first_lines.into_iter().collect(),
@@ -7983,6 +9012,220 @@ fn coalescer_requeue_requests(rq: &RepoQueue, failed_requests: Vec<CoalescerComm
     rq.depth.fetch_add(requeued, Ordering::Relaxed);
 }
 
+/// Restore unresolved work with its original age and current retry state.
+/// Yield to waiting requests and overflow on the next worker turn.
+fn coalescer_defer_requests(rq: &RepoQueue, deferred_requests: Vec<CoalescerCommitFields>) {
+    if deferred_requests.is_empty() {
+        return;
+    }
+    let requeued = u64::try_from(deferred_requests.len()).unwrap_or(u64::MAX);
+    let mut queue = rq
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for mut request in deferred_requests {
+        request.retry.yielded = true;
+        queue.push_back(request);
+    }
+    rq.depth.fetch_add(requeued, Ordering::Relaxed);
+}
+
+const COMMIT_REPAIR_DIR: &str = "agent-mail-commit-repair";
+
+/// A bounded observation of the archive's private repair directory. These
+/// files can outlive both the process and a successful manual reconciliation.
+/// Their presence alone says nothing about the current contents of Git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommitRepairInventory {
+    /// Regular files with final record names. A lower bound if incomplete.
+    pub record_files: u64,
+    pub complete: bool,
+}
+
+impl CommitRepairInventory {
+    #[must_use]
+    pub fn warning_detail(self) -> Option<String> {
+        if self.complete && self.record_files == 0 {
+            return None;
+        }
+        let count = if self.complete {
+            self.record_files.to_string()
+        } else {
+            format!("at least {} (inventory incomplete)", self.record_files)
+        };
+        Some(format!(
+            "Retained Git commit repair files: {count}. From the affected archive, use \
+             git rev-parse --git-path agent-mail-commit-repair and compare the listed \
+             artifacts with Git and the database."
+        ))
+    }
+}
+
+const REPAIR_INVENTORY_LIMIT: usize = 64;
+
+/// Sample names only. Never initialize a repository, read private record
+/// contents, follow a repair symlink, or wait on the commit worker's locks.
+#[must_use]
+pub fn commit_repair_inventory(root: &Path) -> CommitRepairInventory {
+    use cap_fs_ext::DirExt as _;
+    use cap_std::fs::Dir;
+
+    let mut sample = CommitRepairInventory {
+        record_files: 0,
+        complete: false,
+    };
+    let open = || -> std::io::Result<Dir> {
+        let archive = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let kind = archive.symlink_metadata(".git")?.file_type();
+        let git = if kind.is_file() {
+            // Linked archives use a regular gitfile. Resolve it as the
+            // publisher does, without searching an enclosing repository.
+            let repo = Repository::open(root).map_err(std::io::Error::other)?;
+            Dir::open_ambient_dir(repo.path(), cap_std::ambient_authority())?
+        } else if kind.is_dir() {
+            archive.open_dir_nofollow(".git")?
+        } else {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        };
+        git.open_dir_nofollow(COMMIT_REPAIR_DIR)
+    };
+    let directory = match open() {
+        Ok(directory) => directory,
+        Err(error) => {
+            sample.complete = error.kind() == std::io::ErrorKind::NotFound;
+            return sample;
+        }
+    };
+    let Ok(entries) = directory.entries() else {
+        return sample;
+    };
+    sample.complete = true;
+    for (index, entry) in entries.enumerate() {
+        if index >= REPAIR_INVENTORY_LIMIT {
+            sample.complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            sample.complete = false;
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            sample.complete = false;
+            continue;
+        };
+        let staged = name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".pending"));
+        let id = staged
+            .unwrap_or(name)
+            .strip_suffix(".json")
+            .unwrap_or_default();
+        if id.len() != 64
+            || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            sample.complete = false;
+        } else if staged.is_none() {
+            sample.record_files += 1;
+        }
+    }
+    sample
+}
+
+/// Publish repair evidence under the actual Git directory, outside the working
+/// tree. Paths are data for reconciliation; this writer never follows them.
+fn record_coalescer_repair(repo_root: &Path, request: &CoalescerCommitFields) -> Result<()> {
+    use mcp_agent_mail_core::journal_io::JournalDirectory;
+
+    let repo = Repository::open(repo_root)?;
+    let directory = JournalDirectory::open(repo.path(), COMMIT_REPAIR_DIR, true)?;
+    let identity = serde_json::to_vec(&(
+        "agent-mail/commit-repair/v1",
+        std::process::id(),
+        request.retry.repair_sequence,
+        request.enqueued_wall,
+        &request.git_author_name,
+        &request.git_author_email,
+        &request.message,
+        &request.rel_paths,
+    ))?;
+    let id = hex::encode(Sha256::digest(identity));
+    let name = format!("{id}.json");
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "request_id": id,
+        "enqueued_at": request.enqueued_wall,
+        "rel_paths": &request.rel_paths,
+        "request_or_author_failures": request.retry.failures,
+        "unclassified_failures": request.retry.ambiguous_failures,
+        "repo_commits_before_first_proven_failure": request.retry.first_failure_commits,
+        "successful_peer_group_in_final_batch": request.retry.successful_peer_at_limit,
+    }))?;
+    bytes.push(b'\n');
+    directory.publish_immutable(&name, &bytes)?;
+    Ok(())
+}
+
+/// Release active debt only after the repair record is durable. Disk I/O runs
+/// outside the admission mutex. Failed handoffs yield and retry on repo backoff.
+fn coalescer_retry_failed_requests(
+    repo_root: &Path,
+    rq: &RepoQueue,
+    failed_requests: &mut Vec<CoalescerCommitFields>,
+    commits_before: u64,
+    pending: &Arc<AtomicU64>,
+    stats: &Mutex<CommitQueueStats>,
+) -> bool {
+    failed_requests.retain_mut(|request| {
+        if request.retry.failures > 0 {
+            request
+                .retry
+                .first_failure_commits
+                .get_or_insert(commits_before);
+        }
+        if !request.retry.exhausted() {
+            return true;
+        }
+        request
+            .retry
+            .successful_peer_at_limit
+            .get_or_insert_with(|| {
+                rq.metrics.commits_total.load(Ordering::Relaxed) > commits_before
+            });
+        if let Err(error) = record_coalescer_repair(repo_root, request) {
+            tracing::warn!(
+                repo = %repo_root.display(),
+                %error,
+                "[commit-coalescer] repair record unavailable; retaining exhausted request"
+            );
+            return true;
+        }
+
+        tracing::error!(
+            repo = %repo_root.display(),
+            paths = request.rel_paths.len(),
+            "[commit-coalescer] parked exhausted commit request for archive repair"
+        );
+        rq.metrics
+            .retired_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        mcp_agent_mail_core::global_metrics()
+            .storage
+            .commit_retired_requests_total
+            .inc();
+        coalescer_update_pending(pending, 1);
+        let mut stats = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.retired_requests = stats.retired_requests.saturating_add(1);
+        false
+    });
+    let retained = !failed_requests.is_empty();
+    coalescer_defer_requests(rq, std::mem::take(failed_requests));
+    retained
+}
+
 fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
     if work.pending_requests == 0 {
         return;
@@ -7999,6 +9242,7 @@ fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
         latest_enqueued_wall: work.latest_enqueued_wall,
         dirty_all: false,
         paths: BTreeSet::new(),
+        retry_groups: None,
         git_author_name: work.git_author_name.clone(),
         git_author_email: work.git_author_email.clone(),
         message_first_lines: VecDeque::new(),
@@ -8017,8 +9261,9 @@ fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
         repo.latest_enqueued_wall = work.latest_enqueued_wall;
     }
 
-    repo.git_author_name = work.git_author_name;
-    repo.git_author_email = work.git_author_email;
+    // A vacant spill was initialized with the claimed work's author above.
+    // An occupied spill contains newer admissions, whose author may repair an
+    // earlier invalid configuration. Restoration must not overwrite it.
 
     for line in work.message_first_lines {
         if repo.message_first_lines.len() >= COALESCER_SPILL_MESSAGE_CAP {
@@ -8030,37 +9275,85 @@ fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
     if repo.dirty_all || work.dirty_all {
         repo.dirty_all = true;
         repo.paths.clear();
+        repo.retry_groups = None;
     } else {
         for path in work.paths {
             repo.paths.insert(path);
             if repo.paths.len() > COALESCER_SPILL_PATH_CAP {
                 repo.dirty_all = true;
                 repo.paths.clear();
+                repo.retry_groups = None;
                 break;
             }
+        }
+        if !repo.dirty_all {
+            // Work accepted while this spill was owned by a worker may name a
+            // path that worker already committed. Keep the new path debt and
+            // the older partitions' split/rotation progress independently.
+            repo.retry_groups = coalescer_merge_spill_retry_groups(
+                &repo.paths,
+                work.retry_groups,
+                repo.retry_groups.take(),
+            );
         }
     }
 
     rq.depth.fetch_add(work.pending_requests, Ordering::Relaxed);
 }
 
+/// Preserve partition progress without duplicating paths or losing new writes.
+/// A path already pending is published from its current working-tree contents;
+/// a new write to an already completed path is added as fresh debt.
+fn coalescer_merge_spill_retry_groups(
+    paths: &BTreeSet<String>,
+    older: Option<VecDeque<Vec<String>>>,
+    newer: Option<VecDeque<Vec<String>>>,
+) -> Option<VecDeque<Vec<String>>> {
+    if older.is_none() && newer.is_none() {
+        return None;
+    }
+    let mut remaining: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    let mut groups = VecDeque::new();
+    for mut group in older.into_iter().chain(newer).flatten() {
+        group.retain(|path| remaining.remove(path.as_str()));
+        if !group.is_empty() {
+            groups.push_back(group);
+        }
+    }
+    if !remaining.is_empty() {
+        groups.push_back(remaining.into_iter().map(str::to_string).collect());
+    }
+    Some(groups)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static COALESCER_DEPTH_BEFORE_STORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Recompute and store the true per-repo queue depth.
 fn coalescer_reconcile_repo_depth(rq: &RepoQueue) -> u64 {
-    let queue_depth = {
-        let queue = rq
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        u64::try_from(queue.len()).unwrap_or(u64::MAX)
-    };
-    let spill_depth = {
-        let spill = rq
-            .spill
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        spill.inner.as_ref().map_or(0, |repo| repo.pending_requests)
-    };
+    // Match the lag reader's queue -> spill order. Producers publish the entry
+    // and increment depth under the corresponding lock. Keep both guards
+    // through the store so a stale zero cannot hide accepted work from workers.
+    let queue = rq
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let spill = rq
+        .spill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let queue_depth = u64::try_from(queue.len()).unwrap_or(u64::MAX);
+    let spill_depth = spill.inner.as_ref().map_or(0, |repo| repo.pending_requests);
     let actual = queue_depth.saturating_add(spill_depth);
+    #[cfg(test)]
+    COALESCER_DEPTH_BEFORE_STORE.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
     rq.depth.store(actual, Ordering::Relaxed);
     actual
 }
@@ -8093,6 +9386,263 @@ fn coalescer_batch_commit_message(requests: &[CoalescerCommitFields]) -> String 
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoalescerFailureScope {
+    Repository,
+    Author,
+    Request,
+    Unclassified,
+}
+
+/// Unclassified errors need individual isolation: libgit2 reports both an
+/// unreadable source artifact and a failed repository write as an OS error.
+/// An exhausted inconclusive request remains identifiable as such in repair.
+fn coalescer_commit_failure_scope(
+    repo_root: &Path,
+    config: &Config,
+    error: &StorageError,
+) -> CoalescerFailureScope {
+    match error {
+        StorageError::NotInitialized
+        | StorageError::LockContention { .. }
+        | StorageError::LockTimeout(_)
+        | StorageError::GitIndexLock { .. } => return CoalescerFailureScope::Repository,
+        StorageError::Git(error) if error.class() == git2::ErrorClass::NoMemory => {
+            return CoalescerFailureScope::Repository;
+        }
+        StorageError::Io(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull
+                    | std::io::ErrorKind::QuotaExceeded
+                    | std::io::ErrorKind::OutOfMemory
+            ) =>
+        {
+            return CoalescerFailureScope::Repository;
+        }
+        StorageError::InvalidPath(_) => return CoalescerFailureScope::Request,
+        _ => {}
+    }
+    // These checks run only after a failed attempt. A missing repository or
+    // invalid author cannot be repaired by partitioning its requested paths.
+    if Repository::open(repo_root).is_err() {
+        return CoalescerFailureScope::Repository;
+    }
+    if Signature::now(&config.git_author_name, &config.git_author_email).is_err() {
+        return CoalescerFailureScope::Author;
+    }
+    if let StorageError::Git(error) = error {
+        // blob_path and index.add_path use this exact pair for a directory
+        // where a requested file should be. A directory obstructing a ref or
+        // Git output instead has Reference/Filesystem provenance.
+        if error.code() == ErrorCode::Directory && error.class() == git2::ErrorClass::Odb {
+            return CoalescerFailureScope::Request;
+        }
+        if matches!(
+            error.class(),
+            git2::ErrorClass::NoMemory
+                | git2::ErrorClass::Odb
+                | git2::ErrorClass::Reference
+                | git2::ErrorClass::Repository
+                | git2::ErrorClass::Config
+                | git2::ErrorClass::Object
+                | git2::ErrorClass::Indexer
+                | git2::ErrorClass::Zlib
+                | git2::ErrorClass::Thread
+                | git2::ErrorClass::Filesystem
+                | git2::ErrorClass::Sha1
+        ) {
+            return CoalescerFailureScope::Repository;
+        }
+    }
+    CoalescerFailureScope::Unclassified
+}
+
+/// Retry a bounded FIFO of path partitions. Failed groups split at the tail;
+/// failed single paths wait for the next turn instead of consuming it again.
+fn coalescer_commit_spill_partitions(
+    repo_root: &Path,
+    config: &Config,
+    message: &str,
+    mut groups: VecDeque<Vec<String>>,
+    attempt_budget: usize,
+) -> (u64, usize, VecDeque<Vec<String>>) {
+    let mut committed_commits = 0;
+    let mut failures = 0;
+    let mut deferred = VecDeque::new();
+    for _ in 0..attempt_budget {
+        let Some(mut group) = groups.pop_front() else {
+            break;
+        };
+        if group.is_empty() {
+            continue;
+        }
+        match coalescer_commit_with_retry(repo_root, config, message, &group) {
+            Ok(()) => committed_commits += 1,
+            Err(error) => {
+                failures += 1;
+                tracing::warn!(
+                    paths = group.len(),
+                    error = %error,
+                    "[commit-coalescer] spill partition failed; preserving pending paths"
+                );
+                if matches!(
+                    coalescer_commit_failure_scope(repo_root, config, &error),
+                    CoalescerFailureScope::Repository | CoalescerFailureScope::Author
+                ) {
+                    groups.push_front(group);
+                    break;
+                }
+                if group.len() > 1 {
+                    let right = group.split_off(group.len() / 2);
+                    groups.push_back(group);
+                    groups.push_back(right);
+                } else {
+                    deferred.push_back(group);
+                }
+            }
+        }
+    }
+    groups.extend(deferred);
+    (committed_commits, failures, groups)
+}
+
+fn coalescer_spill_with_retry_groups(
+    work: &CoalescerSpilledWork,
+    groups: VecDeque<Vec<String>>,
+) -> CoalescerSpilledWork {
+    CoalescerSpilledWork {
+        repo_root: work.repo_root.clone(),
+        pending_requests: work.pending_requests,
+        earliest_enqueued_at: work.earliest_enqueued_at,
+        earliest_enqueued_wall: work.earliest_enqueued_wall,
+        latest_enqueued_wall: work.latest_enqueued_wall,
+        dirty_all: false,
+        paths: groups.iter().flatten().cloned().collect(),
+        retry_groups: Some(groups),
+        git_author_name: work.git_author_name.clone(),
+        git_author_email: work.git_author_email.clone(),
+        message_first_lines: work.message_first_lines.clone(),
+        message_total: work.message_total,
+    }
+}
+
+/// Full-tree spills must account for every source, including special files
+/// that Git's ordinary diff silently omits. Keep aggregate debt until the
+/// complete snapshot is covered, then retry exact ordinary-file blockers.
+fn coalescer_isolate_spilled_tree(
+    work: &CoalescerSpilledWork,
+    config: &Config,
+    message: &str,
+) -> (u64, usize, Option<CoalescerSpilledWork>, bool) {
+    match coalescer_full_tree_with_retry(&work.repo_root, |repo| {
+        commit_all_isolating(repo, config, message)
+    }) {
+        Ok(outcome) => {
+            let retained = if !outcome.complete {
+                // An incomplete scan or too many blockers cannot be safely
+                // represented by the bounded path set. Retain full coverage.
+                Some(work.clone())
+            } else if outcome.failed_paths.is_empty() {
+                None
+            } else {
+                let groups = outcome
+                    .failed_paths
+                    .into_iter()
+                    .map(|path| vec![path])
+                    .collect();
+                Some(coalescer_spill_with_retry_groups(work, groups))
+            };
+            (
+                u64::from(outcome.committed),
+                outcome.failures,
+                retained,
+                outcome.failures > 0 || !outcome.complete,
+            )
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "[commit-coalescer] spill isolation failed; retaining full snapshot debt"
+            );
+            (0, 1, Some(work.clone()), false)
+        }
+    }
+}
+
+/// Execute one bounded spill turn without completing compacted request debt.
+fn coalescer_execute_spill(
+    work: &CoalescerSpilledWork,
+    config: &Config,
+    message: &str,
+) -> (u64, usize, Option<CoalescerSpilledWork>, bool) {
+    if work.dirty_all {
+        // add_all can succeed while ignoring an accepted FIFO/socket. Use the
+        // source-aware snapshot on every overflow turn, not only after errors.
+        return coalescer_isolate_spilled_tree(work, config, message);
+    }
+    if let Some(groups) = &work.retry_groups {
+        let (commits, failures, groups) = coalescer_commit_spill_partitions(
+            &work.repo_root,
+            config,
+            message,
+            groups.clone(),
+            COALESCER_SPILL_ATTEMPTS_PER_TURN,
+        );
+        let retained =
+            (!groups.is_empty()).then(|| coalescer_spill_with_retry_groups(work, groups));
+        return (commits, failures, retained, true);
+    }
+
+    let result = if work.paths.is_empty() {
+        Ok(0)
+    } else {
+        coalescer_commit_with_retry(&work.repo_root, config, message, &work.paths).map(|()| 1)
+    };
+    match result {
+        Ok(commits) => (commits, 0, None, false),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "[commit-coalescer] spill commit failed; retaining aggregate request debt"
+            );
+            if matches!(
+                coalescer_commit_failure_scope(&work.repo_root, config, &error),
+                CoalescerFailureScope::Repository | CoalescerFailureScope::Author
+            ) {
+                return (0, 1, Some(work.clone()), false);
+            }
+            let mut left = work.paths.clone();
+            let mut groups = VecDeque::new();
+            if left.len() > 1 {
+                let right = left.split_off(left.len() / 2);
+                groups.push_back(left);
+                groups.push_back(right);
+                let (commits, failures, groups) = coalescer_commit_spill_partitions(
+                    &work.repo_root,
+                    config,
+                    message,
+                    groups,
+                    COALESCER_SPILL_ATTEMPTS_PER_TURN - 1,
+                );
+                let retained =
+                    (!groups.is_empty()).then(|| coalescer_spill_with_retry_groups(work, groups));
+                (commits, failures + 1, retained, true)
+            } else {
+                // This path already failed during the aggregate attempt.
+                // Retain it once; later arrivals get their own partition.
+                groups.push_back(left);
+                (
+                    0,
+                    1,
+                    Some(coalescer_spill_with_retry_groups(work, groups)),
+                    true,
+                )
+            }
+        }
+    }
+}
+
 fn coalescer_commit_spilled_work(
     work: &CoalescerSpilledWork,
     stats: &Arc<Mutex<CommitQueueStats>>,
@@ -8102,6 +9652,7 @@ fn coalescer_commit_spilled_work(
         return CoalescerSpillOutcome {
             committed_requests: 0,
             committed_commits: 0,
+            failed_attempts: 0,
             failed_work: None,
         };
     }
@@ -8134,73 +9685,43 @@ fn coalescer_commit_spilled_work(
         msg.push_str(&format!("- ... (+{} more)\n", work.message_total - visible));
     }
 
-    let commit_result = if work.dirty_all {
-        coalescer_commit_all_with_retry(&work.repo_root, &config, &msg)
-            .map(|()| (work.pending_requests, 1))
-    } else if work.paths.is_empty() {
-        Ok((work.pending_requests, 0))
+    let (committed_commits, failures, failed_work, isolated) =
+        coalescer_execute_spill(work, &config, &msg);
+
+    // Compaction discarded path-to-request membership. Partial commits prove
+    // real Git progress, but cannot complete any particular accepted request.
+    // Keep the entire aggregate debt until every retained path has committed.
+    let committed_requests = if failed_work.is_none() {
+        work.pending_requests
     } else {
-        coalescer_commit_with_retry(&work.repo_root, &config, &msg, &work.paths)
-            .map(|()| (work.pending_requests, 1))
+        0
     };
-
-    // Update stats
-    match commit_result {
-        Ok((batch_u64, commit_count)) => {
-            let batch_size = usize::try_from(batch_u64).unwrap_or(usize::MAX);
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if commit_count > 0 {
-                s.commits += usize::try_from(commit_count).unwrap_or(usize::MAX);
-            }
-            s.batched += batch_size;
-
-            let mut sizes = batch_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if commit_count > 0 {
-                record_batch_size_samples(
-                    &mut s,
-                    &mut sizes,
-                    batch_size,
-                    usize::try_from(commit_count).unwrap_or(usize::MAX),
-                );
-            }
-            CoalescerSpillOutcome {
-                committed_requests: batch_u64,
-                committed_commits: commit_count,
-                failed_work: None,
-            }
-        }
-        Err(e) => {
-            tracing::warn!("[commit-coalescer] spill commit error: {e}");
-            mcp_agent_mail_core::global_metrics()
-                .storage
-                .commit_errors_total
-                .inc();
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.errors += 1;
-            CoalescerSpillOutcome {
-                committed_requests: 0,
-                committed_commits: 0,
-                failed_work: Some(CoalescerSpilledWork {
-                    repo_root: work.repo_root.clone(),
-                    pending_requests: work.pending_requests,
-                    earliest_enqueued_at: work.earliest_enqueued_at,
-                    earliest_enqueued_wall: work.earliest_enqueued_wall,
-                    latest_enqueued_wall: work.latest_enqueued_wall,
-                    dirty_all: work.dirty_all,
-                    paths: work.paths.clone(),
-                    git_author_name: work.git_author_name.clone(),
-                    git_author_email: work.git_author_email.clone(),
-                    message_first_lines: work.message_first_lines.clone(),
-                    message_total: work.message_total,
-                }),
-            }
-        }
+    mcp_agent_mail_core::global_metrics()
+        .storage
+        .commit_errors_total
+        .add(u64::try_from(failures).unwrap_or(u64::MAX));
+    let mut stats = stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stats.commits += usize::try_from(committed_commits).unwrap_or(usize::MAX);
+    stats.batched += usize::try_from(committed_requests).unwrap_or(usize::MAX);
+    stats.errors += failures;
+    if committed_commits > 0 && !isolated {
+        let mut sizes = batch_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record_batch_size_samples(
+            &mut stats,
+            &mut sizes,
+            usize::try_from(committed_requests).unwrap_or(usize::MAX),
+            usize::try_from(committed_commits).unwrap_or(usize::MAX),
+        );
+    }
+    CoalescerSpillOutcome {
+        committed_requests,
+        committed_commits,
+        failed_attempts: u64::try_from(failures).unwrap_or(u64::MAX),
+        failed_work,
     }
 }
 
@@ -8211,20 +9732,25 @@ mod coalescer_batch_groups {
 
     /// Keep request order while merging only disjoint paths from one author.
     /// A conflict ends the current group, not batching for the entire drain.
+    /// Previously isolated failures keep their own group so they cannot force
+    /// healthy neighbors through individual commits on every retry.
     /// Paths are borrowed; grouping never clones or rewrites queued requests.
     pub(super) fn contiguous_ranges<'a>(
-        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>,
+        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String], bool)>,
         max_batch_size: usize,
     ) -> Vec<Range<usize>> {
         let max_batch_size = max_batch_size.max(1);
         let mut ranges = Vec::new();
         let mut paths = HashSet::new();
         let mut author = None;
+        let mut previous_isolated = false;
         let mut start = 0;
         let mut end = 0;
-        for (index, (name, email, request_paths)) in requests.into_iter().enumerate() {
+        for (index, (name, email, request_paths, isolate)) in requests.into_iter().enumerate() {
             if index > start
-                && (index - start >= max_batch_size
+                && (isolate
+                    || previous_isolated
+                    || index - start >= max_batch_size
                     || author != Some((name, email))
                     || request_paths
                         .iter()
@@ -8235,6 +9761,7 @@ mod coalescer_batch_groups {
                 start = index;
             }
             author = Some((name, email));
+            previous_isolated = isolate;
             paths.extend(request_paths.iter().map(String::as_str));
             end = index + 1;
         }
@@ -8262,9 +9789,12 @@ mod coalescer_batch_groups {
 
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     32,
                 ),
                 vec![0..16, 16..32],
@@ -8276,7 +9806,7 @@ mod coalescer_batch_groups {
             let shared = paths(&["threads/shared.md"]);
             assert_eq!(
                 contiguous_ranges(
-                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice())),
+                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice(), false)),
                     32
                 ),
                 (0..32).map(|index| index..index + 1).collect::<Vec<_>>(),
@@ -8290,18 +9820,24 @@ mod coalescer_batch_groups {
                 .collect::<Vec<_>>();
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     3,
                 ),
                 vec![0..3, 3..6, 6..7],
             );
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     0,
                 ),
                 (0..7).map(|index| index..index + 1).collect::<Vec<_>>(),
@@ -8317,10 +9853,10 @@ mod coalescer_batch_groups {
             assert_eq!(
                 contiguous_ranges(
                     [
-                        ("First", "same@example.com", a.as_slice()),
-                        ("Second", "same@example.com", b.as_slice()),
-                        ("Second", "other@example.com", c.as_slice()),
-                        ("Second", "other@example.com", d.as_slice()),
+                        ("First", "same@example.com", a.as_slice(), false),
+                        ("Second", "same@example.com", b.as_slice(), false),
+                        ("Second", "other@example.com", c.as_slice(), false),
+                        ("Second", "other@example.com", d.as_slice(), false),
                     ],
                     32,
                 ),
@@ -8335,10 +9871,87 @@ mod coalescer_batch_groups {
             let c = paths(&["a.md"]);
             assert_eq!(
                 contiguous_ranges(
-                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice(), false)),
                     32,
                 ),
                 vec![0..2, 2..3],
+            );
+        }
+
+        #[test]
+        fn isolated_retry_keeps_healthy_prefix_and_suffix_batched() {
+            let requests = (0..7)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contiguous_ranges(
+                    requests.iter().enumerate().map(|(index, paths)| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        index == 3,
+                    )),
+                    32,
+                ),
+                vec![0..3, 3..4, 4..7],
+            );
+        }
+
+        #[test]
+        fn isolated_edges_and_consecutive_retries_keep_exact_order() {
+            let requests = (0..6)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            for (isolated, expected) in [
+                (vec![0], vec![0..1, 1..6]),
+                (vec![5], vec![0..5, 5..6]),
+                (vec![2, 3], vec![0..2, 2..3, 3..4, 4..6]),
+                (
+                    (0..6).collect::<Vec<_>>(),
+                    (0..6).map(|index| index..index + 1).collect::<Vec<_>>(),
+                ),
+            ] {
+                assert_eq!(
+                    contiguous_ranges(
+                        requests.iter().enumerate().map(|(index, paths)| (
+                            "Test",
+                            "test@example.com",
+                            paths.as_slice(),
+                            isolated.contains(&index),
+                        )),
+                        32,
+                    ),
+                    expected,
+                    "isolated request positions: {isolated:?}",
+                );
+            }
+        }
+
+        #[test]
+        fn isolation_preserves_author_path_and_size_boundaries() {
+            let requests = [
+                paths(&["shared.md"]),
+                paths(&["before.md"]),
+                paths(&["retry.md"]),
+                paths(&["shared.md"]),
+                paths(&["after.md"]),
+                paths(&["shared.md"]),
+                paths(&["fresh-6.md"]),
+                paths(&["fresh-7.md"]),
+                paths(&["fresh-8.md"]),
+                paths(&["fresh-9.md"]),
+            ];
+            assert_eq!(
+                contiguous_ranges(
+                    requests.iter().enumerate().map(|(index, paths)| (
+                        if index < 6 { "First" } else { "Second" },
+                        "same@example.com",
+                        paths.as_slice(),
+                        index == 2,
+                    )),
+                    3,
+                ),
+                vec![0..2, 2..3, 3..5, 5..6, 6..9, 9..10],
             );
         }
 
@@ -8394,6 +10007,7 @@ fn coalescer_commit_batch(
                 request.git_author_name.as_str(),
                 request.git_author_email.as_str(),
                 request.rel_paths.as_slice(),
+                request.retry.isolate,
             )
         }),
         configured_coalescer_batch_size(),
@@ -8402,23 +10016,163 @@ fn coalescer_commit_batch(
     let mut successful_sizes = Vec::with_capacity(groups.len());
     let mut failed_commits = 0;
     let mut failed_requests = Vec::new();
-    for range in groups {
-        let group = &requests[range];
+    let mut deferred_requests = Vec::new();
+    let mut inconclusive = Vec::new();
+    let observation_repo = std::cell::LazyCell::new(|| Repository::open(repo_root).ok());
+    let sample_head = || {
+        observation_repo
+            .as_ref()
+            .and_then(CoalescerRetryHead::sample)
+    };
+    let first_inconclusive_head = std::cell::OnceCell::new();
+    let mut repository_failure = false;
+    'groups: for range in groups {
+        let group = &requests[range.clone()];
+        if group[0].retry.exhausted() {
+            // Exhausted requests have a singleton boundary. Only their repair
+            // record is outstanding; the original Git operation must not run.
+            debug_assert_eq!(group.len(), 1);
+            failed_requests.push(group[0].clone());
+            continue;
+        }
         match coalescer_commit_group(repo_root, group) {
             Ok(()) => {
                 committed_requests += group.len();
                 successful_sizes.push(group.len());
             }
             Err(error) => {
+                let config = Config {
+                    git_author_name: group[0].git_author_name.clone(),
+                    git_author_email: group[0].git_author_email.clone(),
+                    ..Config::default()
+                };
+                let scope = coalescer_commit_failure_scope(repo_root, &config, &error);
+                if scope == CoalescerFailureScope::Unclassified {
+                    first_inconclusive_head.get_or_init(&sample_head);
+                }
                 tracing::warn!(
                     requests = group.len(),
                     error = %error,
-                    "[commit-coalescer] commit group failed; retaining requests for retry"
+                    ?scope,
+                    "[commit-coalescer] commit group failed; retaining unresolved requests"
                 );
                 failed_commits += 1;
-                // Keep original enqueue instants and order. The worker owns
-                // requeueing and progress accounting, exactly as before.
-                failed_requests.extend_from_slice(group);
+                if scope == CoalescerFailureScope::Repository {
+                    // The same unavailable repository would fail every later
+                    // group. Unattempted work has spent no request budget.
+                    deferred_requests.extend_from_slice(&requests[range.start..]);
+                    repository_failure = true;
+                    break;
+                }
+                if scope == CoalescerFailureScope::Author {
+                    // Every member shares this author, but a later group may
+                    // have a valid author and must still get its turn.
+                    failed_requests
+                        .extend(group.iter().map(|request| request.after_failure(scope)));
+                    continue;
+                }
+                if group.len() == 1 {
+                    if scope == CoalescerFailureScope::Unclassified {
+                        let mut request = group[0].clone();
+                        request.retry.isolate = true;
+                        inconclusive.push(request);
+                    } else {
+                        failed_requests.push(group[0].after_failure(scope));
+                    }
+                    continue;
+                }
+                // A bad member must not drag healthy disjoint requests into
+                // every subsequent retry. Preserve the original request's
+                // age, author and retry budget when isolating failures.
+                for (offset, request) in group.iter().enumerate() {
+                    match coalescer_commit_group(repo_root, std::slice::from_ref(request)) {
+                        Ok(()) => {
+                            committed_requests += 1;
+                            successful_sizes.push(1);
+                        }
+                        Err(error) => {
+                            let scope = coalescer_commit_failure_scope(repo_root, &config, &error);
+                            tracing::warn!(
+                                error = %error,
+                                ?scope,
+                                "[commit-coalescer] isolated request failed; retaining for retry"
+                            );
+                            failed_commits += 1;
+                            match scope {
+                                CoalescerFailureScope::Repository => {
+                                    // Earlier isolated members may already be
+                                    // committed or retained. Transfer only the
+                                    // unresolved suffix, including later groups.
+                                    deferred_requests
+                                        .extend_from_slice(&requests[range.start + offset..]);
+                                    repository_failure = true;
+                                    break 'groups;
+                                }
+                                CoalescerFailureScope::Author => {
+                                    failed_requests.extend(
+                                        group[offset..]
+                                            .iter()
+                                            .map(|item| item.after_failure(scope)),
+                                    );
+                                    continue 'groups;
+                                }
+                                CoalescerFailureScope::Request => {
+                                    failed_requests.push(request.after_failure(scope));
+                                }
+                                CoalescerFailureScope::Unclassified => {
+                                    first_inconclusive_head.get_or_init(&sample_head);
+                                    let mut request = request.clone();
+                                    request.retry.isolate = true;
+                                    inconclusive.push(request);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if repository_failure {
+        deferred_requests.extend(inconclusive);
+        for request in &mut deferred_requests {
+            // Reset sampling after recovery, but preserve consumed history.
+            request.retry.last_inconclusive_head = None;
+        }
+    } else if !inconclusive.is_empty() {
+        // A successful no-op cannot prove that Git published anything.
+        // Sample HEAD only on this slow path. One intervening publication is
+        // evidence for one failed turn, even if no more traffic ever arrives.
+        let now = sample_head();
+        let baseline = first_inconclusive_head.into_inner().flatten();
+        for mut request in inconclusive {
+            let previous = request.retry.last_inconclusive_head.or(baseline);
+            let advanced = now.zip(previous).is_some_and(|(tip, old)| {
+                observation_repo
+                    .as_ref()
+                    .is_some_and(|repo| tip.advances(old, repo))
+            });
+            // Do not let a rewind, unrelated history, or failed lookup turn
+            // already observed history into fresh progress on a later pass.
+            request.retry.last_inconclusive_head = if advanced { now } else { previous.or(now) };
+            let fresh_progress = advanced
+                && request
+                    .retry
+                    .charged_inconclusive_head
+                    .is_none_or(|charged| {
+                        // The normal path has one ancestry query. After an outage
+                        // the observation baseline may be older than charged work.
+                        Some(charged) == previous
+                            || now.is_some_and(|tip| {
+                                observation_repo
+                                    .as_ref()
+                                    .is_some_and(|repo| tip.advances(charged, repo))
+                            })
+                    });
+            if fresh_progress {
+                request.retry.charged_inconclusive_head = now;
+                failed_requests.push(request.after_failure(CoalescerFailureScope::Unclassified));
+            } else {
+                deferred_requests.push(request);
             }
         }
     }
@@ -8445,7 +10199,10 @@ fn coalescer_commit_batch(
     CoalescerCommitOutcome {
         committed_requests: u64::try_from(committed_requests).unwrap_or(u64::MAX),
         committed_commits: u64::try_from(successful_sizes.len()).unwrap_or(u64::MAX),
+        failed_attempts: u64::try_from(failed_commits).unwrap_or(u64::MAX),
         failed_requests,
+        deferred_requests,
+        repository_failure,
     }
 }
 
@@ -8495,6 +10252,12 @@ fn coalescer_commit_with_retry(
                     .record(commit_start.elapsed().as_micros() as u64);
                 sm.lockfree_commits_total.inc();
                 return Ok(());
+            }
+            Err(error @ StorageError::InvalidPath(_)) => {
+                // Both paths validate the same repository-relative input.
+                // Rebuilding the shared index cannot repair an invalid path.
+                sm.commit_failures_total.inc();
+                return Err(error);
             }
             Err(e) => {
                 sm.lockfree_commit_fallbacks_total.inc();
@@ -8580,7 +10343,10 @@ fn coalescer_commit_with_retry(
     unreachable!()
 }
 
-fn coalescer_commit_all_with_retry(repo_root: &Path, config: &Config, message: &str) -> Result<()> {
+fn coalescer_full_tree_with_retry<T>(
+    repo_root: &Path,
+    commit: impl Fn(&Repository) -> Result<T>,
+) -> Result<T> {
     const MAX_RETRIES: usize = 7;
     let sm = &mcp_agent_mail_core::global_metrics().storage;
     sm.commit_attempts_total.inc();
@@ -8590,14 +10356,14 @@ fn coalescer_commit_all_with_retry(repo_root: &Path, config: &Config, message: &
         let repo = Repository::open(repo_root)?;
 
         let commit_start = std::time::Instant::now();
-        match run_with_lock_owner(repo_root, || commit_all(&repo, config, message)) {
-            Ok(()) => {
+        match run_with_lock_owner(repo_root, || commit(&repo)) {
+            Ok(outcome) => {
                 sm.git_commit_latency_us
                     .record(commit_start.elapsed().as_micros() as u64);
                 if index_lock_retries > 0 {
                     sm.git_index_lock_retries_total.add(index_lock_retries);
                 }
-                return Ok(());
+                return Ok(outcome);
             }
             Err(StorageError::Git(ref git_err)) if is_git_index_lock_error(git_err) => {
                 index_lock_retries += 1;
@@ -8605,8 +10371,7 @@ fn coalescer_commit_all_with_retry(repo_root: &Path, config: &Config, message: &
                     if try_clean_stale_git_lock(repo_root, 30.0) {
                         let repo2 = Repository::open(repo_root)?;
                         let start2 = std::time::Instant::now();
-                        let result =
-                            run_with_lock_owner(repo_root, || commit_all(&repo2, config, message));
+                        let result = run_with_lock_owner(repo_root, || commit(&repo2));
                         sm.git_commit_latency_us
                             .record(start2.elapsed().as_micros() as u64);
                         sm.git_index_lock_retries_total.add(index_lock_retries);
@@ -8680,40 +10445,188 @@ pub fn enqueue_async_commit(
     );
 }
 
-/// Block until all pending async commits are flushed to git.
+/// Attempt to drain ordinary commits and recovery publication within 30 seconds.
 ///
-/// Call this in tests, during graceful shutdown, or before reading git history
-/// that depends on recent writes.
+/// Incomplete results are logged. Use `flush_async_commits_with_timeout` when
+/// the caller needs to distinguish retained debt, failures, and timeout.
 pub fn flush_async_commits() {
-    publish_pending_recovery_state();
-    if let Some(coalescer) = COMMIT_COALESCER.get() {
-        coalescer.flush_sync();
+    let status = flush_async_commits_with_timeout(Duration::from_secs(30));
+    if status != AsyncCommitFlushStatus::Drained {
+        tracing::warn!(?status, "async archive commit flush incomplete");
     }
+}
+
+/// Wait for ordinary commits and all pending or claimed recovery publication.
+///
+/// Filesystem inspection, archive admission, and Git I/O run only on coalescer
+/// workers. One budget covers control-lock contention and drain waiting; it
+/// starts before lazy worker initialization, but cannot bound OS thread
+/// creation or a concurrent initialization of the global coalescer. An idle
+/// flush starts no workers. Existing roots without a repository return
+/// `Deferred` after a fresh worker observation, preserving their recovery debt.
+///
+/// This does not stop producers or join workers. A timeout leaves every
+/// pending request and recovery claim available for continued publication.
+#[must_use]
+pub fn flush_async_commits_with_timeout(timeout: Duration) -> AsyncCommitFlushStatus {
+    let started = Instant::now();
+    let initial = loop {
+        if let Some(state) = mcp_agent_mail_db::recovery_state::try_begin_archive_flush() {
+            break state;
+        }
+        if started.elapsed() >= timeout {
+            return AsyncCommitFlushStatus::TimedOut {
+                pending_requests: COMMIT_COALESCER
+                    .get()
+                    .map_or(0, CommitCoalescer::pending_requests),
+                recovery_roots: None,
+                retired_requests: None,
+            };
+        }
+        flush_wait_tick(started, timeout);
+    };
+    let coalescer = if let Some(coalescer) = COMMIT_COALESCER.get() {
+        Some(coalescer)
+    } else if initial.pending_roots > 0 && started.elapsed() < timeout {
+        // Recovery-only mutations do not enqueue an ordinary commit, but they
+        // still need an owner to perform filesystem and Git work off this caller.
+        Some(get_commit_coalescer())
+    } else {
+        None
+    };
+    wait_for_commit_flush(coalescer, started, timeout, true)
+}
+
+fn flush_wait_tick(started: Instant, timeout: Duration) {
+    std::thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())));
+}
+
+fn wait_for_commit_flush(
+    coalescer: Option<&CommitCoalescer>,
+    started: Instant,
+    timeout: Duration,
+    include_recovery: bool,
+) -> AsyncCommitFlushStatus {
+    let _active = coalescer.map(|coalescer| CoalescerFlushGuard::new(&coalescer.active_flushes));
+    loop {
+        if let Some(coalescer) = coalescer {
+            coalescer.wake_for_flush();
+        }
+        let ordinary = coalescer.map_or(Some((true, 0)), CommitCoalescer::try_flush_state);
+        let recovery = if include_recovery {
+            mcp_agent_mail_db::recovery_state::try_archive_flush_state()
+        } else {
+            Some(mcp_agent_mail_db::recovery_state::ArchiveFlushState::default())
+        };
+        if let (Some((true, retired_requests)), Some(recovery)) = (ordinary, recovery) {
+            if recovery.pending_roots == 0 {
+                return if retired_requests == 0 {
+                    AsyncCommitFlushStatus::Drained
+                } else {
+                    AsyncCommitFlushStatus::Failed { retired_requests }
+                };
+            }
+            if recovery.pending_roots == recovery.deferred_roots {
+                return AsyncCommitFlushStatus::Deferred {
+                    recovery_roots: recovery.pending_roots,
+                    retired_requests,
+                };
+            }
+        }
+        if started.elapsed() >= timeout {
+            return AsyncCommitFlushStatus::TimedOut {
+                pending_requests: coalescer.map_or(0, CommitCoalescer::pending_requests),
+                recovery_roots: recovery.map(|state| state.pending_roots),
+                retired_requests: ordinary.map(|(_, retired)| retired),
+            };
+        }
+        flush_wait_tick(started, timeout);
+    }
+}
+
+static RECOVERY_ARCHIVE_PUBLISHER: Mutex<()> = Mutex::new(());
+
+/// Recovery publications that failed since the last one that succeeded. A
+/// lock held by someone else is not a failure.
+static RECOVERY_PUBLICATION_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// How long a worker leaves unpublished recovery state alone. A busy lock
+/// clears by itself. A failure usually does not: it would repeat, and be
+/// logged, for as long as the server runs. A flush waits for an attempt.
+fn recovery_retry_delay(failures: u32, flushing: bool) -> Duration {
+    let doublings = if flushing { 0 } else { failures.min(8) };
+    Duration::from_millis(100 << doublings)
 }
 
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
-fn publish_pending_recovery_state() {
-    for (root, paths) in mcp_agent_mail_db::recovery_state::take_pending_archive_paths() {
+/// Returns true if background publication should back off before retrying.
+fn publish_pending_recovery_state() -> bool {
+    use mcp_agent_mail_db::recovery_state;
+
+    // Let one worker take the bounded fence wait. Other coalescer workers
+    // can check their ordinary queues instead of waiting on the same debt.
+    let _publisher = match RECOVERY_ARCHIVE_PUBLISHER.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+
+    let mut busy = false;
+    for root in recovery_state::pending_archive_roots(false) {
         // A healthy database may be checkpointed before the first archive is
         // initialized. Retain that work; never manufacture a Git repository
         // merely because a database read opened its recovery state.
-        if !root.join(".git").exists() {
-            if root.exists() {
-                mcp_agent_mail_db::recovery_state::note_pending_archive_paths(&root, paths);
+        let has_repository = match root.join(".git").try_exists() {
+            Ok(exists) => exists,
+            Err(error) => {
+                busy = true;
+                tracing::warn!(root = %root.display(), %error, "recovery archive inspection deferred");
+                continue;
+            }
+        };
+        if !has_repository {
+            match root.try_exists() {
+                Ok(true) => recovery_state::defer_archive_until_repository(&root),
+                Ok(false) => {
+                    if let Some(claim) = recovery_state::claim_archive_paths(&root) {
+                        // A producer may have recreated the directory and
+                        // queued fresh hints after our first stat.
+                        if root.try_exists().is_ok_and(|exists| !exists) {
+                            claim.complete();
+                        } else {
+                            busy = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    busy = true;
+                    tracing::warn!(root = %root.display(), %error, "recovery archive inspection deferred");
+                }
             }
             continue;
         }
-        // Match ordinary archive writers: enter the global publication fence
-        // before retaining recovery's state lock. A busy archive must not
-        // consume the receipt/contact writers' bounded lock budget. Nested
-        // commit guards on this thread reuse the outer mutation lease.
-        let _mutation = ArchiveMutationGuard::begin_at(&root);
-        let result = mcp_agent_mail_db::recovery_state::with_archive_publication(
-            &root,
-            &paths,
-            |publication| {
+        // All coalescer workers visit this path before ordinary commits.
+        // Bounded, fair admission must not park the pool behind a checkpoint.
+        // No paths have been claimed yet; a busy process-wide fence ends this
+        // pass without consuming receipt/contact writers' lock budget.
+        let mutation = match ArchiveMutationGuard::begin_repair(&root, || false) {
+            Ok(guard) => guard,
+            Err(StorageError::LockContention { .. }) => return true,
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "recovery state archive admission deferred");
+                busy = true;
+                continue;
+            }
+        };
+        // The root stays visible to flush snapshots throughout the claim,
+        // including failed attempts that restore their paths on drop.
+        let Some(claim) = recovery_state::claim_archive_paths(&root) else {
+            continue;
+        };
+        let result =
+            recovery_state::try_with_archive_publication(&root, claim.paths(), |publication| {
                 let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
                 commit_paths_with_retry(
                     &root,
@@ -8722,13 +10635,28 @@ fn publish_pending_recovery_state() {
                     &references,
                 )
                 .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
-            },
-        );
-        if let Err(error) = result {
-            tracing::warn!(root = %root.display(), %error, "recovery state Git publication deferred");
-            mcp_agent_mail_db::recovery_state::note_pending_archive_paths(&root, paths);
+            });
+        // Keep the claim visible until the fence's final persisted epoch
+        // rewrite is complete, so a flush cannot outrun publication teardown.
+        drop(mutation);
+        match result {
+            Ok(Some(())) => {
+                RECOVERY_PUBLICATION_FAILURES.store(0, Ordering::Relaxed);
+                claim.complete();
+            }
+            Ok(None) => busy = true,
+            Err(error) => {
+                busy = true;
+                let failures = RECOVERY_PUBLICATION_FAILURES
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                if failures.is_power_of_two() {
+                    tracing::warn!(root = %root.display(), %error, failures, "recovery state Git publication deferred");
+                }
+            }
         }
     }
+    busy
 }
 
 // ---------------------------------------------------------------------------
@@ -8851,6 +10779,7 @@ pub fn fuzz_coalescer_batch_summary(wall_offsets_seconds: &[i64]) -> String {
             git_author_email: "fuzz@example.invalid".to_string(),
             message: format!("fuzz commit {index}"),
             rel_paths: vec![format!("projects/fuzz/file-{index}.json")],
+            retry: CoalescerRequestRetry::default(),
         })
         .collect();
 
@@ -9371,11 +11300,31 @@ where
         // releasing the transaction without set_target leaves HEAD intact.
         return Ok(());
     };
-    let final_message = append_trailers(message);
     let tree = repo.find_tree(tree_oid)?;
     let parent = resolve_head_commit_oid(repo)?
         .map(|oid| repo.find_commit(oid))
         .transpose()?;
+    // Recovery can wake Git to check for debt even if the files already match
+    // this parent. Compare under the reference lock to preserve concurrent work.
+    if parent
+        .as_ref()
+        .is_some_and(|parent| parent.tree_id() == tree_oid)
+    {
+        // A process that stopped right after this commit left the index behind.
+        if read_archive_index_sync_record(repo.path())
+            .is_none_or(|(synced_tree, _)| synced_tree != tree_oid)
+        {
+            note_archive_commit_for_index_sync(repo.path());
+        }
+        return Ok(());
+    }
+    let mut final_message = append_trailers(message);
+    // Subjects, thread IDs and legacy reservation patterns can contain NUL.
+    // libgit2's commit and reflog APIs take C strings: render that byte visibly
+    // at this shared boundary instead of poisoning every future queue drain.
+    if final_message.contains('\0') {
+        final_message = final_message.replace('\0', "\u{2400}");
+    }
     let commit_oid = match &parent {
         Some(p) => repo.commit(None, sig, sig, &final_message, &tree, &[p])?,
         None => repo.commit(None, sig, sig, &final_message, &tree, &[])?,
@@ -9389,6 +11338,101 @@ where
     note_archive_commit_for_index_sync(repo.path());
     Ok(())
 }
+
+/// Ignore rules alone do not protect tracked files or explicit blob writes.
+/// Resolve the ledger destinations once per publication, without creating them.
+struct ArchiveTelemetry<'a> {
+    root: &'a Path,
+    config: &'a Config,
+    ledgers: Vec<PathBuf>,
+}
+
+impl<'a> ArchiveTelemetry<'a> {
+    fn new(root: &'a Path, config: &'a Config) -> Result<Self> {
+        let mut ledgers = Vec::new();
+        for path in mcp_agent_mail_core::evidence_ledger::ledger_output_paths() {
+            let absolute = std::path::absolute(path)?;
+            // A non-writable external ledger must not stall mail publication.
+            let resolved = canonicalize_with_existing_prefix(&absolute).unwrap_or(absolute);
+            if let Ok(relative) = resolved.strip_prefix(canonicalize_path_cached(root)?) {
+                ledgers.push(relative.to_owned());
+            }
+        }
+        Ok(Self {
+            root,
+            config,
+            ledgers,
+        })
+    }
+
+    fn excludes(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        if self.ledgers.iter().any(|ledger| {
+            ledger.parent() == path.parent()
+                && ledger.file_name().is_some_and(|base| {
+                    name.as_encoded_bytes()
+                        .strip_prefix(base.as_encoded_bytes())
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"."))
+                })
+        }) {
+            return true;
+        }
+        // Resolve the mailbox only on a candidate basename. Ordinary message
+        // commits must not pay for database discovery. Keep a same-named
+        // attachment elsewhere in the archive eligible for publication.
+        let Some(suffix) = name
+            .as_encoded_bytes()
+            .strip_prefix(mcp_agent_mail_db::pool::ATC_SIDECAR_FILE_NAME.as_bytes())
+        else {
+            return false;
+        };
+        if !matches!(suffix.first(), None | Some(b'-' | b'.')) {
+            return false;
+        }
+        if path.parent() == Some(Path::new("")) {
+            return true;
+        }
+        let Ok(mailbox) =
+            mcp_agent_mail_db::pool::resolve_mailbox_sqlite_path(&self.config.database_url)
+        else {
+            return true;
+        };
+        let full = self.root.join(path);
+        [
+            mailbox.absolute_alias_path.as_path(),
+            Path::new(&mailbox.canonical_path),
+        ]
+        .iter()
+        .any(|primary| primary.parent() == full.parent())
+    }
+}
+
+/// Reject sources whose content read can block indefinitely (FIFO/device) or
+/// cannot be represented in Git (socket). Missing children below a replacement
+/// file or symlink are deletions; never follow that ancestor outside the archive.
+fn archive_commit_source_metadata(
+    telemetry: &ArchiveTelemetry<'_>,
+    path: &Path,
+) -> Result<Option<fs::Metadata>> {
+    if telemetry.excludes(path) {
+        return Err(StorageError::InvalidPath(
+            "private telemetry cannot enter the archive".into(),
+        ));
+    }
+    let metadata = coalescer_full_tree_metadata(telemetry.root, path)?;
+    if metadata.as_ref().is_some_and(|metadata| {
+        !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return Err(StorageError::InvalidPath(format!(
+            "commit source is not a regular file, symlink or directory: {}",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
 fn commit_paths_lockfree(
     repo: &Repository,
     config: &Config,
@@ -9409,9 +11453,21 @@ fn commit_paths_lockfree(
     heal_unloadable_head(repo)?;
 
     // Create blob objects for each file (head-independent; safe pre-lock).
+    let telemetry = ArchiveTelemetry::new(workdir, config)?;
     let mut updates: Vec<(String, Option<git2::Oid>)> = Vec::new();
     for path in rel_paths {
         let path = validate_repo_relative_path("lockfree commit path", path)?;
+        let Some(metadata) = archive_commit_source_metadata(&telemetry, Path::new(path))? else {
+            updates.push((path.to_string(), None));
+            continue;
+        };
+        // The fast tree builder writes 100644. Let the private index preserve
+        // executable files, symlinks and directory-backed Git links instead.
+        if !coalescer_full_tree_plain_file(&metadata) {
+            return Err(
+                git2::Error::from_str("archive path requires index-based publication").into(),
+            );
+        }
         let full = workdir.join(path);
         match repo.blob_path(&full) {
             Ok(blob_oid) => updates.push((path.to_string(), Some(blob_oid))),
@@ -9434,11 +11490,72 @@ fn commit_paths_lockfree(
         let base_tree = resolve_head_commit_oid(repo)?
             .map(|oid| repo.find_commit(oid))
             .transpose()?
-            .and_then(|p| p.tree().ok());
+            // A loadable commit with an unreadable tree is not an unborn
+            // archive. Refuse publication rather than replace unknown history
+            // with a tree containing only this batch's files.
+            .map(|parent| parent.tree())
+            .transpose()?;
+        if let Some(tree) = &base_tree
+            && updates_need_index(repo, tree, &updates)?
+        {
+            return Err(
+                git2::Error::from_str("archive path requires index-based publication").into(),
+            );
+        }
         build_tree_with_updates(repo, base_tree.as_ref(), &updates).map(Some)
     })?;
 
     Ok(())
+}
+
+/// Whether any of `updates` is beyond the plain tree builder.
+///
+/// Opens each folder once. libgit2 does not cache trees over 4 KiB, so asking
+/// `base` for every path read the whole folder every time: 1.7 s for 659 of
+/// 4,331 recovery files, while inbox reads waited for the lock (br-kp1in.13).
+fn updates_need_index(
+    repo: &Repository,
+    base: &git2::Tree<'_>,
+    updates: &[(String, Option<git2::Oid>)],
+) -> Result<bool> {
+    let open_folder = |folder: &str| -> Result<Option<git2::Tree<'_>>> {
+        if folder.is_empty() {
+            return Ok(Some(repo.find_tree(base.id())?));
+        }
+        match base.get_path(Path::new(folder)) {
+            Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+                Ok(Some(repo.find_tree(entry.id())?))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let mut folders = HashMap::new();
+    for (path, blob) in updates {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let tree = match folders.entry(folder) {
+            std::collections::hash_map::Entry::Occupied(opened) => opened.into_mut(),
+            std::collections::hash_map::Entry::Vacant(folder_slot) => {
+                folder_slot.insert(open_folder(folder)?)
+            }
+        };
+        let entry = tree.as_ref().and_then(|tree| tree.get_name(name));
+        let needs_index = match entry {
+            // core.filemode=false (including Windows) can require retaining a
+            // tracked executable mode despite a plain worktree file. The index
+            // already implements that rule.
+            Some(entry) => blob.is_some() && entry.filemode() != 0o100_644,
+            // Recursing a missing deletion through an existing parent blob
+            // would replace that parent with an empty tree.
+            None => blob.is_none(),
+        };
+        if needs_index {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Recursively build a git tree with updates applied to the base tree.
@@ -9486,7 +11603,10 @@ fn build_tree_with_updates(
             .and_then(|t| t.get_name(prefix))
             .filter(|e| e.kind() == Some(git2::ObjectType::Tree))
             .map(|e| e.id());
-        let sub_tree = sub_tree_oid.and_then(|oid| repo.find_tree(oid).ok());
+        // A referenced subtree owns existing archive history. Only an absent
+        // entry may start empty; a failed object lookup must leave HEAD intact
+        // so repair and retry cannot silently discard historical siblings.
+        let sub_tree = sub_tree_oid.map(|oid| repo.find_tree(oid)).transpose()?;
 
         let new_sub_oid = build_tree_with_updates(repo, sub_tree.as_ref(), sub_updates)?;
         builder.insert(prefix, new_sub_oid, 0o040_000)?;
@@ -9496,9 +11616,82 @@ fn build_tree_with_updates(
     Ok(oid)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    // Pause only after real contention and after the attempt's guards unwind.
+    // These hooks schedule competing publishers; they never replace Git or
+    // advisory-lock outcomes.
+    static COMMIT_BEFORE_ADVISORY_WAIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static COMMIT_BEFORE_RETRY_BACKOFF_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Enter one fallback attempt in fence -> advisory-lock order.
+///
+/// A foreign advisory owner must not pin the process-wide publication fence.
+/// Probe it without waiting inside the fence, then wait outside and release
+/// that probe before trying the ordered pair again. The second acquisition is
+/// authoritative: neither the probe nor a previous attempt preserves a tree or
+/// HEAD snapshot. A caller that already owns a larger mutation window must
+/// retry that whole operation instead of sleeping while it retains the fence.
+fn with_commit_fallback_lock<T>(
+    repo_root: &Path,
+    lock_path: &Path,
+    deadline: Instant,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let caller_owns_fence = ARCHIVE_MUTATION_DEPTH.with(|depth| depth.get() > 0);
+    let lock_start = Instant::now();
+    loop {
+        let mutation = ArchiveMutationGuard::begin_at(repo_root);
+        let mut lock = FileLock::new(lock_path.to_path_buf())
+            .with_timeout(Duration::ZERO)
+            .with_max_retries(0);
+        let error = match lock.acquire() {
+            Ok(()) => {
+                mcp_agent_mail_core::global_metrics()
+                    .storage
+                    .commit_lock_wait_us
+                    .record(lock_start.elapsed().as_micros() as u64);
+                let result = commit();
+                lock.release()?;
+                return result;
+            }
+            Err(error @ StorageError::LockTimeout(_)) => error,
+            Err(error) => return Err(error),
+        };
+        drop(lock);
+        drop(mutation);
+        if caller_owns_fence {
+            return Err(error);
+        }
+
+        #[cfg(test)]
+        {
+            let hook = COMMIT_BEFORE_ADVISORY_WAIT_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(error);
+        }
+        let mut probe = FileLock::new(lock_path.to_path_buf())
+            .with_timeout(remaining)
+            .with_max_retries(0);
+        probe.acquire()?;
+        // Never carry an advisory lease into the next fence acquisition.
+        probe.release()?;
+    }
+}
+
 /// Commit with git index.lock contention retry logic.
 ///
-/// Wraps `commit_paths` with retry and exponential backoff for index.lock errors.
+/// Each real attempt owns the publication fence. Advisory-lock waits and
+/// exponential backoff release it so unrelated archives can make progress.
 pub fn commit_paths_with_retry(
     repo_root: &Path,
     config: &Config,
@@ -9507,15 +11700,13 @@ pub fn commit_paths_with_retry(
 ) -> Result<()> {
     const MAX_INDEX_LOCK_RETRIES: usize = 5;
 
-    // Retain the fence through fallback/retries. Otherwise the fallback commit
-    // lock could be held while commit_paths waits for this fence, reversing the
-    // order used by bundle writers and message reconciliation.
-    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
+    let caller_owns_fence = ARCHIVE_MUTATION_DEPTH.with(|depth| depth.get() > 0);
     let sm = &mcp_agent_mail_core::global_metrics().storage;
     sm.commit_attempts_total.inc();
     sm.commit_batch_size_last.set(rel_paths.len() as u64);
 
-    // Try lock-free commit first (avoids index.lock entirely)
+    // Try lock-free commit first (avoids index.lock entirely). This helper
+    // fences its own object creation, HEAD healing and reference transaction.
     {
         let repo = Repository::open(repo_root)?;
         // Blob filter attribute lookup otherwise loads and parses the entire
@@ -9540,52 +11731,75 @@ pub fn commit_paths_with_retry(
         }
     }
 
-    // Fall back to index-based commit with project-scoped lock
+    // Every fallback attempt reacquires the ordered pair. Share the original
+    // advisory-lock budget across retries instead of restarting it each time.
     let lock_path = commit_lock_path(repo_root, rel_paths);
     ensure_parent_dir(&lock_path)?;
-
-    let mut lock = FileLock::new(lock_path);
-    let lock_start = std::time::Instant::now();
-    lock.acquire()?;
-    sm.commit_lock_wait_us
-        .record(lock_start.elapsed().as_micros() as u64);
+    let lock_deadline = Instant::now() + FileLock::new(lock_path.clone()).timeout;
 
     let mut last_err_msg: Option<String> = None;
     let mut did_last_resort_clean = false;
     let mut index_lock_retries: u64 = 0;
 
     for attempt in 0..MAX_INDEX_LOCK_RETRIES + 2 {
-        let repo = Repository::open(repo_root)?;
-        let commit_start = std::time::Instant::now();
-        match run_with_lock_owner(repo_root, || {
-            commit_paths(&repo, config, message, rel_paths)
-        }) {
-            Ok(()) => {
+        let result = with_commit_fallback_lock(repo_root, &lock_path, lock_deadline, || {
+            let repo = Repository::open(repo_root)?;
+            let commit_start = std::time::Instant::now();
+            let result = run_with_lock_owner(repo_root, || {
+                commit_paths(&repo, config, message, rel_paths)
+            });
+            if result.is_ok() {
                 sm.git_commit_latency_us
                     .record(commit_start.elapsed().as_micros() as u64);
+            }
+            result
+        });
+        match result {
+            Ok(()) => {
                 if index_lock_retries > 0 {
                     sm.git_index_lock_retries_total.add(index_lock_retries);
                 }
-                lock.release()?;
                 return Ok(());
             }
             Err(StorageError::Git(ref git_err)) if is_git_index_lock_error(git_err) => {
                 last_err_msg = Some(git_err.message().to_string());
                 index_lock_retries += 1;
 
+                // Recovery publication and repository initialization own an
+                // outer window. Preserve its snapshot and let its owner retry;
+                // this function cannot release that owner's fence for backoff.
+                if caller_owns_fence {
+                    break;
+                }
                 if attempt >= MAX_INDEX_LOCK_RETRIES {
-                    if !did_last_resort_clean && try_clean_stale_git_lock(repo_root, 60.0) {
+                    let cleaned = {
+                        let _mutation = ArchiveMutationGuard::begin_at(repo_root);
+                        !did_last_resort_clean && try_clean_stale_git_lock(repo_root, 60.0)
+                    };
+                    if cleaned {
                         did_last_resort_clean = true;
                         continue;
                     }
                     break;
                 }
 
-                // Exponential backoff: 100ms, 200ms, 400ms, 800ms, 1600ms
+                #[cfg(test)]
+                {
+                    let hook =
+                        COMMIT_BEFORE_RETRY_BACKOFF_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+
+                // Both attempt guards have unwound before this backoff:
+                // 100ms, 200ms, 400ms, 800ms, 1600ms.
                 let delay_ms = 100 * (1u64 << attempt.min(4));
                 std::thread::sleep(Duration::from_millis(delay_ms));
 
-                // Try cleaning stale locks (5 minute threshold)
+                // Stale-lock cleanup mutates Git control files, so give it a
+                // separate short window after the unfenced wait.
+                let _mutation = ArchiveMutationGuard::begin_at(repo_root);
                 let _ = try_clean_stale_git_lock(repo_root, 300.0);
             }
             Err(other) => {
@@ -9593,27 +11807,27 @@ pub fn commit_paths_with_retry(
                 if index_lock_retries > 0 {
                     sm.git_index_lock_retries_total.add(index_lock_retries);
                 }
-                lock.release()?;
                 return Err(other);
             }
         }
     }
 
-    // All retries exhausted — record failure metrics.
     sm.commit_failures_total.inc();
     sm.git_index_lock_failures_total.inc();
     sm.git_index_lock_retries_total.add(index_lock_retries);
-    lock.release()?;
 
-    let git_lock_path = repo_root.join(".git").join("index.lock");
+    let retries = if caller_owns_fence {
+        0
+    } else {
+        MAX_INDEX_LOCK_RETRIES
+    };
     Err(StorageError::GitIndexLock {
         message: format!(
-            "Git index.lock contention after {} retries. {}",
-            MAX_INDEX_LOCK_RETRIES,
+            "Git index.lock contention after {retries} retries. {}",
             last_err_msg.unwrap_or_default()
         ),
-        lock_path: git_lock_path,
-        attempts: MAX_INDEX_LOCK_RETRIES,
+        lock_path: repo_root.join(".git").join("index.lock"),
+        attempts: retries,
     })
 }
 
@@ -9907,15 +12121,32 @@ pub struct HealResult {
 // Repo cache  (process-global, thread-safe)
 // ---------------------------------------------------------------------------
 
-/// Simple LRU-ish repo path cache. We don't cache `Repository` handles across
-/// calls because `git2::Repository` is `!Send` on some platforms, but we cache
-/// the *path* so repeated lookups avoid re-scanning.
+/// Initialized repository paths. Handles are never retained across calls; a
+/// read-only reopen checks that a cached path still names a usable repository.
+/// Valid hits skip configuration and initialization-metadata publication.
 static REPO_CACHE: LazyLock<OrderedMutex<Option<HashMap<PathBuf, bool>>>> =
     LazyLock::new(|| OrderedMutex::new(LockLevel::StorageRepoCache, None));
 
 fn repo_cache_contains(root: &Path) -> bool {
-    let guard = REPO_CACHE.lock();
-    guard.as_ref().is_some_and(|m| m.contains_key(root))
+    let cached = {
+        let guard = REPO_CACHE.lock();
+        guard.as_ref().is_some_and(|m| m.contains_key(root))
+    };
+    if !cached {
+        return false;
+    }
+    // Cache membership records completed initialization, not permanent
+    // filesystem authority. Never hold the cache mutex during filesystem or
+    // Git work, and never discover an enclosing repository after .git moves.
+    // Publication retains its separate authority checks. An opened repository
+    // can still be an unborn replacement of the cached one. Require a committed
+    // HEAD so the cold path publishes initialization metadata before reuse.
+    let git_path = root.join(".git");
+    fs::symlink_metadata(&git_path)
+        .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_file())
+        && !path_existing_prefix_has_symlink(&git_path).unwrap_or(true)
+        && Repository::open(root)
+            .is_ok_and(|repo| repo.head().and_then(|head| head.peel_to_commit()).is_ok())
 }
 
 fn repo_cache_insert(root: &Path) {
@@ -9926,7 +12157,7 @@ fn repo_cache_insert(root: &Path) {
 
 /// Number of distinct git repo roots currently tracked in the path cache.
 ///
-/// This cache stores repo *paths* so repeated lookups skip a filesystem scan;
+/// This cache stores initialized repo *paths*, revalidating them on lookup;
 /// it does **not** hold open file descriptors. Its size is therefore an upper
 /// bound on distinct repos touched by this process, not a count of held FDs —
 /// evicting it frees zero descriptors. This distinction is why FD-exhaustion
@@ -9951,11 +12182,48 @@ fn repo_cache_clear_for_test() {
 }
 
 // ---------------------------------------------------------------------------
-// Directory existence cache — avoids repeated stat() syscalls from
-// create_dir_all() on directories that already exist.
+// Prepared directory hints — current path/type checks keep relocated or
+// replaced directories from being mistaken for usable preparation.
 // ---------------------------------------------------------------------------
 
 static DIR_CACHE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// A preparation hint is usable only while its directory still exists at a
+/// non-symlink path. Do not retain the cache mutex across filesystem work.
+/// Publication retains its separate authority checks.
+fn cached_directory_is_usable(dir: &Path) -> std::io::Result<bool> {
+    let cached = DIR_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(dir);
+    if !cached {
+        return Ok(false);
+    }
+    if path_existing_prefix_has_symlink(dir)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to use symlinked directory path: {}",
+                dir.display()
+            ),
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("archive directory is not a directory: {}", dir.display()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DIR_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(dir);
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CanonicalPathCacheEntry {
@@ -9972,9 +12240,8 @@ const CANONICAL_PATH_CACHE_FRESHNESS: Duration = Duration::from_secs(2);
 static CANONICAL_PATH_CACHE: LazyLock<Mutex<HashMap<PathBuf, CanonicalPathCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Create parent directories for `path`, skipping `create_dir_all` when the
-/// parent has already been seen. This eliminates redundant `stat`/`access`
-/// syscalls in the hot message-write path.
+/// Create parent directories for `path`, revalidating cached preparation
+/// before skipping `create_dir_all`.
 fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
@@ -9982,38 +12249,65 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create a directory (and parents) only if we haven't already created it.
 /// Whether a reservation write for `slug` would create nothing before its
 /// publication: the archive root, its repository, the project root and the
-/// reservation directory are all cached, so preparing the write takes no
-/// fence. Otherwise preparation takes the blocking fence, which a request path
-/// may only do inside a bounded window (GH#351).
+/// reservation directory have usable preparation hints. Otherwise preparation
+/// takes the blocking fence, which a request path may only do inside a bounded
+/// window (GH#351). This observation does not authorize later path creation.
 fn reservation_archive_prepared(config: &Config, slug: &str) -> bool {
     let root = archive_storage_root(config);
     let project_root = root.join("projects").join(slug);
     let reservation_dir = project_root.join("file_reservations");
-    let dirs_cached = {
-        let cache = DIR_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        [&root, &project_root, &reservation_dir]
-            .iter()
-            .all(|dir| cache.contains(dir.as_path()))
-    };
+    let dirs_cached = [&root, &project_root, &reservation_dir]
+        .iter()
+        .all(|dir| cached_directory_is_usable(dir).unwrap_or(false));
     dirs_cached && repo_cache_contains(&root)
 }
 
-fn ensure_dir(dir: &Path) -> std::io::Result<()> {
-    {
-        let cache = DIR_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.contains(dir) {
-            return Ok(());
-        }
+/// Open a previously prepared reservation archive without creating anything.
+/// The initial prepared predicate is only a hint: an external rename can
+/// invalidate it before this request reaches staging. Setup repair belongs to
+/// a later bounded admission, never to this unfenced fast path.
+fn open_prepared_reservation_archive(config: &Config, slug: &str) -> Result<ProjectArchive> {
+    let root = archive_storage_root(config);
+    refuse_default_storage_root_under_test_harness(&root)?;
+    // This also validates the slug before it is used to construct paths.
+    let archive = open_archive(config, slug)?;
+    let project_root = root.join("projects").join(slug);
+    let changed = || StorageError::LockContention {
+        message: "prepared reservation archive changed; retry archive preparation".to_string(),
+    };
+    if !cached_directory_is_usable(&root)? || !cached_directory_is_usable(&project_root)? {
+        return Err(changed());
     }
-    // A cached directory is no mutation: it must not wait for the global
-    // publication fence behind a draining batch (br-kp1in.13).
+    let git_dir = root.join(".git");
+    if path_existing_prefix_has_symlink(&git_dir)? {
+        return Err(StorageError::InvalidPath(
+            "archive repository path must not be symlinked".to_string(),
+        ));
+    }
+    match fs::symlink_metadata(&git_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() || metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(StorageError::InvalidPath(
+                "archive .git must be a directory or regular file".to_string(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) => return Err(error.into()),
+    }
+    if !repo_cache_contains(&root) {
+        return Err(changed());
+    }
+    archive.ok_or_else(changed)
+}
+
+fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+    if cached_directory_is_usable(dir)? {
+        return Ok(());
+    }
+    // Usable preparation returned above without waiting behind a draining
+    // batch. Missing preparation needs a real mutation window (br-kp1in.13).
     let _mutation = ArchiveMutationGuard::begin_at(dir);
     if path_existing_prefix_has_symlink(dir)? {
         return Err(std::io::Error::new(
@@ -10113,6 +12407,9 @@ const ARCHIVE_GITIGNORE_HEADER: &str = "# Agent Mail runtime artifacts";
 /// it: thread ids and project slugs never start with a dot.
 const ARCHIVE_GITIGNORE_ENTRIES: &[&str] = &[
     ".mailbox.activity.lock",
+    "/atc.sqlite3",
+    "/atc.sqlite3-*",
+    "/atc.sqlite3.*",
     "diagnostics/",
     "search_index/",
     // Reconciliation records and their writer locks live beside the archive
@@ -10333,19 +12630,33 @@ fn configure_archive_git_defaults(repo: &Repository) {
 ///
 /// Returns `true` if a new repo was created, `false` if it already existed.
 fn ensure_repo(root: &Path, config: &Config) -> Result<bool> {
-    // A cached repo is no mutation: like `ensure_dir`, it must not wait for
-    // the global publication fence (br-9bwnb: every reservation write opens
-    // its archive here before staging outside the fence).
+    let git_dir = root.join(".git");
+    reject_symlinked_archive_root(&git_dir)?;
+    // A usable cached repository performs no mutation and must not wait for
+    // the global publication fence behind an unrelated archive publisher.
     if repo_cache_contains(root) {
         return Ok(false);
     }
     let _mutation = ArchiveMutationGuard::begin_at(root);
+    // Filesystem state may have changed while publication admission waited.
+    reject_symlinked_archive_root(&git_dir)?;
     if repo_cache_contains(root) {
         return Ok(false);
     }
 
-    let git_dir = root.join(".git");
-    if git_dir.exists() {
+    // Existing invalid metadata is an error, never permission to initialize
+    // over it. Keep regular gitfiles supported for linked worktree archives.
+    let git_exists = match fs::symlink_metadata(&git_dir) {
+        Ok(meta) if meta.file_type().is_dir() || meta.file_type().is_file() => true,
+        Ok(_) => {
+            return Err(StorageError::InvalidPath(
+                "archive .git must be a directory or regular gitfile".to_string(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if git_exists {
         // Pre-existing archive: apply gc defaults once. `configure_archive_git_defaults`
         // is idempotent and respects operator-set values, so this is safe to run
         // every time a cold process first opens the archive.
@@ -10354,12 +12665,39 @@ fn ensure_repo(root: &Path, config: &Config) -> Result<bool> {
         // caching the path; otherwise subsequent writes silently trust it.
         let existing = Repository::open(root)?;
         configure_archive_git_defaults(&existing);
-        if ensure_archive_gitignore(root)? {
+        let ignore_changed = ensure_archive_gitignore(root)?;
+        // A previous attempt can have written these files and then deferred
+        // its nested Git commit. Disk equality does not prove publication:
+        // compare with HEAD before caching, including after a process restart.
+        let head_tree = resolve_head_commit_oid(&existing)?
+            .map(|oid| existing.find_commit(oid).and_then(|commit| commit.tree()))
+            .transpose()?;
+        let ignore_oid = existing.blob_path(&root.join(".gitignore"))?;
+        let committed_ignore = head_tree
+            .as_ref()
+            .and_then(|tree| tree.get_name(".gitignore"))
+            .map(|entry| entry.id());
+        if ignore_changed || committed_ignore != Some(ignore_oid) {
+            let mut paths = vec![".gitignore"];
+            if head_tree.is_none() {
+                match fs::symlink_metadata(root.join(".gitattributes")) {
+                    Ok(metadata) if metadata.file_type().is_file() => {
+                        paths.push(".gitattributes");
+                    }
+                    Ok(_) => {
+                        return Err(StorageError::InvalidPath(
+                            "archive .gitattributes must be a regular file".to_string(),
+                        ));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             commit_paths_with_retry(
                 root,
                 config,
-                "chore: ignore archive runtime artifacts",
-                &[".gitignore"],
+                "chore: preserve archive initialization metadata",
+                &paths,
             )?;
         }
         repo_cache_insert(root);
@@ -10685,6 +13023,145 @@ fn committed_agent_profile_publication(
         .map_err(StorageError::from)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROFILE_PROJECT_BUSY_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+enum ProfileAdmission<'a> {
+    Wait,
+    /// The WBQ retains this operation and its FIFO predecessors on refusal.
+    /// Only a refusal before publication may set the supplied marker.
+    Defer(&'a mut bool),
+}
+
+/// Never sleep on a project's mutex or advisory lock under the global fence.
+/// An enclosing writer cannot give back its own window, so it must defer on
+/// contention. An ordinary writer may wait outside, then acquire both locks
+/// afresh. No profile bytes, HEAD evidence or lifecycle state cross that wait.
+fn with_profile_publication<T>(
+    archive: &ProjectArchive,
+    retained: &mut Option<ArchiveMutationGuard>,
+    admission: &mut ProfileAdmission<'_>,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let nested = ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) != 0;
+    let repo_root = archive_repo_root_checked(archive)?;
+    let process_lock = archive_process_lock(archive)?;
+    let path = archive_project_root_checked(archive)?.join(".archive.lock");
+    let started = Instant::now();
+    let deadline = started + FILE_LOCK_DEFAULT_TIMEOUT;
+    if !nested && let ProfileAdmission::Defer(deferred) = admission {
+        // No blocking acquisition follows project ownership on this path.
+        // Try the native fence only after both project locks are ours, so a
+        // busy profile neither parks the sole drain nor churns mutation epochs.
+        let result = (|| {
+            let _process = match process_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(StorageError::LockContention {
+                        message: "agent profile project lock busy".to_string(),
+                    });
+                }
+            };
+            let mut lock = FileLock::new(path.clone())
+                .without_message_tree_mutation()
+                .with_timeout(Duration::ZERO)
+                .with_max_retries(0);
+            lock.acquire_existing_parent()?;
+            let mutation = ArchiveMutationGuard::try_begin_repair(repo_root, || false)?;
+            mcp_agent_mail_core::global_metrics()
+                .storage
+                .archive_lock_wait_us
+                .record(duration_as_micros_u64(started.elapsed()));
+            *retained = Some(mutation);
+            let result = publish();
+            lock.release()?;
+            result
+        })();
+        if retained.is_none()
+            && matches!(
+                &result,
+                Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+            )
+        {
+            **deferred = true;
+            #[cfg(test)]
+            if let Some(hook) = PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| slot.borrow_mut().take())
+            {
+                hook();
+            }
+        }
+        return result;
+    }
+    loop {
+        let mutation = ArchiveMutationGuard::begin_at(repo_root);
+        let mut lock = FileLock::new(path.clone())
+            .without_message_tree_mutation()
+            .with_timeout(Duration::ZERO)
+            .with_max_retries(0);
+        let process = match process_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(StorageError::LockContention {
+                message: "agent profile project lock busy".to_string(),
+            }),
+        };
+        let ownership = process.and_then(|process| lock.acquire().map(|()| process));
+        let busy = match ownership {
+            Ok(_process) => {
+                mcp_agent_mail_core::global_metrics()
+                    .storage
+                    .archive_lock_wait_us
+                    .record(duration_as_micros_u64(started.elapsed()));
+                // Once publication starts, retain the same fence across WBQ
+                // retries. Never replace an outer guard with a nested one.
+                if !nested {
+                    *retained = Some(mutation);
+                }
+                let result = publish();
+                lock.release()?;
+                return result;
+            }
+            Err(error) if nested => return Err(error),
+            Err(error @ (StorageError::LockContention { .. } | StorageError::LockTimeout(_))) => {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+        drop(mutation);
+        #[cfg(test)]
+        if let Some(hook) = PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        // Wait for the contended layer only. Release the probe before the
+        // next fence acquisition to preserve the global -> project order.
+        while matches!(
+            process_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            if Instant::now() >= deadline {
+                return Err(busy);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(busy);
+        }
+        if matches!(busy, StorageError::LockTimeout(_)) {
+            let mut probe = FileLock::new(path.clone())
+                .without_message_tree_mutation()
+                .with_timeout(remaining)
+                .with_max_retries(0);
+            probe.acquire_existing_parent()?;
+            probe.release()?;
+        }
+    }
+}
+
 /// Write an agent's profile.json using explicit config for author info.
 ///
 /// Permanent lifecycle evidence in both the working file and Git HEAD is
@@ -10694,6 +13171,40 @@ pub fn write_agent_profile_with_config(
     archive: &ProjectArchive,
     config: &Config,
     agent: &serde_json::Value,
+) -> Result<()> {
+    write_agent_profile_admitted(
+        archive,
+        config,
+        agent,
+        &mut None,
+        &mut ProfileAdmission::Wait,
+    )
+}
+
+/// Publish with the ordinary lifecycle checks, refusing busy project locks or
+/// a busy publication fence immediately. A caller holding a database write
+/// transaction can then roll back and retry without blocking archive readers.
+pub fn try_write_agent_profile_with_config(
+    archive: &ProjectArchive,
+    config: &Config,
+    agent: &serde_json::Value,
+) -> Result<()> {
+    let mut deferred = false;
+    write_agent_profile_admitted(
+        archive,
+        config,
+        agent,
+        &mut None,
+        &mut ProfileAdmission::Defer(&mut deferred),
+    )
+}
+
+fn write_agent_profile_admitted(
+    archive: &ProjectArchive,
+    config: &Config,
+    agent: &serde_json::Value,
+    retained: &mut Option<ArchiveMutationGuard>,
+    admission: &mut ProfileAdmission<'_>,
 ) -> Result<()> {
     let name = agent
         .get("name")
@@ -10705,8 +13216,7 @@ pub fn write_agent_profile_with_config(
     // Keep ordinary profile writes in the same cross-process critical section
     // as lifecycle reconciliation. The publication fence precedes the project
     // lock, matching every other archive writer's lock order.
-    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    let rel = with_project_lock_inner(archive, true, false, || {
+    let rel = with_profile_publication(archive, retained, admission, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         let profile_path = profile_dir.join("profile.json");
@@ -10761,8 +13271,9 @@ fn write_agent_reaper_exemption_with_config(
     }
 
     let repo_root = archive_repo_root_checked(archive)?;
-    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    let changed_path = with_project_lock_inner(archive, true, false, || {
+    let mut retained = None;
+    let mut admission = ProfileAdmission::Wait;
+    let changed_path = with_profile_publication(archive, &mut retained, &mut admission, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         // ensure_dir's fast cache is not authority for a subsequent read.
@@ -10773,41 +13284,71 @@ fn write_agent_reaper_exemption_with_config(
             ));
         }
         let profile_path = profile_dir.join("profile.json");
-        let mut profile = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        let relative = rel_path_cached(&archive.canonical_repo_root, &profile_path)?;
+        let committed = committed_agent_profile_publication(repo_root, &relative)?;
+        let working = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
             &profile_path,
-            1024 * 1024,
+            MAX_AGENT_PROFILE_PUBLICATION_BYTES,
         ) {
-            Ok(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-                if value.get("registration_token").is_some() {
-                    return Err(invalid("registration credentials must not be archived"));
-                }
-                let archived_name = value
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| invalid("archived agent profile must contain a name"))?;
-                if !archived_name.eq_ignore_ascii_case(name) {
-                    return Err(invalid("archived agent profile identity does not match"));
-                }
-                if value
-                    .get("reaper_exempt")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(exempt)
-                {
-                    return Ok(None);
-                }
-                value
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
+            Ok(bytes) => Some(serde_json::from_slice::<serde_json::Value>(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(StorageError::Io(error)),
         };
+        let unchanged = working.as_ref().is_some_and(|value| {
+            value
+                .get("reaper_exempt")
+                .and_then(serde_json::Value::as_bool)
+                == Some(exempt)
+        });
+        // This is a field-only update. When the worktree is lost, Git still
+        // owns every other field, including reversible retirement and unknown
+        // extensions. A captured database profile may predate those changes.
+        let mut profile = working
+            .or_else(|| committed.clone())
+            .unwrap_or_else(|| fallback.clone());
+        let archived_name = profile
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("archived agent profile must contain a name"))?;
+        if !archived_name.eq_ignore_ascii_case(name) {
+            return Err(invalid("archived agent profile identity does not match"));
+        }
+        let archived_inception = agent_profile_publication_inception(&profile)?;
+        if archived_inception.is_some()
+            && archived_inception != agent_profile_publication_inception(fallback)?
+        {
+            return Err(agent_profile_publication_conflict(
+                "archived agent inception conflicts with the exemption update",
+            ));
+        }
+        if agent_profile_publication_deregistration(&profile)?
+            != agent_profile_publication_deregistration(fallback)?
+        {
+            return Err(agent_profile_publication_conflict(
+                "permanent deregistration conflicts with the exemption update",
+            ));
+        }
         let fields = profile
             .as_object_mut()
             .ok_or_else(|| invalid("archived agent profile must be a JSON object"))?;
         fields.insert("reaper_exempt".to_string(), serde_json::Value::Bool(exempt));
+        // Git can be the last surviving lifecycle record after worktree
+        // damage. Check its identity even on a same-value retry.
+        let bytes = merge_agent_profile_publication(&profile, committed.as_ref(), None)?;
+        if unchanged {
+            // A crash can lose the queued Git commit after profile.json
+            // reaches disk. Queue its existing bytes when the requested flag
+            // is missing in HEAD. If Git already confirms it, a field-only
+            // retry must not stage unrelated working profile changes.
+            let committed_exemption = committed
+                .as_ref()
+                .and_then(|value| value.get("reaper_exempt"))
+                .and_then(serde_json::Value::as_bool);
+            return Ok((committed_exemption != Some(exempt)).then_some(relative));
+        }
         ensure_dir(&profile_dir)?;
-        write_json(&profile_path, &profile, true)?;
-        rel_path_cached(&archive.canonical_repo_root, &profile_path).map(Some)
+        atomic_write_bytes(&profile_path, &bytes, true)?;
+        Ok(Some(relative))
     })?;
     if let Some(rel) = changed_path {
         enqueue_async_commit(
@@ -11273,7 +13814,18 @@ fn write_file_reservation_records_admitted(
 
     let project_root = archive_project_root_checked(archive)?;
     let reservation_dir = project_root.join("file_reservations");
-    ensure_dir(&reservation_dir)?;
+    admission.check_cancelled()?;
+    match admission {
+        ReservationAdmission::Blocking => ensure_dir(&reservation_dir)?,
+        ReservationAdmission::Direct { .. } => {
+            if !cached_directory_is_usable(&reservation_dir)? {
+                return Err(StorageError::LockContention {
+                    message: "prepared reservation directory changed; retry archive preparation"
+                        .to_string(),
+                });
+            }
+        }
+    }
 
     let mut files = Vec::with_capacity(normalized_reservations.len() * 2);
     for (normalized, path_pattern, agent_name) in normalized_reservations {
@@ -11610,6 +14162,14 @@ const fn message_file_stamp(_metadata: &fs::Metadata) -> Option<MessageFileStamp
 /// canonical paths, and any candidate colliding paths are unchanged. A full walk
 /// revalidates at startup, on untracked lock acquisition, every
 /// [`CANONICAL_ID_INDEX_REVALIDATE_INTERVAL`], or on any stamp mismatch.
+///
+/// The limit of that trust: lock continuity counts holders in this process
+/// only. If something else adds a message to an old month, or gives an old file
+/// a new id, a batch that uses this id is refused only after the next full walk.
+/// Mailbox ownership keeps cooperating writers out, and the ids come from the
+/// owner's database. A file already known to hold an id of the batch is checked
+/// every time. `am doctor check` names two files with one id
+/// (`duplicate_canonical_id`).
 #[derive(Debug, Default)]
 struct CanonicalIdCache {
     files: HashMap<PathBuf, CanonicalIdCacheEntry>,
@@ -11699,6 +14259,7 @@ fn canonical_id_cache_for(messages_root: &Path) -> Arc<Mutex<CanonicalIdCache>> 
     Arc::clone(caches.entry(messages_root.to_path_buf()).or_default())
 }
 
+#[cfg(test)]
 fn current_path_stamp(path: &Path) -> Option<MessageFileStamp> {
     fs::symlink_metadata(path)
         .ok()
@@ -11951,10 +14512,9 @@ fn collect_canonical_message_id_index_with_window(
                 } else {
                     parsed += 1;
                     let parsed_at_ns = unix_time_ns(SystemTime::now());
-                    let (frontmatter, _body) = match read_message_file_inner(&file_path, true) {
-                        Ok(message) => message,
+                    let id = match canonical_message_id_in_file(&file_path) {
+                        Ok(id) => id,
                         Err(error) => {
-                            // A failed read is not evidence that the id is free.
                             cache.files.remove(&file_path);
                             return Err(error);
                         }
@@ -11969,9 +14529,6 @@ fn collect_canonical_message_id_index_with_window(
                             ),
                         });
                     }
-                    // Legacy messages without a positive integer id remain
-                    // readable; their destination bytes are checked separately.
-                    let id = frontmatter.get("id").and_then(serde_json::Value::as_i64);
                     if let Some(stamp) = stamp {
                         cache.files.insert(
                             file_path.clone(),
@@ -12017,6 +14574,36 @@ fn collect_canonical_message_id_index_with_window(
     Ok((index, parsed))
 }
 
+/// The id an existing canonical message file holds.
+///
+/// Legacy messages without an integer id remain readable; their destination
+/// bytes are checked separately. A file with damaged contents still holds the
+/// id in its name. Without one, a failed read is not evidence that the id is
+/// free, so publication is refused.
+fn canonical_message_id_in_file(path: &Path) -> Result<Option<i64>> {
+    use mcp_agent_mail_db::id_floor::{message_id_in_file_name, note_damaged_message_file};
+
+    let named = message_id_in_file_name(path);
+    let damage = match read_message_file_inner(path, true) {
+        Ok((frontmatter, _body)) => {
+            if !frontmatter.is_null() || named.is_none() {
+                return Ok(frontmatter.get("id").and_then(serde_json::Value::as_i64));
+            }
+            StorageError::InvalidPath("missing canonical message frontmatter".to_string())
+        }
+        // `InvalidData`: not UTF-8, or larger than any message.
+        Err(StorageError::Io(error)) if error.kind() != std::io::ErrorKind::InvalidData => {
+            return Err(StorageError::Io(error));
+        }
+        Err(damage) => damage,
+    };
+    let Some(id) = named else {
+        return Err(damage);
+    };
+    note_damaged_message_file(path, &damage);
+    Ok(Some(id))
+}
+
 /// A missing immutable copy may be created. Every existing copy must be a
 /// regular, non-symlinked file with exactly the requested bytes, irrespective
 /// of whether its envelope contains a usable message id. Return the checked
@@ -12045,13 +14632,29 @@ fn existing_immutable_message_copy(
         Err(error) => return Err(error.into()),
     };
     let expected_len = u64::try_from(expected.len()).unwrap_or(u64::MAX);
-    let mut content = Vec::with_capacity(expected.len().min(64 * 1024));
     if file.metadata()?.len() == expected_len {
-        (&file)
-            .take(expected_len.saturating_add(1))
-            .read_to_end(&mut content)?;
-        if content == expected {
-            return Ok(Some(file));
+        use std::io::BufRead as _;
+
+        let mut remaining = expected;
+        let mut reader =
+            std::io::BufReader::with_capacity(expected.len().clamp(1, 64 * 1024), &file);
+        loop {
+            let observed = match reader.fill_buf() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if observed.is_empty() {
+                if remaining.is_empty() {
+                    return Ok(Some(file));
+                }
+                break;
+            }
+            let Some(rest) = remaining.strip_prefix(observed) else {
+                break;
+            };
+            let consumed = observed.len();
+            remaining = rest;
+            reader.consume(consumed);
         }
     }
     Err(StorageError::InvalidPath(format!(
@@ -12344,36 +14947,68 @@ std::thread_local! {
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static MESSAGE_PUBLICATION_AFTER_DEFER_TEST_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static MESSAGE_PUBLICATION_BEFORE_PROJECT_WAIT_TEST_HOOK:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static MESSAGE_PUBLICATION_BEFORE_WRITE_TEST_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static MESSAGE_PUBLICATION_BEFORE_PERSIST_TEST_HOOK:
         std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-enum PreparedPublicationTry<P, T> {
+enum PreparedPublicationTry<T> {
     Published(T),
-    Deferred {
-        prepared: P,
-        lock_generation: Option<u64>,
-        messages_root_stamp: Option<MessageFileStamp>,
-    },
+    Deferred,
 }
 
-/// Keep an immutable message's complete identity scan out of the global fence
-/// when possible, and reuse the prepared proof across fence contention when no
-/// message-affecting project lock or `messages/` directory change intervened.
+/// Try both project-lock layers once, preserving normal ownership and
+/// canonical-ID generation tracking. Ordinary preparation can retry outside the
+/// fence; an enclosing mutation window must defer instead of retaining its
+/// caller's fence behind a busy project.
+fn with_message_project_lock_once<T>(
+    archive: &ProjectArchive,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let process_lock = archive_process_lock(archive)?;
+    let project_root = archive_project_root_checked(archive)?;
+    let _process = match process_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(StorageError::LockContention {
+                message: "message publication project lock busy; publication deferred".to_string(),
+            });
+        }
+    };
+    let mut lock = FileLock::new(project_root.join(".archive.lock"))
+        .with_timeout(Duration::ZERO)
+        .with_max_retries(0);
+    let lock_start = Instant::now();
+    lock.acquire_existing_parent()?;
+    mcp_agent_mail_core::global_metrics()
+        .storage
+        .archive_lock_wait_us
+        .record(lock_start.elapsed().as_micros() as u64);
+    let generation = ActiveProjectLockGenerationGuard::new(&project_root, lock.acquired_generation);
+    let result = publish();
+    drop(generation);
+    lock.release()?;
+    result
+}
+
+/// Keep an immutable message's complete identity scan outside the global fence.
 ///
-/// `prepare` is read-only and may run twice when another message writer or
-/// repair lock acquires `.archive.lock` while waiting for the global fence.
-/// Nested callers already own the fence and use the established fence-first path.
+/// Publication needs both project ownership and the global fence. Try the fence
+/// without waiting while preparation retains project ownership; on contention,
+/// release that ownership before waiting. Reacquiring a project requires a new
+/// identity proof: foreign writers do not advance the process-local lock
+/// generation and can add files below existing month directories without
+/// changing the top-level messages/ stamp.
 fn with_prepared_message_publication<P, T>(
     archive: &ProjectArchive,
     mut prepare: impl FnMut() -> Result<P>,
     mut publish: impl FnMut(P) -> Result<T>,
 ) -> Result<T> {
     let repo_root = archive_repo_root_checked(archive)?;
-    let project_root = archive_project_root_checked(archive)?;
-    let messages_root = project_root.join("messages");
     let mut publish = |prepared| {
         #[cfg(test)]
         if let Some(hook) =
@@ -12383,9 +15018,20 @@ fn with_prepared_message_publication<P, T>(
         }
         publish(prepared)
     };
-    let mut deferred_prepared: Option<(P, Option<u64>, Option<MessageFileStamp>)> = None;
-    if ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) == 0 {
-        let outcome = with_project_lock_inner(archive, false, true, || {
+    if ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) != 0 {
+        let _mutation = ArchiveMutationGuard::begin_at(repo_root);
+        return with_message_project_lock_once(archive, || publish(prepare()?));
+    }
+
+    let mut revalidate = false;
+    loop {
+        let mut attempt = |waited_for_project: bool| {
+            if revalidate || waited_for_project {
+                // A retained cache entry can still save reparsing unchanged
+                // files, but a generation shortcut cannot prove the absence of
+                // foreign canonical IDs after project ownership was released.
+                invalidate_canonical_id_cache_for_archive(archive);
+            }
             let prepared = prepare()?;
             #[cfg(test)]
             if let Some(hook) =
@@ -12396,25 +15042,30 @@ fn with_prepared_message_publication<P, T>(
             let _mutation = match ArchiveMutationGuard::try_begin_repair(repo_root, || false) {
                 Ok(mutation) => mutation,
                 Err(StorageError::LockContention { .. }) => {
-                    return Ok(PreparedPublicationTry::Deferred {
-                        prepared,
-                        lock_generation: active_project_lock_generation(&project_root),
-                        messages_root_stamp: current_path_stamp(&messages_root),
-                    });
+                    return Ok(PreparedPublicationTry::Deferred);
                 }
                 Err(error) => return Err(error),
             };
             publish(prepared).map(PreparedPublicationTry::Published)
-        })?;
+        };
+        // Keep admission failure separate from an admitted preparation or
+        // publication error. Only the former may enter the blocking wait.
+        let outcome = match with_message_project_lock_once(archive, || Ok(attempt(false))) {
+            Ok(result) => result?,
+            Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_)) => {
+                #[cfg(test)]
+                if let Some(hook) = MESSAGE_PUBLICATION_BEFORE_PROJECT_WAIT_TEST_HOOK
+                    .with(|slot| slot.borrow_mut().take())
+                {
+                    hook();
+                }
+                with_project_lock_inner(archive, false, true, || attempt(true))?
+            }
+            Err(error) => return Err(error),
+        };
         match outcome {
             PreparedPublicationTry::Published(result) => return Ok(result),
-            PreparedPublicationTry::Deferred {
-                prepared,
-                lock_generation,
-                messages_root_stamp,
-            } => {
-                deferred_prepared = Some((prepared, lock_generation, messages_root_stamp));
-            }
+            PreparedPublicationTry::Deferred => revalidate = true,
         }
         #[cfg(test)]
         if let Some(hook) =
@@ -12422,25 +15073,13 @@ fn with_prepared_message_publication<P, T>(
         {
             hook();
         }
-    }
 
-    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    with_project_lock(archive, || {
-        let fallback_gen = active_project_lock_generation(&project_root);
-        let prepared = match deferred_prepared.take() {
-            Some((prepared, Some(try_gen), try_root_stamp))
-                if fallback_gen == Some(try_gen.saturating_add(1))
-                    && current_path_stamp(&messages_root) == try_root_stamp =>
-            {
-                if let Some(generation) = fallback_gen {
-                    advance_canonical_id_cache_lock_generation(&messages_root, generation);
-                }
-                prepared
-            }
-            _ => prepare()?,
-        };
-        publish(prepared)
-    })
+        // Wait for the global owner with no project ownership. This is an
+        // admission probe, not a mutation: release it before reacquiring the
+        // project or rebuilding its identity proof. The next attempt still
+        // takes the real mutation guard before publishing any archive bytes.
+        drop(FenceLease::acquire());
+    }
 }
 
 fn reject_duplicate_message_ids_in_batch(entries: &[MessageBundleBatchEntry<'_>]) -> Result<()> {
@@ -13046,7 +15685,7 @@ pub fn write_message_bundle(
         recipients,
         extra_paths,
     };
-    with_prepared_message_publication(
+    let (commit_message, rel_paths) = with_prepared_message_publication(
         archive,
         || collect_existing_batch_message_ids(archive, std::slice::from_ref(&entry)),
         |existing_message_ids| {
@@ -13070,11 +15709,14 @@ pub fn write_message_bundle(
                 .map(ToString::to_string)
                 .unwrap_or(commit_meta.auto_commit_message);
 
-            enqueue_async_commit(repo_root, config, &commit_message, &rel_paths);
-
-            Ok(())
+            Ok((commit_message, rel_paths))
         },
-    )
+    )?;
+    // The immutable files are published. Coalescer admission can wait for
+    // worker initialization or the repository queue. As in the batch path,
+    // keep that wait outside the project lock and archive publication fence.
+    enqueue_async_commit(repo_root, config, &commit_message, &rel_paths);
+    Ok(())
 }
 
 fn message_visible_recipients(message: &serde_json::Value) -> Vec<String> {
@@ -13214,6 +15856,51 @@ fn update_thread_digest(
 /// Maximum concurrent WebP conversion threads for parallel attachment processing.
 const MAX_CONCURRENT_CONVERSIONS: usize = 4;
 
+// The chunk size bounds one request. Bound source and decoder buffers across
+// simultaneous requests as well, independently of archive publication.
+static ATTACHMENT_WORKERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+// Decoding a compressed source can allocate far more than its input size.
+// Preserve the previous single-codec peak, including the decoder's own
+// allocation limits, without making unrelated archive writers wait for it.
+static ATTACHMENT_CODEC: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static ATTACHMENT_ENCODED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct AttachmentWorker;
+
+impl AttachmentWorker {
+    fn acquire() -> Option<Self> {
+        // A nested caller already excludes publication. It must not wait for
+        // workers that could themselves be waiting for its fence.
+        if ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) != 0 {
+            return None;
+        }
+        let (count, wake) = &ATTACHMENT_WORKERS;
+        let count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = wake
+            .wait_while(count, |n| *n >= MAX_CONCURRENT_CONVERSIONS)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for AttachmentWorker {
+    fn drop(&mut self) {
+        let (count, wake) = &ATTACHMENT_WORKERS;
+        *count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        wake.notify_one();
+    }
+}
+
 /// Fallback attachment size limit used only when `Config::max_attachment_bytes`
 /// is zero (unlimited).  In that case we still guard against pathological
 /// decode times during WebP conversion.
@@ -13294,9 +15981,14 @@ impl EmbedPolicy {
 /// one bounded, no-follow read avoids a second path lookup after sniffing and
 /// also catches files that grow after the tool layer's size preflight.
 fn read_attachment_bytes(file_path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    // Preserve the conversion safety bound; configured per-file and total
-    // message limits are enforced by the tool layer before archive work.
-    let effective_limit = max_bytes.max(FALLBACK_MAX_ATTACHMENT_BYTES);
+    // The tool layer's metadata preflight cannot authorize later file growth
+    // or replacement. Enforce the configured bound against the bytes actually
+    // read; the fallback applies only when the operator selected unlimited.
+    let effective_limit = if max_bytes == 0 {
+        FALLBACK_MAX_ATTACHMENT_BYTES
+    } else {
+        max_bytes
+    };
     let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
         file_path,
         effective_limit as u64,
@@ -13329,7 +16021,7 @@ fn store_explicit_attachment(
     file_path: &Path,
     embed_policy: EmbedPolicy,
 ) -> Result<StoredAttachment> {
-    let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+    let _worker = AttachmentWorker::acquire();
     let bytes = read_attachment_bytes(file_path, config.max_attachment_bytes)?;
     let convert = image::guess_format(&bytes)
         .or_else(|_| image::ImageFormat::from_path(file_path))
@@ -13339,6 +16031,47 @@ fn store_explicit_attachment(
     } else {
         store_raw_attachment_bytes(archive, file_path, &bytes)
     }
+}
+
+/// Return the only original this image cache entry may publish or stage.
+fn retained_original_relative_path(
+    archive: &ProjectArchive,
+    digest: &str,
+    extension: &str,
+) -> Result<String> {
+    if !extension.is_empty()
+        && (!extension.starts_with('.')
+            || extension.contains(['/', '\\'])
+            || (cfg!(windows) && extension.contains(':'))
+            || extension.chars().any(char::is_control))
+    {
+        return Err(StorageError::InvalidPath(
+            "invalid retained attachment extension".to_string(),
+        ));
+    }
+    Ok(format!(
+        "projects/{}/attachments/originals/{}/{digest}{extension}",
+        archive.slug,
+        &digest[..2]
+    ))
+}
+
+fn ensure_retained_original(
+    archive: &ProjectArchive,
+    relative: &str,
+    original: &[u8],
+) -> Result<()> {
+    let path = archive_repo_root_checked(archive)?.join(relative);
+    // The caller still has the original bytes even if a previous attempt lost
+    // the file after recording its manifest. Accept an exact survivor or
+    // publish the missing file without replacing a raced-in destination.
+    if existing_immutable_message_copy(&path, original, false)?.is_none() {
+        ensure_parent_dir(&path)?;
+        let mut writes = StagedArchiveWrites::default();
+        writes.add(path, original)?;
+        writes.publish_immutable_messages()?;
+    }
+    Ok(())
 }
 
 /// Reconstruct a [`StoredAttachment`] from cached WebP + manifest on disk.
@@ -13351,6 +16084,7 @@ fn store_attachment_from_cache(
     webp_path: &Path,
     manifest_path: &Path,
     digest: &str,
+    original_bytes: &[u8],
     embed_policy: EmbedPolicy,
 ) -> Result<StoredAttachment> {
     use base64::Engine;
@@ -13368,41 +16102,64 @@ fn store_attachment_from_cache(
         )));
     }
 
-    let manifest_str = fs::read_to_string(manifest_path)?;
-    let manifest: AttachmentManifest = serde_json::from_str(&manifest_str)?;
+    let manifest_bytes =
+        mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(manifest_path, 1024 * 1024)?;
+    let mut document: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    let manifest: AttachmentManifest = serde_json::from_value(document.clone())?;
     let project_root = archive_project_root_checked(archive)?;
-    let repo_root = archive_repo_root_checked(archive)?;
 
     let webp_rel = rel_path_cached(&archive.canonical_repo_root, webp_path)?;
     let manifest_rel = rel_path_cached(&archive.canonical_repo_root, manifest_path)?;
+    if manifest.sha1 != digest
+        || manifest.webp_path != webp_rel
+        || manifest.bytes_original != original_bytes.len()
+    {
+        return Err(StorageError::InvalidPath(
+            "cached attachment manifest does not match the requested original".to_string(),
+        ));
+    }
     // Hash the same bytes used for the metadata and inline payload. A cached
     // file may predate its first Git commit, so its encoded content also needs
     // a durable witness in the accepted message's attachment metadata.
     let webp_bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
         webp_path,
-        fs::metadata(webp_path)?.len(),
+        manifest.bytes_webp as u64,
     )?;
     let webp_bytes_len = webp_bytes.len();
+    if webp_bytes_len != manifest.bytes_webp {
+        return Err(StorageError::InvalidPath(
+            "cached attachment length differs from its manifest".to_string(),
+        ));
+    }
     let content_sha256 = hex::encode(Sha256::digest(&webp_bytes));
 
+    if let Some(recorded) = document.get("content_sha256")
+        && recorded.as_str() != Some(content_sha256.as_str())
+    {
+        return Err(StorageError::InvalidPath(
+            "cached attachment content differs from its manifest digest".to_string(),
+        ));
+    }
     let original_rel = if config.keep_original_images {
-        match manifest.original_path.as_deref() {
-            Some(raw_rel) => {
-                let raw_rel =
-                    validate_repo_relative_path("cached attachment original path", raw_rel)?;
-                let original_path = repo_root.join(raw_rel);
-                if path_existing_prefix_has_symlink(&original_path)?
-                    || !path_is_nonsymlink_file(&original_path)
-                {
-                    return Err(StorageError::InvalidPath(format!(
-                        "cached attachment original is missing or invalid: {}",
-                        original_path.display()
-                    )));
-                }
-                Some(raw_rel.to_string())
-            }
-            None => None,
+        let original_target =
+            retained_original_relative_path(archive, digest, &manifest.original_ext)?;
+        if manifest
+            .original_path
+            .as_ref()
+            .is_some_and(|path| path != &original_target)
+        {
+            return Err(StorageError::InvalidPath(
+                "cached attachment manifest references an unexpected original path".to_string(),
+            ));
         }
+        ensure_retained_original(archive, &original_target, original_bytes)?;
+        if manifest.original_path.is_none() {
+            // Earlier conversions may have used a different retention policy.
+            // Preserve extension fields in manifests from other versions.
+            document["original_path"] = serde_json::Value::String(original_target.clone());
+            write_json(manifest_path, &document, true)?;
+        }
+        Some(original_target)
     } else {
         None
     };
@@ -13475,7 +16232,7 @@ pub fn store_attachment(
     file_path: &Path,
     embed_policy: EmbedPolicy,
 ) -> Result<StoredAttachment> {
-    let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+    let _worker = AttachmentWorker::acquire();
     let original_bytes = read_attachment_bytes(file_path, config.max_attachment_bytes)?;
     store_image_attachment_bytes(archive, config, file_path, &original_bytes, embed_policy)
 }
@@ -13503,58 +16260,78 @@ fn store_image_attachment_bytes(
         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
 
-    // Ensure attachment directories
     let project_root = archive_project_root_checked(archive)?;
     let attach_dir = project_root.join("attachments");
     let webp_dir = attach_dir.join(prefix);
     let manifest_dir = attach_dir.join("_manifests");
     let audit_dir = attach_dir.join("_audit");
-    ensure_dir(&webp_dir)?;
-    ensure_dir(&manifest_dir)?;
-    ensure_dir(&audit_dir)?;
 
     // -- Cache check: skip conversion if this SHA1 was already converted --
     let webp_filename = format!("{digest}.webp");
     let webp_path = webp_dir.join(&webp_filename);
     let manifest_path = manifest_dir.join(format!("{digest}.json"));
-    if webp_path.exists() && manifest_path.exists() {
-        return store_attachment_from_cache(
+    let cached = || {
+        store_attachment_from_cache(
             archive,
             config,
             &webp_path,
             &manifest_path,
             &digest,
+            original_bytes,
             embed_policy,
-        );
+        )
+    };
+    let cache_exists = || webp_path.exists() && manifest_path.exists();
+    if cache_exists() {
+        let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+        archive_project_root_checked(archive)?;
+        if cache_exists() {
+            return cached();
+        }
     }
 
     let mut rel_paths = Vec::new();
 
     // Convert to WebP
+    let codec = ATTACHMENT_CODEC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let img = image::load_from_memory(original_bytes)
         .map_err(|e| StorageError::InvalidPath(format!("Failed to decode image: {e}")))?;
     let (width, height) = img.dimensions();
 
     // Encode to WebP using the image crate
     let mut webp_bytes = Vec::new();
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp_bytes);
     encoder
         .encode(&rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| StorageError::InvalidPath(format!("WebP encode error: {e}")))?;
 
+    drop(rgba);
+    drop(codec);
     let content_sha256 = hex::encode(Sha256::digest(&webp_bytes));
+    #[cfg(test)]
+    if let Some(hook) = ATTACHMENT_ENCODED_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    let mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+    archive_project_root_checked(archive)?;
+    if cache_exists() {
+        // Another worker may have published while this one was encoding.
+        return cached();
+    }
+    ensure_dir(&webp_dir)?;
+    ensure_dir(&manifest_dir)?;
+    ensure_dir(&audit_dir)?;
     atomic_write_bytes(&webp_path, &webp_bytes, true)?;
     let webp_rel = rel_path_cached(&archive.canonical_repo_root, &webp_path)?;
     rel_paths.push(webp_rel.clone());
 
     // Optionally keep original
     let original_rel = if config.keep_original_images {
-        let orig_dir = attach_dir.join("originals").join(prefix);
-        ensure_dir(&orig_dir)?;
-        let orig_path = orig_dir.join(format!("{digest}{original_ext}"));
-        atomic_write_bytes(&orig_path, original_bytes, true)?;
-        let rel = rel_path_cached(&archive.canonical_repo_root, &orig_path)?;
+        let rel = retained_original_relative_path(archive, &digest, &original_ext)?;
+        ensure_retained_original(archive, &rel, original_bytes)?;
         rel_paths.push(rel.clone());
         Some(rel)
     } else {
@@ -13572,7 +16349,9 @@ fn store_image_attachment_bytes(
         original_ext: original_ext.clone(),
         original_path: original_rel.clone(),
     };
-    write_json(&manifest_path, &serde_json::to_value(&manifest)?, true)?;
+    let mut document = serde_json::to_value(&manifest)?;
+    document["content_sha256"] = serde_json::Value::String(content_sha256.clone());
+    write_json(&manifest_path, &document, true)?;
     rel_paths.push(rel_path_cached(
         &archive.canonical_repo_root,
         &manifest_path,
@@ -13593,6 +16372,8 @@ fn store_image_attachment_bytes(
     audit_file.write_all(audit_entry.to_string().as_bytes())?;
     audit_file.write_all(b"\n")?;
     rel_paths.push(rel_path_cached(&archive.canonical_repo_root, &audit_path)?);
+
+    drop(mutation);
 
     // Decide inline vs file based on policy
     let should_inline = match embed_policy {
@@ -13642,7 +16423,7 @@ pub fn store_raw_attachment(
     file_path: &Path,
     max_bytes: usize,
 ) -> Result<StoredAttachment> {
-    let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
+    let _worker = AttachmentWorker::acquire();
     let bytes = read_attachment_bytes(file_path, max_bytes)?;
     store_raw_attachment_bytes(archive, file_path, &bytes)
 }
@@ -13665,6 +16446,8 @@ fn store_raw_attachment_bytes(
         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
 
+    let content_sha256 = hex::encode(Sha256::digest(bytes));
+    let _mutation = ArchiveMutationGuard::begin_at(&archive.repo_root);
     let project_root = archive_project_root_checked(archive)?;
     let attach_dir = project_root.join("attachments");
     let file_dir = attach_dir.join("files").join(prefix);
@@ -13703,7 +16486,7 @@ fn store_raw_attachment_bytes(
         media_type: "application/octet-stream".to_string(),
         bytes: bytes.len(),
         sha1: digest,
-        content_sha256: Some(hex::encode(Sha256::digest(bytes))),
+        content_sha256: Some(content_sha256),
         width: 0,
         height: 0,
         data_base64: None,
@@ -16146,6 +18929,45 @@ fn reset_index_to_head(repo: &Repository, index: &mut git2::Index) -> Result<()>
     Ok(())
 }
 
+/// Whether the repository records worktree executable bits (`core.filemode`,
+/// which Git and libgit2 default to true).
+fn repository_trusts_filemode(repo: &Repository) -> Result<bool> {
+    match repo.config()?.get_bool("core.filemode") {
+        Ok(trusted) => Ok(trusted),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Stage `path` from the worktree into a private in-memory index.
+///
+/// libgit2 applies `core.filemode = false` only to an index it opened for its
+/// repository. Publication builds trees in private in-memory indexes, which
+/// would otherwise record the worktree's executable bit. Apply Git's rule
+/// here: when the file mode is not trusted, a regular worktree file keeps its
+/// tracked regular-file mode (GH#418).
+fn add_path_retaining_tracked_mode(
+    index: &mut git2::Index,
+    path: &Path,
+    trust_filemode: bool,
+) -> std::result::Result<(), git2::Error> {
+    const REGULAR_MODES: [u32; 2] = [0o100_644, 0o100_755];
+    let tracked = index
+        .get_path(path, 0)
+        .map(|entry| entry.mode)
+        .filter(|mode| !trust_filemode && REGULAR_MODES.contains(mode));
+    index.add_path(path)?;
+    if let Some(tracked) = tracked
+        && let Some(mut entry) = index.get_path(path, 0)
+        && entry.mode != tracked
+        && REGULAR_MODES.contains(&entry.mode)
+    {
+        entry.mode = tracked;
+        index.add(&entry)?;
+    }
+    Ok(())
+}
+
 // ── Shared `.git/index` maintenance (br-0i0g4) ──────────────────────────────
 //
 // Commits build trees from private indexes and never read `.git/index`. It is
@@ -16177,7 +18999,9 @@ const ARCHIVE_INDEX_SYNC_QUIET_PERIOD: Duration = Duration::from_secs(2);
 const ARCHIVE_INDEX_SYNC_MAX_LAG: Duration = Duration::from_secs(300);
 /// Without a matching record, an index equal to one of this many most recent
 /// first-parent commits is a sync that fell behind, not foreign state.
-const ARCHIVE_INDEX_SYNC_ANCESTOR_LIMIT: usize = 64;
+/// An index refused for its size can be thousands of commits behind. The
+/// search reads commits only, 1,250 of them in about 20 ms.
+const ARCHIVE_INDEX_SYNC_ANCESTOR_LIMIT: usize = 100_000;
 
 #[derive(Default)]
 struct ArchiveIndexSyncState {
@@ -16454,6 +19278,43 @@ fn write_archive_index_sync_record(
 ) -> std::io::Result<()> {
     let content = format!("{ARCHIVE_INDEX_SYNC_FORMAT_VERSION}\n{tree}\n{identity}\n");
     write_archive_control_file(git_dir, ARCHIVE_INDEX_SYNC_FILE_NAME, content.as_bytes())
+}
+
+/// The tree the shared index holds, while it is the exact file the last sync
+/// wrote. Nothing is staged then that this tree does not show, so nobody has to
+/// read the index itself, about 180 bytes for every archived file (br-eywzw).
+fn synced_archive_index_tree(repo: &Repository) -> Option<git2::Tree<'_>> {
+    let index_path = repo.path().join("index");
+    if path_existing_prefix_has_symlink(&index_path).unwrap_or(true) {
+        return None;
+    }
+    let (tree, recorded) = read_archive_index_sync_record(repo.path())?;
+    let metadata = fs::symlink_metadata(&index_path).ok()?;
+    if !metadata.is_file() || archive_index_file_identity(&metadata) != recorded {
+        return None;
+    }
+    repo.find_tree(tree).ok()
+}
+
+/// Bring the shared index up to HEAD, then make its bytes useless without
+/// changing what the sync recorded about the file: whoever reads it fails.
+#[cfg(test)]
+fn spoil_synced_index(repo: &Repository) {
+    let path = repo.path().join("index");
+    assert_eq!(
+        sync_archive_index_to_head(repo.path()).unwrap(),
+        ArchiveIndexSync::Settled
+    );
+    let metadata = fs::metadata(&path).unwrap();
+    let useless = vec![0; usize::try_from(metadata.len()).unwrap()];
+    fs::write(&path, useless).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert!(synced_archive_index_tree(repo).is_some());
 }
 
 /// Whether `tree` is the tree of `head` or of one of its recent first-parent
@@ -16807,8 +19668,10 @@ impl Drop for IndexSyncLockOwner<'_> {
 /// locked or otherwise foreign indexes stay untouched: they may hold an
 /// interrupted writer's only evidence.
 fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
-    const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
-    const MAX_INDEX_ENTRIES: u32 = 500_000;
+    // Room for about 450,000 messages. The worker rests 30 times as long as a
+    // rewrite took, so even such an index costs little of its time.
+    const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_INDEX_ENTRIES: u32 = 1_400_000;
     let index_path = git_dir.join("index");
     let lock_path = git_dir.join("index.lock");
     if path_existing_prefix_has_symlink(&index_path)?
@@ -16945,11 +19808,14 @@ fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
     }
     index.read_tree(&head.tree()?)?;
     index.write()?;
-    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
-        &scratch_path,
-        MAX_INDEX_BYTES,
-    )?;
-    lock.write_all(&bytes)?;
+    drop(index);
+    let mut rewritten = fs::File::open(&scratch_path)?;
+    if rewritten.metadata()?.len() > MAX_INDEX_BYTES {
+        return Err(StorageError::InvalidPath(
+            "archive index exceeds its size limit".to_string(),
+        ));
+    }
+    std::io::copy(&mut rewritten, lock.as_file_mut())?;
     lock.as_file().sync_all()?;
     // A crash during a partial write changes the witness and is left for
     // explicit cleanup. Only the fully written/synced lock gets fresh proof.
@@ -16980,10 +19846,13 @@ fn commit_paths(
         return Ok(());
     }
 
+    let workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
     let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
+    let trust_filemode = repository_trusts_filemode(repo)?;
 
     // Build against the locked HEAD in a private index. The shared index may
     // contain the only surviving reply metadata for a different message.
+    let telemetry = ArchiveTelemetry::new(workdir, config)?;
     commit_tree_advancing_head(repo, &sig, message, |repo| {
         let private_repo = Repository::open(repo.path())?;
         let mut index = git2::Index::new_ext(repo.object_format())?;
@@ -16994,8 +19863,18 @@ fn commit_paths(
             let path = validate_repo_relative_path("commit path", path)?;
             // git2 expects forward-slash paths on all platforms
             let p = Path::new(path);
-            match index.add_path(p) {
-                Ok(()) => {}
+            let was_tracked = index.get_path(p, 0).is_some();
+            if archive_commit_source_metadata(&telemetry, p)?.is_none() {
+                if let Err(error) = index.remove_path(p)
+                    && error.code() != git2::ErrorCode::NotFound
+                {
+                    return Err(error.into());
+                }
+                any_added |= was_tracked;
+                continue;
+            }
+            match add_path_retaining_tracked_mode(&mut index, p, trust_filemode) {
+                Ok(()) => any_added = true,
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {
                     // File doesn't exist on disk, remove it from the index
                     // (deletion/move). Ignore "path not in index" errors.
@@ -17004,6 +19883,7 @@ fn commit_paths(
                     {
                         return Err(remove_err.into());
                     }
+                    any_added |= was_tracked;
                 }
                 Err(err) => {
                     // `add_path` already performed the existence/readability
@@ -17011,7 +19891,6 @@ fn commit_paths(
                     return Err(err.into());
                 }
             }
-            any_added = true;
         }
         if !any_added {
             // Every requested path was already absent from disk and index —
@@ -17022,14 +19901,14 @@ fn commit_paths(
     })
 }
 
-/// Add all changed files to the git index and create a commit.
-///
-/// Only used as an overload escape hatch for the async commit coalescer when the
-/// spill path set grows too large to track precisely.
+/// Ordinary full-tree publication retained as a regression fixture. Production
+/// overflow uses source-aware isolation so omitted artifacts cannot clear debt.
+#[cfg(test)]
 fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
     let _mutation = ArchiveMutationGuard::begin_at(repo.path());
     // Ensure this is a non-bare repo with a workdir.
-    let _workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
+    let telemetry =
+        ArchiveTelemetry::new(repo.workdir().ok_or(StorageError::NotInitialized)?, config)?;
 
     let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
 
@@ -17046,11 +19925,11 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
         // the dedicated publisher handles new state and excludes runtime locks
         // and interrupted temporary files even under coalescer overload.
         let mut include_path = |path: &Path, _matched: &[u8]| {
-            i32::from(path.starts_with(mcp_agent_mail_db::recovery_state::DIRECTORY))
+            i32::from(coalescer_full_tree_excluded(path, &telemetry))
         };
         index.add_all(
             ["*"].iter(),
-            IndexAddOption::DEFAULT,
+            git2::IndexAddOption::DEFAULT,
             Some(&mut include_path),
         )?;
 
@@ -17058,6 +19937,321 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
     })?;
 
     Ok(())
+}
+
+/// Result of one full-tree isolation scan. Aggregate request debt remains
+/// outstanding while any source failed, including sources beyond the path cap.
+struct CoalescerFullTreeOutcome {
+    committed: bool,
+    failed_paths: BTreeSet<String>,
+    failures: usize,
+    /// False when a directory, unsupported path or cap overflow prevents an
+    /// exhaustive bounded list of the remaining work.
+    complete: bool,
+}
+
+impl CoalescerFullTreeOutcome {
+    fn incomplete(&mut self) {
+        self.complete = false;
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn coverage_failed(
+        &mut self,
+        repo_root: &Path,
+        config: &Config,
+        error: StorageError,
+    ) -> Result<()> {
+        if matches!(
+            coalescer_commit_failure_scope(repo_root, config, &error),
+            CoalescerFailureScope::Repository | CoalescerFailureScope::Author
+        ) {
+            return Err(error);
+        }
+        self.incomplete();
+        Ok(())
+    }
+
+    fn source_failed(
+        &mut self,
+        repo_root: &Path,
+        config: &Config,
+        path: &Path,
+        error: StorageError,
+    ) -> Result<()> {
+        if matches!(
+            coalescer_commit_failure_scope(repo_root, config, &error),
+            CoalescerFailureScope::Repository | CoalescerFailureScope::Author
+        ) {
+            return Err(error);
+        }
+        self.failures = self.failures.saturating_add(1);
+        if let Some(name) = coalescer_full_tree_path_name(path)
+            && (self.failed_paths.len() < COALESCER_SPILL_PATH_CAP
+                || self.failed_paths.contains(&name))
+        {
+            self.failed_paths.insert(name);
+        } else {
+            self.complete = false;
+        }
+        Ok(())
+    }
+}
+
+/// Only exact paths representable by the ordinary retry lane may demote a
+/// full-tree obligation. In particular, do not trim a real filename for retry.
+fn coalescer_full_tree_path_name(path: &Path) -> Option<String> {
+    let name = path.to_str()?;
+    #[cfg(windows)]
+    let name = name.replace('\\', "/");
+    #[cfg(not(windows))]
+    let name = name.to_string();
+    (validate_repo_relative_path("full-tree retry path", &name).ok() == Some(name.as_str()))
+        .then_some(name)
+}
+
+fn coalescer_full_tree_excluded(path: &Path, telemetry: &ArchiveTelemetry<'_>) -> bool {
+    telemetry.excludes(path)
+        || path.starts_with(mcp_agent_mail_db::recovery_state::DIRECTORY)
+        || path.components().any(|component| {
+            matches!(component, Component::Normal(name)
+                if name.to_str().is_some_and(|name| name.eq_ignore_ascii_case(".git")))
+        })
+}
+
+/// A tracked child below a new file or symlink has disappeared from the
+/// worktree. Never follow a replacement ancestor symlink to read outside it.
+fn coalescer_full_tree_metadata(
+    root: &Path,
+    relative: &Path,
+) -> std::io::Result<Option<fs::Metadata>> {
+    let mut current = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if components.peek().is_none() => return Ok(Some(metadata)),
+            Ok(metadata) if !metadata.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// The ordinary lock-free path writer emits regular 100644 blobs. Other
+/// worktree modes must stay in full-tree repair so retries preserve their mode.
+fn coalescer_full_tree_plain_file(metadata: &fs::Metadata) -> bool {
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Stage a full snapshot without a diff or add_all: libgit2 may run a tracked
+/// file's failing clean filter while building a diff, before any callback can
+/// isolate that file. The private index is the existing full-snapshot memory
+/// cost; extra state is a bounded failed-path set and a bounded directory stack.
+fn commit_all_isolating(
+    repo: &Repository,
+    config: &Config,
+    message: &str,
+) -> Result<CoalescerFullTreeOutcome> {
+    const MAX_SCAN_DEPTH: usize = 128;
+    const GITLINK_MODE: u32 = 0o160_000;
+
+    let _mutation = ArchiveMutationGuard::begin_at(repo.path());
+    let workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
+    let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
+    let trust_filemode = repository_trusts_filemode(repo)?;
+    let mut outcome = CoalescerFullTreeOutcome {
+        committed: false,
+        failed_paths: BTreeSet::new(),
+        failures: 0,
+        complete: true,
+    };
+    let telemetry = ArchiveTelemetry::new(workdir, config)?;
+    commit_tree_advancing_head(repo, &sig, message, |repo| {
+        let private_repo = Repository::open(repo.path())?;
+        let mut index = git2::Index::new_ext(repo.object_format())?;
+        private_repo.set_index(&mut index)?;
+        reset_index_to_head(&private_repo, &mut index)?;
+        let original_tree = index.write_tree()?;
+
+        // Reverse iteration permits deleting the current entry without losing
+        // the next original entry. HEAD has no conflicting stages or prefixes.
+        for position in (0..index.len()).rev() {
+            let Some(entry) = index.get(position) else {
+                outcome.incomplete();
+                continue;
+            };
+            let Ok(name) = std::str::from_utf8(&entry.path) else {
+                outcome.incomplete();
+                continue;
+            };
+            let path = Path::new(name);
+            if coalescer_full_tree_excluded(path, &telemetry) {
+                continue;
+            }
+            if coalescer_full_tree_path_name(path).is_none() {
+                outcome.incomplete();
+                continue;
+            }
+            let metadata = match coalescer_full_tree_metadata(workdir, path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    outcome.source_failed(workdir, config, path, error.into())?;
+                    // The source mode is unknown, so a regular-blob retry is
+                    // not an equivalent recovery operation.
+                    outcome.complete = false;
+                    continue;
+                }
+            };
+            let ordinary_retry = entry.mode == 0o100_644
+                && metadata
+                    .as_ref()
+                    .is_some_and(coalescer_full_tree_plain_file);
+            if metadata.is_none()
+                || (metadata.as_ref().is_some_and(|metadata| metadata.is_dir())
+                    && entry.mode != GITLINK_MODE)
+            {
+                index.remove_path(path)?;
+                continue;
+            }
+            if metadata.as_ref().is_some_and(|metadata| {
+                !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
+            }) {
+                // libgit2's blob writer may block while opening a FIFO or
+                // device. Preserve the old entry and keep full-tree repair.
+                outcome.incomplete();
+                continue;
+            }
+            if let Err(error) = add_path_retaining_tracked_mode(&mut index, path, trust_filemode) {
+                if entry.mode == GITLINK_MODE {
+                    // A missing submodule HEAD is not deletion of the gitlink,
+                    // and ordinary blob-path retries cannot represent it.
+                    outcome.coverage_failed(workdir, config, error.into())?;
+                } else if error.code() == ErrorCode::NotFound {
+                    index.remove_path(path)?;
+                } else {
+                    outcome.source_failed(workdir, config, path, error.into())?;
+                    if !ordinary_retry {
+                        outcome.complete = false;
+                    }
+                }
+            }
+        }
+
+        let mut directories = vec![fs::read_dir(workdir)?];
+        while let Some(directory) = directories.last_mut() {
+            let Some(next) = directory.next() else {
+                directories.pop();
+                continue;
+            };
+            let entry = match next {
+                Ok(entry) => entry,
+                Err(error) => {
+                    outcome.coverage_failed(workdir, config, error.into())?;
+                    continue;
+                }
+            };
+            let full = entry.path();
+            let path = full
+                .strip_prefix(workdir)
+                .map_err(|_| StorageError::InvalidPath("full-tree scan escaped workdir".into()))?;
+            if coalescer_full_tree_excluded(path, &telemetry) || full.starts_with(repo.path()) {
+                continue;
+            }
+            let Some(name) = coalescer_full_tree_path_name(path) else {
+                outcome.incomplete();
+                continue;
+            };
+            // Failed tracked entries are still in this private index. Do not
+            // repeat their failed source operation during untracked discovery.
+            if index.get_path(path, 0).is_some() || private_repo.status_should_ignore(path)? {
+                continue;
+            }
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    outcome.coverage_failed(workdir, config, error.into())?;
+                    continue;
+                }
+            };
+            let has_descendants = match index.find_prefix(format!("{name}/")) {
+                Ok(_) => true,
+                Err(error) if error.code() == ErrorCode::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            if file_type.is_dir() {
+                // add_path knows registered and embedded repositories and
+                // stages their HEAD as a gitlink. An ordinary directory gives
+                // Directory; descend only in that case. Existing descendants
+                // must not be discarded by a replacement gitlink.
+                if !has_descendants {
+                    match index.add_path(path) {
+                        Ok(()) => continue,
+                        Err(error) if error.code() == ErrorCode::Directory => {}
+                        Err(error) => {
+                            outcome.coverage_failed(workdir, config, error.into())?;
+                            continue;
+                        }
+                    }
+                }
+                if directories.len() == MAX_SCAN_DEPTH {
+                    outcome.incomplete();
+                    continue;
+                }
+                match fs::read_dir(&full) {
+                    Ok(directory) => directories.push(directory),
+                    Err(error) => outcome.coverage_failed(workdir, config, error.into())?,
+                }
+            } else if has_descendants {
+                // An unreadable old child may be the only retained evidence.
+                // Keep the full-tree obligation rather than overwrite it with
+                // a parent file, symlink or other incompatible replacement.
+                outcome.incomplete();
+            } else if !file_type.is_file() && !file_type.is_symlink() {
+                outcome.incomplete();
+            } else if let Err(error) = index.add_path(path)
+                && error.code() != ErrorCode::NotFound
+            {
+                outcome.source_failed(workdir, config, path, error.into())?;
+                if !coalescer_full_tree_metadata(workdir, path)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(coalescer_full_tree_plain_file)
+                {
+                    outcome.complete = false;
+                }
+            }
+        }
+
+        let tree = index.write_tree()?;
+        if tree == original_tree {
+            return Ok(None);
+        }
+        outcome.committed = true;
+        Ok(Some(tree))
+    })?;
+    Ok(outcome)
 }
 
 /// Append git trailers (Agent:, Thread:) based on commit message content.
@@ -18233,6 +21427,163 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_failure_scope_separates_source_and_repository_directories() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        let blocked = tmp.path().join("blocked.md");
+        fs::create_dir(&blocked).unwrap();
+        let source_error = repo.blob_path(&blocked).unwrap_err();
+        assert_eq!(source_error.code(), ErrorCode::Directory);
+        assert_eq!(source_error.class(), git2::ErrorClass::Odb);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &source_error.into()),
+            CoalescerFailureScope::Request
+        ));
+
+        // The same libgit2 code also describes a directory obstructing an
+        // internal Git write target. Its class must keep that outage distinct
+        // from the requested source directory exercised above.
+        for class in [git2::ErrorClass::Filesystem, git2::ErrorClass::Reference] {
+            let error = StorageError::Git(git2::Error::new(
+                ErrorCode::Directory,
+                class,
+                "Git publication target is a directory",
+            ));
+            assert!(
+                matches!(
+                    coalescer_commit_failure_scope(tmp.path(), &config, &error),
+                    CoalescerFailureScope::Repository
+                ),
+                "directory failure class {class:?} must retain all repository work"
+            );
+        }
+        let invalid = StorageError::InvalidPath("request path escapes the archive".to_string());
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &invalid),
+            CoalescerFailureScope::Request
+        ));
+    }
+
+    #[test]
+    fn coalescer_failure_scope_keeps_real_filter_refusal_unclassified() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        {
+            let mut git_config = repo.config().unwrap();
+            git_config.set_str("core.autocrlf", "input").unwrap();
+            git_config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        let blocked = tmp.path().join("blocked.md");
+        let healthy = tmp.path().join("healthy.md");
+        fs::write(&blocked, b"refused conversion\r\n").unwrap();
+        fs::write(&healthy, b"safe line endings\n").unwrap();
+
+        // The same real content-filter refusal reaches both publication
+        // paths. It proves one artifact failed, without proving a permanent
+        // request fault or a repository-wide outage.
+        let source_error = repo.blob_path(&blocked).unwrap_err();
+        assert_eq!(source_error.class(), git2::ErrorClass::Filter);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &source_error.into()),
+            CoalescerFailureScope::Unclassified
+        ));
+        assert!(repo.blob_path(&healthy).is_ok());
+        let mut index = repo.index().unwrap();
+        let index_error = index.add_path(Path::new("blocked.md")).unwrap_err();
+        assert_eq!(index_error.class(), git2::ErrorClass::Filter);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &index_error.into()),
+            CoalescerFailureScope::Unclassified
+        ));
+        assert!(index.add_path(Path::new("healthy.md")).is_ok());
+        assert_eq!(fs::read(&blocked).unwrap(), b"refused conversion\r\n");
+    }
+
+    #[test]
+    fn coalescer_failure_scope_retains_ambiguous_git_errors() {
+        let tmp = TempDir::new().unwrap();
+        let _repo = Repository::init(tmp.path()).unwrap();
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        // libgit2 reports both source-file reads and object/ref writes as OS
+        // failures. EACCES while opening a source also uses the Locked code.
+        // None of these can consume a request's retirement budget by itself.
+        for code in [
+            ErrorCode::GenericError,
+            ErrorCode::Locked,
+            ErrorCode::NotFound,
+            ErrorCode::InvalidSpec,
+        ] {
+            let error = StorageError::Git(git2::Error::new(
+                code,
+                git2::ErrorClass::Os,
+                "filesystem operation failed",
+            ));
+            assert!(
+                matches!(
+                    coalescer_commit_failure_scope(tmp.path(), &config, &error),
+                    CoalescerFailureScope::Unclassified
+                ),
+                "OS failure code {code:?} cannot establish which resource failed"
+            );
+        }
+        for class in [git2::ErrorClass::Index, git2::ErrorClass::Tree] {
+            let error = StorageError::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                class,
+                "invalid path or repository state",
+            ));
+            assert!(
+                matches!(
+                    coalescer_commit_failure_scope(tmp.path(), &config, &error),
+                    CoalescerFailureScope::Unclassified
+                ),
+                "{class:?} errors can describe a single requested path"
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_failure_scope_distinguishes_repository_outage_and_invalid_author() {
+        let tmp = TempDir::new().unwrap();
+        drop(Repository::init(tmp.path()).unwrap());
+        let config = Config {
+            git_author_name: "invalid\0author".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        assert!(Signature::now(&config.git_author_name, &config.git_author_email).is_err());
+        let error = StorageError::Git(git2::Error::new(
+            ErrorCode::GenericError,
+            git2::ErrorClass::Os,
+            "filesystem operation failed",
+        ));
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &error),
+            CoalescerFailureScope::Author
+        ));
+
+        fs::rename(tmp.path().join(".git"), tmp.path().join("preserved-git")).unwrap();
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &error),
+            CoalescerFailureScope::Repository
+        ));
+    }
+
+    #[test]
     fn commit_coalescer_heartbeat_tracks_success_failure_and_recovery() {
         let heartbeat = CommitCoalescerHeartbeat::new();
 
@@ -18326,6 +21677,10 @@ mod tests {
         const CHILD: &str = "AM_TEST_IDLE_COALESCER_FLUSH_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(COMMIT_COALESCER.get().is_none());
+            assert_eq!(
+                flush_async_commits_with_timeout(Duration::ZERO),
+                AsyncCommitFlushStatus::Drained
+            );
             flush_async_commits();
             assert!(COMMIT_COALESCER.get().is_none());
             assert_eq!(COMMIT_COALESCER_WORKERS_EXPECTED.load(Ordering::Relaxed), 0);
@@ -18481,8 +21836,74 @@ mod tests {
         assert_eq!(decision.effective_interval, MIN_COALESCER_FLUSH_INTERVAL);
     }
 
+    #[test]
+    fn only_the_wait_beyond_the_batching_rest_counts_as_overdue() {
+        let decide = |adaptive| {
+            coalescer_adaptive_flush_decision(
+                adaptive,
+                Duration::from_millis(1_000),
+                Duration::from_millis(2_000),
+                8,
+                4,
+                512,
+                4,
+                mcp_agent_mail_core::disk::DiskPressure::Ok.as_u64(),
+            )
+        };
+        let rq = test_repo_queue();
+        record_coalescer_adaptive_decision(&rq, decide(false));
+        assert_eq!(rq.metrics.overdue_us(400_000), 0);
+        assert_eq!(rq.metrics.overdue_us(1_030_000), 30_000);
+
+        // The request may have waited while the queue still allowed a long rest.
+        record_coalescer_adaptive_decision(&rq, decide(true));
+        assert_eq!(rq.metrics.overdue_us(1_900_000), 0);
+        assert_eq!(rq.metrics.overdue_us(2_250_000), 250_000);
+    }
+
     fn test_repo_queue() -> RepoQueue {
         RepoQueue::default()
+    }
+
+    #[test]
+    fn coalescer_depth_repair_keeps_racing_queue_admission_visible() {
+        let rq = test_repo_queue();
+        let (sampled, sample_ready) = std::sync::mpsc::channel();
+        let (attempted, attempt_done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let rq = &rq;
+            scope.spawn(move || {
+                sample_ready.recv().unwrap();
+                let request = coalescer_group_test_request("mail".into(), vec!["mail.md".into()]);
+                match rq.queue.try_lock() {
+                    Ok(mut queue) => {
+                        // The old sampler released the queue before publishing
+                        // its zero. Complete admission before it can resume.
+                        queue.push_back(request);
+                        rq.depth.fetch_add(1, Ordering::Relaxed);
+                        attempted.send(()).unwrap();
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        attempted.send(()).unwrap();
+                        coalescer_requeue_requests(rq, vec![request]);
+                    }
+                    Err(error) => panic!("unexpected queue error: {error}"),
+                }
+            });
+            COALESCER_DEPTH_BEFORE_STORE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    sampled.send(()).unwrap();
+                    attempt_done.recv().unwrap();
+                }));
+            });
+            coalescer_reconcile_repo_depth(rq);
+        });
+        assert_eq!(rq.queue.lock().unwrap().len(), 1);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            coalescer_repo_readiness(&rq, 1, Duration::ZERO, true),
+            CoalescerRepoReadiness::Ready
+        );
     }
 
     #[test]
@@ -18497,6 +21918,7 @@ mod tests {
                 git_author_email: "ready@example.com".to_string(),
                 message: "one".to_string(),
                 rel_paths: vec!["one.txt".to_string()],
+                retry: CoalescerRequestRetry::default(),
             });
         }
         rq.depth.store(1, Ordering::Relaxed);
@@ -18520,12 +21942,32 @@ mod tests {
                 git_author_email: "ready@example.com".to_string(),
                 message: "two".to_string(),
                 rel_paths: vec!["two.txt".to_string()],
+                retry: CoalescerRequestRetry::default(),
             });
         }
         rq.depth.store(2, Ordering::Relaxed);
 
         assert_eq!(
             coalescer_repo_readiness(&rq, 2, Duration::from_secs(3_600), false),
+            CoalescerRepoReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn coalescer_repo_readiness_uses_oldest_retry_after_rotation() {
+        let rq = test_repo_queue();
+        let fresh = coalescer_group_test_request("fresh".into(), vec!["fresh.md".into()]);
+        let mut retry = coalescer_group_test_request("retry".into(), vec!["retry.md".into()]);
+        retry.enqueued_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        retry.retry.failures = 1;
+        retry.retry.first_failure_commits = Some(0);
+        // A failed request yields behind fresh work but keeps its original
+        // deadline. Neither a full batch nor force_flush makes this ready.
+        rq.queue.lock().unwrap().extend([fresh, retry]);
+        rq.depth.store(2, Ordering::Relaxed);
+
+        assert_eq!(
+            coalescer_repo_readiness(&rq, 3, Duration::from_secs(30), false),
             CoalescerRepoReadiness::Ready
         );
     }
@@ -18542,6 +21984,7 @@ mod tests {
                 git_author_email: "backoff@example.com".to_string(),
                 message: "one".to_string(),
                 rel_paths: vec!["one.txt".to_string()],
+                retry: CoalescerRequestRetry::default(),
             });
         }
         rq.depth.store(1, Ordering::Relaxed);
@@ -18564,6 +22007,163 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_mixed_queue_and_spill_success_preserves_failed_work_backoff() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_mixed_queue_and_spill_success_preserves_failed_work_backoff",
+        ) {
+            return;
+        }
+
+        for (queue_fails, spill_fails) in [(true, false), (false, true), (true, true)] {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(0));
+            let repos = Arc::new(Mutex::new(HashMap::from([(
+                tmp.path().to_path_buf(),
+                Arc::clone(&rq),
+            )])));
+            let work_cv = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+            let run_pass = || {
+                assert!(!rq.processing.swap(true, Ordering::Acquire));
+                self_process_repo(
+                    tmp.path(),
+                    &rq,
+                    &stats,
+                    &sizes,
+                    &pending,
+                    1,
+                    &repos,
+                    &work_cv,
+                )
+            };
+            let paths = [("queued.txt", queue_fails), ("spilled.txt", spill_fails)];
+            let failures_per_pass = u64::from(queue_fails) + u64::from(spill_fails);
+
+            for attempt in 1..=3 {
+                for (name, fails) in paths {
+                    // Retained failures retry their original request. Fresh
+                    // healthy work in the other lane must not reset its streak.
+                    if fails && attempt > 1 {
+                        continue;
+                    }
+                    let path = tmp.path().join(name);
+                    if fails {
+                        // A real non-file source fails both Git commit paths;
+                        // no mocked error or timing-dependent permission bit.
+                        fs::create_dir(&path).unwrap();
+                    } else {
+                        fs::write(&path, format!("healthy {name} pass {attempt}\n")).unwrap();
+                    }
+                    let request = coalescer_group_test_request(name.into(), vec![name.into()]);
+                    if name == "queued.txt" {
+                        coalescer_requeue_requests(&rq, vec![request]);
+                    } else {
+                        CommitCoalescer::spill_to_repo(&rq, request);
+                    }
+                    pending.fetch_add(1, Ordering::Relaxed);
+                }
+
+                let started = Instant::now();
+                assert!(run_pass(), "the obstructed Git source must actually fail");
+                assert!(!rq.processing.load(Ordering::Acquire));
+                assert_eq!(pending.load(Ordering::Relaxed), failures_per_pass);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), failures_per_pass);
+                assert_eq!(
+                    rq.failure_streak.load(Ordering::Relaxed),
+                    attempt * failures_per_pass,
+                    "successful work must not reset a retained failure's streak"
+                );
+                assert!(
+                    rq.retry_after
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|retry_at| retry_at
+                            >= started + coalescer_failure_backoff(attempt * failures_per_pass)),
+                    "both lane orders must retain the installed retry deadline"
+                );
+                assert_eq!(
+                    rq.metrics.retries_total.load(Ordering::Relaxed),
+                    attempt * failures_per_pass
+                );
+                assert_eq!(
+                    rq.metrics.drained_total.load(Ordering::Relaxed),
+                    attempt * (2 - failures_per_pass)
+                );
+                assert_eq!(
+                    stats.lock().unwrap().errors as u64,
+                    attempt * failures_per_pass
+                );
+                for (name, fails) in paths {
+                    if !fails {
+                        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                        let entry = tree.get_path(Path::new(name)).unwrap();
+                        assert_eq!(
+                            repo.find_blob(entry.id()).unwrap().content(),
+                            fs::read(tmp.path().join(name)).unwrap()
+                        );
+                    }
+                }
+            }
+
+            // Remove the cause by preserving the obstructing directory under
+            // another name. The original queued/spilled requests must recover
+            // without being replaced, replayed by a client, or discarded.
+            for (name, fails) in paths {
+                if fails {
+                    fs::rename(
+                        tmp.path().join(name),
+                        tmp.path().join(format!("{name}.blocked-directory")),
+                    )
+                    .unwrap();
+                    fs::write(tmp.path().join(name), format!("recovered {name}\n")).unwrap();
+                }
+            }
+            assert!(!run_pass());
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 0);
+            assert!(rq.retry_after.lock().unwrap().is_none());
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for (name, _) in paths {
+                let entry = tree.get_path(Path::new(name)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    fs::read(tmp.path().join(name)).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coalescer_empty_pass_does_not_clear_previous_failure_backoff() {
+        let tmp = TempDir::new().unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        coalescer_note_commit_failure(&rq);
+        let deadline = *rq.retry_after.lock().unwrap();
+        let repos = Arc::new(Mutex::new(HashMap::from([(
+            tmp.path().to_path_buf(),
+            Arc::clone(&rq),
+        )])));
+        rq.processing.store(true, Ordering::Release);
+        assert!(!self_process_repo(
+            tmp.path(),
+            &rq,
+            &Arc::new(Mutex::new(CommitQueueStats::default())),
+            &Arc::new(Mutex::new(VecDeque::new())),
+            &Arc::new(AtomicU64::new(0)),
+            1,
+            &repos,
+            &Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+        ));
+        assert!(!rq.processing.load(Ordering::Acquire));
+        assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 1);
+        assert_eq!(*rq.retry_after.lock().unwrap(), deadline);
+    }
+
+    #[test]
     fn coalescer_batch_commit_message_uses_event_count_and_wall_range() {
         let early = DateTime::parse_from_rfc3339("2026-04-21T04:00:00Z")
             .expect("valid early timestamp")
@@ -18578,6 +22178,7 @@ mod tests {
             git_author_email: "batch@example.com".to_string(),
             message: message.to_string(),
             rel_paths: vec![format!("{message}.txt")],
+            retry: CoalescerRequestRetry::default(),
         };
 
         assert_eq!(
@@ -18735,6 +22336,84 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_publication_try_fence_refuses_a_held_fence_without_running_the_callback() {
+        if !isolated_coalescer_regression(
+            "tests::snapshot_publication_try_fence_refuses_a_held_fence_without_running_the_callback",
+        ) {
+            return;
+        }
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::Builder::new()
+            .name("snapshot-fence-holder".to_string())
+            .spawn(move || {
+                with_archive_snapshot_publication_fence(|| {
+                    held_tx
+                        .send(archive_publication_fence_holder().unwrap())
+                        .unwrap();
+                    release_rx.recv().unwrap();
+                });
+            })
+            .unwrap();
+        let original_holder = held_rx.recv().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let contender_calls = Arc::clone(&calls);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let contender = std::thread::spawn(move || {
+            let admitted = try_with_archive_snapshot_publication_fence(|| {
+                contender_calls.fetch_add(1, Ordering::AcqRel);
+            });
+            finished_tx.send(admitted).unwrap();
+        });
+        let while_held = finished_rx.recv_timeout(Duration::from_secs(2));
+        let holder_after_attempt = archive_publication_fence_holder();
+        // Always release before asserting, so a blocking implementation fails
+        // this regression without leaving either native thread parked forever.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        contender.join().unwrap();
+
+        assert_eq!(while_held, Ok(None));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        let recorded = holder_after_attempt.expect("the original lease still owns the fence");
+        assert_eq!(recorded.thread, original_holder.thread);
+        assert_eq!(recorded.site, original_holder.site);
+        assert!(archive_publication_fence_holder().is_none());
+    }
+
+    #[test]
+    fn snapshot_publication_try_fence_recovers_poison_and_records_its_caller() {
+        if !isolated_coalescer_regression(
+            "tests::snapshot_publication_try_fence_recovers_poison_and_records_its_caller",
+        ) {
+            return;
+        }
+        let poisoned = std::panic::catch_unwind(|| {
+            with_archive_snapshot_publication_fence(|| panic!("poison snapshot publication"));
+        });
+        assert!(poisoned.is_err());
+        assert!(ARCHIVE_PUBLICATION_FENCE.is_poisoned());
+        assert!(archive_publication_fence_holder().is_none());
+
+        let publication_line = line!() + 1;
+        let admitted = try_with_archive_snapshot_publication_fence(|| {
+            let holder = archive_publication_fence_holder().expect("recovered lease holder");
+            assert!(
+                try_with_archive_snapshot_publication_fence(|| ()).is_none(),
+                "a nested try must refuse the held fence"
+            );
+            holder
+        });
+        let holder = admitted.expect("a free poisoned fence remains available");
+        assert!(
+            holder.site.contains(&format!("lib.rs:{publication_line}:")),
+            "{holder}"
+        );
+        assert!(archive_publication_fence_holder().is_none());
+        assert_eq!(try_with_archive_snapshot_publication_fence(|| 7), Some(7));
+    }
+
+    #[test]
     fn fence_contention_report_names_the_blocker_only_past_the_threshold() {
         let waiter = std::panic::Location::caller();
         let blocker = ArchiveFenceHolder {
@@ -18808,12 +22487,281 @@ mod tests {
     }
 
     #[test]
+    fn archive_init_cache_recreates_moved_parent_before_publishing() {
+        let tmp = TempDir::new().unwrap();
+        let root =
+            mcp_agent_mail_core::disk::simplify_verbatim_path(&tmp.path().canonicalize().unwrap());
+        let config = test_config(&root);
+        ensure_repo(&root, &config).unwrap();
+        let parent = root.join("messages");
+        let retained = root.join("preserved-messages");
+        write_text(&parent.join("first.md"), "retained first message", true).unwrap();
+        commit_paths_with_retry(&root, &config, "first message", &["messages/first.md"]).unwrap();
+        fs::rename(&parent, &retained).unwrap();
+
+        write_text(&parent.join("second.md"), "second message", true)
+            .expect("an old directory hint must not prevent recreating a missing parent");
+        commit_paths_with_retry(&root, &config, "second message", &["messages/second.md"]).unwrap();
+        assert_eq!(
+            fs::read(retained.join("first.md")).unwrap(),
+            b"retained first message",
+        );
+        assert_eq!(
+            fs::read(parent.join("second.md")).unwrap(),
+            b"second message"
+        );
+        let repo = Repository::open(&root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("messages/second.md")).unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"second message",
+        );
+    }
+
+    #[test]
+    fn archive_init_cache_rejects_regular_files_on_cold_and_warm_paths() {
+        for cached in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let root = mcp_agent_mail_core::disk::simplify_verbatim_path(
+                &tmp.path().canonicalize().unwrap(),
+            );
+            let dir = root.join("messages");
+            let retained = root.join("preserved-messages");
+            if cached {
+                ensure_dir(&dir).unwrap();
+                fs::write(dir.join("sentinel"), b"preserved directory").unwrap();
+                fs::rename(&dir, &retained).unwrap();
+            }
+            fs::write(&dir, b"blocking regular file").unwrap();
+            assert!(ensure_dir(&dir).is_err(), "cached={cached}");
+            assert!(write_text(&dir.join("message.md"), "must not publish", true).is_err());
+            assert_eq!(fs::read(&dir).unwrap(), b"blocking regular file");
+            if cached {
+                assert_eq!(
+                    fs::read(retained.join("sentinel")).unwrap(),
+                    b"preserved directory",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn archive_init_cache_revalidates_reservation_preparation() {
+        let tmp = TempDir::new().unwrap();
+        let root =
+            mcp_agent_mail_core::disk::simplify_verbatim_path(&tmp.path().canonicalize().unwrap());
+        let config = test_config(&root);
+        let slug = "prepared-revalidation";
+        let archive = ensure_archive(&config, slug).unwrap();
+        let reservations = archive.root.join("file_reservations");
+        ensure_dir(&reservations).unwrap();
+        assert!(reservation_archive_prepared(&config, slug));
+        fs::rename(&reservations, root.join("preserved-reservations")).unwrap();
+        assert!(!reservation_archive_prepared(&config, slug));
+        ensure_dir(&reservations).unwrap();
+        assert!(reservation_archive_prepared(&config, slug));
+        fs::rename(root.join(".git"), root.join("preserved-git")).unwrap();
+        assert!(!reservation_archive_prepared(&config, slug));
+    }
+
+    #[test]
+    fn archive_init_cache_reopens_missing_or_invalid_git_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let root =
+            mcp_agent_mail_core::disk::simplify_verbatim_path(&tmp.path().canonicalize().unwrap());
+        let config = test_config(&root);
+        ensure_repo(&root, &config).unwrap();
+        let original_tip = Repository::open(&root)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+        let retained = root.join("preserved-git");
+        fs::rename(root.join(".git"), &retained).unwrap();
+        fs::write(root.join(".git"), b"invalid git metadata\n").unwrap();
+        assert!(!repo_cache_contains(&root));
+        for _ in 0..2 {
+            assert!(ensure_repo(&root, &config).is_err());
+            assert_eq!(
+                fs::read(root.join(".git")).unwrap(),
+                b"invalid git metadata\n",
+            );
+        }
+        fs::rename(root.join(".git"), root.join("preserved-invalid-git")).unwrap();
+        assert!(ensure_repo(&root, &config).expect("genuinely missing .git is initialized"));
+        assert!(repo_cache_contains(&root));
+        let repo = Repository::open(&root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for path in [".gitignore", ".gitattributes"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(root.join(path)).unwrap()
+            );
+        }
+        assert_eq!(
+            Repository::open(&retained)
+                .unwrap()
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id(),
+            original_tip,
+        );
+    }
+
+    #[test]
+    fn archive_init_cache_repairs_valid_unborn_repository_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let root =
+            mcp_agent_mail_core::disk::simplify_verbatim_path(&tmp.path().canonicalize().unwrap());
+        let config = test_config(&root);
+        ensure_repo(&root, &config).unwrap();
+        let original_tip = Repository::open(&root)
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+        assert!(repo_cache_contains(&root));
+
+        let retained = root.join("preserved-git");
+        fs::rename(root.join(".git"), &retained).unwrap();
+        {
+            let replacement = Repository::init(&root).unwrap();
+            assert_eq!(
+                replacement.head().err().map(|error| error.code()),
+                Some(ErrorCode::UnbornBranch),
+                "the replacement must be a valid repository without a first commit",
+            );
+        }
+        assert!(
+            !repo_cache_contains(&root),
+            "the old initialization hint cannot certify an unborn replacement",
+        );
+
+        // Existing metadata takes the ordinary cold-open path. It must
+        // publish the initialization files without reinitializing the repo.
+        assert!(!ensure_repo(&root, &config).expect("repair replacement initialization"));
+        assert!(repo_cache_contains(&root));
+        let repo = Repository::open(&root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for path in [".gitignore", ".gitattributes"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(root.join(path)).unwrap(),
+            );
+        }
+        assert_eq!(
+            Repository::open(&retained)
+                .unwrap()
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id(),
+            original_tip,
+            "repair must preserve the previous repository's history",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_init_cache_rejects_symlinked_directory_paths() {
+        use std::os::unix::fs::symlink;
+
+        for ancestor in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let dir = root.join("parent/messages");
+            ensure_dir(&dir).unwrap();
+            fs::write(dir.join("sentinel"), b"preserved directory").unwrap();
+            let replaced = if ancestor {
+                root.join("parent")
+            } else {
+                dir.clone()
+            };
+            let retained = root.join("preserved-directory");
+            fs::rename(&replaced, &retained).unwrap();
+            let foreign = root.join("foreign");
+            fs::create_dir_all(foreign.join("messages")).unwrap();
+            fs::write(foreign.join("sentinel"), b"foreign directory").unwrap();
+            symlink(&foreign, &replaced).unwrap();
+            assert!(ensure_dir(&dir).is_err(), "ancestor={ancestor}");
+            assert!(write_text(&dir.join("message.md"), "must not publish", true).is_err());
+            assert!(!foreign.join("message.md").exists());
+            assert!(!foreign.join("messages/message.md").exists());
+            assert_eq!(
+                fs::read(foreign.join("sentinel")).unwrap(),
+                b"foreign directory",
+            );
+            let retained_file = if ancestor {
+                retained.join("messages/sentinel")
+            } else {
+                retained.join("sentinel")
+            };
+            assert_eq!(fs::read(retained_file).unwrap(), b"preserved directory");
+
+            let cold = root.join("cold-symlink");
+            symlink(&foreign, &cold).unwrap();
+            assert!(ensure_dir(&cold).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_init_cache_rejects_symlinked_git_on_cold_and_warm_paths() {
+        use std::os::unix::fs::symlink;
+
+        for cached in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let root = base.join("archive");
+            fs::create_dir(&root).unwrap();
+            let config = test_config(&root);
+            if cached {
+                ensure_repo(&root, &config).unwrap();
+                fs::rename(root.join(".git"), base.join("preserved-git")).unwrap();
+            }
+            let foreign = base.join("foreign");
+            Repository::init(&foreign).unwrap();
+            let original_config = fs::read(foreign.join(".git/config")).unwrap();
+            let original_head = fs::read(foreign.join(".git/HEAD")).unwrap();
+            symlink(foreign.join(".git"), root.join(".git")).unwrap();
+            assert!(!repo_cache_contains(&root));
+            assert!(matches!(
+                ensure_repo(&root, &config),
+                Err(StorageError::InvalidPath(_))
+            ));
+            assert_eq!(
+                fs::read(foreign.join(".git/config")).unwrap(),
+                original_config,
+            );
+            assert_eq!(fs::read(foreign.join(".git/HEAD")).unwrap(), original_head);
+            if !cached {
+                assert!(!root.join(".gitignore").exists());
+                assert!(!root.join(".gitattributes").exists());
+            }
+        }
+    }
+
+    #[test]
     fn signal_io_and_cached_dirs_do_not_wait_for_a_held_fence() {
         let tmp = TempDir::new().unwrap();
-        let cached_dir = tmp.path().join("cached");
+        let root =
+            mcp_agent_mail_core::disk::simplify_verbatim_path(&tmp.path().canonicalize().unwrap());
+        let cached_dir = root.join("cached");
         ensure_dir(&cached_dir).expect("create and cache the directory");
-        let mut config = test_config(tmp.path());
-        config.notifications_signals_dir = tmp.path().join("signals");
+        let mut config = test_config(&root);
+        config.notifications_signals_dir = root.join("signals");
+        let prepared = ensure_archive(&config, "prepared-hit").unwrap();
+        ensure_dir(&prepared.root.join("file_reservations")).unwrap();
         let signal = config
             .notifications_signals_dir
             .join("projects/proj/agents/BlueLake.signal");
@@ -18842,6 +22790,9 @@ mod tests {
             // First delivery creates an uncached directory under a new project.
             let emitted = emit_notification_signal(&config, "cold-project", "BlueLake", None);
             ensure_dir(&cached_dir).expect("cached directory");
+            assert!(!ensure_repo(&config.storage_root, &config).expect("usable cached repository"));
+            ensure_archive(&config, "prepared-hit").expect("usable cached archive");
+            assert!(reservation_archive_prepared(&config, "prepared-hit"));
             done_tx.send((outcomes, emitted)).expect("report outcomes");
         });
         let outcomes = done_rx.recv_timeout(Duration::from_secs(5));
@@ -19159,7 +23110,8 @@ mod tests {
         assert!(COMMIT_COALESCER.get().is_none());
 
         // Use the actual canonical schema and durable publication APIs. The
-        // baseline intentionally precedes the read/ACK and contact decision.
+        // baseline intentionally precedes the read/ACK, contact decision,
+        // and product bus so their recovery depends on incremental records.
         let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .unwrap();
@@ -19176,16 +23128,38 @@ mod tests {
         )
         .unwrap();
         let manifest = recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        let receipt_trigger = mcp_agent_mail_db::schema::schema_migrations_base()
+            .into_iter()
+            .find(|migration| migration.id == "v38_trg_recovery_direct_receipt_update")
+            .unwrap();
+        conn.execute_raw(&receipt_trigger.up).unwrap();
+        let early = recovery_state::take_pending_archive_paths();
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].0, config.storage_root);
         conn.execute_raw(
             "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=41; \
-             UPDATE agent_links SET status='blocked',updated_ts=30 WHERE id=93;",
+             UPDATE agent_links SET status='blocked',updated_ts=30 WHERE id=93; \
+             INSERT INTO products(id,product_uid,name,created_at) \
+             VALUES (31,'delivery-bus','Delivery Bus',50); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) \
+             VALUES (31,7,60),(31,19,70);",
         )
         .unwrap();
         recovery_state::persist_receipts(&conn, &config.storage_root, 29, &[41]).unwrap();
         recovery_state::persist_contact(&conn, &config.storage_root, 17, 29).unwrap();
+        recovery_state::persist_product(&conn, &config.storage_root, 31).unwrap();
         mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&config.storage_root, 321)
             .unwrap();
-        drop(conn);
+
+        // Model a drained old batch plus lost hints from a later publisher.
+        // The real storage flush must discover the actual records and cursor,
+        // rather than committing their completed header without those files.
+        let late = recovery_state::take_pending_archive_paths();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].0, config.storage_root);
+        for (root, paths) in early {
+            recovery_state::note_pending_archive_paths(&root, paths);
+        }
 
         let generation = format!("recovery-state/g{}", manifest.generation);
         let generation_path = config.storage_root.join(&generation);
@@ -19196,11 +23170,14 @@ mod tests {
         ];
         for entry in fs::read_dir(&generation_path).unwrap() {
             let name = entry.unwrap().file_name().into_string().unwrap();
-            if name.starts_with("receipt-") || name.starts_with("contact-") {
+            if name.starts_with("receipt-")
+                || name.starts_with("contact-")
+                || name.starts_with("product-")
+            {
                 expected.push(format!("{generation}/{name}"));
             }
         }
-        assert_eq!(expected.len(), 5, "baseline plus both incremental records");
+        assert_eq!(expected.len(), 8, "checkpoint, cursor and five records");
         let untracked = [
             "recovery-state/.state.lock".to_string(),
             "recovery-state/delivery-cursor.lock".to_string(),
@@ -19215,10 +23192,13 @@ mod tests {
         }
         assert_eq!(repo.head().unwrap().target().unwrap(), before);
 
-        // A one-shot CLI flush must publish even without starting workers or
-        // receiving a later message that could wake the ordinary queue.
-        flush_async_commits();
-        assert!(COMMIT_COALESCER.get().is_none());
+        // Recovery-only CLI flush starts an owner even without a later
+        // message that could wake the ordinary queue.
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(10)),
+            AsyncCommitFlushStatus::Drained
+        );
+        assert!(COMMIT_COALESCER.get().is_some());
         let commit = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(commit.parent_id(0).unwrap(), before);
         let tree = commit.tree().unwrap();
@@ -19236,6 +23216,38 @@ mod tests {
                 "runtime file {path}"
             );
         }
+
+        // The SQL trigger kept a receipt version for retry even though the
+        // foreground publication and Git flush already made it recoverable.
+        let witness = recovery_state::read_revision_witness(&config.storage_root)
+            .unwrap()
+            .unwrap();
+        let replay = recovery_state::try_reconcile_pending_state(
+            &conn,
+            &config.storage_root,
+            &mut recovery_state::PendingStateCursor::default(),
+            32,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(replay.published, 1);
+        assert!(!replay.more);
+        drop(conn);
+        assert_eq!(
+            recovery_state::read_revision_witness(&config.storage_root).unwrap(),
+            Some(witness)
+        );
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(10)),
+            AsyncCommitFlushStatus::Drained
+        );
+        let flushed = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(
+            flushed.id(),
+            commit.id(),
+            "retiring a covered receipt must leave Git HEAD stable (tree changed: {})",
+            flushed.tree_id() != commit.tree_id()
+        );
 
         // The overload fallback snapshots ordinary archive files but cannot
         // bypass the recovery publisher or accidentally commit runtime state.
@@ -19265,6 +23277,11 @@ mod tests {
         let cloned =
             Repository::clone(config.storage_root.to_str().unwrap(), &recovered_root).unwrap();
         drop(cloned);
+        assert!(
+            recovery_state::read_revision_witness(&recovered_root)
+                .unwrap()
+                .is_some()
+        );
         let mut records = Vec::new();
         let recovered_manifest = recovery_state::visit_records(&recovered_root, |record| {
             records.push(record);
@@ -19283,6 +23300,20 @@ mod tests {
                 Some(RecoveryRecord::Contact(contact)) if contact.status == "blocked"
             )
         );
+        assert!(records.iter().any(|record| matches!(record,
+            RecoveryRecord::Product(product) if product.id == 31
+                && product.product_uid == "delivery-bus" && product.name == "Delivery Bus"
+        )));
+        let links: std::collections::BTreeSet<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                RecoveryRecord::ProductLink(link) if link.product.id == 31 => {
+                    Some((link.project.id, link.created_at))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, std::collections::BTreeSet::from([(7, 60), (19, 70)]));
         let cursor: serde_json::Value = serde_json::from_slice(
             &fs::read(recovered_root.join("recovery-state/delivery-cursor.json")).unwrap(),
         )
@@ -19365,14 +23396,18 @@ mod tests {
 
         // The publisher has already drained an older wakeup hint when a
         // different process publishes three mutable records and a new witness.
-        recovery_state::note_pending_archive_paths(
-            &config.storage_root,
-            ["recovery-state/active.json".to_string()],
-        );
-        let (_, stale_paths) = recovery_state::take_pending_archive_paths()
-            .into_iter()
-            .find(|(root, _)| root == &config.storage_root)
-            .unwrap();
+        let stale_paths = {
+            let _mutation = ArchiveMutationGuard::begin_at(&config.storage_root);
+            recovery_state::note_pending_archive_paths(
+                &config.storage_root,
+                ["recovery-state/active.json".to_string()],
+            );
+            let (_, paths) = recovery_state::take_pending_archive_paths()
+                .into_iter()
+                .find(|(root, _)| root == &config.storage_root)
+                .unwrap();
+            paths
+        };
         assert_eq!(stale_paths, ["recovery-state/active.json"]);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture"])
@@ -19388,7 +23423,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(repo.head().unwrap().target().unwrap(), baseline_commit);
-        assert!(recovery_state::take_pending_archive_paths().is_empty());
+        assert_eq!(recovery_state::take_pending_archive_paths().len(), 0);
         let witness = recovery_state::read_revision_witness(&config.storage_root)
             .unwrap()
             .unwrap();
@@ -19463,7 +23498,7 @@ mod tests {
         let journal = config
             .storage_root
             .join("recovery-state/.git-pending.jsonl");
-        assert!(fs::read(&journal).unwrap().is_empty());
+        assert_eq!(fs::read(&journal).unwrap().as_slice(), b"");
         for runtime in [
             "recovery-state/.git-pending.jsonl",
             "recovery-state/..git-pending.jsonl.123.1.pending",
@@ -19531,6 +23566,97 @@ mod tests {
         profile["task_description"] =
             serde_json::json!("[DEREGISTERED 2026-01-03T00:00:00Z] preserve history");
         profile
+    }
+
+    #[test]
+    fn wbq_profile_waits_outside_fence_and_rechecks_lifecycle_after_admission() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_profile_waits_outside_fence_and_rechecks_lifecycle_after_admission",
+        ) {
+            return;
+        }
+        for foreign in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "busy-profile").unwrap();
+            let other = ensure_archive(&config, "other-profile").unwrap();
+            let process = archive_process_lock(&archive).unwrap();
+            let process_owner = (!foreign).then(|| process.lock().unwrap());
+            let file_owner = foreign.then(|| {
+                let mut file = FileLock::new(archive.lock_path.clone());
+                file.acquire().unwrap();
+                file
+            });
+            let op = WriteOp::AgentProfile {
+                config: config.clone(),
+                project_slug: archive.slug.clone(),
+                agent_json: publication_agent_profile(),
+            };
+            // A direct fallback invoked under an outer publication window
+            // cannot release its caller's fence to wait. It must return the
+            // contention to that caller without sleeping or writing a profile.
+            {
+                let _outer = ArchiveMutationGuard::begin_at(&archive.repo_root);
+                let result = wbq_execute_op(&op, "nested-profile");
+                assert!(matches!(
+                    result,
+                    Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+                ));
+                assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 1);
+            }
+            let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                        busy_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+                    }));
+                });
+                wbq_execute_envelopes(&[WbqOpEnvelope {
+                    enqueued_at: Instant::now(),
+                    op: Box::new(op),
+                }])
+            });
+
+            // A real project-lock refusal reached the wait boundary. While
+            // that same owner remains, a different project must publish.
+            busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(archive_mutations_active(), 0);
+            write_agent_profile_with_config(&other, &config, &publication_agent_profile()).unwrap();
+            flush_async_commits();
+            assert!(!committed_publication_profile(&other).is_empty());
+            assert!(!archive.root.join("agents/BlueLake/profile.json").exists());
+            drop(process_owner);
+            drop(file_owner);
+            if foreign {
+                // A newer terminal lifecycle wins the race for this project.
+                write_agent_profile_with_config(
+                    &archive,
+                    &config,
+                    &publication_deregistered_profile(),
+                )
+                .unwrap();
+                flush_async_commits();
+            }
+            resume_tx.send(()).unwrap();
+            let result = worker.join().unwrap();
+            if foreign {
+                assert!(
+                    matches!(result, Err(StorageError::InvalidPath(_))),
+                    "{result:?}"
+                );
+            } else {
+                result.unwrap();
+            }
+            flush_async_commits();
+            let profile = read_agent_profile(&archive, "BlueLake").unwrap().unwrap();
+            assert_eq!(profile["deregistered_at"].is_string(), foreign);
+            let committed: serde_json::Value =
+                serde_json::from_slice(&committed_publication_profile(&archive)).unwrap();
+            assert_eq!(profile, committed);
+        }
     }
 
     fn committed_publication_profile(archive: &ProjectArchive) -> Vec<u8> {
@@ -19840,6 +23966,99 @@ mod tests {
             read_agent_profile(&archive, "RedStone").unwrap(),
             Some(profile)
         );
+    }
+
+    #[test]
+    fn operator_exemption_validates_worktree_and_committed_incarnation_before_publication() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "operator-history").unwrap();
+        let path = archive.root.join("agents/BlueLake/profile.json");
+        let mut tombstone = publication_deregistered_profile();
+        tombstone["extension"] = serde_json::json!({"retained": true});
+        write_agent_profile_with_config(&archive, &config, &tombstone).unwrap();
+        flush_async_commits();
+        let committed = committed_publication_profile(&archive);
+        fs::rename(&path, path.with_extension("saved")).unwrap();
+
+        let publish = |profile: &serde_json::Value| {
+            write_agent_reaper_exemption_sync_direct(&config, &archive.slug, profile)
+        };
+        let mut stale = publication_agent_profile();
+        stale["reaper_exempt"] = serde_json::json!(true);
+        assert!(matches!(publish(&stale), DirectArchiveWrite::Failed(_)));
+        assert!(!path.exists());
+        assert_eq!(committed_publication_profile(&archive), committed);
+
+        // Even a same-value retry must detect a worktree whose active
+        // lifecycle conflicts with the committed deregistration.
+        let damaged = serde_json::to_vec_pretty(&stale).unwrap();
+        fs::write(&path, &damaged).unwrap();
+        assert!(matches!(publish(&stale), DirectArchiveWrite::Failed(_)));
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        fs::rename(&path, path.with_extension("damaged")).unwrap();
+
+        let mut current = publication_deregistered_profile();
+        current["reaper_exempt"] = serde_json::json!(true);
+        current["task_description"] = serde_json::json!("older database description");
+        current["retired_at"] = serde_json::json!("2025-12-25T00:00:00Z");
+        current["extension"] = serde_json::json!({"stale": true});
+        assert!(matches!(publish(&current), DirectArchiveWrite::Written));
+        flush_async_commits();
+        tombstone["reaper_exempt"] = serde_json::json!(true);
+        assert_eq!(
+            read_agent_profile(&archive, "BlueLake").unwrap(),
+            Some(tombstone)
+        );
+        assert_eq!(
+            committed_publication_profile(&archive),
+            fs::read(&path).unwrap()
+        );
+
+        // A matching name and permanent timestamp cannot authorize a flag
+        // change for a different incarnation.
+        current["inception_ts"] = serde_json::json!("2025-01-01T00:00:00Z");
+        current["reaper_exempt"] = serde_json::json!(false);
+        assert!(matches!(publish(&current), DirectArchiveWrite::Failed(_)));
+        assert_eq!(
+            read_agent_profile(&archive, "BlueLake").unwrap().unwrap()["reaper_exempt"],
+            true
+        );
+    }
+
+    #[test]
+    fn operator_exemption_retries_uncommitted_flag_without_rewriting_worktree() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        for (slug, stale_head) in [("missing-exemption", false), ("stale-exemption", true)] {
+            let archive = ensure_archive(&config, slug).unwrap();
+            let mut profile = publication_agent_profile();
+            if stale_head {
+                write_agent_profile_with_config(&archive, &config, &profile).unwrap();
+                flush_async_commits();
+            }
+            let path = archive.root.join("agents/BlueLake/profile.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            profile["reaper_exempt"] = serde_json::json!(true);
+            // Simulate exit after the file write and before its Git handoff.
+            // Distinct formatting detects an unnecessary rewrite.
+            let working = format!("  {}\n\n", serde_json::to_string(&profile).unwrap());
+            fs::write(&path, &working).unwrap();
+            let retry = || write_agent_reaper_exemption_sync_direct(&config, slug, &profile);
+            assert!(matches!(retry(), DirectArchiveWrite::Written));
+            flush_async_commits();
+            assert_eq!(fs::read(&path).unwrap(), working.as_bytes());
+            assert_eq!(committed_publication_profile(&archive), working.as_bytes());
+
+            let mut unrelated = profile.clone();
+            unrelated["extension"] = serde_json::json!("working change");
+            fs::write(&path, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+            assert!(matches!(retry(), DirectArchiveWrite::Written));
+            flush_async_commits();
+            assert_eq!(committed_publication_profile(&archive), working.as_bytes());
+        }
     }
 
     #[test]
@@ -21008,13 +25227,229 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_reservation_setup_loss_refuses_without_waiting_for_the_fence() {
+        if !isolated_coalescer_regression(
+            "tests::direct_reservation_setup_loss_refuses_without_waiting_for_the_fence",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        for (case, move_at) in [("project", 1_usize), ("repository", 1), ("reservations", 2)] {
+            let tmp = TempDir::new().unwrap();
+            let root = mcp_agent_mail_core::disk::simplify_verbatim_path(
+                &fs::canonicalize(tmp.path()).unwrap(),
+            );
+            let config = test_config(&root);
+            let slug = format!("prepared-loss-{case}");
+            let archive = ensure_archive(&config, &slug).unwrap();
+            let reservation_dir = archive.root.join("file_reservations");
+            ensure_dir(&reservation_dir).unwrap();
+            assert!(reservation_archive_prepared(&config, &slug));
+            let victim = match case {
+                "project" => archive.root.clone(),
+                "repository" => root.join(".git"),
+                "reservations" => reservation_dir.clone(),
+                _ => unreachable!(),
+            };
+            let retained = root.join(format!("retained-{case}"));
+            fs::write(victim.join("retained-marker"), b"preserve existing bytes").unwrap();
+            let op = WriteOp::FileReservation {
+                project_slug: slug.clone(),
+                config,
+                reservations: vec![serde_json::json!({
+                    "id": 91,
+                    "agent": "GreenCastle",
+                    "path_pattern": "src/**",
+                    "exclusive": true,
+                })],
+            };
+            let (release, holder) = hold_publication_fence();
+            let rename_from = victim.clone();
+            let rename_to = retained.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mut checks = 0_usize;
+                let result = write_op_sync_direct_with_cancel(&op, || {
+                    checks += 1;
+                    // Poll 1 is after the prepared predicate, before archive
+                    // opening. Poll 2 is immediately before directory setup.
+                    if checks == move_at {
+                        fs::rename(&rename_from, &rename_to).unwrap();
+                    }
+                    false
+                });
+                done_tx.send((result, checks)).unwrap();
+                op
+            });
+            let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+            let missing_while_held = !victim.exists();
+            let retained_while_held = fs::read(retained.join("retained-marker")).ok();
+            // A regression must release its real blocker before asserting,
+            // so the writer can unwind even if setup waited on the fence.
+            release.send(()).expect("release the fence");
+            holder.join().expect("holder thread");
+            let op = writer.join().expect("writer thread");
+            flush_async_commits();
+
+            let (result, checks) = outcome.unwrap_or_else(|error| {
+                panic!("{case}: changed setup waited for the held fence: {error}")
+            });
+            assert!(
+                matches!(
+                    &result,
+                    DirectArchiveWrite::Failed(StorageError::LockContention { .. })
+                ),
+                "{case}: {result:?}"
+            );
+            assert_eq!(checks, move_at, "{case}: refusal must happen at setup");
+            assert!(
+                missing_while_held,
+                "{case}: setup must not recreate the path"
+            );
+            assert_eq!(
+                retained_while_held.as_deref(),
+                Some(b"preserve existing bytes".as_slice()),
+                "{case}: the moved directory must remain intact"
+            );
+            assert!(!victim.exists(), "{case}: refusal must not repair setup");
+            let key = format!("{}::{slug}", root.display());
+            assert!(
+                wbq_circuit_breaker_snapshot()
+                    .iter()
+                    .all(|entry| entry.archive_key != key),
+                "{case}: stale preparation must not poison the archive breaker"
+            );
+
+            // An ordinary retry is allowed to prepare missing state through
+            // the bounded slow path once the real fence owner has released it.
+            let retry = write_op_sync_direct(&op);
+            flush_async_commits();
+            assert!(
+                matches!(&retry, DirectArchiveWrite::Written),
+                "{case}: {retry:?}"
+            );
+            let published: serde_json::Value =
+                serde_json::from_slice(&fs::read(reservation_dir.join("id-91.json")).unwrap())
+                    .unwrap();
+            assert_eq!(published["agent"], "GreenCastle");
+            assert_eq!(
+                fs::read(retained.join("retained-marker")).unwrap(),
+                b"preserve existing bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_direct_reservation_releases_setup_before_staging_and_honors_cancellation() {
+        if !isolated_coalescer_regression(
+            "tests::cold_direct_reservation_releases_setup_before_staging_and_honors_cancellation",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let slug = "cold-reservation";
+        let record = publication_test_reservation(12, "aabbccdd");
+        let op = WriteOp::FileReservation {
+            config: config.clone(),
+            project_slug: slug.to_string(),
+            reservations: vec![record.clone()],
+        };
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        let before = metrics.archive_direct_writes_total.load();
+        let errors = metrics.archive_direct_write_errors_total.load();
+        assert!(matches!(
+            write_op_sync_direct_with_cancel(&op, || true),
+            DirectArchiveWrite::Failed(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert!(!tmp.path().join(".git").exists());
+        assert_eq!(metrics.archive_direct_writes_total.load(), before);
+
+        let dir = tmp
+            .path()
+            .join("projects")
+            .join(slug)
+            .join("file_reservations");
+        let mut holder = None;
+        let mut staged = 0;
+        let cancelled = write_op_sync_direct_with_cancel(&op, || {
+            if !dir.is_dir() {
+                return false;
+            }
+            // A real competing publisher takes the fence between setup and
+            // staging. Both files must sync before admission is tried again.
+            if holder.is_none() {
+                assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                holder = Some(hold_publication_fence());
+            }
+            staged = staged_temp_files(&dir).len();
+            staged == 2
+        });
+        let (release, owner) = holder.expect("cold setup must release the fence before staging");
+        release.send(()).unwrap();
+        owner.join().unwrap();
+        assert_eq!(staged, 2);
+        assert!(matches!(
+            cancelled,
+            DirectArchiveWrite::Failed(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert_eq!(metrics.archive_direct_writes_total.load(), before + 1);
+        assert_eq!(metrics.archive_direct_write_errors_total.load(), errors + 1);
+        let archive = open_prepared_reservation_archive(&config, slug).unwrap();
+        let (stable, alias) = publication_test_paths(&archive, &record);
+        assert!(!stable.exists() && !alias.exists());
+        assert!(staged_temp_files(&dir).is_empty());
+        assert!(matches!(
+            write_op_sync_direct(&op),
+            DirectArchiveWrite::Written
+        ));
+        flush_async_commits();
+        for path in [stable, alias] {
+            let bytes = fs::read(path).unwrap();
+            let published: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(published, record);
+        }
+    }
+
+    #[test]
+    fn empty_cold_direct_reservation_does_not_need_an_artifact_directory() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let slug = "empty-cold-reservation";
+        let op = WriteOp::FileReservation {
+            config: config.clone(),
+            project_slug: slug.to_string(),
+            reservations: Vec::new(),
+        };
+        assert!(matches!(
+            write_op_sync_direct(&op),
+            DirectArchiveWrite::Written
+        ));
+        let archive = open_archive(&config, slug).unwrap().unwrap();
+        assert!(!archive.root.join("file_reservations").exists());
+    }
+
+    #[test]
     fn direct_reservation_cancellation_ends_the_project_lock_wait() {
+        for prepared in [true, false] {
+            exercise_direct_reservation_cancelled_wait(prepared);
+        }
+    }
+
+    fn exercise_direct_reservation_cancelled_wait(prepared: bool) {
         let _pressure = DiskPressureReset::set(0);
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
         let archive = ensure_archive(&config, "cancelled-project-wait").unwrap();
         let reservation_dir = archive.root.join("file_reservations");
-        ensure_dir(&reservation_dir).unwrap();
+        if prepared {
+            ensure_dir(&reservation_dir).unwrap();
+        }
         let process_lock = archive_process_lock(&archive).unwrap();
         let owner = process_lock.lock().unwrap();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -21169,6 +25604,85 @@ mod tests {
         assert_eq!(committed, ["id-2.json"]);
         drop(staged);
         assert!(staged_temp_files(&reservation_dir).is_empty());
+    }
+
+    #[test]
+    fn archive_telemetry_stays_out_of_git_objects() {
+        if !isolated_coalescer_regression("tests::archive_telemetry_stays_out_of_git_objects") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut config = test_config(root);
+        config.database_url =
+            mcp_agent_mail_core::disk::sqlite_url_from_path(&root.join("data/mail.sqlite3"));
+        let ledger = root.join("logs/decisions.jsonl");
+        let private = [
+            "atc.sqlite3",
+            "atc.sqlite3-wal",
+            "atc.sqlite3-shm",
+            "atc.sqlite3-journal",
+            "data/atc.sqlite3",
+            "data/atc.sqlite3-wal",
+            "logs/decisions.jsonl",
+            "logs/decisions.jsonl.1",
+        ];
+        let ordinary = [
+            "projects/example/attachments/atc.sqlite3",
+            "projects/example/decisions.jsonl",
+            "logs/decisions.jsonl2",
+        ];
+        for path in private.iter().chain(&ordinary) {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, path.as_bytes()).unwrap();
+        }
+        // No .gitignore yet. Neither explicit publisher honors ignore rules,
+        // and even an unreachable blob would persist the raw file.
+        config::with_process_env_overrides_for_test(
+            &[(
+                mcp_agent_mail_core::EVIDENCE_LEDGER_PATH_ENV,
+                ledger.to_str().unwrap(),
+            )],
+            || {
+                let outcome = commit_all_isolating(&repo, &config, "snapshot").unwrap();
+                assert!(outcome.committed && outcome.complete && outcome.failures == 0);
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                for path in ordinary {
+                    assert!(tree.get_path(Path::new(path)).is_ok(), "{path}");
+                }
+                for path in private {
+                    assert!(tree.get_path(Path::new(path)).is_err(), "{path}");
+                    for publish in [commit_paths, commit_paths_lockfree] {
+                        assert!(
+                            matches!(
+                                publish(&repo, &config, "explicit", &[path]),
+                                Err(StorageError::InvalidPath(_))
+                            ),
+                            "{path}"
+                        );
+                    }
+                    let id = git2::Oid::hash_object_ext(
+                        git2::ObjectType::Blob,
+                        path.as_bytes(),
+                        repo.object_format(),
+                    )
+                    .unwrap();
+                    assert!(!repo.odb().unwrap().exists(id), "{path}");
+                    assert_eq!(fs::read(root.join(path)).unwrap(), path.as_bytes());
+                }
+            },
+        );
+        assert!(ensure_archive_gitignore(root).unwrap());
+        for path in &private[..4] {
+            assert!(
+                repo.status_should_ignore(Path::new(path)).unwrap(),
+                "{path}"
+            );
+        }
+        assert!(!repo.status_should_ignore(Path::new(ordinary[0])).unwrap());
     }
 
     #[test]
@@ -21529,6 +26043,178 @@ mod tests {
         );
     }
 
+    /// br-kp1in.147: changes that nobody announced to the single-writer index.
+    /// The reference is the id in each file's own bytes, read without the cache.
+    #[test]
+    fn canonical_id_index_agrees_with_the_files_after_unannounced_changes() {
+        type Ids = BTreeMap<i64, BTreeSet<PathBuf>>;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "challenge").unwrap();
+        let project_root = archive_project_root_checked(&archive).unwrap();
+        let root = project_root.join("messages");
+        let old_month = |id: i64| root.join(format!("2025/{:02}", (id - 1001) % 12 + 1));
+        let old_file = |id: i64| old_month(id).join(format!("2025-01-01T00-00-00Z__old__{id}.md"));
+        let add_old_file = |id: i64| {
+            fs::create_dir_all(old_month(id)).unwrap();
+            let content = format!("---json\n{{\"id\": {id}}}\n---\n\nold {id}");
+            fs::write(old_file(id), content).unwrap();
+        };
+        let ids_on_disk = || {
+            let mut ids = Ids::new();
+            for month in (1001..=1012).map(old_month).chain([root.join("2026/01")]) {
+                for entry in fs::read_dir(month).unwrap() {
+                    let path = entry.unwrap().path();
+                    let text = fs::read_to_string(&path).unwrap();
+                    let envelope = text.strip_prefix("---json\n").unwrap();
+                    let envelope = envelope.split("\n---\n").next().unwrap();
+                    let envelope: serde_json::Value = serde_json::from_str(envelope).unwrap();
+                    let id = envelope["id"].as_i64().unwrap();
+                    ids.entry(id).or_default().insert(path);
+                }
+            }
+            ids
+        };
+        let indexed_ids = || {
+            let cache = canonical_id_cache_for(&root);
+            let cache = cache.lock().unwrap();
+            cache
+                .by_id
+                .iter()
+                .map(|(id, paths)| (*id, paths.clone()))
+                .collect::<Ids>()
+        };
+        let publish_body = |id: i64, day: u32, body: &str| {
+            let message = serde_json::json!({
+                "id": id,
+                "subject": format!("Message {id}"),
+                "created_ts": format!("2026-01-{day:02}T10:00:00Z"),
+                "project": "challenge",
+            });
+            write_message_bundle(
+                &archive,
+                &config,
+                &message,
+                body,
+                "SenderAgent",
+                &["RecipientAgent".to_string()],
+                &[],
+                None,
+            )
+        };
+        let publish = |id: i64, day: u32| {
+            publish_body(id, day, "body").unwrap_or_else(|error| panic!("id {id}: {error}"));
+            assert_eq!(indexed_ids(), ids_on_disk(), "after id {id}");
+        };
+        let refuse = |id: i64, day: u32| {
+            let before = ids_on_disk();
+            let error = publish_body(id, day, "body")
+                .expect_err("this id is taken")
+                .to_string();
+            assert!(
+                error.contains(&format!("canonical message id {id} already exists")),
+                "{error}"
+            );
+            assert_eq!(ids_on_disk(), before, "a refusal leaves no copy");
+        };
+        // Longer than one tick of the filesystem's clock.
+        let let_the_clock_tick = || std::thread::sleep(Duration::from_millis(20));
+        // Another id of the same length, with the old modification time.
+        let rewrite_id = |path: &Path, from: i64, to: i64| {
+            let_the_clock_tick();
+            let before = fs::metadata(path).unwrap();
+            let text = fs::read_to_string(path).unwrap();
+            let changed = text.replacen(&from.to_string(), &to.to_string(), 1);
+            assert_ne!(changed, text);
+            fs::write(path, changed).unwrap();
+            let times = fs::FileTimes::new().set_modified(before.modified().unwrap());
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(times).unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        };
+        let lock_generations = || {
+            let mut counters = FILE_LOCK_GENERATIONS.lock().unwrap();
+            Arc::clone(
+                counters
+                    .entry(project_root.join(".archive.lock"))
+                    .or_default(),
+            )
+        };
+
+        (1001..=1036).for_each(add_old_file);
+        for (id, day) in [(2001, 1), (2002, 2), (2003, 3), (2004, 4), (2005, 5)] {
+            publish(id, day);
+        }
+        refuse(1036, 6);
+
+        // A recent file.
+        let recent = ids_on_disk()[&2005].first().unwrap().clone();
+        rewrite_id(&recent, 2005, 2905);
+        refuse(2905, 6);
+
+        // An old file known to hold an id of the batch: rewritten, or gone.
+        rewrite_id(&old_file(1001), 1001, 1901);
+        publish(1001, 7);
+        refuse(1901, 8);
+        fs::remove_file(old_file(1002)).unwrap();
+        publish(1002, 8);
+
+        // An old file nobody asks for is found by the periodic full walk. Until
+        // then the index is in use: publishing lists no directory.
+        rewrite_id(&old_file(1003), 1003, 1903);
+        reset_canonical_id_check_fs_counts();
+        publish_body(2006, 9, "body").unwrap();
+        assert_eq!(canonical_id_check_fs_counts().0, 0);
+        canonical_id_cache_for(&root)
+            .lock()
+            .unwrap()
+            .last_full_walk_at = Instant::now().checked_sub(CANONICAL_ID_INDEX_REVALIDATE_INTERVAL);
+        refuse(1903, 10);
+
+        // An untracked lock holder, a lost lock counter and one that wraps.
+        add_old_file(1950);
+        FileLock::new(project_root.join(".archive.lock"))
+            .acquire()
+            .unwrap();
+        refuse(1950, 10);
+        add_old_file(1951);
+        lock_generations().store(0, Ordering::Release);
+        refuse(1951, 10);
+        lock_generations().store(u64::MAX - 1, Ordering::Release);
+        for (id, day) in [(2007, 11), (2008, 12), (2009, 13)] {
+            publish(id, day);
+        }
+        refuse(2008, 14);
+
+        // A second name for a message.
+        let_the_clock_tick();
+        fs::hard_link(old_file(1004), root.join("2026/01/alias.md")).unwrap();
+        refuse(1004, 14);
+        publish(2010, 14);
+        #[cfg(unix)]
+        {
+            let_the_clock_tick();
+            let link = root.join("2026/01/link.md");
+            std::os::unix::fs::symlink(old_file(1005), &link).unwrap();
+            publish_body(2011, 15, "body").expect_err("a link is no message file");
+            fs::remove_file(link).unwrap();
+            publish(2011, 15);
+        }
+
+        // The same message again is a retry; other bytes under its id are not.
+        let before = ids_on_disk();
+        publish(2010, 14);
+        publish_body(2010, 14, "other").expect_err("the message is immutable");
+        assert_eq!(ids_on_disk(), before);
+        assert!(
+            fs::read_to_string(before[&2010].first().unwrap())
+                .unwrap()
+                .contains("\n---\n\nbody")
+        );
+    }
+
     #[test]
     fn canonical_id_check_per_batch_fs_work_is_bounded_at_100_vs_10k_files_and_full_walk_fails_bound()
      {
@@ -21677,7 +26363,7 @@ mod tests {
     }
 
     #[test]
-    fn message_publication_fallback_reuses_prepared_proof_when_project_lock_uncontended() {
+    fn message_publication_deferral_rechecks_proof_when_project_lock_is_quiet() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
         let archive = ensure_archive(&config, "fallback-proof-reuse").unwrap();
@@ -21710,8 +26396,9 @@ mod tests {
         });
 
         deferred_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // While deferred on the global fence, a non-message project lock
-        // (such as a reservation lock) does not invalidate the message proof.
+        // A non-message owner leaves the local message generation alone.
+        // That still cannot exclude a foreign writer during the released
+        // ownership window, so preparation must be checked again.
         {
             let mut non_msg_lock = FileLock::new(archive.root.join(".archive.lock"))
                 .with_timeout(Duration::ZERO)
@@ -21725,9 +26412,504 @@ mod tests {
         writer.join().unwrap().unwrap();
         assert_eq!(
             prepare_calls.load(Ordering::Acquire),
-            1,
-            "fallback must reuse the try-path proof when no message-affecting lock intervened"
+            2,
+            "reacquiring the project must rebuild proof even when its local generation is quiet"
         );
+    }
+
+    fn message_project_retry_keeps_other_publication_live(foreign_flock: bool) {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "waiting-message").unwrap();
+        let other = ensure_archive(&config, "unrelated-message").unwrap();
+        let process = archive_process_lock(&archive).unwrap();
+        let message = serde_json::json!({
+            "id": 41,
+            "subject": "Deferred message",
+            "created_ts": "2026-01-15T10:00:00Z",
+            "project": "waiting-message",
+        });
+        let recipients = vec!["Recipient".to_string()];
+        let (paths, _, _) =
+            message_paths_for_bundle(&archive, &message, "Sender", &recipients).unwrap();
+        let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+        let (retry_tx, retry_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let fence = ArchiveMutationGuard::begin_at(&archive.repo_root);
+        let writer_archive = archive.clone();
+        let writer_config = config.clone();
+        let writer = std::thread::spawn(move || {
+            MESSAGE_PUBLICATION_AFTER_DEFER_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    deferred_tx.send(()).unwrap();
+                    retry_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }));
+            });
+            MESSAGE_PUBLICATION_BEFORE_PROJECT_WAIT_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    // A real process-mutex/flock refusal reached this boundary.
+                    // Both the old preparation and the fence probe are gone.
+                    assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                    assert_eq!(archive_mutations_active(), 0);
+                    waiting_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }));
+            });
+            write_message_bundle(
+                &writer_archive,
+                &writer_config,
+                &message,
+                "deferred body",
+                "Sender",
+                &recipients,
+                &[],
+                None,
+            )
+        });
+        deferred_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Take project ownership only after the first preparation has released
+        // it. That forces contention specifically on the fallback/retry path.
+        let held_process = (!foreign_flock).then(|| process.lock().unwrap());
+        let held_file = foreign_flock.then(|| {
+            let mut lock = FileLock::new(archive.root.join(".archive.lock"));
+            lock.acquire().unwrap();
+            lock
+        });
+        drop(fence);
+        retry_tx.send(()).unwrap();
+        let waiting = waiting_rx.recv_timeout(Duration::from_secs(10));
+        if waiting.is_ok() {
+            let other_root = other.repo_root.clone();
+            let other_config = config.clone();
+            let other_archive = other.clone();
+            std::thread::spawn(move || {
+                let _admitted = ArchiveMutationGuard::try_begin_repair(&other_root, || false)
+                    .expect("a deferred message must not hold the global fence");
+                write_message_bundle(
+                    &other_archive,
+                    &other_config,
+                    &serde_json::json!({
+                        "id": 99,
+                        "subject": "Independent progress",
+                        "created_ts": "2026-01-15T10:00:00Z",
+                        "project": "unrelated-message",
+                    }),
+                    "independent body",
+                    "OtherSender",
+                    &["OtherRecipient".to_string()],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            })
+            .join()
+            .unwrap();
+            flush_async_commits();
+            assert_eq!(
+                list_message_files(&other.root.join("messages"))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            if foreign_flock {
+                let mut probe = FileLock::new(archive.root.join(".archive.lock"))
+                    .with_timeout(Duration::ZERO)
+                    .with_max_retries(0);
+                assert!(matches!(probe.acquire(), Err(StorageError::LockTimeout(_))));
+            } else {
+                assert!(matches!(
+                    process.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock),
+                ));
+            }
+            assert!(!paths.canonical.exists());
+            assert!(!paths.outbox.exists());
+            assert!(paths.inbox.iter().all(|path| !path.exists()));
+        }
+        drop(held_file);
+        drop(held_process);
+        let _ = resume_tx.send(());
+        let result = writer.join().unwrap();
+        waiting.expect("the controlled fallback must encounter the held project lock");
+        result.unwrap();
+        flush_async_commits();
+        for path in [&paths.canonical, &paths.outbox, &paths.inbox[0]] {
+            let (published, body) = read_message_file(path).unwrap();
+            assert_eq!(published["id"], 41);
+            assert_eq!(body.trim(), "deferred body");
+        }
+        assert_eq!(archive_mutations_active(), 0);
+        assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+        assert!(archive_publication_fence_holder().is_none());
+    }
+
+    #[test]
+    fn message_preparation_retry_releases_fence_before_waiting_for_project_mutex() {
+        if !isolated_coalescer_regression(
+            "tests::message_preparation_retry_releases_fence_before_waiting_for_project_mutex",
+        ) {
+            return;
+        }
+        message_project_retry_keeps_other_publication_live(false);
+    }
+
+    #[test]
+    fn message_preparation_retry_releases_fence_before_waiting_for_foreign_flock() {
+        if !isolated_coalescer_regression(
+            "tests::message_preparation_retry_releases_fence_before_waiting_for_foreign_flock",
+        ) {
+            return;
+        }
+        message_project_retry_keeps_other_publication_live(true);
+    }
+
+    #[test]
+    fn singleton_message_releases_publication_locks_before_coalescer_admission() {
+        if !isolated_coalescer_regression(
+            "tests::singleton_message_releases_publication_locks_before_coalescer_admission",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let slug = "blocked-commit-queue";
+        let archive = ensure_archive(&config, slug).unwrap();
+        flush_async_commits();
+        let coalescer = get_commit_coalescer();
+        let queue = coalescer.get_or_create_repo(&normalize_repo_root_key(&archive.repo_root));
+        let baseline = queue.metrics.enqueued_total.load(Ordering::Relaxed);
+        let held = queue.queue.lock().unwrap();
+        let op = backlog_test_message_op(&config, slug, 41);
+        let writer = std::thread::spawn(move || write_op_sync(&op));
+
+        // The counter is incremented immediately before admission to this
+        // real queue. The held mutex keeps the writer there until we release it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue.metrics.enqueued_total.load(Ordering::Relaxed) == baseline
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reached = queue.metrics.enqueued_total.load(Ordering::Relaxed) > baseline;
+        let independent = ArchiveMutationGuard::try_begin_repair(&archive.repo_root, || false)
+            .and_then(|_guard| with_message_project_lock_once(&archive, || Ok(())));
+        drop(held);
+        writer.join().unwrap().unwrap();
+        assert!(reached, "writer must reach the blocked commit queue");
+        independent.expect("commit admission must hold neither publication lock");
+        flush_async_commits();
+        let commits = get_recent_commits(&archive, 3, None).unwrap();
+        assert_eq!(
+            commits[0].summary,
+            "mail: Sender -> Receiver | ack-fast backlog 41"
+        );
+    }
+
+    #[test]
+    fn deferred_message_identity_rechecks_a_foreign_historical_month() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::process::{Command, Stdio};
+
+        const NAME: &str = "tests::deferred_message_identity_rechecks_a_foreign_historical_month";
+        const FOREIGN_ROOT: &str = "AM_TEST_DEFERRED_MESSAGE_FOREIGN_ROOT";
+        const OWNED: &str = "foreign-message-project-owned";
+        let foreign_message = serde_json::json!({
+            "id": 41,
+            "subject": "Foreign canonical identity",
+            "created_ts": "2025-11-12T10:00:00Z",
+            "project": "foreign-identity",
+        });
+        if let Some(root) = std::env::var_os(FOREIGN_ROOT) {
+            let config = test_config(Path::new(&root));
+            let archive = ensure_archive(&config, "foreign-identity").unwrap();
+            MESSAGE_PUBLICATION_AFTER_PREPARE_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|| {
+                    // Tell the parent only after owning both actual project
+                    // locks, then retain them until its contender has refused.
+                    eprintln!("{OWNED}");
+                    std::io::stdin().read_exact(&mut [0]).unwrap();
+                }));
+            });
+            write_message_bundle(
+                &archive,
+                &config,
+                &foreign_message,
+                "foreign immutable body",
+                "Sender",
+                &["Recipient".to_string()],
+                &[],
+                None,
+            )
+            .unwrap();
+            flush_async_commits();
+            return;
+        }
+        if !isolated_coalescer_regression(NAME) {
+            return;
+        }
+
+        for first_project_wait in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "foreign-identity").unwrap();
+            let messages_root = archive.root.join("messages");
+            fs::create_dir_all(messages_root.join("2025/11")).unwrap();
+            fs::create_dir_all(messages_root.join("2026/01")).unwrap();
+            // Keep every recent cached path in the target/current month. The
+            // foreign month must be outside BOTH the target and recent windows,
+            // or those cheap stamp probes would hide a missing invalidation.
+            for id in 7..12 {
+                fs::write(
+                    messages_root.join(format!("2026/01/seed__{id}.md")),
+                    render_message_bundle_content(&serde_json::json!({"id": id}), "seed body")
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+            let incoming = serde_json::json!({
+                "id": 41,
+                "subject": "Conflicting new canonical identity",
+                "created_ts": "2026-01-15T10:00:00Z",
+                "project": "foreign-identity",
+            });
+            let recipients = vec!["Recipient".to_string()];
+            let (incoming_paths, _, _) =
+                message_paths_for_bundle(&archive, &incoming, "Sender", &recipients).unwrap();
+            let (foreign_paths, _, _) =
+                message_paths_for_bundle(&archive, &foreign_message, "Sender", &recipients)
+                    .unwrap();
+            // Warm the real fast index before the foreign process acquires its
+            // lock. Its writes cannot advance this process's lock generation.
+            {
+                let entry = MessageBundleBatchEntry {
+                    message: &incoming,
+                    body_md: "unpublished",
+                    sender: "Sender",
+                    recipients: &recipients,
+                    extra_paths: &[],
+                };
+                with_project_lock_inner(&archive, false, true, || {
+                    let ids =
+                        collect_existing_batch_message_ids(&archive, std::slice::from_ref(&entry))?;
+                    assert!(!ids.contains_key(&41));
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let root_stamp = current_path_stamp(&messages_root);
+            let target_stamp = current_path_stamp(&messages_root.join("2026/01"));
+            #[cfg(unix)]
+            assert!(root_stamp.is_some() && target_stamp.is_some());
+            // Non-Unix deliberately supplies no cache stamp. The former
+            // fallback still compared None == None and reused stale proof.
+            #[cfg(not(unix))]
+            assert!(root_stamp.is_none() && target_stamp.is_none());
+            let spawn_foreign = || {
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(FOREIGN_ROOT, tmp.path())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let start = child.stdin.take().unwrap();
+                let stderr = child.stderr.take().unwrap();
+                let (owned_tx, owned_rx) = std::sync::mpsc::channel();
+                let drain = std::thread::spawn(move || {
+                    let mut diagnostic = String::new();
+                    for line in std::io::BufReader::new(stderr).lines() {
+                        let line = line.unwrap();
+                        if line == OWNED {
+                            let _ = owned_tx.send(());
+                        }
+                        diagnostic.push_str(&line);
+                        diagnostic.push('\n');
+                    }
+                    diagnostic
+                });
+                (child, start, owned_rx, drain)
+            };
+            let mut foreign = first_project_wait.then(spawn_foreign);
+            if let Some((_, _, owned, _)) = &foreign {
+                owned.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            let fence =
+                (!first_project_wait).then(|| ArchiveMutationGuard::begin_at(&archive.repo_root));
+            let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let writer_archive = archive.clone();
+            let writer_config = config.clone();
+            let writer = std::thread::spawn(move || {
+                let pause: Box<dyn FnOnce()> = Box::new(move || {
+                    waiting_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                });
+                if first_project_wait {
+                    MESSAGE_PUBLICATION_BEFORE_PROJECT_WAIT_TEST_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(pause);
+                    });
+                } else {
+                    MESSAGE_PUBLICATION_AFTER_DEFER_TEST_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(pause);
+                    });
+                }
+                write_message_bundle(
+                    &writer_archive,
+                    &writer_config,
+                    &incoming,
+                    "must never become a second canonical identity",
+                    "Sender",
+                    &recipients,
+                    &[],
+                    None,
+                )
+            });
+            waiting_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if foreign.is_none() {
+                let owner = spawn_foreign();
+                owner.2.recv_timeout(Duration::from_secs(10)).unwrap();
+                foreign = Some(owner);
+            }
+            let (child, mut start, _, drain) = foreign.unwrap();
+            start.write_all(&[1]).unwrap();
+            drop(start);
+            let output = child.wait_with_output().unwrap();
+            let diagnostic = drain.join().unwrap();
+            let after_root = current_path_stamp(&messages_root);
+            let after_target = current_path_stamp(&messages_root.join("2026/01"));
+            drop(fence);
+            let _ = resume_tx.send(());
+            let result = writer.join().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "the independent writer must complete:\n{}\n{diagnostic}",
+                String::from_utf8_lossy(&output.stdout),
+            );
+            assert_eq!(after_root, root_stamp);
+            assert_eq!(after_target, target_stamp);
+            let error =
+                result.expect_err("foreign canonical ID must invalidate every waited-on proof");
+            assert!(
+                error
+                    .to_string()
+                    .contains("canonical message id 41 already exists"),
+                "first_project_wait={first_project_wait}: {error}",
+            );
+            for path in [
+                &foreign_paths.canonical,
+                &foreign_paths.outbox,
+                &foreign_paths.inbox[0],
+            ] {
+                let (message, body) = read_message_file(path).unwrap();
+                assert_eq!(message["id"], 41);
+                assert_eq!(body.trim(), "foreign immutable body");
+            }
+            assert!(!incoming_paths.canonical.exists());
+            assert!(!incoming_paths.outbox.exists());
+            assert!(incoming_paths.inbox.iter().all(|path| !path.exists()));
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let foreign_rel = foreign_paths
+                .canonical
+                .strip_prefix(&archive.repo_root)
+                .unwrap();
+            assert!(tree.get_path(foreign_rel).is_ok());
+            assert_eq!(archive_mutations_active(), 0);
+            assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+        }
+    }
+
+    #[test]
+    fn nested_message_publication_refuses_busy_project_without_partial_copies() {
+        if !isolated_coalescer_regression(
+            "tests::nested_message_publication_refuses_busy_project_without_partial_copies",
+        ) {
+            return;
+        }
+
+        for foreign_flock in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "nested-message").unwrap();
+            let message = serde_json::json!({
+                "id": 43,
+                "subject": "Nested publication",
+                "created_ts": "2026-01-15T10:00:00Z",
+                "project": "nested-message",
+            });
+            let recipients = vec!["Recipient".to_string()];
+            let (paths, _, _) =
+                message_paths_for_bundle(&archive, &message, "Sender", &recipients).unwrap();
+            let process = archive_process_lock(&archive).unwrap();
+            let held_process = (!foreign_flock).then(|| process.lock().unwrap());
+            let held_file = foreign_flock.then(|| {
+                let mut lock = FileLock::new(archive.root.join(".archive.lock"));
+                lock.acquire().unwrap();
+                lock
+            });
+            let worker_archive = archive.clone();
+            let worker_config = config.clone();
+            let worker_message = message.clone();
+            let worker_recipients = recipients.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mutation = ArchiveMutationGuard::begin_at(&worker_archive.repo_root);
+                let result = write_message_bundle(
+                    &worker_archive,
+                    &worker_config,
+                    &worker_message,
+                    "nested body",
+                    "Sender",
+                    &worker_recipients,
+                    &[],
+                    None,
+                );
+                assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 1);
+                drop(mutation);
+                done_tx.send(result).unwrap();
+            });
+            let completed_while_owned = done_rx.recv_timeout(Duration::from_secs(10));
+            let untouched = !paths.canonical.exists()
+                && !paths.outbox.exists()
+                && paths.inbox.iter().all(|path| !path.exists());
+            drop(held_file);
+            drop(held_process);
+            writer.join().unwrap();
+            assert!(
+                matches!(
+                    completed_while_owned,
+                    Ok(Err(
+                        StorageError::LockContention { .. } | StorageError::LockTimeout(_)
+                    ))
+                ),
+                "nested message publication must defer while the owner remains held",
+            );
+            assert!(untouched);
+            assert_eq!(archive_mutations_active(), 0);
+            write_message_bundle(
+                &archive,
+                &config,
+                &message,
+                "nested body",
+                "Sender",
+                &recipients,
+                &[],
+                None,
+            )
+            .unwrap();
+            flush_async_commits();
+            for path in [&paths.canonical, &paths.outbox, &paths.inbox[0]] {
+                let (published, body) = read_message_file(path).unwrap();
+                assert_eq!(published["id"], 43);
+                assert_eq!(body.trim(), "nested body");
+            }
+            assert_eq!(archive_mutations_active(), 0);
+            assert!(archive_publication_fence_holder().is_none());
+        }
     }
 
     #[test]
@@ -21947,6 +27129,59 @@ mod tests {
             assert!(!paths.outbox.exists());
             assert!(paths.inbox.iter().all(|path| !path.exists()));
             assert_eq!(fs::read_to_string(&damaged).unwrap(), damaged_content);
+        }
+    }
+
+    #[test]
+    fn a_damaged_message_file_keeps_its_id_and_does_not_block_its_project() {
+        for contents in [
+            &b""[..],
+            b"---json\n{\"id\": 902, \"subj",
+            b"---json\n{damaged\n---\n\nevidence",
+            b"---json\n{\"id\": 902}\n---\n\n\xff\xfe",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "proj").unwrap();
+            let damaged = archive
+                .root
+                .join("messages/2025/12/2025-12-30T10-00-00Z__lost__902.md");
+            fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+            fs::write(&damaged, contents).unwrap();
+            let publish = |id: i64| {
+                let message = serde_json::json!({
+                    "id": id,
+                    "subject": "Mail goes on",
+                    "created_ts": "2026-01-15T10:00:00Z",
+                    "project": "proj",
+                });
+                let recipients = vec!["RecipientAgent".to_string()];
+                let (paths, _, _) =
+                    message_paths_for_bundle(&archive, &message, "SenderAgent", &recipients)
+                        .unwrap();
+                write_message_bundle(
+                    &archive,
+                    &config,
+                    &message,
+                    "new body",
+                    "SenderAgent",
+                    &recipients,
+                    &[],
+                    None,
+                )
+                .map(|()| paths.canonical)
+            };
+
+            let (message, _) = read_message_file(&publish(903).unwrap()).unwrap();
+            assert_eq!(message["id"], 903);
+            let error = publish(902).expect_err("the damaged file holds this id");
+            assert!(
+                error
+                    .to_string()
+                    .contains("canonical message id 902 already exists"),
+                "{contents:?}: {error}"
+            );
+            assert_eq!(fs::read(&damaged).unwrap(), contents);
         }
     }
 
@@ -25195,6 +30430,61 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_attachment_encoders_share_one_published_cache_entry() {
+        if !isolated_coalescer_regression(
+            "tests::concurrent_attachment_encoders_share_one_published_cache_entry",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "concurrent-attachments").unwrap();
+        let source = tmp.path().join("test.png");
+        create_test_png(&source);
+        let (ready, encoded) = std::sync::mpsc::channel();
+        let (first, second) = std::thread::scope(|scope| {
+            let fence = ArchiveMutationGuard::begin_at(&archive.repo_root);
+            let [first, second] = [true, false].map(|explicit| {
+                let ready = ready.clone();
+                let (archive, config, source) = (&archive, &config, &source);
+                scope.spawn(move || {
+                    ATTACHMENT_ENCODED_TEST_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || ready.send(()).unwrap()));
+                    });
+                    if explicit {
+                        store_explicit_attachment(archive, config, source, EmbedPolicy::File)
+                    } else {
+                        store_attachment(archive, config, source, EmbedPolicy::File)
+                    }
+                })
+            });
+            let both_encoded = (0..2).all(|_| encoded.recv_timeout(Duration::from_secs(5)).is_ok());
+            drop(fence);
+            let results = (
+                first.join().unwrap().unwrap(),
+                second.join().unwrap().unwrap(),
+            );
+            assert!(
+                both_encoded,
+                "source reads and WebP encoding waited on publication"
+            );
+            results
+        });
+        assert_eq!(first.meta.path, second.meta.path);
+        assert_eq!(first.meta.content_sha256, second.meta.content_sha256);
+        let webp = fs::read(archive.repo_root.join(first.meta.path.unwrap())).unwrap();
+        assert_eq!(
+            Some(hex::encode(Sha256::digest(&webp))),
+            first.meta.content_sha256
+        );
+        let audit = archive
+            .root
+            .join("attachments/_audit")
+            .join(format!("{}.log", first.meta.sha1));
+        assert_eq!(fs::read_to_string(audit).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn test_store_attachment_file_mode() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
@@ -25624,6 +30914,92 @@ mod tests {
         assert!(!archive.root.join("attachments/files").exists());
     }
 
+    #[test]
+    fn attachment_source_limit_is_enforced_before_raw_publication() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.max_attachment_bytes = 4;
+        let archive = ensure_archive(&config, "bounded-raw-publication").unwrap();
+        let source = archive.root.join("report.md");
+        fs::write(&source, b"12345").unwrap();
+
+        for result in [
+            store_raw_attachment(&archive, &source, config.max_attachment_bytes),
+            store_explicit_attachment(&archive, &config, &source, EmbedPolicy::File),
+        ] {
+            let error = result.expect_err("storage must enforce the configured source limit");
+            assert!(matches!(error, StorageError::InvalidPath(_)));
+            assert!(error.to_string().contains("max 4 bytes"), "{error}");
+        }
+        assert!(!archive.root.join("attachments/files").exists());
+        assert_eq!(fs::read(&source).unwrap(), b"12345");
+
+        // The bound is inclusive, including on the public raw-storage path.
+        fs::write(&source, b"1234").unwrap();
+        let stored = store_raw_attachment(&archive, &source, 4).unwrap();
+        assert_eq!(stored.meta.bytes, 4);
+        assert_eq!(
+            fs::read(archive.repo_root.join(stored.meta.path.unwrap())).unwrap(),
+            b"1234"
+        );
+    }
+
+    #[test]
+    fn attachment_source_limit_is_enforced_before_image_conversion() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "bounded-image-conversion").unwrap();
+        let source = archive.root.join("image.png");
+        create_test_png(&source);
+        let original = fs::read(&source).unwrap();
+        config.max_attachment_bytes = original.len() - 1;
+
+        for result in [
+            store_attachment(&archive, &config, &source, EmbedPolicy::File),
+            store_explicit_attachment(&archive, &config, &source, EmbedPolicy::Inline),
+        ] {
+            let error = result.expect_err("conversion must not bypass its source byte bound");
+            assert!(matches!(error, StorageError::InvalidPath(_)));
+            assert!(
+                error.to_string().contains("Attachment too large"),
+                "{error}"
+            );
+        }
+        assert!(!archive.root.join("attachments/_manifests").exists());
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        config.max_attachment_bytes = original.len();
+        let stored = store_attachment(&archive, &config, &source, EmbedPolicy::File).unwrap();
+        assert_eq!(stored.meta.media_type, "image/webp");
+        assert_eq!((stored.meta.width, stored.meta.height), (4, 4));
+    }
+
+    #[test]
+    fn attachment_source_growth_after_preflight_cannot_raise_the_configured_limit() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.max_attachment_bytes = 4;
+        let archive = ensure_archive(&config, "attachment-source-growth").unwrap();
+        let source = archive.root.join("report.md");
+        fs::write(&source, b"1234").unwrap();
+        assert_eq!(fs::metadata(&source).unwrap().len(), 4);
+
+        // Model the mutable source between metadata admission and the actual
+        // no-follow read. All callers must bind the limit to those later bytes.
+        fs::write(&source, b"12345").unwrap();
+        let error = process_attachments(
+            &archive,
+            &config,
+            &archive.root,
+            &["report.md".to_string()],
+            EmbedPolicy::Auto,
+        )
+        .expect_err("the batch path must reject a source that outgrew preflight");
+        assert!(matches!(error, StorageError::InvalidPath(_)));
+        assert!(error.to_string().contains("max 4 bytes"), "{error}");
+        assert!(!archive.root.join("attachments/files").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_attachment_read_refuses_symlinks_and_non_regular_sources() {
@@ -25862,6 +31238,110 @@ mod tests {
             second.meta.original_path.is_none(),
             "cache hits must follow the current keep_original_images setting"
         );
+    }
+
+    #[test]
+    fn cache_retry_restores_the_retained_original_and_commits_its_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.keep_original_images = false;
+        let archive = ensure_archive(&config, "restore-cached-original").unwrap();
+        let source = tmp.path().join("source.png");
+        create_test_png(&source);
+        let first = store_attachment(&archive, &config, &source, EmbedPolicy::File).unwrap();
+        assert!(first.meta.original_path.is_none());
+        let manifest_path = archive
+            .root
+            .join("attachments/_manifests")
+            .join(format!("{}.json", first.meta.sha1));
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        // A legacy cache predates the exact encoded-content digest field.
+        manifest.as_object_mut().unwrap().remove("content_sha256");
+        manifest["future_field"] = serde_json::json!({"keep": true});
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        // The source can return with a different name. The cached manifest
+        // still describes the original representation used by the first send.
+        let renamed_source = tmp.path().join("renamed.bin");
+        fs::rename(&source, &renamed_source).unwrap();
+        config.keep_original_images = true;
+        let second =
+            store_attachment(&archive, &config, &renamed_source, EmbedPolicy::File).unwrap();
+        let relative = second.meta.original_path.unwrap();
+        assert!(relative.ends_with(".png"));
+        assert!(second.rel_paths.contains(&relative));
+        let expected = fs::read(&renamed_source).unwrap();
+        let original = archive.repo_root.join(&relative);
+        assert_eq!(fs::read(&original).unwrap(), expected);
+        let upgraded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(upgraded["original_path"], relative);
+        assert_eq!(upgraded["future_field"], manifest["future_field"]);
+
+        // An interrupted/partially restored cache can retain the manifest
+        // while losing its original. Retry must supply the full commit set.
+        fs::rename(&original, tmp.path().join("retained-evidence.png")).unwrap();
+        let retried =
+            store_attachment(&archive, &config, &renamed_source, EmbedPolicy::File).unwrap();
+        assert_eq!(retried.meta.original_path.as_ref(), Some(&relative));
+        assert_eq!(retried.meta.content_sha256, first.meta.content_sha256);
+        let paths: Vec<_> = retried.rel_paths.iter().map(String::as_str).collect();
+        commit_paths_with_retry(&archive.repo_root, &config, "retry attachment", &paths).unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let blob = repo
+            .find_blob(tree.get_path(Path::new(&relative)).unwrap().id())
+            .unwrap();
+        assert_eq!(blob.content(), expected.as_slice());
+    }
+
+    #[test]
+    fn cache_retry_preserves_conflicting_original_and_rejects_foreign_manifest_path() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.keep_original_images = true;
+        let archive = ensure_archive(&config, "original-conflict").unwrap();
+        let source = tmp.path().join("source.png");
+        create_test_png(&source);
+        let first = store_attachment(&archive, &config, &source, EmbedPolicy::File).unwrap();
+        let original = archive.repo_root.join(first.meta.original_path.unwrap());
+        let manifest_path = archive
+            .root
+            .join("attachments/_manifests")
+            .join(format!("{}.json", first.meta.sha1));
+        let before = fs::read(&manifest_path).unwrap();
+        let webp = archive.repo_root.join(first.meta.path.unwrap());
+        let clean = fs::read(&webp).unwrap();
+        let mut bad = clean.clone();
+        bad[0] ^= 1;
+        fs::write(&webp, &bad).unwrap();
+        let error = store_attachment(&archive, &config, &source, EmbedPolicy::Inline).unwrap_err();
+        assert!(error.to_string().contains("manifest digest"), "{error}");
+        assert_eq!(fs::read(&webp).unwrap(), bad);
+        fs::write(&webp, clean).unwrap();
+
+        let mut different = fs::read(&source).unwrap();
+        different[0] ^= 1;
+        fs::write(&original, &different).unwrap();
+        assert!(store_attachment(&archive, &config, &source, EmbedPolicy::File).is_err());
+        assert_eq!(fs::read(&original).unwrap(), different);
+        assert_eq!(fs::read(&manifest_path).unwrap(), before);
+
+        let foreign = ensure_archive(&config, "foreign-project").unwrap();
+        let foreign_path = foreign.root.join("unrelated.png");
+        fs::copy(&source, &foreign_path).unwrap();
+        let mut forged: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        forged["original_path"] = serde_json::json!(
+            rel_path_cached(&archive.canonical_repo_root, &foreign_path).unwrap()
+        );
+        fs::write(&manifest_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+        let error = store_attachment(&archive, &config, &source, EmbedPolicy::File).unwrap_err();
+        assert!(
+            error.to_string().contains("unexpected original path"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&foreign_path).unwrap(), fs::read(&source).unwrap());
     }
 
     #[test]
@@ -27417,6 +32897,287 @@ mod tests {
     }
 
     #[test]
+    fn wbq_deferred_profile_mutex_preserves_project_order_and_flush_boundaries() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_deferred_profile_mutex_preserves_project_order_and_flush_boundaries",
+        ) {
+            return;
+        }
+        exercise_wbq_deferred_profile_queue(false);
+    }
+
+    #[test]
+    fn wbq_deferred_profile_advisory_lock_preserves_project_order_and_flush_boundaries() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_deferred_profile_advisory_lock_preserves_project_order_and_flush_boundaries",
+        ) {
+            return;
+        }
+        exercise_wbq_deferred_profile_queue(true);
+    }
+
+    fn exercise_wbq_deferred_profile_queue(foreign: bool) {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let busy = ensure_archive(&config, "deferred-profile").unwrap();
+        let peer = ensure_archive(&config, "profile-peer").unwrap();
+        let later = ensure_archive(&config, "profile-later-failure").unwrap();
+        let broken = later.root.join("agents/BrokenAgent/profile.json");
+        fs::create_dir_all(&broken).unwrap();
+        let process = archive_process_lock(&busy).unwrap();
+        let process_owner = (!foreign).then(|| process.lock().unwrap());
+        let file_owner = foreign.then(|| {
+            let mut lock = FileLock::new(busy.lock_path.clone()).without_message_tree_mutation();
+            lock.acquire().unwrap();
+            lock
+        });
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let depth = Arc::new(AtomicU64::new(0));
+        let enqueue = |op| {
+            assert_eq!(
+                wbq_enqueue_with_sender(&sender, &depth, op),
+                WbqEnqueueResult::Enqueued,
+            );
+        };
+        enqueue(WriteOp::AgentProfile {
+            project_slug: busy.slug.clone(),
+            config: config.clone(),
+            agent_json: publication_agent_profile(),
+        });
+        let worker_depth = Arc::clone(&depth);
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                    busy_tx.send(()).unwrap();
+                }));
+            });
+            wbq_drain_loop(Arc::new(Mutex::new(Some(receiver))), worker_depth, 8, 3);
+        });
+        busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // This successor needs no project lock of its own. It must still
+        // remain behind the deferred profile from that project.
+        enqueue(WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: busy.slug.clone(),
+            agent_name: "BlueLake".to_string(),
+            metadata: None,
+        });
+        for name in ["FirstPeer", "SecondPeer"] {
+            // Both arrive AFTER the real refusal. The second also needs the
+            // bounded pending buffer to refill after the first has completed.
+            enqueue(WriteOp::AgentProfile {
+                project_slug: peer.slug.clone(),
+                config: config.clone(),
+                agent_json: serde_json::json!({"name": name, "program": "test", "model": "test"}),
+            });
+            let path = peer.root.join("agents").join(name).join("profile.json");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !path.is_file() {
+                assert!(Instant::now() < deadline, "another project did not publish");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(value["name"], name);
+        }
+        let (before_tx, before_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(before_tx)).unwrap();
+        enqueue(WriteOp::AgentProfile {
+            project_slug: later.slug.clone(),
+            config: config.clone(),
+            agent_json: serde_json::json!({"name": "BrokenAgent", "program": "test", "model": "test"}),
+        });
+        let (after_tx, after_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(after_tx)).unwrap();
+        sender.send(WbqMsg::Shutdown).unwrap();
+
+        assert_eq!(
+            before_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a flush cannot acknowledge an unmaterialized predecessor",
+        );
+        let signal = config
+            .notifications_signals_dir
+            .join("projects/deferred-profile/agents/BlueLake.signal");
+        assert!(
+            !signal.exists(),
+            "the same-project successor overtook its profile"
+        );
+        assert!(!busy.root.join("agents/BlueLake/profile.json").exists());
+        assert!((2..=3).contains(&depth.load(Ordering::Relaxed)));
+        assert_eq!(wbq_stats().drained, 2);
+        assert_eq!(wbq_stats().unrecoverable_errors, 0);
+        let lag = archive_lag_snapshot();
+        assert!((2..=3).contains(&lag.wbq_depth));
+        assert!(lag.wbq_inflight_oldest_age_us > 0, "{lag:?}");
+
+        drop(process_owner);
+        drop(file_owner);
+        assert_eq!(
+            before_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::Drained,
+            "a later failure must not contaminate this flush",
+        );
+        assert_eq!(
+            after_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::PersistenceFailed,
+        );
+        worker.join().unwrap();
+        assert!(signal.is_file());
+        assert!(
+            broken.is_dir(),
+            "the actual failed artifact remains unrepaired"
+        );
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 5);
+        assert_eq!(wbq_stats().unrecoverable_errors, 1);
+        flush_async_commits();
+        let committed: serde_json::Value =
+            serde_json::from_slice(&committed_publication_profile(&busy)).unwrap();
+        assert_eq!(committed, publication_agent_profile());
+    }
+
+    #[test]
+    fn wbq_deferred_profile_deadline_reports_persistence_failure() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_deferred_profile_deadline_reports_persistence_failure",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "profile-deadline").unwrap();
+        let process = archive_process_lock(&archive).unwrap();
+        let _owner = process.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let depth = Arc::new(AtomicU64::new(0));
+        assert_eq!(
+            wbq_enqueue_with_sender(
+                &sender,
+                &depth,
+                WriteOp::AgentProfile {
+                    project_slug: archive.slug.clone(),
+                    config,
+                    agent_json: publication_agent_profile(),
+                },
+            ),
+            WbqEnqueueResult::Enqueued,
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        sender.send(WbqMsg::Shutdown).unwrap();
+        // Exercise the real lock refusal and retained retry lane with a short
+        // test budget. A new turn must not restart the first refusal's clock.
+        let worker_depth = Arc::clone(&depth);
+        let worker = std::thread::spawn(move || {
+            wbq_drain_loop_with_profile_budget(
+                Arc::new(Mutex::new(Some(receiver))),
+                worker_depth,
+                4,
+                4,
+                Duration::from_millis(35),
+            );
+        });
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::PersistenceFailed,
+        );
+        worker.join().unwrap();
+        assert!(!archive.root.join("agents/BlueLake/profile.json").exists());
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 1);
+        assert_eq!(wbq_stats().unrecoverable_errors, 1);
+        assert!(durability_degraded());
+    }
+
+    #[test]
+    fn wbq_shutdown_drains_after_a_full_deferred_profile_batch() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_shutdown_drains_after_a_full_deferred_profile_batch",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let busy = ensure_archive(&config, "shutdown-busy-profile").unwrap();
+        let peer = ensure_archive(&config, "shutdown-profile-peer").unwrap();
+        let process = archive_process_lock(&busy).unwrap();
+        let owner = process.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(6);
+        let depth = Arc::new(AtomicU64::new(0));
+        for (index, op) in [
+            WriteOp::AgentProfile {
+                project_slug: busy.slug.clone(),
+                config: config.clone(),
+                agent_json: publication_agent_profile(),
+            },
+            WriteOp::NotificationSignal {
+                config: config.clone(),
+                project_slug: busy.slug.clone(),
+                agent_name: "BlueLake".to_string(),
+                metadata: None,
+            },
+            WriteOp::AgentProfile {
+                project_slug: peer.slug.clone(),
+                config: config.clone(),
+                agent_json: publication_agent_profile(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                wbq_enqueue_with_sender(&sender, &depth, op),
+                WbqEnqueueResult::Enqueued,
+            );
+            if index == 0 {
+                sender.send(WbqMsg::Shutdown).unwrap();
+            }
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        let worker_depth = Arc::clone(&depth);
+        let worker = std::thread::spawn(move || {
+            PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || busy_tx.send(()).unwrap()));
+            });
+            // The first receive sees Shutdown but fills both pending slots
+            // with the blocked project. Its next retry cannot read the channel.
+            wbq_drain_loop(Arc::new(Mutex::new(Some(receiver))), worker_depth, 6, 2);
+        });
+        busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(owner);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::Drained,
+            "finishing a retained batch is not proof the shutdown channel is empty",
+        );
+        worker.join().unwrap();
+        assert!(peer.root.join("agents/BlueLake/profile.json").is_file());
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/shutdown-busy-profile/agents/BlueLake.signal")
+                .is_file()
+        );
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 3);
+        assert_eq!(wbq_stats().unrecoverable_errors, 0);
+        flush_async_commits();
+    }
+
+    #[test]
     fn wbq_agent_profile_roundtrip() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
@@ -27703,6 +33464,8 @@ mod tests {
             let observed_hook = Arc::clone(&observed);
             let observed_archive = archive.clone();
             let reservation_config = config.clone();
+            let before = wbq_stats();
+            let drained_before = before.drained;
             WBQ_BETWEEN_GROUPS_TEST_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     let index = observed_hook.fetch_add(1, Ordering::Relaxed);
@@ -27710,6 +33473,11 @@ mod tests {
                         .get(index)
                         .expect("unexpected extra window");
                     assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                    assert_eq!(
+                        wbq_stats().drained - drained_before,
+                        u64::try_from(expected).unwrap(),
+                        "health must see completed groups before this dequeue finishes"
+                    );
                     let threads = observed_archive.root.join("messages/threads");
                     let canonical_count =
                         list_message_files(&observed_archive.root.join("messages"))
@@ -27753,7 +33521,6 @@ mod tests {
             let capacity = ops.len() + 1;
             let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
             let depth = Arc::new(AtomicU64::new(0));
-            let before = wbq_stats();
             for op in &ops {
                 assert_eq!(
                     wbq_enqueue_with_sender(&tx, &depth, op.clone()),
@@ -28332,7 +34099,7 @@ mod tests {
             let inject_panic: Box<dyn FnOnce()> = Box::new(move || {
                 // Materialize only the first message before the batch fails.
                 // All its ops still need verification, including this one.
-                wbq_execute_op_inner(&partial_op).unwrap();
+                wbq_execute_op_inner(&partial_op, &mut None).unwrap();
                 let _: Result<()> = with_project_lock(&panic_archive, || {
                     panic!("injected archive writer panic after partial materialization");
                 });
@@ -28445,6 +34212,526 @@ mod tests {
         }
     }
 
+    fn backlog_test_signal_config(root: &Path) -> Config {
+        let mut config = test_config(root);
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = root.join("signals");
+        config
+    }
+
+    fn backlog_test_signal_op(config: &Config, agent: &str) -> WriteOp {
+        WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "backlog-lifecycle".to_string(),
+            agent_name: agent.to_string(),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn archive_backlog_shutdown_retains_blocked_worker_and_pending_message() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_shutdown_retains_blocked_worker_and_pending_message",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "shutdown-fence").unwrap();
+        flush_async_commits();
+        let backlog = &*ARCHIVE_BACKLOG;
+        for id in [7001, 7002] {
+            assert_eq!(
+                backlog.push(backlog_test_message_op(&config, "shutdown-fence", id), 8),
+                ArchiveBacklogPush::Queued
+            );
+        }
+        let journals: Vec<_> = backlog
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.journal_path.clone().unwrap())
+            .collect();
+        let (held_tx, held_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let root = archive.repo_root.clone();
+        let holder = std::thread::spawn(move || {
+            let _fence = ArchiveMutationGuard::begin_at(&root);
+            held_tx.send(()).unwrap();
+            // A broken unbounded join must fail the elapsed-time assertion,
+            // rather than hang the subprocess forever behind this fixture.
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        archive_backlog_ensure_drain(backlog);
+        let worker_id = backlog
+            .drain_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .thread()
+            .id();
+        let waiting = &mcp_agent_mail_core::global_metrics()
+            .storage
+            .archive_fence_wait_since_us;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waiting.load() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let observed_wait = waiting.load() != 0;
+        let started = Instant::now();
+        let stopped_while_blocked = archive_backlog_shutdown(Duration::from_millis(30));
+        let stop_elapsed = started.elapsed();
+        let same_owner_refused = archive_backlog_prepare_recovery(backlog, &config).is_err();
+        let mut other = config.clone();
+        other.storage_root = tmp.path().join("other-mailbox");
+        archive_backlog_recover(&other);
+        let late_push = backlog.push(backlog_test_message_op(&config, "shutdown-fence", 7003), 8);
+        archive_backlog_ensure_drain(backlog);
+        let retained_id = backlog
+            .drain_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|worker| worker.thread().id());
+        let remained_stopped = backlog.stopping.load(Ordering::Acquire);
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(archive_backlog_shutdown(Duration::from_secs(5)));
+        assert!(
+            observed_wait,
+            "the actual writer must reach the held publication fence"
+        );
+        assert!(!stopped_while_blocked, "a live writer is not quiescent");
+        assert!(stop_elapsed < Duration::from_secs(1));
+        assert!(same_owner_refused && remained_stopped);
+        assert_eq!(retained_id, Some(worker_id));
+        assert_eq!(late_push, ArchiveBacklogPush::Dropped);
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert!(backlog.drain_handle.lock().unwrap().is_none());
+        assert!(!archive_backlog_flush_blocking(Duration::from_millis(20)));
+        assert!(
+            backlog.drain_handle.lock().unwrap().is_none(),
+            "flush must not reopen admission"
+        );
+
+        // A true stop precedes the final Git flush, including the commit from
+        // the write that was still blocked when the first stop timed out.
+        flush_async_commits();
+        let mut first_paths = Vec::new();
+        collect_canonical_message_paths_with_id(
+            &archive.root.join("messages"),
+            7001,
+            &mut first_paths,
+        )
+        .unwrap();
+        assert_eq!(first_paths.len(), 1);
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let committed = tree
+            .get_path(first_paths[0].strip_prefix(&archive.repo_root).unwrap())
+            .unwrap();
+        assert_eq!(
+            repo.find_blob(committed.id()).unwrap().content(),
+            fs::read(&first_paths[0]).unwrap()
+        );
+        let mut second_paths = Vec::new();
+        collect_canonical_message_paths_with_id(
+            &archive.root.join("messages"),
+            7002,
+            &mut second_paths,
+        )
+        .unwrap();
+        assert!(second_paths.is_empty());
+        archive_backlog_recover(&other);
+        assert!(backlog.stopping.load(Ordering::Acquire));
+        assert!(
+            !other.storage_root.exists(),
+            "refused recovery must leave the other mailbox untouched"
+        );
+
+        archive_backlog_recover(&config);
+        assert!(archive_backlog_flush_blocking(Duration::from_secs(10)));
+        assert!(archive_backlog_shutdown(Duration::from_secs(5)));
+        flush_async_commits();
+        collect_canonical_message_paths_with_id(
+            &archive.root.join("messages"),
+            7002,
+            &mut second_paths,
+        )
+        .unwrap();
+        assert_eq!(second_paths.len(), 1);
+        let (message, body) = read_message_file(&second_paths[0]).unwrap();
+        assert_eq!(message["id"], 7002);
+        assert_eq!(body.trim(), "Body for message 7002");
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 2);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 2);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        for journal in journals {
+            assert!(!journal.exists());
+            assert!(
+                journal
+                    .parent()
+                    .unwrap()
+                    .join("resolved")
+                    .join(journal.file_name().unwrap())
+                    .is_file()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_shutdown_counts_inflight_journal_publishers() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_shutdown_counts_inflight_journal_publishers",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = backlog_test_signal_config(&tmp.path().join("first"));
+        let backlog = Arc::new(ArchiveRetryBacklog::new());
+        let writer_backlog = Arc::clone(&backlog);
+        let op = backlog_test_signal_op(&config, "PublishedSignal");
+        let (published_tx, published_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let publisher = std::thread::spawn(move || {
+            let mut paused = false;
+            let _hook = install_archive_backlog_directory_sync_test_hook(move |_| {
+                if !paused {
+                    paused = true;
+                    published_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(())
+            });
+            writer_backlog.push(op, 8)
+        });
+        published_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let journal = backlog
+            .owned_journals
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap()
+            .clone();
+        let journal_bytes = fs::read(&journal).unwrap();
+        let observed_publishers = backlog.admission.lock().unwrap().publishers;
+        let observed_reserved = backlog.reserved.load(Ordering::Relaxed);
+        let drained_while_publishing = backlog.fully_drained();
+        let stopped_while_publishing =
+            archive_backlog_shutdown_inner(&backlog, Duration::from_millis(30));
+        let restarted_while_publishing =
+            archive_backlog_prepare_recovery(&backlog, &config).is_ok();
+        let late_push = backlog.push(backlog_test_signal_op(&config, "LateSignal"), 8);
+        resume_tx.send(()).unwrap();
+        let accepted = publisher.join().unwrap();
+        assert_eq!(observed_publishers, 1);
+        assert_eq!(observed_reserved, 1);
+        assert!(!drained_while_publishing && !stopped_while_publishing);
+        assert!(!restarted_while_publishing);
+        assert_eq!(late_push, ArchiveBacklogPush::Dropped);
+        assert_eq!(accepted, ArchiveBacklogPush::Queued);
+        assert!(archive_backlog_shutdown_inner(
+            &backlog,
+            Duration::from_secs(1)
+        ));
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 1);
+        assert!(backlog.owns_journal(&journal));
+
+        let other = backlog_test_signal_config(&tmp.path().join("second"));
+        assert!(archive_backlog_prepare_recovery(&backlog, &other).is_err());
+        assert!(!other.storage_root.exists());
+        archive_backlog_prepare_recovery(&backlog, &config).unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        assert!(backlog.fully_drained());
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/backlog-lifecycle/agents/PublishedSignal.signal")
+                .is_file()
+        );
+        assert!(
+            !config
+                .notifications_signals_dir
+                .join("projects/backlog-lifecycle/agents/LateSignal.signal")
+                .exists()
+        );
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fs::read(
+                journal
+                    .parent()
+                    .unwrap()
+                    .join("resolved")
+                    .join(journal.file_name().unwrap())
+            )
+            .unwrap(),
+            journal_bytes
+        );
+        assert!(archive_backlog_shutdown_inner(
+            &backlog,
+            Duration::from_secs(1)
+        ));
+        archive_backlog_prepare_recovery(&backlog, &other).unwrap();
+        assert_eq!(
+            backlog.push(backlog_test_signal_op(&config, "OldMailbox"), 8),
+            ArchiveBacklogPush::Dropped
+        );
+        assert_eq!(
+            backlog.push(backlog_test_signal_op(&other, "NewMailbox"), 8),
+            ArchiveBacklogPush::Queued
+        );
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        assert!(
+            other
+                .notifications_signals_dir
+                .join("projects/backlog-lifecycle/agents/NewMailbox.signal")
+                .is_file()
+        );
+        assert!(archive_backlog_shutdown_inner(
+            &backlog,
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn archive_backlog_shutdown_interrupts_retirement_backoff_and_reopens_clean_mailbox() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_shutdown_interrupts_retirement_backoff_and_reopens_clean_mailbox",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = backlog_test_signal_config(&tmp.path().join("retirement"));
+        let backlog = &*ARCHIVE_BACKLOG;
+        assert_eq!(
+            backlog.push(backlog_test_signal_op(&config, "RetiredSignal"), 8),
+            ArchiveBacklogPush::Queued
+        );
+        let journal = backlog
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .unwrap()
+            .journal_path
+            .clone()
+            .unwrap();
+        let journal_bytes = fs::read(&journal).unwrap();
+        let resolved = journal.parent().unwrap().join("resolved");
+        fs::write(&resolved, b"retirement blocker").unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(_)
+        ));
+        let signal = config
+            .notifications_signals_dir
+            .join("projects/backlog-lifecycle/agents/RetiredSignal.signal");
+        fs::write(&signal, b"newer signal must survive retirement retry").unwrap();
+        // Reach the real maximum retirement backoff without spending seconds
+        // replaying identical failed moves. The next move still fails on disk.
+        backlog.queue.lock().unwrap().front_mut().unwrap().attempts = 49;
+        archive_backlog_ensure_drain(backlog);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let observed_backoff = loop {
+            let ready = backlog
+                .queue
+                .lock()
+                .unwrap()
+                .front()
+                .is_some_and(|entry| entry.retirement.is_some() && entry.attempts >= 50);
+            if ready || Instant::now() >= deadline {
+                break ready;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let started = Instant::now();
+        let stopped = archive_backlog_shutdown(Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert!(observed_backoff && stopped);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop must interrupt the five-second backoff"
+        );
+        assert_eq!(backlog.depth.load(Ordering::Relaxed), 1);
+        assert!(backlog.owns_journal(&journal));
+        archive_backlog_ensure_drain(backlog);
+        assert!(backlog.drain_handle.lock().unwrap().is_none());
+        assert!(!archive_backlog_flush_blocking(Duration::from_millis(20)));
+        assert_eq!(
+            fs::read(&signal).unwrap(),
+            b"newer signal must survive retirement retry"
+        );
+
+        fs::rename(
+            &resolved,
+            journal
+                .parent()
+                .unwrap()
+                .join("retirement-blocker-preserved"),
+        )
+        .unwrap();
+        archive_backlog_recover(&config);
+        assert!(
+            backlog.drain_handle.lock().unwrap().is_some(),
+            "recovery must start the retained retirement without a flush kick"
+        );
+        assert!(archive_backlog_flush_blocking(Duration::from_secs(5)));
+        assert!(archive_backlog_shutdown(Duration::from_secs(5)));
+        assert_eq!(
+            fs::read(&signal).unwrap(),
+            b"newer signal must survive retirement retry"
+        );
+        assert_eq!(
+            fs::read(resolved.join(journal.file_name().unwrap())).unwrap(),
+            journal_bytes
+        );
+        assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+
+        for (name, ephemeral) in [("fresh-mailbox", false), ("ephemeral-mailbox", true)] {
+            let mut fresh = backlog_test_signal_config(&tmp.path().join(name));
+            fresh.notifications_signals_dir = tmp.path().join(format!("{name}-signals"));
+            if ephemeral {
+                // The signal destination is writable, but no journal can be
+                // created below this file. Retain the ephemeral op in memory.
+                fs::write(&fresh.storage_root, b"journal directory blocker").unwrap();
+            }
+            assert!(!archive_backlog_journal_dir_for(&fresh).exists());
+            archive_backlog_recover(&fresh);
+            assert!(
+                !backlog.stopping.load(Ordering::Acquire),
+                "a missing journal directory must not leave admission closed"
+            );
+            let lifecycle = backlog.lifecycle.lock().unwrap();
+            let outcome = archive_backlog_push(backlog_test_signal_op(&fresh, "FreshSignal"));
+            drop(lifecycle);
+            assert_eq!(
+                outcome,
+                if ephemeral {
+                    ArchiveBacklogPush::QueuedEphemeral
+                } else {
+                    ArchiveBacklogPush::Queued
+                }
+            );
+            assert!(archive_backlog_shutdown(Duration::from_secs(1)));
+            assert_eq!(backlog.depth.load(Ordering::Relaxed), 1);
+            archive_backlog_recover(&fresh);
+            assert!(
+                backlog.drain_handle.lock().unwrap().is_some(),
+                "recovery must resume retained payloads even without a journal directory"
+            );
+            assert!(archive_backlog_flush_blocking(Duration::from_secs(5)));
+            assert!(archive_backlog_shutdown(Duration::from_secs(5)));
+            assert!(
+                fresh
+                    .notifications_signals_dir
+                    .join("projects/backlog-lifecycle/agents/FreshSignal.signal")
+                    .is_file()
+            );
+            assert!(backlog.fully_drained());
+            assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        }
+        assert_eq!(backlog.ephemeral_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn archive_backlog_recovery_starts_owned_work_after_lifecycle_contention() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recovery_starts_owned_work_after_lifecycle_contention",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let backlog = &*ARCHIVE_BACKLOG;
+        assert!(archive_backlog_flush_blocking(Duration::ZERO));
+        assert!(
+            backlog.drain_handle.lock().unwrap().is_none(),
+            "an empty flush must not start a worker"
+        );
+        for (index, refuse_recovery) in [false, true].into_iter().enumerate() {
+            let config = backlog_test_signal_config(&tmp.path().join(format!("mailbox-{index}")));
+            archive_backlog_recover(&config);
+            let lifecycle = backlog.lifecycle.lock().unwrap();
+            assert_eq!(
+                archive_backlog_push(backlog_test_signal_op(&config, "OwnedSignal")),
+                ArchiveBacklogPush::Queued
+            );
+            assert!(backlog.drain_handle.lock().unwrap().is_none());
+            let journal = backlog
+                .queue
+                .lock()
+                .unwrap()
+                .front()
+                .unwrap()
+                .journal_path
+                .clone()
+                .unwrap();
+            let journal_bytes = fs::read(&journal).unwrap();
+            // A busy lifecycle is a bounded incomplete stop, not proof that
+            // admission closed. The pending owner must still be able to run.
+            assert!(!archive_backlog_shutdown(Duration::from_millis(10)));
+            assert!(!backlog.stopping.load(Ordering::Acquire));
+            drop(lifecycle);
+            let requested = if refuse_recovery {
+                backlog_test_signal_config(&tmp.path().join("wrong-mailbox"))
+            } else {
+                config.clone()
+            };
+            // The scan finds no unowned journal, or recovery is refused. Both
+            // cases must still kick the publisher whose start lost the gate.
+            archive_backlog_recover(&requested);
+            assert!(
+                backlog.drain_handle.lock().unwrap().is_some(),
+                "recovery itself must start the worker before any flush can rescue it"
+            );
+            assert!(archive_backlog_flush_blocking(Duration::from_secs(5)));
+            assert!(archive_backlog_shutdown(Duration::from_secs(5)));
+            assert!(
+                config
+                    .notifications_signals_dir
+                    .join("projects/backlog-lifecycle/agents/OwnedSignal.signal")
+                    .is_file()
+            );
+            assert_eq!(
+                fs::read(
+                    journal
+                        .parent()
+                        .unwrap()
+                        .join("resolved")
+                        .join(journal.file_name().unwrap())
+                )
+                .unwrap(),
+                journal_bytes
+            );
+            assert_eq!(
+                backlog.enqueued_total.load(Ordering::Relaxed),
+                u64::try_from(index + 1).unwrap()
+            );
+            assert_eq!(
+                backlog.drained_total.load(Ordering::Relaxed),
+                u64::try_from(index + 1).unwrap()
+            );
+            assert!(backlog.owned_journals.lock().unwrap().is_empty());
+            if refuse_recovery {
+                assert!(!requested.storage_root.exists());
+            }
+        }
+    }
+
     #[test]
     fn persisted_write_op_round_trips_message_bundle() {
         let tmp = TempDir::new().unwrap();
@@ -28507,6 +34794,113 @@ mod tests {
             resolved.exists(),
             "journal preserved under resolved/ (not deleted)"
         );
+    }
+
+    #[test]
+    fn archive_backlog_publication_preserves_existing_journal_and_candidate() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let original = serde_json::to_vec(&PersistedWriteOp::from_op(&backlog_test_message_op(
+            &config,
+            "journal-collision",
+            1,
+        )))
+        .unwrap();
+        let candidate = serde_json::to_vec(&PersistedWriteOp::from_op(&backlog_test_message_op(
+            &config,
+            "journal-collision",
+            2,
+        )))
+        .unwrap();
+        let path = tmp.path().join("occupied.json");
+        let staging = path.with_extension("json.tmp");
+        archive_backlog_publish_journal(&staging, &path, &original).unwrap();
+
+        let error = archive_backlog_publish_journal(&staging, &path, &candidate)
+            .expect_err("publishing a new op must not replace an accepted journal");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!staging.exists());
+        let retained = tmp.path().join("failed/occupied.json.tmp");
+        assert_eq!(fs::read(&retained).unwrap(), candidate);
+        assert!(matches!(
+            archive_backlog_read_journal(&config, &path),
+            Ok(WriteOp::MessageBundle { message_json, .. }) if message_json["id"] == 1
+        ));
+
+        // A fresh publication can still carry the refused operation, and the
+        // first accepted journal remains independently replayable.
+        let retried = tmp.path().join("retried.json");
+        archive_backlog_publish_journal(&retried.with_extension("json.tmp"), &retried, &candidate)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&retained).unwrap(), candidate);
+        assert!(matches!(
+            archive_backlog_read_journal(&config, &retried),
+            Ok(WriteOp::MessageBundle { message_json, .. }) if message_json["id"] == 2
+        ));
+    }
+
+    #[test]
+    fn archive_backlog_publication_leaves_another_publishers_temp_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("in-flight.json");
+        let staging = path.with_extension("json.tmp");
+        let mut owner = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .unwrap();
+        owner.write_all(b"original ").unwrap();
+
+        let error = archive_backlog_publish_journal(&staging, &path, b"colliding publication")
+            .expect_err("a competing publisher must not take ownership of an existing temp");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&staging).unwrap(), b"original ");
+        assert!(!path.exists());
+        assert!(!tmp.path().join("failed").exists());
+
+        // The original writer must be able to finish through its open handle
+        // and publish the same pathname after the competing attempt returns.
+        owner.write_all(b"journal").unwrap();
+        owner.sync_all().unwrap();
+        drop(owner);
+        mcp_agent_mail_db::pool::rename_noreplace_preserving_source(&staging, &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original journal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_publication_preserves_occupied_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let foreign = tmp.path().join("foreign");
+        fs::write(&foreign, b"foreign evidence").unwrap();
+        for collision_at_temp in [true, false] {
+            let case = tmp
+                .path()
+                .join(if collision_at_temp { "temp" } else { "final" });
+            fs::create_dir(&case).unwrap();
+            let path = case.join("occupied.json");
+            let staging = path.with_extension("json.tmp");
+            let occupied = if collision_at_temp { &staging } else { &path };
+            std::os::unix::fs::symlink(&foreign, occupied).unwrap();
+
+            let error = archive_backlog_publish_journal(&staging, &path, b"candidate journal")
+                .expect_err("occupied symlinks must remain untouched");
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_link(occupied).unwrap(), foreign);
+            assert_eq!(fs::read(&foreign).unwrap(), b"foreign evidence");
+            if collision_at_temp {
+                assert!(!path.exists());
+                assert!(!case.join("failed").exists());
+            } else {
+                assert!(!staging.exists());
+                assert_eq!(
+                    fs::read(case.join("failed/occupied.json.tmp")).unwrap(),
+                    b"candidate journal"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -28630,6 +35024,10 @@ mod tests {
             let backlog = ArchiveRetryBacklog::new();
             assert_eq!(backlog.push(op, 8), ArchiveBacklogPush::QueuedEphemeral);
             drop(hook);
+            assert!(matches!(
+                backlog.queue.lock().unwrap().front().unwrap().payload,
+                ArchiveBacklogPayload::Ready(_)
+            ));
             assert_eq!(backlog.backlog_state().0, 1);
             assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
             assert_eq!(backlog.ephemeral_total.load(Ordering::Relaxed), 1);
@@ -28735,6 +35133,138 @@ mod tests {
             .join("resolved")
             .join(path.file_name().unwrap());
         assert_eq!(fs::read(resolved).unwrap(), candidate);
+    }
+
+    #[test]
+    fn archive_backlog_live_journals_release_bodies_and_replay_exactly_after_retry() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_live_journals_release_bodies_and_replay_exactly_after_retry",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let projects = config.storage_root.join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        let project = "live-lazy-backlog";
+        fs::write(projects.join(project), b"project publication blocker").unwrap();
+        let backlog = ArchiveRetryBacklog::new();
+        let mut expected = Vec::new();
+        for id in 1..=4_i64 {
+            let mut per_op = config.clone();
+            per_op.git_author_name = format!("Journal Author {id}");
+            let mut op = backlog_test_message_op(&per_op, project, id);
+            let WriteOp::MessageBundle {
+                message_json,
+                body_md,
+                ..
+            } = &mut op
+            else {
+                unreachable!();
+            };
+            *body_md = format!("Large original body {id}\n").repeat(16_384);
+            let content = render_message_bundle_content(message_json, body_md).unwrap();
+            expected.push((
+                id,
+                hex::encode(Sha256::digest(content.as_bytes())),
+                per_op.git_author_name,
+            ));
+            assert_eq!(backlog.push(op.clone(), 4), ArchiveBacklogPush::Queued);
+            // The accepted journal freezes the supplied content and config;
+            // later caller-side edits must never affect lazy materialization.
+            let WriteOp::MessageBundle {
+                config,
+                message_json,
+                body_md,
+                ..
+            } = &mut op
+            else {
+                unreachable!();
+            };
+            config.git_author_name = "Changed after admission".into();
+            message_json["subject"] = serde_json::json!("Changed after admission");
+            *body_md = "Changed after admission".into();
+        }
+        {
+            let queue = backlog.queue.lock().unwrap();
+            assert_eq!(queue.len(), expected.len());
+            for (entry, (_, _, author)) in queue.iter().zip(&expected) {
+                let ArchiveBacklogPayload::Journal(config) = &entry.payload else {
+                    panic!("durable live entries must not retain message bodies");
+                };
+                assert_eq!(&config.git_author_name, author);
+                assert!(entry.journal_path.as_ref().unwrap().is_file());
+            }
+        }
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(1)
+        ));
+        let hydrated = {
+            let queue = backlog.queue.lock().unwrap();
+            let ArchiveBacklogPayload::Ready(op) = &queue[0].payload else {
+                panic!("only the front operation should hydrate");
+            };
+            assert_eq!(write_op_config(op).git_author_name, expected[0].2);
+            assert!(
+                queue
+                    .iter()
+                    .skip(1)
+                    .all(|entry| matches!(entry.payload, ArchiveBacklogPayload::Journal(_)))
+            );
+            Arc::downgrade(op)
+        };
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(2)
+        ));
+        {
+            let queue = backlog.queue.lock().unwrap();
+            let ArchiveBacklogPayload::Ready(op) = &queue[0].payload else {
+                panic!("a failed front retains one hydrated operation");
+            };
+            assert!(Arc::ptr_eq(&hydrated.upgrade().unwrap(), op));
+        }
+        fs::rename(
+            projects.join(project),
+            projects.join("publication-blocker-preserved"),
+        )
+        .unwrap();
+        for _ in &expected {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::Materialized
+            ));
+            assert!(hydrated.upgrade().is_none());
+            assert!(
+                backlog
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| matches!(entry.payload, ArchiveBacklogPayload::Journal(_)))
+            );
+        }
+        assert!(backlog.fully_drained());
+        assert!(backlog.owned_journals.lock().unwrap().is_empty());
+        flush_async_commits();
+        let archive = ensure_archive(&config, project).unwrap();
+        for (id, digest, _) in expected {
+            let WriteOp::MessageBundle {
+                message_json,
+                sender,
+                recipients,
+                ..
+            } = backlog_test_message_op(&config, project, id)
+            else {
+                unreachable!();
+            };
+            let (paths, _, _) =
+                message_paths_for_bundle(&archive, &message_json, &sender, &recipients).unwrap();
+            for path in [&paths.canonical, &paths.outbox, &paths.inbox[0]] {
+                assert_eq!(hex::encode(Sha256::digest(fs::read(path).unwrap())), digest);
+            }
+        }
     }
 
     #[test]
@@ -29154,6 +35684,7 @@ mod tests {
             .first()
             .unwrap()
             .clone();
+        let journal_bytes = fs::read(&journal).unwrap();
         // The actual recovery entrypoint must ignore both the in-flight
         // publisher and an alias spelling of its configured directory.
         archive_backlog_recover(&config);
@@ -29171,23 +35702,35 @@ mod tests {
 
         archive_backlog_recover(&config);
         archive_backlog_recover(&aliased);
+        assert!(archive_backlog_flush_blocking(Duration::from_secs(5)));
         assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
-        assert_eq!(backlog.backlog_state().0, 1);
-        assert_eq!(backlog.owned_journals.lock().unwrap().len(), 1);
-        assert!(matches!(
-            backlog.drain_step(),
-            ArchiveBacklogDrainStep::Materialized
-        ));
-        assert!(
-            config
-                .notifications_signals_dir
-                .join("projects/owned-journal/agents/OwnedSignal.signal")
-                .is_file()
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(backlog.backlog_state().0, 0);
+        let signal = config
+            .notifications_signals_dir
+            .join("projects/owned-journal/agents/OwnedSignal.signal");
+        assert!(!fs::read(&signal).unwrap().is_empty());
+        assert!(!journal.exists());
+        assert_eq!(
+            fs::read(
+                journal
+                    .parent()
+                    .unwrap()
+                    .join("resolved")
+                    .join(journal.file_name().unwrap())
+            )
+            .unwrap(),
+            journal_bytes
         );
         assert!(backlog.owned_journals.lock().unwrap().is_empty());
         // This scan observation predates retirement. Once the old owner
         // releases its key, it still must not become a new queued mutation.
+        fs::write(&signal, b"newer signal after retirement").unwrap();
         assert_eq!(backlog.push_recovered(&config, vec![journal]), 0);
+        archive_backlog_recover(&aliased);
+        assert!(archive_backlog_flush_blocking(Duration::from_secs(5)));
+        assert!(archive_backlog_shutdown(Duration::from_secs(5)));
+        assert_eq!(fs::read(&signal).unwrap(), b"newer signal after retirement");
         assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
         assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
         assert_eq!(backlog.backlog_state().0, 0);
@@ -29919,7 +36462,450 @@ mod tests {
     }
 
     #[test]
+    fn archive_backlog_ephemeral_failures_retain_evidence_and_yield_to_healthy_mail() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_ephemeral_failures_retain_evidence_and_yield_to_healthy_mail",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        fs::write(
+            config.storage_root.join(".archive_backlog"),
+            b"journal blocker",
+        )
+        .unwrap();
+        fs::write(config.storage_root.join("doctor"), b"ledger blocker").unwrap();
+        fs::write(&config.notifications_signals_dir, b"signal blocker").unwrap();
+
+        let backlog = ArchiveRetryBacklog::new();
+        let mut expected = Vec::new();
+        for agent in ["OlderSignal", "AnotherSignal"] {
+            let op = WriteOp::NotificationSignal {
+                config: config.clone(),
+                project_slug: "ephemeral-evidence".into(),
+                agent_name: agent.into(),
+                metadata: None,
+            };
+            expected.push(serde_json::to_value(PersistedWriteOp::from_op(&op)).unwrap());
+            assert_eq!(backlog.push(op, 3), ArchiveBacklogPush::QueuedEphemeral);
+        }
+        let healthy = backlog_test_message_op(&config, "healthy-evidence", 31);
+        assert_eq!(
+            backlog.push(healthy.clone(), 3),
+            ArchiveBacklogPush::QueuedEphemeral
+        );
+
+        for _ in 0..2 {
+            for attempt in 1..ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+                assert!(matches!(
+                    backlog.drain_step(),
+                    ArchiveBacklogDrainStep::RetryLater(value) if value == attempt
+                ));
+            }
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetirementDeferred
+            ));
+        }
+        assert_eq!(backlog.backlog_state().0, 3);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            backlog.push(healthy.clone(), 3),
+            ArchiveBacklogPush::Dropped
+        );
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        assert_eq!(backlog.drained_total.load(Ordering::Relaxed), 1);
+        let WriteOp::MessageBundle {
+            message_json,
+            body_md,
+            sender,
+            recipients,
+            ..
+        } = healthy
+        else {
+            unreachable!();
+        };
+        let archive = ensure_archive(&config, "healthy-evidence").unwrap();
+        let (paths, _, _) =
+            message_paths_for_bundle(&archive, &message_json, &sender, &recipients).unwrap();
+        assert_eq!(
+            fs::read_to_string(paths.canonical).unwrap(),
+            render_message_bundle_content(&message_json, &body_md).unwrap()
+        );
+
+        // Newer mutable state may publish after the failed entries yield.
+        // Retrying their evidence must never reapply either old signal.
+        fs::rename(
+            &config.notifications_signals_dir,
+            tmp.path().join("signal-blocker-preserved"),
+        )
+        .unwrap();
+        let mut signals = Vec::new();
+        for agent in ["OlderSignal", "AnotherSignal"] {
+            let path = config
+                .notifications_signals_dir
+                .join(format!("projects/ephemeral-evidence/agents/{agent}.signal"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"newer signal state").unwrap();
+            signals.push(path);
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(attempts)
+                    if attempts == ARCHIVE_BACKLOG_MAX_ATTEMPTS + 1
+            ));
+        }
+        {
+            let queue = backlog.queue.lock().unwrap();
+            assert_eq!(queue.len(), 2);
+            for (entry, expected_op) in queue.iter().zip(&expected) {
+                assert!(entry.journal_path.is_none());
+                assert!(entry.retirement.is_none());
+                let ArchiveBacklogPayload::UnrecordedFailure { op, .. } = &entry.payload else {
+                    panic!("the complete unjournaled operation must remain owned");
+                };
+                assert_eq!(
+                    serde_json::to_value(PersistedWriteOp::from_op(op)).unwrap(),
+                    *expected_op
+                );
+            }
+        }
+        assert!(!backlog.fully_drained());
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+
+        fs::rename(
+            config.storage_root.join("doctor"),
+            tmp.path().join("ledger-blocker-preserved"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::DeadLettered
+            ));
+        }
+        assert!(backlog.fully_drained());
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 2);
+        let ledger =
+            fs::read_to_string(config.storage_root.join("doctor/backlog_dead_letter.jsonl"))
+                .unwrap();
+        let records: Vec<serde_json::Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        for (record, expected_op) in records.iter().zip(expected) {
+            assert_eq!(record["op"], expected_op);
+        }
+        for signal in signals {
+            assert_eq!(fs::read(signal).unwrap(), b"newer signal state");
+        }
+        flush_async_commits();
+    }
+
+    #[test]
+    fn archive_backlog_ephemeral_failure_survives_capped_ledger_and_remains_replayable() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_ephemeral_failure_survives_capped_ledger_and_remains_replayable",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let projects = config.storage_root.join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("ephemeral-poison"), b"project blocker").unwrap();
+        let journal = config.storage_root.join(".archive_backlog");
+        fs::write(&journal, b"journal blocker").unwrap();
+        let ledger = config.storage_root.join("doctor/backlog_dead_letter.jsonl");
+        fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        fs::File::create(&ledger)
+            .unwrap()
+            .set_len(ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES)
+            .unwrap();
+
+        let backlog = ArchiveRetryBacklog::new();
+        let op = backlog_test_message_op(&config, "ephemeral-poison", 32);
+        let expected = serde_json::to_value(PersistedWriteOp::from_op(&op)).unwrap();
+        assert_eq!(backlog.push(op, 1), ArchiveBacklogPush::QueuedEphemeral);
+        for attempt in 1..=ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(value) if value == attempt
+            ));
+        }
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            fs::metadata(&ledger).unwrap().len(),
+            ARCHIVE_BACKLOG_DEAD_LETTER_MAX_BYTES
+        );
+        fs::rename(&ledger, ledger.with_extension("preserved")).unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(record["op"], expected);
+        assert!(backlog.fully_drained());
+
+        // The record preserves a complete operation an operator can explicitly
+        // replay after repairing the storage paths.
+        fs::rename(
+            projects.join("ephemeral-poison"),
+            projects.join("project-blocker-preserved"),
+        )
+        .unwrap();
+        fs::rename(&journal, journal.with_extension("preserved")).unwrap();
+        let persisted: PersistedWriteOp = serde_json::from_value(record["op"].clone()).unwrap();
+        let replay = persisted.into_op(config.clone());
+        let WriteOp::MessageBundle {
+            message_json,
+            body_md,
+            sender,
+            recipients,
+            ..
+        } = &replay
+        else {
+            unreachable!();
+        };
+        let archive = ensure_archive(&config, "ephemeral-poison").unwrap();
+        let (paths, _, _) =
+            message_paths_for_bundle(&archive, message_json, sender, recipients).unwrap();
+        let content = render_message_bundle_content(message_json, body_md).unwrap();
+        let recovered = ArchiveRetryBacklog::new();
+        assert_eq!(recovered.push(replay, 1), ArchiveBacklogPush::Queued);
+        assert!(matches!(
+            recovered.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        assert_eq!(fs::read_to_string(paths.canonical).unwrap(), content);
+        assert!(recovered.fully_drained());
+        flush_async_commits();
+    }
+
+    #[test]
+    fn archive_backlog_ephemeral_dead_letter_preserves_torn_tail_and_frames_retry() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_ephemeral_dead_letter_preserves_torn_tail_and_frames_retry",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        fs::write(&config.notifications_signals_dir, b"signal blocker").unwrap();
+        fs::write(
+            config.storage_root.join(".archive_backlog"),
+            b"journal blocker",
+        )
+        .unwrap();
+        let ledger = config.storage_root.join("doctor/backlog_dead_letter.jsonl");
+        fs::create_dir_all(&ledger).unwrap();
+        let backlog = ArchiveRetryBacklog::new();
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "torn-ledger".into(),
+            agent_name: "RetainedSignal".into(),
+            metadata: None,
+        };
+        let expected = serde_json::to_value(PersistedWriteOp::from_op(&op)).unwrap();
+        assert_eq!(backlog.push(op, 1), ArchiveBacklogPush::QueuedEphemeral);
+        for _ in 0..ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(_)
+            ));
+        }
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            backlog.queue.lock().unwrap().front().unwrap().payload,
+            ArchiveBacklogPayload::UnrecordedFailure { .. }
+        ));
+
+        fs::rename(&ledger, ledger.with_extension("blocker-preserved")).unwrap();
+        let torn = b"{\"op\":{\"kind\":\"Notification";
+        fs::write(&ledger, torn).unwrap();
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        let bytes = fs::read(&ledger).unwrap();
+        assert_eq!(
+            &bytes[..torn.len()],
+            torn,
+            "preserve the old partial record"
+        );
+        assert_eq!(bytes[torn.len()], b'\n');
+        let record: serde_json::Value = serde_json::from_slice(&bytes[torn.len() + 1..])
+            .expect("the complete retry must occupy its own parseable line");
+        assert_eq!(record["op"], expected);
+        assert!(backlog.fully_drained());
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fs::read(&config.notifications_signals_dir).unwrap(),
+            b"signal blocker"
+        );
+    }
+
+    #[test]
+    fn archive_backlog_ephemeral_dead_letter_retains_payload_during_ledger_contention() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_ephemeral_dead_letter_retains_payload_during_ledger_contention",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        fs::write(&config.notifications_signals_dir, b"signal blocker").unwrap();
+        fs::write(
+            config.storage_root.join(".archive_backlog"),
+            b"journal blocker",
+        )
+        .unwrap();
+        let ledger = config.storage_root.join("doctor/backlog_dead_letter.jsonl");
+        fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let original = b"{\"preserved\":true}\n";
+        fs::write(&ledger, original).unwrap();
+        let held_ledger = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ledger)
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&held_ledger).unwrap();
+
+        let backlog = ArchiveRetryBacklog::new();
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "contended-ledger".into(),
+            agent_name: "RetainedSignal".into(),
+            metadata: None,
+        };
+        let expected = serde_json::to_value(PersistedWriteOp::from_op(&op)).unwrap();
+        assert_eq!(backlog.push(op, 1), ArchiveBacklogPush::QueuedEphemeral);
+        for _ in 0..ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(_)
+            ));
+        }
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            backlog.queue.lock().unwrap().front().unwrap().payload,
+            ArchiveBacklogPayload::UnrecordedFailure { .. }
+        ));
+        drop(held_ledger);
+        assert_eq!(fs::read(&ledger).unwrap(), original);
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        assert!(backlog.fully_drained());
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+        let ledger = fs::read_to_string(ledger).unwrap();
+        let records: Vec<serde_json::Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], serde_json::json!({ "preserved": true }));
+        assert_eq!(records[1]["op"], expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_backlog_ephemeral_dead_letter_requires_directory_durability() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_ephemeral_dead_letter_requires_directory_durability",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_debounce_ms = 0;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        fs::write(&config.notifications_signals_dir, b"signal blocker").unwrap();
+        fs::write(
+            config.storage_root.join(".archive_backlog"),
+            b"journal blocker",
+        )
+        .unwrap();
+        let backlog = ArchiveRetryBacklog::new();
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "directory-durability".into(),
+            agent_name: "RetainedSignal".into(),
+            metadata: None,
+        };
+        let expected = serde_json::to_value(PersistedWriteOp::from_op(&op)).unwrap();
+        assert_eq!(backlog.push(op, 1), ArchiveBacklogPush::QueuedEphemeral);
+        for _ in 1..ARCHIVE_BACKLOG_MAX_ATTEMPTS {
+            assert!(matches!(
+                backlog.drain_step(),
+                ArchiveBacklogDrainStep::RetryLater(_)
+            ));
+        }
+        let doctor = fs::canonicalize(tmp.path()).unwrap().join("doctor");
+        let fail_at = doctor.clone();
+        let hook = install_archive_backlog_directory_sync_test_hook(move |directory| {
+            if directory == fail_at {
+                return Err(std::io::Error::other(
+                    "injected dead-letter directory sync failure",
+                ));
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(_)
+        ));
+        drop(hook);
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            backlog.queue.lock().unwrap().front().unwrap().payload,
+            ArchiveBacklogPayload::UnrecordedFailure { .. }
+        ));
+        let ledger = doctor.join("backlog_dead_letter.jsonl");
+        let first: serde_json::Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(first["op"], expected);
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::DeadLettered
+        ));
+        assert!(backlog.fully_drained());
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 1);
+        let ledger = fs::read_to_string(ledger).unwrap();
+        for line in ledger.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["op"], expected);
+        }
+    }
+
+    #[test]
     fn archive_backlog_recover_replays_journaled_op_after_crash() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_recover_replays_journaled_op_after_crash",
+        ) {
+            return;
+        }
         // Crash-safety (c): an op journaled but never materialized (process killed
         // after DB commit, before archive write) is replayed on restart and drains
         // to the durable archive. Messages have no DB->archive reconcile-on-read, so
@@ -30216,6 +37202,10 @@ mod tests {
         );
         // Still enqueued in memory for best-effort drain, and counted.
         assert_eq!(backlog.backlog_state().0, 1, "op enqueued in memory");
+        assert!(matches!(
+            backlog.queue.lock().unwrap().front().unwrap().payload,
+            ArchiveBacklogPayload::Ready(_)
+        ));
         assert_eq!(backlog.ephemeral_total.load(Ordering::Relaxed), 1);
         assert_eq!(backlog.enqueued_total.load(Ordering::Relaxed), 1);
     }
@@ -30301,6 +37291,11 @@ mod tests {
 
     #[test]
     fn archive_backlog_resolved_journal_is_not_replayed_by_recover() {
+        if !isolated_coalescer_regression(
+            "tests::archive_backlog_resolved_journal_is_not_replayed_by_recover",
+        ) {
+            return;
+        }
         // RULE 1 + idempotency: a journal retired into resolved/ (op already
         // durable) is NOT re-materialized by a subsequent recover — recover reads
         // only top-level *.json, never the resolved/ subdir.
@@ -30504,6 +37499,7 @@ mod tests {
                 git_author_email: "recovery@example.com".to_string(),
                 message: "recover a consumed wake notification".to_string(),
                 rel_paths: vec!["recovered.txt".to_string()],
+                retry: CoalescerRequestRetry::default(),
             }],
         );
         let repos = Arc::new(Mutex::new(HashMap::from([(tmp.path().to_path_buf(), rq)])));
@@ -30523,7 +37519,7 @@ mod tests {
                     repos,
                     worker_cv,
                     worker_shutdown,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicUsize::new(0)),
                     Arc::new(Mutex::new(CommitQueueStats::default())),
                     Arc::new(Mutex::new(VecDeque::new())),
                     worker_pending,
@@ -30636,7 +37632,7 @@ mod tests {
                     repos,
                     worker_cv,
                     worker_shutdown,
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicUsize::new(1)),
                     worker_stats,
                     Arc::new(Mutex::new(VecDeque::new())),
                     worker_pending,
@@ -31275,6 +38271,156 @@ mod tests {
         );
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn coalescer_spawn_failure_with_pending_recovery_releases_archive_writer() {
+        use mcp_agent_mail_db::recovery_state;
+
+        const NAME: &str =
+            "tests::coalescer_spawn_failure_with_pending_recovery_releases_archive_writer";
+        const CHILD: &str = "AM_TEST_COALESCER_STARTUP_FENCE";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = TempDir::new().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("STORAGE_ROOT", isolated.path())
+                .env("AM_ARCHIVE_BATCH_EVENTS", "1")
+                .env("AM_COALESCER_MAX_WORKERS", "2")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut expired = false;
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    expired = true;
+                    child.kill().unwrap();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                !expired && output.status.success(),
+                "coalescer startup must unwind while its caller owns the fence: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "the isolated regression must actually run"
+            );
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "startup").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(7,'startup','/startup',1)",
+        )
+        .unwrap();
+        let manifest = recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+        let pending_before = recovery_state::take_pending_archive_paths();
+        assert_eq!(pending_before.len(), 1);
+        for (root, paths) in &pending_before {
+            recovery_state::note_pending_archive_paths(root, paths.iter().cloned());
+        }
+
+        assert_eq!(coalescer_worker_count(), 2);
+        assert!(COMMIT_COALESCER.get().is_none());
+        let fence = ArchiveMutationGuard::begin_at(&archive.repo_root);
+        COALESCER_AFTER_SPAWN_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|index| {
+                assert_eq!(index, 0);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                // Let the first worker pass its one-second idle safety wake.
+                // Before the fix it consumes recovery debt and waits on the
+                // constructor caller's fence. The next OS spawn failure then
+                // joins that worker while retaining the fence it needs.
+                while FENCE_WAITS.lock().unwrap().is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed), 1);
+            }));
+        });
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| remaining.set(Some(1)));
+        let failure = std::panic::catch_unwind(get_commit_coalescer);
+        COALESCER_AFTER_SPAWN_TEST_HOOK.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        STORAGE_WORKER_FAIL_AFTER.with(|remaining| assert_eq!(remaining.get(), None));
+        let Err(panic) = failure else {
+            panic!("the second worker spawn must fail");
+        };
+        assert!(
+            panic.downcast_ref::<String>().is_some_and(|message| {
+                message.starts_with("failed to spawn commit-coalescer-1 thread: ")
+            }),
+            "the intended OS spawn failure must reach the caller"
+        );
+        assert!(COMMIT_COALESCER.get().is_none());
+        assert_eq!(COMMIT_COALESCER_WORKERS_ALIVE.load(Ordering::Relaxed), 0);
+        assert!(FENCE_WAITS.lock().unwrap().is_empty());
+        assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 1);
+        let pending_after = recovery_state::take_pending_archive_paths();
+        assert_eq!(
+            pending_after, pending_before,
+            "failed startup cannot take recovery work"
+        );
+        for (root, paths) in pending_after {
+            recovery_state::note_pending_archive_paths(&root, paths);
+        }
+
+        // The lazy initializer remains retryable even inside a writer. Once
+        // the complete pool is published, its workers can commit retained debt.
+        let coalescer = get_commit_coalescer();
+        drop(fence);
+        let path = archive.repo_root.join("retry.txt");
+        fs::write(&path, b"archive remains writable after startup refusal\n").unwrap();
+        coalescer.enqueue(
+            archive.repo_root.clone(),
+            &config,
+            "retry after startup refusal".into(),
+            vec!["retry.txt".into()],
+        );
+        coalescer.flush_sync();
+        let expected = [
+            "retry.txt".to_string(),
+            "recovery-state/active.json".to_string(),
+            format!("recovery-state/g{}/baseline.jsonl", manifest.generation),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tree = loop {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            if expected
+                .iter()
+                .all(|path| tree.get_path(Path::new(path)).is_ok())
+            {
+                break tree;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restarted workers must publish recovery debt"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        for path in expected {
+            let entry = tree.get_path(Path::new(&path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(archive.repo_root.join(path)).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn wbq_restart_admission_is_atomic_with_salvage() {
         const CHILD: &str = "AM_TEST_WBQ_RESTART_ADMISSION";
@@ -31602,6 +38748,76 @@ mod tests {
     }
 
     #[test]
+    fn wbq_public_enqueue_outlasts_a_short_hold_of_the_lifecycle_gate() {
+        const CHILD: &str = "AM_TEST_WBQ_SHORT_GATE_HOLD";
+        const COMPLETED: &str = "WBQ public enqueue short gate hold verified";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = TempDir::new().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::wbq_public_enqueue_outlasts_a_short_hold_of_the_lifecycle_gate",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("STORAGE_ROOT", isolated.path())
+                .env("AM_WBQ_ENQUEUE_TIMEOUT_MS", "10000")
+                .output()
+                .expect("isolated public WBQ admission");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(COMPLETED));
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "short-gate".to_string(),
+            agent_name: "PatientOtter".to_string(),
+            metadata: None,
+        };
+        let wbq = WBQ.get_or_init(new_write_behind_queue);
+
+        // Every producer takes the gate for its own publication. One that
+        // finds it taken must wait for its turn, not report a queue with room
+        // for thousands of operations as unavailable.
+        let lifecycle = wbq.lifecycle.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let producer = std::thread::spawn(move || done_tx.send(wbq_enqueue(op)));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a producer must not give up while its time is not used up"
+        );
+        drop(lifecycle);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(WbqEnqueueResult::Enqueued)
+        );
+        producer
+            .join()
+            .expect("public enqueue producer")
+            .expect("publish enqueue result");
+        assert_eq!(wbq_flush_status(), WbqFlushOutcome::Drained);
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/short-gate/agents/PatientOtter.signal")
+                .is_file()
+        );
+        wbq_shutdown();
+        println!("{COMPLETED}");
+    }
+
+    #[test]
     fn wbq_shutdown_reports_stop_delivery_failure_after_successful_flush() {
         for disconnected in [false, true] {
             let wbq = new_write_behind_queue();
@@ -31751,7 +38967,8 @@ mod tests {
                 WbqEnqueueResult::Enqueued,
             );
         }
-        let mut captured_sender = Some(wbq_sender_for_enqueue(wbq).unwrap());
+        let mut captured_sender =
+            Some(wbq_sender_for_enqueue(wbq, &mut WbqAdmissionWait::start()).unwrap());
         drop(sender);
         let inflight_since = WBQ_INFLIGHT_SINCE_US.load(Ordering::Relaxed);
         let inflight_oldest = WBQ_INFLIGHT_OLDEST_ENQUEUED_US.load(Ordering::Relaxed);
@@ -32422,6 +39639,220 @@ mod tests {
             .find(|row| row.archive_key == key)
             .expect("failed direct write must feed the per-archive circuit breaker");
         assert!(row.consecutive_failures >= 1);
+    }
+
+    fn reservation_breaker_test_op(config: &Config, project: &str) -> WriteOp {
+        WriteOp::FileReservation {
+            project_slug: project.to_string(),
+            config: config.clone(),
+            reservations: vec![serde_json::json!({
+                "id": 71,
+                "project": project,
+                "agent": "GreenCastle",
+                "path_pattern": "src/**",
+                "exclusive": true,
+                "created_ts": "2026-01-01T00:00:00Z",
+                "expires_ts": "2026-01-01T01:00:00Z",
+                "released_ts": "2026-01-01T00:10:00Z",
+                "db_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "revision": 1,
+            })],
+        }
+    }
+
+    fn breaker_state_for_op(op: &WriteOp) -> Option<WbqCircuitBreakerArchive> {
+        let (root, project) = write_op_archive_identity(op);
+        let key = format!("{}::{project}", root.display());
+        wbq_circuit_breaker_snapshot()
+            .into_iter()
+            .find(|entry| entry.archive_key == key)
+    }
+
+    #[test]
+    fn gh428_release_backlog_contention_retains_debt_and_failure_streak() {
+        if !isolated_coalescer_regression(
+            "tests::gh428_release_backlog_contention_retains_debt_and_failure_streak",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mailbox");
+        let config = test_config(&root);
+        let project = "release-backlog-contention";
+        let op = reservation_breaker_test_op(&config, project);
+        // Establish a real filesystem failure before the transient refusal.
+        // Deferring a busy release must neither add to nor erase that history.
+        fs::write(&root, b"retained filesystem blocker").unwrap();
+        assert!(write_op_sync(&op).is_err());
+        let failure = breaker_state_for_op(&op).expect("record the filesystem failure");
+        assert_eq!(failure.consecutive_failures, 1);
+        fs::rename(&root, tmp.path().join("retained-blocker")).unwrap();
+
+        let archive = ensure_archive(&config, project).unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push(op.clone(), 8), ArchiveBacklogPush::Queued);
+        let journal = backlog
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .unwrap()
+            .journal_path
+            .clone()
+            .unwrap();
+        let journal_bytes = fs::read(&journal).unwrap();
+        let artifact = reservation_dir.join("id-71-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+        let process_lock = archive_process_lock(&archive).unwrap();
+        let owner = process_lock.lock().unwrap();
+        let metrics = mcp_agent_mail_core::global_metrics();
+        let errors_before = metrics.storage.archive_direct_write_errors_total.load();
+
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(1)
+        ));
+        assert_eq!(breaker_state_for_op(&op), Some(failure));
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+        assert!(!artifact.exists());
+        assert_eq!(
+            metrics.storage.archive_direct_write_errors_total.load(),
+            errors_before + 1,
+            "unpublished releases remain visible as failed writes"
+        );
+        drop(owner);
+
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        flush_async_commits();
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        let WriteOp::FileReservation { reservations, .. } = &op else {
+            unreachable!();
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&artifact).unwrap()).unwrap(),
+            reservations[0]
+        );
+        assert!(!journal.exists());
+        let resolved = journal
+            .parent()
+            .unwrap()
+            .join("resolved")
+            .join(journal.file_name().unwrap());
+        assert_eq!(fs::read(resolved).unwrap(), journal_bytes);
+        assert!(
+            breaker_state_for_op(&op).is_none(),
+            "successful publication clears the earlier real failure"
+        );
+    }
+
+    #[test]
+    fn gh428_release_writebehind_contention_does_not_trigger_archive_repair() {
+        if !isolated_coalescer_regression(
+            "tests::gh428_release_writebehind_contention_does_not_trigger_archive_repair",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let project = "release-writebehind-contention";
+        let archive = ensure_archive(&config, project).unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let op = reservation_breaker_test_op(&config, project);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let depth = Arc::new(AtomicU64::new(0));
+        for _ in 0..WBQ_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
+            assert_eq!(
+                wbq_enqueue_with_sender(&sender, &depth, op.clone()),
+                WbqEnqueueResult::Enqueued
+            );
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        sender.send(WbqMsg::Shutdown).unwrap();
+        drop(sender);
+        let process_lock = archive_process_lock(&archive).unwrap();
+        let owner = process_lock.lock().unwrap();
+
+        wbq_drain_loop(
+            Arc::new(Mutex::new(Some(receiver))),
+            Arc::clone(&depth),
+            8,
+            8,
+        );
+        drop(owner);
+
+        assert_eq!(done_rx.recv().unwrap(), WbqFlushOutcome::PersistenceFailed);
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            wbq_stats().unrecoverable_errors,
+            WBQ_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+            "failed releases retain their durability error accounting"
+        );
+        assert!(
+            !reservation_dir
+                .join("id-71-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json")
+                .exists()
+        );
+        assert!(
+            breaker_state_for_op(&op).is_none(),
+            "a held project lock must not trigger archive self-heal after repeated releases"
+        );
+    }
+
+    #[test]
+    fn gh428_typed_archive_lock_refusals_preserve_real_failure_history() {
+        let tmp = TempDir::new().unwrap();
+        let op = reservation_breaker_test_op(&test_config(tmp.path()), "typed-lock-refusals");
+        note_archive_write_outcome(&op, &Err(std::io::Error::other("disk failure").into()));
+        let failure = breaker_state_for_op(&op).unwrap();
+        for refusal in [
+            StorageError::LockContention {
+                message: "project ownership busy".to_string(),
+            },
+            StorageError::LockTimeout("project ownership busy".to_string()),
+            StorageError::GitIndexLock {
+                message: "index owned by another writer".to_string(),
+                lock_path: tmp.path().join(".git/index.lock"),
+                attempts: 3,
+            },
+            StorageError::Git(git2::Error::new(
+                ErrorCode::Locked,
+                git2::ErrorClass::Index,
+                "index owned by another writer",
+            )),
+            StorageError::ReservationPublicationConflict {
+                id: 71,
+                message: "newer reservation evidence retained".to_string(),
+            },
+        ] {
+            note_archive_write_outcome(&op, &Err(refusal));
+            assert_eq!(breaker_state_for_op(&op), Some(failure.clone()));
+        }
+
+        note_archive_write_outcome(&op, &Ok(()));
+        assert!(breaker_state_for_op(&op).is_none());
+        note_archive_write_outcome(
+            &op,
+            &Err(git2::Error::new(
+                ErrorCode::GenericError,
+                git2::ErrorClass::Index,
+                "unreadable lock data",
+            )
+            .into()),
+        );
+        assert_eq!(breaker_state_for_op(&op).unwrap().consecutive_failures, 1);
+        note_archive_write_outcome(
+            &op,
+            &Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "filesystem busy").into()),
+        );
+        assert_eq!(breaker_state_for_op(&op).unwrap().consecutive_failures, 2);
     }
 
     #[test]
@@ -33601,6 +41032,13 @@ mod tests {
             "repo should have commits >= 1, got {}",
             stats.commits_total
         );
+        let storage = &mcp_agent_mail_core::global_metrics().storage;
+        let waits = storage.commit_queue_latency_us.snapshot();
+        let overdue = storage.commit_queue_overdue_us.snapshot();
+        assert!(
+            overdue.count >= 1 && overdue.max < waits.max,
+            "each wait is recorded with its overdue part: {waits:?} {overdue:?}"
+        );
     }
 
     #[test]
@@ -34041,7 +41479,7 @@ mod tests {
     }
 
     #[test]
-    fn coalescer_commit_batch_returns_failed_requests_on_commit_error() {
+    fn coalescer_commit_batch_defers_requests_on_repository_error() {
         let tmp = TempDir::new().unwrap();
         let stats = std::sync::Arc::new(std::sync::Mutex::new(CommitQueueStats::default()));
         let batch_sizes =
@@ -34053,6 +41491,7 @@ mod tests {
             git_author_email: "test@example.com".to_string(),
             message: "broken commit".to_string(),
             rel_paths: vec!["missing.txt".to_string()],
+            retry: CoalescerRequestRetry::default(),
         };
 
         let outcome = coalescer_commit_batch(
@@ -34064,8 +41503,14 @@ mod tests {
 
         assert_eq!(outcome.committed_requests, 0);
         assert_eq!(outcome.committed_commits, 0);
-        assert_eq!(outcome.failed_requests.len(), 1);
-        assert_eq!(outcome.failed_requests[0].message, request.message);
+        assert!(outcome.failed_requests.is_empty());
+        assert_eq!(outcome.deferred_requests.len(), 1);
+        assert_eq!(outcome.deferred_requests[0].message, request.message);
+        assert_eq!(outcome.deferred_requests[0].retry.failures, 0);
+        assert_eq!(
+            outcome.deferred_requests[0].retry.first_failure_commits,
+            None
+        );
         assert_eq!(stats.lock().unwrap_or_else(|e| e.into_inner()).errors, 1);
     }
 
@@ -34085,6 +41530,7 @@ mod tests {
             git_author_email: "test@example.com".to_string(),
             message: "good commit".to_string(),
             rel_paths: vec!["ok.txt".to_string()],
+            retry: CoalescerRequestRetry::default(),
         };
         let failing_request = CoalescerCommitFields {
             enqueued_at: std::time::Instant::now(),
@@ -34093,6 +41539,7 @@ mod tests {
             git_author_email: "test@example.com".to_string(),
             message: "broken commit".to_string(),
             rel_paths: vec!["ok.txt".to_string(), "../missing.txt".to_string()],
+            retry: CoalescerRequestRetry::default(),
         };
 
         let outcome = coalescer_commit_batch(
@@ -34124,6 +41571,3081 @@ mod tests {
             git_author_email: "test@example.com".to_string(),
             message,
             rel_paths,
+            retry: CoalescerRequestRetry::default(),
+        }
+    }
+
+    /// Drive one owned worker turn without sleeping through retry deadlines.
+    /// Admission, batching, Git writes, retry state and accounting are real.
+    fn coalescer_test_process_pass(
+        root: &Path,
+        rq: &Arc<RepoQueue>,
+        stats: &Arc<Mutex<CommitQueueStats>>,
+        sizes: &Arc<Mutex<VecDeque<usize>>>,
+        pending: &Arc<AtomicU64>,
+    ) -> bool {
+        let repos = Arc::new(Mutex::new(HashMap::from([(
+            root.to_path_buf(),
+            Arc::clone(rq),
+        )])));
+        let work_cv = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        assert!(!rq.processing.swap(true, Ordering::AcqRel));
+        let failed = self_process_repo(root, rq, stats, sizes, pending, 1, &repos, &work_cv);
+        assert!(!rq.processing.load(Ordering::Acquire));
+        failed
+    }
+
+    #[test]
+    fn coalescer_exhausted_request_retries_only_repair_publication() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_exhausted_request_retries_only_repair_publication",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let repo = Repository::init(root).unwrap();
+            let journal = repo.path().join(COMMIT_REPAIR_DIR);
+            fs::write(&journal, b"operator-owned obstruction").unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(1));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let before = metrics.commit_attempts_total.load();
+            let secret = "private subject for repair regression";
+            let paths = vec!["retained.md".to_string(), "../invalid".to_string()];
+            fs::write(root.join("retained.md"), b"preserved bytes").unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(secret.into(), paths.clone()),
+                8,
+            );
+            let pass = || coalescer_test_process_pass(root, &rq, &stats, &sizes, &pending);
+            let limit = u64::from(COALESCER_REQUEST_FAILURE_LIMIT);
+            for count in 1..=limit {
+                assert!(pass());
+                assert_eq!(metrics.commit_attempts_total.load() - before, count);
+            }
+            for _ in 0..3 {
+                assert!(pass());
+            }
+            assert_eq!(metrics.commit_attempts_total.load() - before, limit);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(fs::read(&journal).unwrap(), b"operator-owned obstruction");
+
+            fs::write(root.join("healthy.md"), b"published").unwrap();
+            pending.fetch_add(1, Ordering::Relaxed);
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("healthy".into(), vec!["healthy.md".into()]),
+                8,
+            );
+            assert!(pass());
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.commit_attempts_total.load() - before, limit + 1);
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let healthy = tree.get_path(Path::new("healthy.md")).unwrap();
+            assert_eq!(
+                repo.find_blob(healthy.id()).unwrap().content(),
+                b"published"
+            );
+            assert!(tree.get_path(Path::new("retained.md")).is_err());
+
+            fs::rename(&journal, root.join("preserved-obstruction")).unwrap();
+            pass();
+            pass();
+            assert_eq!(metrics.commit_attempts_total.load() - before, limit + 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                fs::read(root.join("retained.md")).unwrap(),
+                b"preserved bytes"
+            );
+            let entries = fs::read_dir(&journal)
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            let bytes = fs::read_to_string(entries[0].path()).unwrap();
+            assert!(!bytes.contains(secret));
+            assert!(!bytes.contains("test@example.com"));
+            let record: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(record["rel_paths"], serde_json::json!(paths));
+            assert_eq!(record["request_or_author_failures"], limit);
+            assert_eq!(record["unclassified_failures"], 0);
+            assert_eq!(record["successful_peer_group_in_final_batch"], false);
+        });
+    }
+
+    #[test]
+    fn coalescer_repair_publication_verifies_existing_record() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let directory = repo.path().join(COMMIT_REPAIR_DIR);
+        let empty = commit_repair_inventory(tmp.path());
+        assert_eq!(empty.record_files, 0);
+        assert!(empty.complete && empty.warning_detail().is_none());
+        assert!(!directory.exists());
+        let original = coalescer_group_test_request("private".into(), vec!["a.md".into()]);
+        let mut first = original.after_failure(CoalescerFailureScope::Request);
+        first.retry.failures = COALESCER_REQUEST_FAILURE_LIMIT;
+        let mut second = original.after_failure(CoalescerFailureScope::Request);
+        second.retry.failures = COALESCER_REQUEST_FAILURE_LIMIT;
+        record_coalescer_repair(tmp.path(), &first).unwrap();
+        let entry = fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original_bytes = fs::read(&entry).unwrap();
+        record_coalescer_repair(tmp.path(), &first).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(fs::read(&entry).unwrap(), original_bytes);
+        record_coalescer_repair(tmp.path(), &second).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        let records = commit_repair_inventory(tmp.path());
+        assert!(records.complete);
+        assert_eq!(records.record_files, 2);
+        assert!(records.warning_detail().is_some());
+        fs::write(&entry, b"conflicting repair evidence").unwrap();
+        assert!(record_coalescer_repair(tmp.path(), &first).is_err());
+        assert_eq!(fs::read(&entry).unwrap(), b"conflicting repair evidence");
+        assert!(!tmp.path().join(COMMIT_REPAIR_DIR).exists());
+    }
+
+    #[test]
+    fn coalescer_repair_inventory_bounds_work_and_excludes_staging() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let directory = repo.path().join(COMMIT_REPAIR_DIR);
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join(format!(".{:064x}.json.pending", 1)),
+            b"partial",
+        )
+        .unwrap();
+        let staging = commit_repair_inventory(tmp.path());
+        assert_eq!(staging.record_files, 0);
+        assert!(staging.complete);
+        for id in 0..REPAIR_INVENTORY_LIMIT {
+            fs::write(directory.join(format!("{id:064x}.json")), b"private").unwrap();
+        }
+        let limited = commit_repair_inventory(tmp.path());
+        assert!(!limited.complete);
+        assert!((63..=64).contains(&limited.record_files));
+        assert!(limited.warning_detail().unwrap().contains("incomplete"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_repair_inventory_rejects_redirected_directories_and_entries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let name = format!("{:064x}.json", 1);
+        fs::write(outside.join(&name), b"private").unwrap();
+        for (index, target) in [".git", ".git/agent-mail-commit-repair"].iter().enumerate() {
+            let root = tmp.path().join(index.to_string());
+            fs::create_dir(&root).unwrap();
+            if index == 1 {
+                fs::create_dir(root.join(".git")).unwrap();
+            }
+            symlink(&outside, root.join(target)).unwrap();
+            let observed = commit_repair_inventory(&root);
+            assert!(!observed.complete && observed.record_files == 0);
+        }
+        let repository = tmp.path().join("archive");
+        let directory = repository.join(".git").join(COMMIT_REPAIR_DIR);
+        fs::create_dir_all(&directory).unwrap();
+        symlink(outside.join(&name), directory.join(name)).unwrap();
+        let observed = commit_repair_inventory(&repository);
+        assert!(!observed.complete && observed.record_files == 0);
+    }
+
+    #[test]
+    fn coalescer_exhausted_filter_refusal_preserves_repair_evidence() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_exhausted_filter_refusal_preserves_repair_evidence",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            {
+                let mut config = repo.config().unwrap();
+                config.set_str("core.autocrlf", "input").unwrap();
+                config.set_bool("core.safecrlf", true).unwrap();
+            }
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(1));
+            let paths = vec!["blocked.md".to_string()];
+            let source = b"filter refusal\r\n";
+            fs::write(tmp.path().join("blocked.md"), source).unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("refused".into(), paths),
+                8,
+            );
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let before = metrics.commit_attempts_total.load();
+            // A quiet repository with only ambiguous I/O must recover on its own.
+            for _ in 0..COALESCER_REQUEST_FAILURE_LIMIT + 2 {
+                coalescer_test_process_pass(tmp.path(), &rq, &stats, &sizes, &pending);
+            }
+            assert_eq!(rq.queue.lock().unwrap()[0].retry.ambiguous_failures, 0);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            let isolated_attempts = metrics.commit_attempts_total.load() - before;
+            assert_eq!(
+                isolated_attempts,
+                u64::from(COALESCER_REQUEST_FAILURE_LIMIT) + 2
+            );
+            for turn in 0..COALESCER_REQUEST_FAILURE_LIMIT {
+                let path = format!("peer-{turn}.md");
+                fs::write(tmp.path().join(&path), format!("peer {turn}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.clone(), vec![path]),
+                    8,
+                );
+                pending.fetch_add(1, Ordering::Relaxed);
+                coalescer_test_process_pass(tmp.path(), &rq, &stats, &sizes, &pending);
+            }
+            assert_eq!(
+                metrics.commit_attempts_total.load() - before,
+                isolated_attempts + 2 * u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                rq.metrics.drained_total.load(Ordering::Relaxed),
+                u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+            );
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert!(tree.get_path(Path::new("blocked.md")).is_err());
+            assert_eq!(fs::read(tmp.path().join("blocked.md")).unwrap(), source);
+            let entries = fs::read_dir(repo.path().join(COMMIT_REPAIR_DIR))
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
+            assert_eq!(
+                record["unclassified_failures"],
+                COALESCER_REQUEST_FAILURE_LIMIT
+            );
+            assert_eq!(record["request_or_author_failures"], 0);
+            assert_eq!(record["successful_peer_group_in_final_batch"], true);
+        });
+    }
+
+    #[test]
+    fn coalescer_retry_witness_requires_forward_git_history() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let author = Signature::now("Witness", "test@example.com").unwrap();
+        let commit = |name: &str, parents: &[&git2::Commit<'_>]| {
+            repo.commit(None, &author, &author, name, &tree, parents)
+                .unwrap()
+        };
+        let first = repo.find_commit(commit("first", &[])).unwrap();
+        let next = CoalescerRetryHead::Published(commit("next", &[&first]));
+        let fork = CoalescerRetryHead::Published(commit("fork", &[&first]));
+        let unrelated = CoalescerRetryHead::Published(commit("unrelated", &[]));
+        let start = CoalescerRetryHead::Published(first.id());
+        assert!(start.advances(CoalescerRetryHead::Unborn, &repo));
+        assert!(next.advances(start, &repo));
+        assert!(!start.advances(start, &repo));
+        assert!(!start.advances(next, &repo));
+        assert!(!fork.advances(next, &repo));
+        assert!(!unrelated.advances(start, &repo));
+        assert!(!CoalescerRetryHead::Unborn.advances(start, &repo));
+    }
+
+    #[test]
+    fn coalescer_singleton_batch_consumes_each_peer_publication_once() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_singleton_batch_consumes_each_peer_publication_once",
+        ) {
+            return;
+        }
+        assert_eq!(configured_coalescer_batch_size(), 1);
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        let pass = || coalescer_test_process_pass(root, &rq, &stats, &sizes, &pending);
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.into(), vec![path.into()]),
+                8,
+            );
+        };
+        fs::write(root.join("blocked.md"), b"rejected\r\n").unwrap();
+        submit("blocked.md");
+        assert!(pass());
+        for expected in 1..=COALESCER_REQUEST_FAILURE_LIMIT {
+            let peer = format!("peer-{expected}.md");
+            fs::write(root.join(&peer), b"published\n").unwrap();
+            pending.fetch_add(1, Ordering::Relaxed);
+            submit(&peer);
+            assert!(pass()); // Retained head yields behind the new peer.
+            assert!(!pass()); // The peer advances Git in its own batch.
+            assert!(pass());
+            if expected < COALESCER_REQUEST_FAILURE_LIMIT {
+                for _ in 0..3 {
+                    assert!(pass());
+                }
+                assert_eq!(
+                    rq.queue.lock().unwrap()[0].retry.ambiguous_failures,
+                    expected
+                );
+                assert_eq!(pending.load(Ordering::Relaxed), 1);
+            }
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+        );
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("blocked.md")).is_err());
+        assert_eq!(
+            tree.len(),
+            usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap()
+        );
+    }
+
+    #[test]
+    fn coalescer_rewinds_do_not_reuse_retry_progress() {
+        if !isolated_coalescer_regression("tests::coalescer_rewinds_do_not_reuse_retry_progress") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("archive");
+        let repo = Repository::init(&root).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let (first, next, fork, later) = {
+            let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let author = Signature::now("Witness", "test@example.com").unwrap();
+            let commit = |message: &str, parents: &[&git2::Commit<'_>]| {
+                repo.commit(None, &author, &author, message, &tree, parents)
+                    .unwrap()
+            };
+            let first = repo.find_commit(commit("first", &[])).unwrap();
+            let next = repo.find_commit(commit("next", &[&first])).unwrap();
+            let fork = commit("fork", &[&first]);
+            let later = commit("later", &[&next]);
+            (first.id(), next.id(), fork, later)
+        };
+        let branch = "refs/heads/retry-witness";
+        let publish = |repo: &Repository, tip| {
+            repo.reference(branch, tip, true, "retry progress regression")
+                .unwrap();
+            repo.set_head(branch).unwrap();
+        };
+        publish(&repo, first);
+
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        let source = b"retained filter refusal\r\n";
+        fs::write(root.join("blocked.md"), source).unwrap();
+        let request = coalescer_group_test_request("blocked".into(), vec!["blocked.md".into()]);
+        let oldest = request.enqueued_at;
+        CommitCoalescer::enqueue_to_repo(&rq, request, 8);
+        let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+        let assert_retained = |expected| {
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+            let queue = rq.queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].retry.ambiguous_failures, expected);
+            assert_eq!(queue[0].retry.failures, 0);
+            assert_eq!(queue[0].enqueued_at, oldest);
+            assert_eq!(fs::read(root.join("blocked.md")).unwrap(), source);
+            assert!(!root.join(".git").join(COMMIT_REPAIR_DIR).exists());
+        };
+
+        assert!(pass());
+        assert_retained(0);
+        // The initial observation is not new progress when it reappears.
+        repo.set_head("refs/heads/unborn-retry-witness").unwrap();
+        assert!(pass());
+        assert_retained(0);
+        publish(&repo, first);
+        assert!(pass());
+        assert_retained(0);
+        publish(&repo, next);
+        assert!(pass());
+        assert_retained(1);
+        // These are the same two commits on every turn, not fresh peer work.
+        for _ in 0..COALESCER_REQUEST_FAILURE_LIMIT + 2 {
+            for tip in [first, next] {
+                publish(&repo, tip);
+                assert!(pass());
+                assert_retained(1);
+            }
+        }
+        for tip in [fork, next] {
+            publish(&repo, tip);
+            assert!(pass());
+            assert_retained(1);
+        }
+        repo.set_head("refs/heads/unborn-retry-witness").unwrap();
+        assert!(pass());
+        assert_retained(1);
+        publish(&repo, next);
+        assert!(pass());
+        assert_retained(1);
+        drop(repo);
+
+        // An outage resets the observation baseline, but must not forget
+        // which published history has already consumed the retry budget.
+        let preserved_git = tmp.path().join("preserved-git");
+        fs::rename(root.join(".git"), &preserved_git).unwrap();
+        assert!(pass());
+        assert_retained(1);
+        fs::rename(&preserved_git, root.join(".git")).unwrap();
+        let repo = Repository::open(&root).unwrap();
+        for tip in [first, next] {
+            publish(&repo, tip);
+            assert!(pass());
+            assert_retained(1);
+        }
+
+        publish(&repo, later);
+        assert!(pass());
+        assert_retained(2);
+        assert!(pass());
+        assert_retained(2);
+        fs::write(root.join("blocked.md"), b"repaired request\n").unwrap();
+        assert!(!pass());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert!(repo.graph_descendant_of(head.id(), later).unwrap());
+        let entry = head
+            .tree()
+            .unwrap()
+            .get_path(Path::new("blocked.md"))
+            .unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"repaired request\n"
+        );
+    }
+
+    #[test]
+    fn coalescer_repository_outage_preserves_existing_request_retry_budget() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_preserves_existing_request_retry_budget",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).unwrap();
+            fs::create_dir(root.join("blocked.md")).unwrap();
+            fs::write(root.join("seed.md"), b"progress after the first failure\n").unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(2));
+            let oldest = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let mut blocked =
+                coalescer_group_test_request("blocked".to_string(), vec!["blocked.md".to_string()]);
+            blocked.enqueued_at = oldest;
+            CommitCoalescer::enqueue_to_repo(&rq, blocked, 4);
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("seed".to_string(), vec!["seed.md".to_string()]),
+                4,
+            );
+            assert!(coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            let seed = repo.head().unwrap().peel_to_commit().unwrap().id();
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            for _ in 1..(COALESCER_REQUEST_FAILURE_LIMIT - 1) {
+                assert!(coalescer_test_process_pass(
+                    &root, &rq, &stats, &sizes, &pending
+                ));
+            }
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].retry.failures, COALESCER_REQUEST_FAILURE_LIMIT - 1);
+                assert_eq!(queue[0].retry.first_failure_commits, Some(0));
+            }
+            drop(repo);
+
+            // Earlier progress must not turn a later repository outage into
+            // another request-specific failure or permission to retire it.
+            let preserved_git = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved_git).unwrap();
+            fs::write(root.join("fresh.md"), b"accepted during the outage\n").unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("fresh".to_string(), vec!["fresh.md".to_string()]),
+                4,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let retired_before = metrics.commit_retired_requests_total.load();
+            let turns = COALESCER_REQUEST_FAILURE_LIMIT + 3;
+            for _ in 0..turns {
+                assert!(coalescer_test_process_pass(
+                    &root, &rq, &stats, &sizes, &pending
+                ));
+                assert_eq!(pending.load(Ordering::Relaxed), 2);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 2);
+                assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 2);
+                let blocked = queue
+                    .iter()
+                    .find(|request| request.message == "blocked")
+                    .unwrap();
+                assert_eq!(blocked.enqueued_at, oldest);
+                assert_eq!(blocked.retry.failures, COALESCER_REQUEST_FAILURE_LIMIT - 1);
+                assert_eq!(blocked.retry.first_failure_commits, Some(0));
+                let fresh = queue
+                    .iter()
+                    .find(|request| request.message == "fresh")
+                    .unwrap();
+                assert_eq!(fresh.retry.failures, 0);
+                assert_eq!(fresh.retry.first_failure_commits, None);
+            }
+            assert_eq!(
+                metrics.commit_attempts_total.load() - attempts_before,
+                u64::from(turns)
+            );
+            assert_eq!(metrics.commit_retired_requests_total.load(), retired_before);
+            assert_eq!(stats.lock().unwrap().retired_requests, 0);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            fs::rename(
+                root.join("blocked.md"),
+                tmp.path().join("preserved-obstruction"),
+            )
+            .unwrap();
+            fs::write(root.join("blocked.md"), b"repaired original request\n").unwrap();
+            assert!(!coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            let repo = Repository::open(&root).unwrap();
+            let latest = repo.head().unwrap().peel_to_commit().unwrap();
+            assert!(repo.graph_descendant_of(latest.id(), seed).unwrap());
+            let tree = latest.tree().unwrap();
+            for (path, expected) in [
+                ("seed.md", "progress after the first failure\n"),
+                ("blocked.md", "repaired original request\n"),
+                ("fresh.md", "accepted during the outage\n"),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    expected.as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn coalescer_repository_outage_stops_later_groups_and_recovers_all_requests() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_stops_later_groups_and_recovers_all_requests",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            Repository::init(&root).unwrap();
+            for path in ["a.md", "b.md", "c.md"] {
+                fs::write(root.join(path), format!("retained {path}\n")).unwrap();
+            }
+            let requests = ["a.md", "b.md", "a.md", "c.md"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    coalescer_group_test_request(format!("request {index}"), vec![path.to_string()])
+                })
+                .collect::<Vec<_>>();
+            let preserved_git = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved_git).unwrap();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let outcome = coalescer_commit_batch(&root, &requests, &stats, &sizes);
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(outcome.committed_requests, 0);
+            assert_eq!(outcome.committed_commits, 0);
+            assert!(outcome.failed_requests.is_empty());
+            assert_eq!(outcome.deferred_requests.len(), requests.len());
+            for (deferred, original) in outcome.deferred_requests.iter().zip(&requests) {
+                assert_eq!(deferred.message, original.message);
+                assert_eq!(deferred.rel_paths, original.rel_paths);
+                assert_eq!(deferred.enqueued_at, original.enqueued_at);
+                assert_eq!(deferred.retry.failures, 0);
+                assert_eq!(deferred.retry.first_failure_commits, None);
+            }
+            assert_eq!(stats.lock().unwrap().errors, 1);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            let recovered =
+                coalescer_commit_batch(&root, &outcome.deferred_requests, &stats, &sizes);
+            assert_eq!(recovered.committed_requests, 4);
+            assert_eq!(recovered.committed_commits, 2);
+            assert!(recovered.failed_requests.is_empty());
+            assert!(recovered.deferred_requests.is_empty());
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 2);
+            assert_eq!(snapshot.batched, 4);
+            assert_eq!(snapshot.errors, 1);
+            drop(snapshot);
+            let repo = Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in ["a.md", "b.md", "c.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn coalescer_invalid_author_retains_its_group_and_allows_healthy_author() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_invalid_author_retains_its_group_and_allows_healthy_author",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            let requests = ["bad-a.md", "bad-b.md", "good-a.md", "good-b.md"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    fs::write(tmp.path().join(path), format!("retained {path}\n")).unwrap();
+                    let mut request =
+                        coalescer_group_test_request(path.to_string(), vec![path.to_string()]);
+                    if index < 2 {
+                        request.git_author_name = "Invalid\0Author".to_string();
+                    }
+                    request
+                })
+                .collect::<Vec<_>>();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &sizes);
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 2);
+            assert_eq!(outcome.committed_requests, 2);
+            assert_eq!(outcome.committed_commits, 1);
+            assert!(outcome.deferred_requests.is_empty());
+            assert_eq!(outcome.failed_requests.len(), 2);
+            for (failed, original) in outcome.failed_requests.iter().zip(&requests[..2]) {
+                assert_eq!(failed.message, original.message);
+                assert_eq!(failed.git_author_name, original.git_author_name);
+                assert_eq!(failed.enqueued_at, original.enqueued_at);
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.errors, 1);
+            assert_eq!(snapshot.commits, 1);
+            assert_eq!(snapshot.batched, 2);
+            drop(snapshot);
+            let commit = repo.head().unwrap().peel_to_commit().unwrap();
+            assert_eq!(commit.author().name(), Ok("Test"));
+            let tree = commit.tree().unwrap();
+            for path in ["bad-a.md", "bad-b.md"] {
+                assert!(tree.get_path(Path::new(path)).is_err());
+                assert_eq!(
+                    fs::read(tmp.path().join(path)).unwrap(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+            for path in ["good-a.md", "good-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn coalescer_repository_outage_during_isolation_preserves_unattempted_work() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_during_isolation_preserves_unattempted_work",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            Repository::init(&root).unwrap();
+            fs::write(root.join("first.md"), b"first committed member\n").unwrap();
+            fs::create_dir(root.join("blocked.md")).unwrap();
+            fs::write(root.join("later.md"), b"retained later member\n").unwrap();
+            let requests = ["first.md", "blocked.md", "later.md", "first.md"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    coalescer_group_test_request(format!("request {index}"), vec![path.to_string()])
+                })
+                .collect::<Vec<_>>();
+            let preserved_git = tmp.path().join("preserved-git");
+            let attempts = Arc::new(AtomicU64::new(0));
+            let hook_attempts = Arc::clone(&attempts);
+            let hook_root = root.clone();
+            let hook_preserved_git = preserved_git.clone();
+            struct HookReset;
+            impl Drop for HookReset {
+                fn drop(&mut self) {
+                    COALESCER_BEFORE_COMMIT_TEST_HOOK.with(|slot| {
+                        slot.borrow_mut().take();
+                    });
+                }
+            }
+            let hook_reset = HookReset;
+            COALESCER_BEFORE_COMMIT_TEST_HOOK.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move |repo_root| {
+                    assert_eq!(repo_root, hook_root.as_path());
+                    if hook_attempts.fetch_add(1, Ordering::Relaxed) == 2 {
+                        fs::rename(hook_root.join(".git"), &hook_preserved_git).unwrap();
+                    }
+                }));
+            });
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let outcome = coalescer_commit_batch(&root, &requests, &stats, &sizes);
+            drop(hook_reset);
+            // Aggregate path failure, first member success, then repository
+            // outage: neither later members nor later groups are attempted.
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+            assert_eq!(outcome.committed_requests, 1);
+            assert_eq!(outcome.committed_commits, 1);
+            assert!(outcome.failed_requests.is_empty());
+            assert_eq!(outcome.deferred_requests.len(), 3);
+            for (deferred, original) in outcome.deferred_requests.iter().zip(&requests[1..]) {
+                assert_eq!(deferred.message, original.message);
+                assert_eq!(deferred.rel_paths, original.rel_paths);
+                assert_eq!(deferred.enqueued_at, original.enqueued_at);
+                assert_eq!(deferred.retry.failures, 0);
+                assert_eq!(deferred.retry.first_failure_commits, None);
+            }
+            assert_eq!(stats.lock().unwrap().errors, 2);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            let repo = Repository::open(&root).unwrap();
+            let first_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            let first_tree = first_commit.tree().unwrap();
+            assert!(first_tree.get_path(Path::new("first.md")).is_ok());
+            assert!(first_tree.get_path(Path::new("blocked.md")).is_err());
+            assert!(first_tree.get_path(Path::new("later.md")).is_err());
+            fs::rename(
+                root.join("blocked.md"),
+                tmp.path().join("preserved-obstruction"),
+            )
+            .unwrap();
+            fs::write(root.join("blocked.md"), b"repaired original member\n").unwrap();
+            let recovered =
+                coalescer_commit_batch(&root, &outcome.deferred_requests, &stats, &sizes);
+            assert_eq!(recovered.committed_requests, 3);
+            assert_eq!(recovered.committed_commits, 1);
+            assert!(recovered.failed_requests.is_empty());
+            assert!(recovered.deferred_requests.is_empty());
+            let latest = repo.head().unwrap().peel_to_commit().unwrap();
+            assert!(
+                repo.graph_descendant_of(latest.id(), first_commit.id())
+                    .unwrap()
+            );
+            let tree = latest.tree().unwrap();
+            for (path, expected) in [
+                ("first.md", "first committed member\n"),
+                ("blocked.md", "repaired original member\n"),
+                ("later.md", "retained later member\n"),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    expected.as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.errors, 2);
+            assert_eq!(snapshot.commits, 2);
+            assert_eq!(snapshot.batched, 4);
+        });
+    }
+
+    #[test]
+    fn coalescer_repository_outage_restores_already_drained_spill_without_retrying_it() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_restores_already_drained_spill_without_retrying_it",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            Repository::init(&root).unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(3));
+            let oldest = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let spill_oldest = oldest + Duration::from_secs(1);
+            let enqueued_wall = Utc::now();
+            for (index, path) in ["queued.md", "spill-a.md", "spill-b.md"]
+                .into_iter()
+                .enumerate()
+            {
+                fs::write(root.join(path), format!("retained {path}\n")).unwrap();
+                let mut request =
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]);
+                request.enqueued_at = oldest + Duration::from_secs(u64::try_from(index).unwrap());
+                request.enqueued_wall = enqueued_wall;
+                CommitCoalescer::enqueue_to_repo(&rq, request, 1);
+            }
+            let preserved_git = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved_git).unwrap();
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let pass_started = Instant::now();
+            assert!(coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.errors_total.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retries_total.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 1);
+            let retry_at = rq.retry_after.lock().unwrap().expect("outage backoff");
+            assert!(retry_at >= pass_started + coalescer_failure_backoff(1));
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].message, "queued.md");
+                assert_eq!(queue[0].enqueued_at, oldest);
+                assert_eq!(queue[0].retry.failures, 0);
+                assert_eq!(queue[0].retry.first_failure_commits, None);
+                assert!(queue[0].retry.yielded);
+            }
+            {
+                let spill = rq.spill.lock().unwrap();
+                let retained = spill.inner.as_ref().unwrap();
+                assert_eq!(retained.pending_requests, 2);
+                assert_eq!(retained.earliest_enqueued_at, spill_oldest);
+                assert_eq!(retained.earliest_enqueued_wall, enqueued_wall);
+                assert_eq!(retained.latest_enqueued_wall, enqueued_wall);
+                assert!(!retained.dirty_all);
+                assert!(retained.retry_groups.is_none());
+                assert_eq!(
+                    retained.paths,
+                    BTreeSet::from(["spill-a.md".to_string(), "spill-b.md".to_string()])
+                );
+                assert_eq!(retained.message_total, 2);
+                assert_eq!(
+                    retained.message_first_lines,
+                    VecDeque::from(["spill-a.md".to_string(), "spill-b.md".to_string()])
+                );
+            }
+            assert_eq!(stats.lock().unwrap().errors, 1);
+            assert_eq!(stats.lock().unwrap().retired_requests, 0);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            assert!(!coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert!(rq.spill.lock().unwrap().inner.is_none());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 0);
+            assert!(rq.retry_after.lock().unwrap().is_none());
+            let repo = Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in ["queued.md", "spill-a.md", "spill-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 2);
+            assert_eq!(snapshot.batched, 3);
+            assert_eq!(snapshot.errors, 1);
+        });
+    }
+
+    #[test]
+    fn coalescer_isolated_filter_failure_preserves_healthy_batching() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_isolated_filter_failure_preserves_healthy_batching",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            {
+                let mut git_config = repo.config().unwrap();
+                git_config.set_str("core.autocrlf", "input").unwrap();
+                git_config.set_bool("core.safecrlf", true).unwrap();
+            }
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(3));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let retired_before = metrics.commit_retired_requests_total.load();
+            let attempts_before = metrics.commit_attempts_total.load();
+            let blocked_bytes = b"retained filter refusal\r\n";
+            fs::write(tmp.path().join("blocked.md"), blocked_bytes).unwrap();
+            let mut blocked = coalescer_group_test_request(
+                "filter-refused request".to_string(),
+                vec!["blocked.md".to_string()],
+            );
+            blocked.enqueued_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let original = blocked.clone();
+            CommitCoalescer::enqueue_to_repo(&rq, blocked, 8);
+            for path in ["initial-a.md", "initial-b.md"] {
+                fs::write(tmp.path().join(path), format!("initial {path}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                    8,
+                );
+            }
+
+            // The first merged attempt discovers the refused artifact by
+            // attempting each member. Later turns must retain that knowledge.
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 4);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 2);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.lock().unwrap().errors, 2);
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert!(queue[0].retry.isolate);
+                assert_eq!(queue[0].retry.failures, 0);
+                assert_eq!(queue[0].retry.first_failure_commits, None);
+            }
+
+            for turn in 0..3 {
+                for index in 0..3 {
+                    let path = format!("healthy-{turn}-{index}.md");
+                    fs::write(
+                        tmp.path().join(&path),
+                        format!("healthy turn {turn} file {index}\n"),
+                    )
+                    .unwrap();
+                    CommitCoalescer::enqueue_to_repo(
+                        &rq,
+                        coalescer_group_test_request(path.clone(), vec![path]),
+                        8,
+                    );
+                    pending.fetch_add(1, Ordering::Relaxed);
+                }
+                let attempts_before = metrics.commit_attempts_total.load();
+                let (commits_before, batched_before, errors_before) = {
+                    let snapshot = stats.lock().unwrap();
+                    (snapshot.commits, snapshot.batched, snapshot.errors)
+                };
+                assert!(coalescer_test_process_pass(
+                    tmp.path(),
+                    &rq,
+                    &stats,
+                    &sizes,
+                    &pending
+                ));
+                assert_eq!(
+                    metrics.commit_attempts_total.load() - attempts_before,
+                    2,
+                    "retry the refused member once and commit the healthy run together"
+                );
+                {
+                    let snapshot = stats.lock().unwrap();
+                    assert_eq!(snapshot.commits - commits_before, 1);
+                    assert_eq!(snapshot.batched - batched_before, 3);
+                    assert_eq!(snapshot.errors - errors_before, 1);
+                    assert_eq!(snapshot.retired_requests, 0);
+                }
+                assert_eq!(pending.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                {
+                    let queue = rq.queue.lock().unwrap();
+                    assert_eq!(queue.len(), 1);
+                    let retained = &queue[0];
+                    assert_eq!(retained.message, original.message);
+                    assert_eq!(retained.enqueued_at, original.enqueued_at);
+                    assert_eq!(retained.enqueued_wall, original.enqueued_wall);
+                    assert_eq!(retained.git_author_name, original.git_author_name);
+                    assert_eq!(retained.git_author_email, original.git_author_email);
+                    assert_eq!(retained.rel_paths, original.rel_paths);
+                    assert_eq!(retained.retry.failures, 0);
+                    assert_eq!(retained.retry.first_failure_commits, None);
+                    assert!(retained.retry.yielded);
+                    assert!(retained.retry.isolate);
+                }
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                assert!(tree.get_path(Path::new("blocked.md")).is_err());
+                for index in 0..3 {
+                    let path = format!("healthy-{turn}-{index}.md");
+                    let entry = tree.get_path(Path::new(&path)).unwrap();
+                    assert_eq!(
+                        repo.find_blob(entry.id()).unwrap().content(),
+                        format!("healthy turn {turn} file {index}\n").as_bytes()
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(tmp.path().join("blocked.md")).unwrap(),
+                blocked_bytes
+            );
+            assert_eq!(metrics.commit_retired_requests_total.load(), retired_before);
+
+            // Repair the artifact itself without replacing its retained
+            // request or relaxing the repository's content-filter policy.
+            fs::write(tmp.path().join("blocked.md"), b"retained filter refusal\n").unwrap();
+            let attempts_before = metrics.commit_attempts_total.load();
+            assert!(!coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 12);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 6);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 0);
+            assert!(rq.retry_after.lock().unwrap().is_none());
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree.get_path(Path::new("blocked.md")).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                b"retained filter refusal\n"
+            );
+            for path in ["initial-a.md", "initial-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("initial {path}\n").as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 6);
+            assert_eq!(snapshot.batched, 12);
+            assert_eq!(snapshot.errors, 5);
+            assert_eq!(snapshot.retired_requests, 0);
+        });
+    }
+
+    #[test]
+    fn coalescer_nul_commit_metadata_keeps_git_fast_path() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_nul_commit_metadata_keeps_git_fast_path",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            repo.set_head("refs/heads/main").unwrap();
+            repo.config()
+                .unwrap()
+                .set_bool("core.logallrefupdates", true)
+                .unwrap();
+            let payload = b"archive bytes keep their own NUL: \0\n";
+            for path in ["res.json", "id.json", "other.txt"] {
+                fs::write(tmp.path().join(path), payload).unwrap();
+            }
+            let poison = coalescer_group_test_request(
+                "file_reservation: Agent a.ts\0b.ts".to_string(),
+                vec!["res.json".to_string(), "id.json".to_string()],
+            );
+            let healthy = coalescer_group_test_request(
+                "mail: Agent -> Other: subject\0résumé".to_string(),
+                vec!["other.txt".to_string()],
+            );
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let fallbacks_before = metrics.lockfree_commit_fallbacks_total.load();
+
+            // The exact #418 shape: two requests repeat reservation artifacts,
+            // followed by a disjoint healthy request in the same batch.
+            let outcome = coalescer_commit_batch(
+                tmp.path(),
+                &[poison.clone(), poison, healthy],
+                &stats,
+                &sizes,
+            );
+            assert_eq!(outcome.committed_requests, 3);
+            assert_eq!(outcome.committed_commits, 2);
+            assert!(outcome.failed_requests.is_empty());
+            let latest = repo.head().unwrap().peel_to_commit().unwrap();
+            let first = latest.parent(0).unwrap();
+            assert_eq!(
+                first.message(),
+                Ok("file_reservation: Agent a.ts␀b.ts\n\nAgent: Agent\n")
+            );
+            assert!(latest.message().unwrap().contains("subject␀résumé"));
+            for commit in [&first, &latest] {
+                assert!(!commit.message_bytes().contains(&0));
+            }
+            assert_eq!(stats.lock().unwrap().errors, 0);
+            assert_eq!(
+                metrics.lockfree_commit_fallbacks_total.load(),
+                fallbacks_before
+            );
+
+            // Index-based and full-tree publication share the same commit and
+            // reflog choke point; only Git metadata is made NUL-safe.
+            let cfg = test_config(tmp.path());
+            fs::write(tmp.path().join("res.json"), b"index path\0payload\n").unwrap();
+            commit_paths(
+                &repo,
+                &cfg,
+                "thread: th\0id\n\nbody\0unchanged",
+                &["res.json"],
+            )
+            .unwrap();
+            assert_eq!(
+                repo.head().unwrap().peel_to_commit().unwrap().message(),
+                Ok("thread: th␀id\n\nbody␀unchanged")
+            );
+            fs::write(tmp.path().join("id.json"), b"full path\0payload\n").unwrap();
+            commit_all(&repo, &cfg, "mail: Agent -> Other: full\0commit").unwrap();
+            assert_eq!(
+                repo.head().unwrap().peel_to_commit().unwrap().message(),
+                Ok("mail: Agent -> Other: full␀commit\n\nAgent: Agent\n")
+            );
+            let reflog = repo.reflog("refs/heads/main").unwrap();
+            let reflog_entry = reflog.get(0).unwrap();
+            let reflog_message = reflog_entry.message().unwrap().unwrap();
+            assert!(reflog_message.contains("full␀commit"));
+            assert!(!reflog_message.contains('\0'));
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for (path, expected) in [
+                ("res.json", b"index path\0payload\n".as_slice()),
+                ("id.json", b"full path\0payload\n".as_slice()),
+                ("other.txt", payload.as_slice()),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+                assert_eq!(fs::read(tmp.path().join(path)).unwrap(), expected);
+            }
+            fs::write(tmp.path().join("other.txt"), b"valid message update\n").unwrap();
+            let valid = "valid résumé\n\nbody untouched\n";
+            coalescer_commit_with_retry(tmp.path(), &cfg, valid, &["other.txt".to_string()])
+                .unwrap();
+            assert_eq!(
+                repo.head().unwrap().peel_to_commit().unwrap().message(),
+                Ok(valid)
+            );
+            assert_eq!(
+                metrics.lockfree_commit_fallbacks_total.load(),
+                fallbacks_before
+            );
+        });
+    }
+
+    #[test]
+    fn coalescer_poison_requests_yield_and_retire_after_repo_progress() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_poison_requests_yield_and_retire_after_repo_progress",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "2")], || {
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let retired_before = metrics.commit_retired_requests_total.load();
+            let fallbacks_before = metrics.lockfree_commit_fallbacks_total.load();
+            // One poison tests the author boundary before a full batch; four
+            // poisons fill multiple batches and must still yield to the tail.
+            for poison_count in [1_usize, 4] {
+                let tmp = TempDir::new().unwrap();
+                let repo = Repository::init(tmp.path()).unwrap();
+                let rq = Arc::new(RepoQueue::default());
+                let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+                let sizes = Arc::new(Mutex::new(VecDeque::new()));
+                let pending = Arc::new(AtomicU64::new(u64::try_from(poison_count + 1).unwrap()));
+                let oldest = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+                for index in 0..poison_count {
+                    let path = format!("retained-{index}.md");
+                    fs::write(tmp.path().join(&path), format!("retained bytes {index}\n")).unwrap();
+                    let mut request = coalescer_group_test_request(
+                        format!("private poison message {index}"),
+                        vec![path, format!("../invalid-{index}")],
+                    );
+                    request.enqueued_at = oldest;
+                    CommitCoalescer::enqueue_to_repo(&rq, request, poison_count + 1);
+                }
+                fs::write(tmp.path().join("healthy.md"), b"healthy archive work\n").unwrap();
+                let mut healthy = coalescer_group_test_request(
+                    "healthy different author".to_string(),
+                    vec!["healthy.md".to_string()],
+                );
+                healthy.git_author_name = "Other".to_string();
+                healthy.git_author_email = "other@example.com".to_string();
+                CommitCoalescer::enqueue_to_repo(&rq, healthy, poison_count + 1);
+
+                for _ in 0..poison_count.div_ceil(2) {
+                    assert!(coalescer_test_process_pass(
+                        tmp.path(),
+                        &rq,
+                        &stats,
+                        &sizes,
+                        &pending
+                    ));
+                }
+                assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 0);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                assert!(!coalescer_test_process_pass(
+                    tmp.path(),
+                    &rq,
+                    &stats,
+                    &sizes,
+                    &pending
+                ));
+                let commit = repo.head().unwrap().peel_to_commit().unwrap();
+                assert_eq!(commit.author().name(), Ok("Other"));
+                let entry = commit
+                    .tree()
+                    .unwrap()
+                    .get_path(Path::new("healthy.md"))
+                    .unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    b"healthy archive work\n"
+                );
+                assert_eq!(
+                    pending.load(Ordering::Relaxed),
+                    u64::try_from(poison_count).unwrap()
+                );
+                assert!(
+                    rq.queue
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|request| request.enqueued_at == oldest)
+                );
+
+                for _ in 0..usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap() * poison_count
+                {
+                    if pending.load(Ordering::Relaxed) == 0 {
+                        break;
+                    }
+                    assert!(coalescer_test_process_pass(
+                        tmp.path(),
+                        &rq,
+                        &stats,
+                        &sizes,
+                        &pending
+                    ));
+                }
+                assert_eq!(
+                    pending.load(Ordering::Relaxed),
+                    0,
+                    "poison retries must terminate"
+                );
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+                assert!(rq.queue.lock().unwrap().is_empty());
+                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    rq.metrics.retired_requests_total.load(Ordering::Relaxed),
+                    u64::try_from(poison_count).unwrap()
+                );
+                let snapshot = stats.lock().unwrap();
+                assert_eq!(snapshot.batched, 1);
+                assert_eq!(snapshot.commits, 1);
+                assert_eq!(snapshot.retired_requests, poison_count);
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                for index in 0..poison_count {
+                    let path = format!("retained-{index}.md");
+                    assert_eq!(
+                        fs::read(tmp.path().join(&path)).unwrap(),
+                        format!("retained bytes {index}\n").as_bytes()
+                    );
+                    assert!(
+                        tree.get_path(Path::new(&path)).is_err(),
+                        "retirement must not claim the failed files were committed"
+                    );
+                }
+            }
+            assert_eq!(
+                metrics.commit_retired_requests_total.load() - retired_before,
+                5
+            );
+            assert_eq!(
+                metrics.lockfree_commit_fallbacks_total.load(),
+                fallbacks_before,
+                "invalid paths must not rebuild the shared index on every retry"
+            );
+        });
+    }
+
+    #[test]
+    fn coalescer_retry_backlog_yields_to_healthy_spill() {
+        if !isolated_coalescer_regression("tests::coalescer_retry_backlog_yields_to_healthy_spill")
+        {
+            return;
+        }
+        assert_eq!(configured_coalescer_batch_size(), 1);
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(4));
+        for index in 0..3 {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(
+                    format!("poison {index}"),
+                    vec![format!("../invalid-{index}")],
+                ),
+                3,
+            );
+        }
+        fs::write(tmp.path().join("older-spill.md"), b"older overflow\n").unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &rq,
+            coalescer_group_test_request(
+                "older spill".to_string(),
+                vec!["older-spill.md".to_string()],
+            ),
+            3,
+        );
+        assert!(coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        // Even with a newly available queue slot, later arrivals stay behind
+        // the existing spill; failed requests must eventually yield to both.
+        fs::write(tmp.path().join("arriving.md"), b"new overflow\n").unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &rq,
+            coalescer_group_test_request("arriving".to_string(), vec!["arriving.md".to_string()]),
+            4,
+        );
+        pending.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(rq.queue.lock().unwrap().len(), 3);
+        assert_eq!(
+            rq.spill
+                .lock()
+                .unwrap()
+                .inner
+                .as_ref()
+                .unwrap()
+                .pending_requests,
+            2
+        );
+        for _ in 0..2 {
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+        }
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for (path, bytes) in [
+            ("older-spill.md", b"older overflow\n".as_slice()),
+            ("arriving.md", b"new overflow\n".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+        }
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 3);
+        assert_eq!(pending.load(Ordering::Relaxed), 3);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        for _ in 0..3 * COALESCER_REQUEST_FAILURE_LIMIT {
+            if pending.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        let snapshot = stats.lock().unwrap();
+        assert_eq!(snapshot.batched, 2);
+        assert_eq!(snapshot.commits, 1);
+        assert_eq!(snapshot.retired_requests, 3);
+    }
+
+    #[test]
+    fn coalescer_repo_outage_retains_work_despite_other_repo_progress() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repo_outage_retains_work_despite_other_repo_progress",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let unavailable_root = tmp.path().join("unavailable");
+        let healthy_root = tmp.path().join("healthy");
+        let unavailable_repo = Repository::init(&unavailable_root).unwrap();
+        let healthy_repo = Repository::init(&healthy_root).unwrap();
+        let unavailable = Arc::new(RepoQueue::default());
+        let healthy = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        fs::write(unavailable_root.join("seed.md"), b"history before outage\n").unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &unavailable,
+            coalescer_group_test_request("seed".to_string(), vec!["seed.md".to_string()]),
+            1,
+        );
+        assert!(!coalescer_test_process_pass(
+            &unavailable_root,
+            &unavailable,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        let seed = unavailable_repo
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(unavailable.metrics.commits_total.load(Ordering::Relaxed), 1);
+        drop(unavailable_repo);
+        // Preserve the original Git directory while making every publication
+        // fail. Earlier lifetime successes must not retire this outage's work.
+        let preserved_git = tmp.path().join("unavailable-git-preserved");
+        fs::rename(unavailable_root.join(".git"), &preserved_git).unwrap();
+        let oldest = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        for path in ["queued.md", "spilled.md"] {
+            fs::write(unavailable_root.join(path), format!("retained {path}\n")).unwrap();
+            let mut request =
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]);
+            request.enqueued_at = oldest;
+            CommitCoalescer::enqueue_to_repo(&unavailable, request, 1);
+            pending.fetch_add(1, Ordering::Relaxed);
+        }
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        let retired_before = metrics.commit_retired_requests_total.load();
+        let attempts = COALESCER_REQUEST_FAILURE_LIMIT + 3;
+        for attempt in 1..=attempts {
+            fs::write(
+                healthy_root.join("healthy.md"),
+                format!("other repo {attempt}\n"),
+            )
+            .unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &healthy,
+                coalescer_group_test_request("healthy".to_string(), vec!["healthy.md".to_string()]),
+                1,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+            assert!(!coalescer_test_process_pass(
+                &healthy_root,
+                &healthy,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert!(coalescer_test_process_pass(
+                &unavailable_root,
+                &unavailable,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 2);
+            assert_eq!(unavailable.depth.load(Ordering::Relaxed), 2);
+            assert_eq!(unavailable.metrics.commits_total.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                unavailable
+                    .metrics
+                    .retired_requests_total
+                    .load(Ordering::Relaxed),
+                0
+            );
+            let queue = unavailable.queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].enqueued_at, oldest);
+            assert_eq!(queue[0].retry.failures, 0);
+            assert_eq!(queue[0].retry.first_failure_commits, None);
+        }
+        assert_eq!(
+            healthy.metrics.commits_total.load(Ordering::Relaxed),
+            u64::from(attempts)
+        );
+        assert_eq!(metrics.commit_retired_requests_total.load(), retired_before);
+        assert_eq!(stats.lock().unwrap().retired_requests, 0);
+        let healthy_tree = healthy_repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = healthy_tree.get_path(Path::new("healthy.md")).unwrap();
+        assert_eq!(
+            healthy_repo.find_blob(entry.id()).unwrap().content(),
+            format!("other repo {attempts}\n").as_bytes()
+        );
+
+        // Restore the same repository in place. Both original requests must
+        // publish after an outage lasting longer than the request retry budget.
+        fs::rename(&preserved_git, unavailable_root.join(".git")).unwrap();
+        let recovered_repo = Repository::open(&unavailable_root).unwrap();
+        assert!(!coalescer_test_process_pass(
+            &unavailable_root,
+            &unavailable,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(unavailable.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(unavailable.metrics.drained_total.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            unavailable
+                .metrics
+                .retired_requests_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert!(unavailable.queue.lock().unwrap().is_empty());
+        assert!(unavailable.spill.lock().unwrap().inner.is_none());
+        let latest = recovered_repo.head().unwrap().peel_to_commit().unwrap();
+        assert!(
+            recovered_repo
+                .graph_descendant_of(latest.id(), seed)
+                .unwrap()
+        );
+        let tree = latest.tree().unwrap();
+        let seed_entry = tree.get_path(Path::new("seed.md")).unwrap();
+        assert_eq!(
+            recovered_repo.find_blob(seed_entry.id()).unwrap().content(),
+            b"history before outage\n"
+        );
+        for path in ["queued.md", "spilled.md"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                recovered_repo.find_blob(entry.id()).unwrap().content(),
+                format!("retained {path}\n").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_spill_isolates_obstruction_without_claiming_partial_request_completion() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spill_isolates_obstruction_without_claiming_partial_request_completion",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(3));
+        fs::create_dir(tmp.path().join("a-blocked.md")).unwrap();
+        for path in ["a-blocked.md", "b.md", "c.md"] {
+            if path != "a-blocked.md" {
+                fs::write(tmp.path().join(path), format!("original {path}\n")).unwrap();
+            }
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                0,
+            );
+        }
+        assert!(coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for path in ["b.md", "c.md"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("original {path}\n").as_bytes()
+            );
+        }
+        assert!(tree.get_path(Path::new("a-blocked.md")).is_err());
+        assert_eq!(pending.load(Ordering::Relaxed), 3);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 3);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+        assert!(rq.progress.lock().unwrap().last_completed.is_some());
+        assert_eq!(stats.lock().unwrap().batched, 0);
+
+        // Re-admit a path already committed during isolation. It must be
+        // published again, even while older aggregate debt remains pending.
+        fs::write(tmp.path().join("b.md"), b"new b bytes\n").unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &rq,
+            coalescer_group_test_request("update b".to_string(), vec!["b.md".to_string()]),
+            0,
+        );
+        pending.fetch_add(1, Ordering::Relaxed);
+        let owned = coalescer_drain_repo_spill(&rq, tmp.path()).unwrap();
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(owned.retry_groups.as_ref().unwrap().len(), 2);
+
+        // Model the worker ownership window: these arrivals create a new spill
+        // before the older one is restored, as after a failed attempt or panic.
+        fs::write(tmp.path().join("c.md"), b"new c bytes\n").unwrap();
+        fs::write(tmp.path().join("d.md"), b"new d bytes\n").unwrap();
+        for path in ["a-blocked.md", "c.md", "d.md"] {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("new arrival".to_string(), vec![path.to_string()]),
+                0,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        }
+        coalescer_restore_spilled_work(&rq, owned);
+        rq.set_inflight_oldest(None);
+        {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert_eq!(retained.pending_requests, 7);
+            assert_eq!(retained.paths.len(), 4);
+            let groups = retained.retry_groups.as_ref().unwrap();
+            assert_eq!(groups.len(), 3);
+            assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 4);
+            assert_eq!(
+                groups
+                    .iter()
+                    .flatten()
+                    .filter(|path| *path == "a-blocked.md")
+                    .count(),
+                1,
+                "duplicate pending paths must keep all request debt without duplicate attempts"
+            );
+        }
+        assert!(coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for (path, expected) in [
+            ("b.md", b"new b bytes\n".as_slice()),
+            ("c.md", b"new c bytes\n".as_slice()),
+            ("d.md", b"new d bytes\n".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 7);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 7);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().commits, 3);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert!(sizes.lock().unwrap().is_empty());
+
+        // Repair the real obstruction without deleting it or replaying a
+        // request. Only now may all seven accepted requests be completed.
+        fs::rename(
+            tmp.path().join("a-blocked.md"),
+            tmp.path().join("preserved-blocked-directory"),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("a-blocked.md"), b"recovered a bytes\n").unwrap();
+        assert!(!coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 7);
+        assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 4);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        let snapshot = stats.lock().unwrap();
+        assert_eq!(snapshot.batched, 7);
+        assert_eq!(snapshot.commits, 4);
+        assert_eq!(snapshot.retired_requests, 0);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for path in ["a-blocked.md", "b.md", "c.md", "d.md"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(tmp.path().join(path)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_spill_rotates_more_failed_paths_than_one_turn_can_attempt() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spill_rotates_more_failed_paths_than_one_turn_can_attempt",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let blocker_count = COALESCER_SPILL_ATTEMPTS_PER_TURN + 1;
+        let pending = Arc::new(AtomicU64::new(u64::try_from(blocker_count).unwrap()));
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        for index in 0..blocker_count {
+            let path = format!("blocked-{index:02}.md");
+            fs::create_dir(tmp.path().join(&path)).unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("blocked".to_string(), vec![path]),
+                0,
+            );
+        }
+
+        // Drive real failures until each obstructed source has been isolated.
+        // Split state must survive every restore; no turn may fan out forever.
+        let mut isolated = false;
+        for _ in 0..blocker_count * 3 {
+            let before = metrics.commit_attempts_total.load();
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            let attempts = metrics.commit_attempts_total.load() - before;
+            assert!((1..=COALESCER_SPILL_ATTEMPTS_PER_TURN as u64).contains(&attempts));
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            let groups = retained.retry_groups.as_ref().unwrap();
+            if groups.len() == blocker_count && groups.iter().all(|group| group.len() == 1) {
+                isolated = true;
+                break;
+            }
+        }
+        assert!(
+            isolated,
+            "failed aggregate partitions must make bounded isolation progress"
+        );
+        assert_eq!(stats.lock().unwrap().commits, 0);
+
+        fs::write(
+            tmp.path().join("zz-healthy.md"),
+            b"healthy after the poison prefix\n",
+        )
+        .unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &rq,
+            coalescer_group_test_request("healthy".to_string(), vec!["zz-healthy.md".to_string()]),
+            0,
+        );
+        pending.fetch_add(1, Ordering::Relaxed);
+        // There are more permanently failing paths than fit in one turn.
+        // Rotating them, rather than sorting them afresh, reaches the new path.
+        for _ in 0..2 {
+            let before = metrics.commit_attempts_total.load();
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            let attempts = metrics.commit_attempts_total.load() - before;
+            assert!((1..=COALESCER_SPILL_ATTEMPTS_PER_TURN as u64).contains(&attempts));
+        }
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("zz-healthy.md")).unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"healthy after the poison prefix\n"
+        );
+        assert_eq!(stats.lock().unwrap().commits, 1);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap()
+        );
+        assert_eq!(
+            rq.depth.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap()
+        );
+
+        for index in 0..blocker_count {
+            let path = format!("blocked-{index:02}.md");
+            fs::rename(
+                tmp.path().join(&path),
+                tmp.path().join(format!("preserved-directory-{index:02}")),
+            )
+            .unwrap();
+            fs::write(tmp.path().join(path), format!("recovered {index}\n")).unwrap();
+        }
+        let errors_before = stats.lock().unwrap().errors;
+        let repo_errors_before = rq.metrics.errors_total.load(Ordering::Relaxed);
+        let retries_before = rq.metrics.retries_total.load(Ordering::Relaxed);
+        assert!(!coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap(),
+            "the ninth path is still pending after eight successful commits"
+        );
+        assert_eq!(stats.lock().unwrap().errors, errors_before);
+        assert_eq!(
+            rq.metrics.errors_total.load(Ordering::Relaxed),
+            repo_errors_before
+        );
+        assert_eq!(
+            rq.metrics.retries_total.load(Ordering::Relaxed),
+            retries_before
+        );
+        assert!(!coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap()
+        );
+        assert_eq!(stats.lock().unwrap().errors, errors_before);
+        assert_eq!(stats.lock().unwrap().batched, blocker_count + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_fifo_sources_do_not_block_queue_or_bounded_spill() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_fifo_sources_do_not_block_queue_or_bounded_spill",
+        ) {
+            return;
+        }
+        let (finished, completion) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                completion.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("FIFO regression blocked for 30 seconds");
+                std::process::exit(124);
+            }
+        });
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            for queue_cap in [8, 0] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().join("repo");
+                let repo = Repository::init(&root).unwrap();
+                repo.set_head("refs/heads/main").unwrap();
+                let config = test_config(&root);
+                let blocked = root.join("a-blocked.md");
+                fs::write(&blocked, b"original artifact\n").unwrap();
+                commit_paths(&repo, &config, "seed", &["a-blocked.md"]).unwrap();
+                fs::rename(&blocked, tmp.path().join("preserved-original.md")).unwrap();
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&blocked)
+                        .status()
+                        .expect("create FIFO obstruction")
+                        .success()
+                );
+                fs::write(root.join("z-healthy.md"), b"healthy sibling\n").unwrap();
+                assert!(
+                    commit_paths(&repo, &config, "refuse FIFO fallback", &["a-blocked.md"])
+                        .is_err()
+                );
+
+                let rq = Arc::new(RepoQueue::default());
+                let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+                let sizes = Arc::new(Mutex::new(VecDeque::new()));
+                let pending = Arc::new(AtomicU64::new(0));
+                let submit = |path: &str| {
+                    CommitCoalescer::enqueue_to_repo(
+                        &rq,
+                        coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                        queue_cap,
+                    );
+                    pending.fetch_add(1, Ordering::Relaxed);
+                };
+                submit("a-blocked.md");
+                submit("z-healthy.md");
+                let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+                assert!(pass());
+                let retained = if queue_cap == 0 { 2 } else { 1 };
+                assert_eq!(pending.load(Ordering::Relaxed), retained);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), retained);
+                assert_eq!(
+                    rq.metrics.drained_total.load(Ordering::Relaxed),
+                    2 - retained
+                );
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                assert!(
+                    fs::symlink_metadata(&blocked)
+                        .unwrap()
+                        .file_type()
+                        .is_fifo()
+                );
+                {
+                    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                    for (path, expected) in [
+                        ("a-blocked.md", b"original artifact\n".as_slice()),
+                        ("z-healthy.md", b"healthy sibling\n".as_slice()),
+                    ] {
+                        let entry = tree.get_path(Path::new(path)).unwrap();
+                        assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+                    }
+                }
+
+                fs::write(root.join("later.md"), b"later healthy arrival\n").unwrap();
+                submit("later.md");
+                assert!(pass());
+                let retained = if queue_cap == 0 { 3 } else { 1 };
+                assert_eq!(pending.load(Ordering::Relaxed), retained);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), retained);
+                assert_eq!(
+                    rq.metrics.drained_total.load(Ordering::Relaxed),
+                    3 - retained
+                );
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let later = tree.get_path(Path::new("later.md")).unwrap();
+                assert_eq!(
+                    repo.find_blob(later.id()).unwrap().content(),
+                    b"later healthy arrival\n"
+                );
+
+                fs::rename(&blocked, tmp.path().join("preserved-fifo")).unwrap();
+                fs::write(&blocked, b"repaired artifact\n").unwrap();
+                assert!(!pass());
+                assert_eq!(pending.load(Ordering::Relaxed), 0);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                assert_eq!(stats.lock().unwrap().batched, 3);
+                assert_eq!(stats.lock().unwrap().retired_requests, 0);
+                assert!(rq.queue.lock().unwrap().is_empty());
+                assert!(rq.spill.lock().unwrap().inner.is_none());
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let repaired = tree.get_path(Path::new("a-blocked.md")).unwrap();
+                assert_eq!(
+                    repo.find_blob(repaired.id()).unwrap().content(),
+                    b"repaired artifact\n"
+                );
+            }
+        });
+        drop(finished);
+        watchdog.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_dirty_all_keeps_special_source_debt_until_repair() {
+        use std::os::unix::{fs::FileTypeExt as _, net::UnixListener};
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_dirty_all_keeps_special_source_debt_until_repair",
+        ) {
+            return;
+        }
+        let (finished, completion) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                completion.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("special-source overflow regression blocked for 30 seconds");
+                std::process::exit(124);
+            }
+        });
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        let sources = [
+            ("tracked-fifo", true, true),
+            ("untracked-fifo", false, true),
+            ("tracked-socket", true, false),
+            ("untracked-socket", false, false),
+        ];
+        fs::write(root.join("seed.md"), b"seed\n").unwrap();
+        for &(path, tracked, _) in &sources {
+            if tracked {
+                fs::write(root.join(path), b"original artifact\n").unwrap();
+            }
+        }
+        commit_paths(
+            &repo,
+            &config,
+            "seed tracked artifacts",
+            &["seed.md", "tracked-fifo", "tracked-socket"],
+        )
+        .unwrap();
+        let mut listeners = Vec::new();
+        for &(path, tracked, fifo) in &sources {
+            let full = root.join(path);
+            if tracked {
+                fs::rename(&full, tmp.path().join(format!("original-{path}"))).unwrap();
+            }
+            if fifo {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&full)
+                        .status()
+                        .expect("create FIFO obstruction")
+                        .success()
+                );
+            } else {
+                listeners.push(UnixListener::bind(&full).expect("bind socket obstruction"));
+            }
+        }
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(0));
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                0,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        };
+        for &(path, _, _) in &sources {
+            submit(path);
+        }
+        let healthy_count = COALESCER_SPILL_PATH_CAP + 1;
+        fs::create_dir(root.join("healthy")).unwrap();
+        for index in 0..healthy_count {
+            let path = format!("healthy/{index:05}.md");
+            fs::write(root.join(&path), format!("healthy {index}\n")).unwrap();
+            submit(&path);
+        }
+        let admitted = u64::try_from(healthy_count + sources.len()).unwrap();
+        {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert!(
+                retained.dirty_all,
+                "real admissions must overflow the path cap"
+            );
+            assert!(retained.paths.is_empty());
+        }
+        let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+        assert!(pass());
+        assert_eq!(pending.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert!(rq.spill.lock().unwrap().inner.as_ref().unwrap().dirty_all);
+        {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for index in [0, COALESCER_SPILL_PATH_CAP] {
+                let path = format!("healthy/{index:05}.md");
+                let entry = tree.get_path(Path::new(&path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("healthy {index}\n").as_bytes()
+                );
+            }
+            for &(path, tracked, fifo) in &sources {
+                let file_type = fs::symlink_metadata(root.join(path)).unwrap().file_type();
+                assert!(if fifo {
+                    file_type.is_fifo()
+                } else {
+                    file_type.is_socket()
+                });
+                if tracked {
+                    let entry = tree.get_path(Path::new(path)).unwrap();
+                    assert_eq!(
+                        repo.find_blob(entry.id()).unwrap().content(),
+                        b"original artifact\n"
+                    );
+                } else {
+                    assert!(tree.get_path(Path::new(path)).is_err());
+                }
+            }
+        }
+
+        let head_before_idle_retry = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let commits_before_idle_retry = stats.lock().unwrap().commits;
+        assert!(pass());
+        assert_eq!(
+            repo.head().unwrap().peel_to_commit().unwrap().id(),
+            head_before_idle_retry
+        );
+        assert_eq!(stats.lock().unwrap().commits, commits_before_idle_retry);
+        assert_eq!(pending.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+
+        fs::write(root.join("000-later.md"), b"later healthy arrival\n").unwrap();
+        submit("000-later.md");
+        assert!(pass());
+        assert_eq!(pending.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let later = tree.get_path(Path::new("000-later.md")).unwrap();
+        assert_eq!(
+            repo.find_blob(later.id()).unwrap().content(),
+            b"later healthy arrival\n"
+        );
+
+        drop(listeners);
+        for &(path, _, _) in &sources {
+            fs::rename(
+                root.join(path),
+                tmp.path().join(format!("preserved-{path}")),
+            )
+            .unwrap();
+            fs::write(root.join(path), format!("repaired {path}\n")).unwrap();
+        }
+        assert!(!pass());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            admitted + 1
+        );
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stats.lock().unwrap().batched,
+            healthy_count + sources.len() + 1
+        );
+        assert_eq!(stats.lock().unwrap().retired_requests, 0);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for &(path, _, _) in &sources {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("repaired {path}\n").as_bytes()
+            );
+        }
+        drop(finished);
+        watchdog.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_source_guards_preserve_modes_and_symlink_parents() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_source_guards_preserve_modes_and_symlink_parents",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", true)
+            .unwrap();
+        let executable = root.join("tool.sh");
+        fs::write(&executable, b"#!/bin/sh\necho original\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        coalescer_commit_with_retry(&root, &config, "new executable", &["tool.sh".to_string()])
+            .unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("tool.sh")).unwrap();
+        assert_eq!(entry.filemode(), 0o100755);
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"#!/bin/sh\necho original\n"
+        );
+
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", false)
+            .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&executable, b"#!/bin/sh\necho changed\n").unwrap();
+        coalescer_commit_with_retry(
+            &root,
+            &config,
+            "retain tracked mode",
+            &["tool.sh".to_string()],
+        )
+        .unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("tool.sh")).unwrap();
+        assert_eq!(entry.filemode(), 0o100755);
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"#!/bin/sh\necho changed\n"
+        );
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external_bytes = b"external child must not enter this repository\n";
+        fs::write(outside.join("child.md"), external_bytes).unwrap();
+        let external_blob = git2::Oid::hash_object_ext(
+            git2::ObjectType::Blob,
+            external_bytes,
+            repo.object_format(),
+        )
+        .unwrap();
+        assert!(!repo.odb().unwrap().exists(external_blob));
+        symlink("../outside", root.join("link")).unwrap();
+        symlink("missing-target", root.join("dangling")).unwrap();
+        coalescer_commit_with_retry(
+            &root,
+            &config,
+            "publish symlink sources",
+            &["link".to_string(), "dangling".to_string()],
+        )
+        .unwrap();
+        let before_child = repo.head().unwrap().peel_to_commit().unwrap().id();
+        coalescer_commit_with_retry(
+            &root,
+            &config,
+            "absent child beneath symlink",
+            &["link/child.md".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            repo.head().unwrap().peel_to_commit().unwrap().id(),
+            before_child
+        );
+        assert!(!repo.odb().unwrap().exists(external_blob));
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for (path, target) in [
+            ("link", b"../outside".as_slice()),
+            ("dangling", b"missing-target".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(entry.filemode(), 0o120000);
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), target);
+        }
+        assert!(tree.get_path(Path::new("link/child.md")).is_err());
+        assert_eq!(
+            tree.get_path(Path::new("tool.sh")).unwrap().filemode(),
+            0o100755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_tree_isolation_keeps_tracked_mode_when_filemode_is_untrusted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !isolated_coalescer_regression(
+            "tests::full_tree_isolation_keeps_tracked_mode_when_filemode_is_untrusted",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        let head_entry = |path: &str| {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            let content = repo.find_blob(entry.id()).unwrap().content().to_vec();
+            (entry.filemode(), content)
+        };
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", true)
+            .unwrap();
+        let executable = root.join("tool.sh");
+        fs::write(&executable, b"#!/bin/sh\necho original\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        commit_paths(&repo, &config, "seed executable", &["tool.sh"]).unwrap();
+        assert_eq!(
+            head_entry("tool.sh"),
+            (0o100_755, b"#!/bin/sh\necho original\n".to_vec())
+        );
+
+        // Overload publication re-stages every tracked entry from a private
+        // index. An untrusted file mode must not record the worktree's bit.
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", false)
+            .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&executable, b"#!/bin/sh\necho changed\n").unwrap();
+        fs::write(root.join("note.md"), b"untracked sibling\n").unwrap();
+        let outcome = commit_all_isolating(&repo, &config, "full snapshot").unwrap();
+        assert!(outcome.committed && outcome.complete && outcome.failures == 0);
+        assert_eq!(
+            head_entry("tool.sh"),
+            (0o100_755, b"#!/bin/sh\necho changed\n".to_vec())
+        );
+        assert_eq!(
+            head_entry("note.md"),
+            (0o100_644, b"untracked sibling\n".to_vec())
+        );
+
+        // A trusted file mode still publishes a real mode change.
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", true)
+            .unwrap();
+        fs::write(&executable, b"#!/bin/sh\necho trusted\n").unwrap();
+        let outcome = commit_all_isolating(&repo, &config, "trusted snapshot").unwrap();
+        assert!(outcome.committed && outcome.complete && outcome.failures == 0);
+        assert_eq!(
+            head_entry("tool.sh"),
+            (0o100_644, b"#!/bin/sh\necho trusted\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn coalescer_dirty_all_isolates_filter_failures_and_preserves_snapshot_rules() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_dirty_all_isolates_filter_failures_and_preserves_snapshot_rules",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        let recovery_dir = mcp_agent_mail_db::recovery_state::DIRECTORY;
+        let recovery_path = format!("{recovery_dir}/active.json");
+        fs::create_dir_all(root.join(recovery_dir)).unwrap();
+        fs::write(root.join(".gitignore"), "*.ignored\n.tmp-*\n").unwrap();
+        for (path, bytes) in [
+            ("m-tracked.md", "original tracked bytes\n"),
+            ("deleted.md", "tracked deletion\n"),
+            ("tracked.ignored", "original ignored bytes\n"),
+            (recovery_path.as_str(), "complete recovery baseline\n"),
+        ] {
+            fs::write(root.join(path), bytes).unwrap();
+        }
+        commit_paths(
+            &repo,
+            &config,
+            "seed tracked overflow artifacts",
+            &[
+                ".gitignore",
+                "m-tracked.md",
+                "deleted.md",
+                "tracked.ignored",
+                recovery_path.as_str(),
+            ],
+        )
+        .unwrap();
+
+        // A private whole-tree snapshot must not consume an operator's index.
+        fs::write(root.join("staged-only.md"), b"operator staged evidence\n").unwrap();
+        let mut shared_index = repo.index().unwrap();
+        shared_index
+            .read_tree(&repo.head().unwrap().peel_to_tree().unwrap())
+            .unwrap();
+        shared_index.add_path(Path::new("staged-only.md")).unwrap();
+        shared_index.write().unwrap();
+        fs::rename(
+            root.join("staged-only.md"),
+            tmp.path().join("preserved-staged-only.md"),
+        )
+        .unwrap();
+        let index_before = fs::read(repo.path().join("index")).unwrap();
+        {
+            let mut git_config = repo.config().unwrap();
+            git_config.set_str("core.autocrlf", "input").unwrap();
+            git_config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let poison = b"refused conversion\r\n";
+        fs::write(root.join("m-tracked.md"), poison).unwrap();
+        fs::write(root.join("n-untracked.md"), poison).unwrap();
+        fs::rename(
+            root.join("deleted.md"),
+            tmp.path().join("preserved-deletion.md"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tracked.ignored"),
+            b"updated tracked ignored bytes\n",
+        )
+        .unwrap();
+        for path in [
+            "untracked.ignored".to_string(),
+            ".tmp-unpublished".to_string(),
+            recovery_path.clone(),
+            format!("{recovery_dir}/unpublished.json"),
+        ] {
+            fs::write(root.join(path), poison).unwrap();
+        }
+
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(0));
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                0,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        };
+        for path in [
+            "m-tracked.md",
+            "n-untracked.md",
+            "deleted.md",
+            "tracked.ignored",
+        ] {
+            submit(path);
+        }
+        fs::create_dir(root.join("healthy")).unwrap();
+        let healthy_count = COALESCER_SPILL_PATH_CAP + 2;
+        for index in 0..healthy_count {
+            let path = format!("healthy/{index:05}.md");
+            fs::write(root.join(&path), format!("healthy {index}\n")).unwrap();
+            submit(&path);
+        }
+        for path in ["000-before.md", "zzz-after.md"] {
+            fs::write(root.join(path), format!("published {path}\n")).unwrap();
+            submit(path);
+        }
+        let admitted = pending.load(Ordering::Relaxed);
+        let oldest = {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert!(
+                retained.dirty_all,
+                "real producer admission must cross the path cap"
+            );
+            assert!(retained.paths.is_empty());
+            retained.earliest_enqueued_at
+        };
+        let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+        assert!(pass());
+        {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for (path, expected) in [
+                ("000-before.md", "published 000-before.md\n"),
+                ("zzz-after.md", "published zzz-after.md\n"),
+                ("tracked.ignored", "updated tracked ignored bytes\n"),
+                ("m-tracked.md", "original tracked bytes\n"),
+                (recovery_path.as_str(), "complete recovery baseline\n"),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    expected.as_bytes()
+                );
+            }
+            for index in [0, healthy_count - 1] {
+                let entry = tree
+                    .get_path(Path::new(&format!("healthy/{index:05}.md")))
+                    .unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("healthy {index}\n").as_bytes()
+                );
+            }
+            for path in [
+                "deleted.md".to_string(),
+                "n-untracked.md".to_string(),
+                "untracked.ignored".to_string(),
+                ".tmp-unpublished".to_string(),
+                "staged-only.md".to_string(),
+                format!("{recovery_dir}/unpublished.json"),
+            ] {
+                assert!(
+                    tree.get_path(Path::new(&path)).is_err(),
+                    "unexpected published {path}"
+                );
+            }
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), index_before);
+        {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert!(
+                !retained.dirty_all,
+                "two isolated blockers fit the bounded path set"
+            );
+            assert_eq!(retained.earliest_enqueued_at, oldest);
+            assert_eq!(
+                retained.paths,
+                BTreeSet::from(["m-tracked.md".to_string(), "n-untracked.md".to_string()])
+            );
+        }
+
+        // New arrivals while old spill work is owned must survive restoration,
+        // including a name before the scan prefix and a just-published rewrite.
+        let owned = coalescer_drain_repo_spill(&rq, &root).unwrap();
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        fs::write(root.join("000-arrived.md"), b"new early arrival\n").unwrap();
+        fs::write(root.join("healthy/00000.md"), b"new bytes after snapshot\n").unwrap();
+        submit("000-arrived.md");
+        submit("healthy/00000.md");
+        coalescer_restore_spilled_work(&rq, owned);
+        rq.set_inflight_oldest(None);
+        assert!(pass());
+        let total = admitted + 2;
+        assert_eq!(pending.load(Ordering::Relaxed), total);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), total);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for (path, expected) in [
+                ("000-arrived.md", "new early arrival\n"),
+                ("healthy/00000.md", "new bytes after snapshot\n"),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    expected.as_bytes()
+                );
+            }
+        }
+        for path in ["m-tracked.md", "n-untracked.md"] {
+            assert_eq!(fs::read(root.join(path)).unwrap(), poison);
+            fs::write(root.join(path), format!("repaired {path}\n")).unwrap();
+        }
+        for _ in 0..4 {
+            if pending.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            assert!(!pass());
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), total);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stats.lock().unwrap().batched,
+            usize::try_from(total).unwrap()
+        );
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), index_before);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for index in 0..healthy_count {
+            let path = format!("healthy/{index:05}.md");
+            let entry = tree.get_path(Path::new(&path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(root.join(path)).unwrap()
+            );
+        }
+        for path in ["m-tracked.md", "n-untracked.md", "000-arrived.md"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(root.join(path)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_dirty_all_retains_debt_when_blockers_exceed_path_cap() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_dirty_all_retains_debt_when_blockers_exceed_path_cap",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(0));
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                0,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        };
+        let blocker_count = COALESCER_SPILL_PATH_CAP + 1;
+        fs::create_dir(tmp.path().join("blocked")).unwrap();
+        for index in 0..blocker_count {
+            let path = format!("blocked/{index:05}.md");
+            fs::write(tmp.path().join(&path), b"refused\r\n").unwrap();
+            submit(&path);
+        }
+        for path in ["000-healthy.md", "zzz-healthy.md"] {
+            fs::write(tmp.path().join(path), format!("published {path}\n")).unwrap();
+            submit(path);
+        }
+        let pass = || coalescer_test_process_pass(tmp.path(), &rq, &stats, &sizes, &pending);
+        assert!(pass());
+        let admitted = u64::try_from(blocker_count + 2).unwrap();
+        assert_eq!(pending.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert!(
+                retained.dirty_all,
+                "an incomplete blocker set cannot finish aggregate debt"
+            );
+            assert!(retained.paths.len() <= COALESCER_SPILL_PATH_CAP);
+            assert!(
+                retained.retry_groups.as_ref().is_none_or(|groups| {
+                    groups.iter().map(Vec::len).sum::<usize>() <= COALESCER_SPILL_PATH_CAP
+                }),
+                "retaining too many failed paths must not bypass the spill memory bound"
+            );
+        }
+        {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in ["000-healthy.md", "zzz-healthy.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("published {path}\n").as_bytes()
+                );
+            }
+            assert!(tree.get_path(Path::new("blocked")).is_err());
+        }
+
+        // Later arrivals must still publish with more blockers than either the
+        // spill path cap or one partition-retry turn can hold.
+        fs::write(tmp.path().join("000-later.md"), b"later healthy arrival\n").unwrap();
+        submit("000-later.md");
+        assert!(pass());
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("000-later.md")).unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"later healthy arrival\n"
+        );
+        assert_eq!(pending.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        let head_before_idle_retry = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let commits_before_idle_retry = stats.lock().unwrap().commits;
+        let repo_commits_before_idle_retry = rq.metrics.commits_total.load(Ordering::Relaxed);
+        assert!(pass());
+        assert_eq!(
+            repo.head().unwrap().peel_to_commit().unwrap().id(),
+            head_before_idle_retry,
+            "an unchanged partial snapshot cannot manufacture retry progress"
+        );
+        assert_eq!(stats.lock().unwrap().commits, commits_before_idle_retry);
+        assert_eq!(
+            rq.metrics.commits_total.load(Ordering::Relaxed),
+            repo_commits_before_idle_retry
+        );
+        assert_eq!(pending.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        for index in 0..blocker_count {
+            fs::write(
+                tmp.path().join(format!("blocked/{index:05}.md")),
+                format!("recovered {index}\n"),
+            )
+            .unwrap();
+        }
+        assert!(!pass());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            admitted + 1
+        );
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().batched, blocker_count + 3);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for index in 0..blocker_count {
+            let entry = tree
+                .get_path(Path::new(&format!("blocked/{index:05}.md")))
+                .unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("recovered {index}\n").as_bytes()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_dirty_all_preserves_executable_modes_after_filter_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_dirty_all_preserves_executable_modes_after_filter_failure",
+        ) {
+            return;
+        }
+        for case in [
+            "tracked_executable",
+            "tracked_mode_change",
+            "untracked_executable",
+        ] {
+            let tmp = tempfile::tempdir().expect("temp dir");
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).expect("init repo");
+            repo.set_head("refs/heads/main").expect("main branch");
+            let config = test_config(&root);
+            let mut git_config = repo.config().expect("git config");
+            git_config.set_bool("core.filemode", true).unwrap();
+            git_config.set_str("core.autocrlf", "input").unwrap();
+            git_config.set_bool("core.safecrlf", true).unwrap();
+
+            fs::write(root.join("seed.md"), b"seed\n").unwrap();
+            let tracked = case != "untracked_executable";
+            let originally_executable = case == "tracked_executable";
+            let script = root.join("mode.sh");
+            if tracked {
+                fs::write(&script, b"#!/bin/sh\necho original\n").unwrap();
+                fs::set_permissions(
+                    &script,
+                    fs::Permissions::from_mode(if originally_executable { 0o755 } else { 0o644 }),
+                )
+                .unwrap();
+                commit_paths(&repo, &config, "seed tracked mode", &["seed.md", "mode.sh"])
+                    .expect("seed tracked script");
+            } else {
+                commit_paths(&repo, &config, "seed", &["seed.md"]).expect("seed repo");
+            }
+
+            fs::write(&script, b"#!/bin/sh\necho refused\r\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(root.join("healthy.md"), b"healthy sibling\n").unwrap();
+            assert!(commit_all(&repo, &config, "refused full snapshot").is_err());
+            let partial = commit_all_isolating(&repo, &config, "isolated snapshot")
+                .expect("publish healthy sibling");
+            assert!(partial.committed, "{case}");
+            assert!(partial.failures > 0, "{case}");
+            assert!(
+                !partial.complete,
+                "{case}: executable repair must retain full-tree debt"
+            );
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let healthy = tree.get_path(Path::new("healthy.md")).unwrap();
+            assert_eq!(
+                repo.find_blob(healthy.id()).unwrap().content(),
+                b"healthy sibling\n",
+                "{case}"
+            );
+            if tracked {
+                let entry = tree.get_path(Path::new("mode.sh")).unwrap();
+                assert_eq!(
+                    entry.filemode(),
+                    if originally_executable {
+                        0o100755
+                    } else {
+                        0o100644
+                    },
+                    "{case}"
+                );
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    b"#!/bin/sh\necho original\n",
+                    "{case}"
+                );
+            } else {
+                assert!(tree.get_path(Path::new("mode.sh")).is_err());
+            }
+
+            fs::write(&script, b"#!/bin/sh\necho repaired\n").unwrap();
+            commit_all(&repo, &config, "repair executable").expect("full snapshot recovers");
+            let repaired_tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = repaired_tree.get_path(Path::new("mode.sh")).unwrap();
+            assert_eq!(entry.filemode(), 0o100755, "{case}");
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                b"#!/bin/sh\necho repaired\n",
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_dirty_all_preserves_special_files_without_staging_them() {
+        use std::os::unix::{fs::FileTypeExt as _, net::UnixListener};
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_dirty_all_preserves_special_files_without_staging_them",
+        ) {
+            return;
+        }
+        for tracked in [false, true] {
+            let tmp = tempfile::tempdir().expect("temp dir");
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).expect("init repo");
+            repo.set_head("refs/heads/main").expect("main branch");
+            let config = test_config(&root);
+            fs::write(root.join("seed.md"), b"seed\n").unwrap();
+            let socket_path = root.join("socket-artifact");
+            if tracked {
+                fs::write(&socket_path, b"original artifact\n").unwrap();
+                commit_paths(
+                    &repo,
+                    &config,
+                    "seed tracked artifact",
+                    &["seed.md", "socket-artifact"],
+                )
+                .expect("seed tracked artifact");
+                fs::rename(&socket_path, tmp.path().join("original-artifact")).unwrap();
+            } else {
+                commit_paths(&repo, &config, "seed", &["seed.md"]).expect("seed repo");
+            }
+            let listener = UnixListener::bind(&socket_path).expect("bind socket obstruction");
+            fs::write(root.join("healthy.md"), b"healthy sibling\n").unwrap();
+
+            let partial = commit_all_isolating(&repo, &config, "isolate socket")
+                .expect("publish healthy sibling around socket");
+            assert!(partial.committed, "tracked={tracked}");
+            assert!(!partial.complete, "tracked={tracked}");
+            assert!(partial.failures > 0, "tracked={tracked}");
+            assert!(
+                fs::symlink_metadata(&socket_path)
+                    .unwrap()
+                    .file_type()
+                    .is_socket()
+            );
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let healthy = tree.get_path(Path::new("healthy.md")).unwrap();
+            assert_eq!(
+                repo.find_blob(healthy.id()).unwrap().content(),
+                b"healthy sibling\n"
+            );
+            if tracked {
+                let entry = tree.get_path(Path::new("socket-artifact")).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    b"original artifact\n"
+                );
+            } else {
+                assert!(tree.get_path(Path::new("socket-artifact")).is_err());
+            }
+
+            drop(listener);
+            fs::rename(&socket_path, tmp.path().join("repaired-away.socket")).unwrap();
+            fs::write(&socket_path, b"repaired regular artifact\n").unwrap();
+            let repaired = commit_all_isolating(&repo, &config, "repair socket obstruction")
+                .expect("full snapshot recovers");
+            assert!(repaired.committed, "tracked={tracked}");
+            assert!(repaired.complete, "tracked={tracked}");
+            assert_eq!(repaired.failures, 0, "tracked={tracked}");
+            assert!(repaired.failed_paths.is_empty());
+            let repaired_tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = repaired_tree
+                .get_path(Path::new("socket-artifact"))
+                .unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                b"repaired regular artifact\n"
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_spill_repo_outage_retains_all_debt_and_stops_partition_fanout() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spill_repo_outage_retains_all_debt_and_stops_partition_fanout",
+        ) {
+            return;
+        }
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        for mode in ["aggregate", "partitioned", "dirty-all"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).unwrap();
+            repo.set_head("refs/heads/main").unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(2));
+            for path in ["first.md", "second.md"] {
+                fs::write(root.join(path), format!("retained {path}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                    0,
+                );
+            }
+            {
+                let mut spill = rq.spill.lock().unwrap();
+                let retained = spill.inner.as_mut().unwrap();
+                if mode == "partitioned" {
+                    retained.retry_groups = Some(
+                        retained
+                            .paths
+                            .iter()
+                            .map(|path| vec![path.clone()])
+                            .collect(),
+                    );
+                } else if mode == "dirty-all" {
+                    retained.dirty_all = true;
+                    retained.paths.clear();
+                }
+            }
+            drop(repo);
+            let preserved = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved).unwrap();
+            let before = metrics.commit_attempts_total.load();
+            assert!(coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(
+                metrics.commit_attempts_total.load() - before,
+                1,
+                "a repository outage must not trigger one long retry per partition"
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 2);
+            assert_eq!(stats.lock().unwrap().commits, 0);
+            assert_eq!(stats.lock().unwrap().batched, 0);
+            assert_eq!(stats.lock().unwrap().errors, 1);
+            {
+                let spill = rq.spill.lock().unwrap();
+                let retained = spill.inner.as_ref().unwrap();
+                assert_eq!(retained.pending_requests, 2);
+                assert_eq!(retained.dirty_all, mode == "dirty-all");
+                assert_eq!(retained.retry_groups.is_some(), mode == "partitioned");
+                if mode != "dirty-all" {
+                    assert_eq!(retained.paths.len(), 2);
+                }
+            }
+
+            fs::rename(&preserved, root.join(".git")).unwrap();
+            assert!(!coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.lock().unwrap().batched, 2);
+            assert!(rq.spill.lock().unwrap().inner.is_none());
+            let recovered = Repository::open(&root).unwrap();
+            let tree = recovered.head().unwrap().peel_to_tree().unwrap();
+            for path in ["first.md", "second.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    recovered.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
         }
     }
 
@@ -34278,36 +44800,33 @@ mod tests {
 
             let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &batch_sizes);
 
-            assert_eq!(outcome.committed_requests, 4);
-            assert_eq!(outcome.committed_commits, 2);
-            assert_eq!(outcome.failed_requests.len(), 2);
-            for (failed, original) in outcome.failed_requests.iter().zip(&requests[2..4]) {
-                assert_eq!(failed.message, original.message);
-                assert_eq!(failed.rel_paths, original.rel_paths);
-                assert_eq!(failed.enqueued_at, original.enqueued_at);
-                assert_eq!(failed.enqueued_wall, original.enqueued_wall);
-            }
+            assert_eq!(outcome.committed_requests, 5);
+            assert_eq!(outcome.committed_commits, 3);
+            assert_eq!(outcome.failed_requests.len(), 1);
+            let failed = &outcome.failed_requests[0];
+            let original = &requests[2];
+            assert_eq!(failed.message, original.message);
+            assert_eq!(failed.rel_paths, original.rel_paths);
+            assert_eq!(failed.enqueued_at, original.enqueued_at);
+            assert_eq!(failed.enqueued_wall, original.enqueued_wall);
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
-            for path in ["shared.md", "a.md", "b.md", "d.md", "e.md"] {
+            for path in ["shared.md", "a.md", "b.md", "c.md", "d.md", "e.md"] {
                 assert!(tree.get_path(Path::new(path)).is_ok());
             }
-            assert!(tree.get_path(Path::new("c.md")).is_err());
             let rq = RepoQueue::default();
             coalescer_requeue_requests(&rq, outcome.failed_requests);
-            assert_eq!(rq.depth.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
             let queue = rq.queue.lock().unwrap();
             assert_eq!(queue[0].message, requests[2].message);
-            assert_eq!(queue[1].message, requests[3].message);
             assert_eq!(queue[0].enqueued_at, requests[2].enqueued_at);
-            assert_eq!(queue[1].enqueued_at, requests[3].enqueued_at);
             let stats = stats.lock().unwrap();
-            assert_eq!(stats.commits, 2);
-            assert_eq!(stats.batched, 4);
+            assert_eq!(stats.commits, 3);
+            assert_eq!(stats.batched, 5);
             assert_eq!(
-                stats.errors, 1,
-                "one failed Git group, two retained requests"
+                stats.errors, 2,
+                "the failed group and failed singleton retain only the invalid request"
             );
-            assert_eq!(stats.batch_size_histogram, BTreeMap::from([(2, 2)]));
+            assert_eq!(stats.batch_size_histogram, BTreeMap::from([(1, 1), (2, 2)]));
         });
     }
 
@@ -34377,6 +44896,228 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_spilled_paths_commit_while_new_requests_keep_arriving() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spilled_paths_commit_while_new_requests_keep_arriving",
+        ) {
+            return;
+        }
+        assert_eq!(configured_coalescer_batch_size(), 1);
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        fs::write(
+            tmp.path().join("unrelated.txt"),
+            b"preserve unrelated work\n",
+        )
+        .unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(0));
+        let repos = Arc::new(Mutex::new(HashMap::from([(
+            tmp.path().to_path_buf(),
+            Arc::clone(&rq),
+        )])));
+        let work_cv = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let enqueue = |id: usize, cap| {
+            let path = format!("mail-{id}.md");
+            fs::write(tmp.path().join(&path), format!("accepted message {id}\n")).unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(format!("mail {id}"), vec![path]),
+                cap,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        };
+        // Control admission and worker turns, but use the production queue,
+        // spill, commit paths and real Git objects throughout.
+        let run_pass = || {
+            assert!(!rq.processing.swap(true, Ordering::Acquire));
+            assert!(!self_process_repo(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending,
+                1,
+                &repos,
+                &work_cv,
+            ));
+        };
+
+        // Fill the bounded queue and overflow one older request. Two real
+        // commits free queue slots before continuous new arrivals begin.
+        for id in 0..=4 {
+            enqueue(id, 4);
+        }
+        run_pass();
+        run_pass();
+        let mut committed_while_arriving = Vec::new();
+        for id in 5..=8 {
+            enqueue(id, 4);
+            run_pass();
+            committed_while_arriving.push(
+                repo.head()
+                    .unwrap()
+                    .peel_to_tree()
+                    .unwrap()
+                    .get_path(Path::new("mail-4.md"))
+                    .is_ok(),
+            );
+        }
+
+        // Finish every accepted request even on the old admission policy,
+        // then assert the earlier Git observations, not merely eventual drain.
+        for _ in 0..16 {
+            if pending.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            run_pass();
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+
+        // A zero-capacity queue still admits overflow. After it drains, an
+        // ordinary queue slot is reusable; spill mode is not permanent.
+        enqueue(9, 0);
+        assert!(rq.queue.lock().unwrap().is_empty());
+        assert_eq!(
+            rq.spill
+                .lock()
+                .unwrap()
+                .inner
+                .as_ref()
+                .unwrap()
+                .pending_requests,
+            1
+        );
+        run_pass();
+        enqueue(10, 1);
+        assert_eq!(rq.queue.lock().unwrap().len(), 1);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        run_pass();
+
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for id in 0..=10 {
+            let entry = tree.get_path(Path::new(&format!("mail-{id}.md"))).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("accepted message {id}\n").as_bytes()
+            );
+        }
+        assert!(tree.get_path(Path::new("unrelated.txt")).is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("unrelated.txt")).unwrap(),
+            b"preserve unrelated work\n"
+        );
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 11);
+        assert_eq!(stats.lock().unwrap().batched, 11);
+        assert_eq!(stats.lock().unwrap().errors, 0);
+        assert_eq!(
+            committed_while_arriving,
+            [false, true, true, true],
+            "older overflow must enter Git as soon as its original queue drains"
+        );
+    }
+
+    #[test]
+    fn coalescer_restored_spill_preserves_new_author_after_real_author_failure() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_restored_spill_preserves_new_author_after_real_author_failure",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        fs::write(root.join("older.md"), b"older accepted bytes\n").unwrap();
+        let mut older =
+            coalescer_group_test_request("older author".to_string(), vec!["older.md".to_string()]);
+        older.git_author_name = "Invalid\0Author".to_string();
+        older.git_author_email = "old@example.com".to_string();
+        let oldest = older.enqueued_at;
+        CommitCoalescer::enqueue_to_repo(&rq, older, 0);
+
+        // First restore into a vacant spill. Then repeat the real failure
+        // while corrected-author work arrives after the old spill is claimed.
+        for admit_correction in [false, true] {
+            assert!(!rq.processing.swap(true, Ordering::AcqRel));
+            let owned = coalescer_drain_repo_spill(&rq, root).unwrap();
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.spill.lock().unwrap().inner.is_none());
+            assert!(Signature::now(&owned.git_author_name, &owned.git_author_email).is_err());
+            if admit_correction {
+                fs::write(root.join("newer.md"), b"newer accepted bytes\n").unwrap();
+                let mut newer = coalescer_group_test_request(
+                    "corrected author".to_string(),
+                    vec!["newer.md".to_string()],
+                );
+                newer.git_author_name = "Corrected Author".to_string();
+                newer.git_author_email = "corrected@example.com".to_string();
+                pending.fetch_add(1, Ordering::Relaxed);
+                CommitCoalescer::enqueue_to_repo(&rq, newer, 0);
+            }
+            let outcome = coalescer_commit_spilled_work(&owned, &stats, &sizes);
+            assert_eq!(outcome.committed_requests, 0);
+            assert_eq!(outcome.committed_commits, 0);
+            assert_eq!(outcome.failed_attempts, 1);
+            coalescer_restore_spilled_work(&rq, outcome.failed_work.unwrap());
+            rq.set_inflight_oldest(None);
+            rq.processing.store(false, Ordering::Release);
+            assert!(
+                repo.head().is_err(),
+                "invalid authors must not publish a commit"
+            );
+
+            let (name, email, count) = if admit_correction {
+                ("Corrected Author", "corrected@example.com", 2)
+            } else {
+                ("Invalid\0Author", "old@example.com", 1)
+            };
+            let spill = rq.spill.lock().unwrap();
+            let restored = spill.inner.as_ref().unwrap();
+            assert_eq!(restored.git_author_name, name);
+            assert_eq!(restored.git_author_email, email);
+            assert_eq!(restored.pending_requests, count);
+            assert_eq!(restored.earliest_enqueued_at, oldest);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), count);
+            assert_eq!(pending.load(Ordering::Relaxed), count);
+        }
+        assert!(!coalescer_test_process_pass(
+            root, &rq, &stats, &sizes, &pending
+        ));
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(commit.author().name(), Ok("Corrected Author"));
+        assert_eq!(commit.author().email(), Ok("corrected@example.com"));
+        let tree = commit.tree().unwrap();
+        for (path, bytes) in [
+            ("older.md", b"older accepted bytes\n".as_slice()),
+            ("newer.md", b"newer accepted bytes\n".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert!(rq.queue.lock().unwrap().is_empty());
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2);
+        assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let snapshot = stats.lock().unwrap();
+        assert_eq!(snapshot.errors, 2);
+        assert_eq!(snapshot.commits, 1);
+        assert_eq!(snapshot.batched, 2);
+        assert_eq!(snapshot.retired_requests, 0);
+    }
+
+    #[test]
     fn coalescer_restore_spilled_work_restores_depth_and_paths() {
         let rq = RepoQueue::default();
         let work = CoalescerSpilledWork {
@@ -34387,6 +45128,7 @@ mod tests {
             latest_enqueued_wall: Utc::now(),
             dirty_all: false,
             paths: vec!["a.txt".to_string(), "b.txt".to_string()],
+            retry_groups: None,
             git_author_name: "Spill".to_string(),
             git_author_email: "spill@example.com".to_string(),
             message_first_lines: vec!["first".to_string()],
@@ -34417,6 +45159,7 @@ mod tests {
                 git_author_email: "spill@example.com".to_string(),
                 message: "first".to_string(),
                 rel_paths: vec!["a.txt".to_string()],
+                retry: CoalescerRequestRetry::default(),
             },
         );
         CommitCoalescer::spill_to_repo(
@@ -34428,6 +45171,7 @@ mod tests {
                 git_author_email: "spill@example.com".to_string(),
                 message: "second".to_string(),
                 rel_paths: vec!["b.txt".to_string()],
+                retry: CoalescerRequestRetry::default(),
             },
         );
 
@@ -34457,6 +45201,7 @@ mod tests {
             git_author_email: "panic@example.com".to_string(),
             message: message.to_string(),
             rel_paths: vec![path.to_string()],
+            retry: CoalescerRequestRetry::default(),
         };
         let mut pending_batch = vec![mk_req("third", "c.txt"), mk_req("fourth", "d.txt")];
         let mut inflight_batch = Some(vec![mk_req("first", "a.txt"), mk_req("second", "b.txt")]);
@@ -34468,6 +45213,7 @@ mod tests {
             latest_enqueued_wall: Utc::now(),
             dirty_all: false,
             paths: vec!["spill-a.txt".to_string(), "spill-b.txt".to_string()],
+            retry_groups: None,
             git_author_name: "Spill".to_string(),
             git_author_email: "spill@example.com".to_string(),
             message_first_lines: vec!["spill".to_string()],
@@ -34739,11 +45485,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_plain_files_and_known_deletions_skip_the_index() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let blob = repo.blob(b"content").unwrap();
+        let folder = {
+            let mut entries = repo.treebuilder(None).unwrap();
+            entries.insert("plain", blob, 0o100_644).unwrap();
+            entries.insert("script", blob, 0o100_755).unwrap();
+            entries.insert("link", blob, 0o120_000).unwrap();
+            entries.write().unwrap()
+        };
+        let base = {
+            let mut entries = repo.treebuilder(None).unwrap();
+            entries.insert("top", blob, 0o100_644).unwrap();
+            entries.insert("folder", folder, 0o040_000).unwrap();
+            repo.find_tree(entries.write().unwrap()).unwrap()
+        };
+
+        let write = Some(blob);
+        for (path, update, expected) in [
+            ("top", write, false),
+            ("top", None, false),
+            ("new", write, false),
+            ("missing", None, true),
+            ("folder", write, true),
+            ("folder/plain", write, false),
+            ("folder/plain", None, false),
+            ("folder/new", write, false),
+            ("folder/missing", None, true),
+            ("folder/script", write, true),
+            ("folder/script", None, false),
+            ("folder/link", write, true),
+            ("elsewhere/new", write, false),
+            ("elsewhere/missing", None, true),
+            // The parent is a file, not a folder.
+            ("top/below", write, false),
+            ("top/below", None, true),
+        ] {
+            // The plain update comes first, so an answer for one path of a
+            // folder must not stand for the others.
+            let updates = [
+                ("folder/plain".to_owned(), write),
+                (path.to_owned(), update),
+            ];
+            assert_eq!(
+                updates_need_index(&repo, &base, &updates).unwrap(),
+                expected,
+                "{path} {update:?}"
+            );
+        }
+    }
+
     /// The tree the shared `.git/index` currently describes.
     fn shared_index_tree(repo: &Repository) -> git2::Oid {
         let mut index =
             git2::Index::open_ext(&repo.path().join("index"), repo.object_format()).unwrap();
         index.write_tree_to(repo).unwrap()
+    }
+
+    #[test]
+    fn archive_replay_catches_up_the_index_after_a_lost_wakeup() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "index-replay").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        sync_archive_index_to_head(repo.path()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let parent_tree = parent.tree().unwrap();
+
+        let artifact = archive.root.join("replayed.txt");
+        fs::write(&artifact, "durable archive bytes").unwrap();
+        let relative = rel_path_cached(&archive.canonical_repo_root, &artifact).unwrap();
+        let blob = repo.blob_path(&artifact).unwrap();
+        let tree_oid =
+            build_tree_with_updates(&repo, Some(&parent_tree), &[(relative.clone(), Some(blob))])
+                .unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let sig = Signature::now(&config.git_author_name, &config.git_author_email).unwrap();
+
+        // Model the durable state after the Git ref advanced and the process
+        // stopped before notifying the in-memory index sync worker.
+        let tip = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "publish archive bytes",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        assert_ne!(tree_oid, parent_tree.id());
+        assert_eq!(shared_index_tree(&repo), parent_tree.id());
+
+        commit_paths_with_retry(
+            &archive.repo_root,
+            &config,
+            "replay archive bytes",
+            &[&relative],
+        )
+        .unwrap();
+        assert_eq!(resolve_head_commit_oid(&repo).unwrap(), Some(tip));
+        assert_eq!(shared_index_tree(&repo), tree_oid);
     }
 
     /// For the rest of a test, commits leave `.git/index` to the background
@@ -34763,13 +45608,20 @@ mod tests {
         }
     }
 
+    /// Give the worker `timeout`, and before that the rest it owes: thirty
+    /// times its last attempt, which is long on a slow disk.
     fn wait_for_archive_index_sync_state(
         ready: impl Fn(&ArchiveIndexSyncState) -> bool,
         timeout: Duration,
     ) -> std::sync::MutexGuard<'static, ArchiveIndexSyncState> {
         let (state_lock, wake) = &*ARCHIVE_INDEX_SYNC;
         let mut state = state_lock.lock().unwrap();
-        let deadline = Instant::now() + timeout;
+        let now = Instant::now();
+        let rested = state
+            .next_due
+            .values()
+            .fold(now, |latest, due| latest.max(*due));
+        let deadline = rested + timeout;
         while !ready(&state) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -34821,7 +45673,7 @@ mod tests {
 
         let state = wait_for_archive_index_sync_state(
             |state| state.warned.contains(&git_dir) && !state.in_flight,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
         let observed_failure = state.warned.contains(&git_dir) && !state.in_flight;
         let retained_lag = state.pending.get(&git_dir).copied();
@@ -34946,7 +45798,7 @@ mod tests {
 
         let state = wait_for_archive_index_sync_state(
             |state| state.warned.contains(&git_dir) && !state.in_flight,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
         let retained_lag = state.pending.get(&git_dir).copied();
         let warned_after_panic = state.warned.contains(&git_dir);
@@ -34989,7 +45841,7 @@ mod tests {
         .unwrap();
         let state = wait_for_archive_index_sync_state(
             |state| state.warned.contains(&git_dir) && !state.in_flight,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
         let pending_at_shutdown = state.pending.contains_key(&git_dir);
         let warned_at_shutdown = state.warned.contains(&git_dir);
@@ -35075,11 +45927,13 @@ mod tests {
         assert_eq!(shared_index_tree(&repo), head_tree());
 
         // Without the record (an upgrade or a lost record) an index equal to
-        // a recent ancestor of HEAD is still a sync that fell behind.
+        // an ancestor of HEAD is still a sync that fell behind, however far.
         let moved = tmp.path().join("moved-record");
         fs::rename(&record, &moved).unwrap();
         commit("e.txt");
-        commit("f.txt");
+        for n in 0..70 {
+            commit(&format!("f{n}.txt"));
+        }
         sync_archive_index_to_head(&git_dir).unwrap();
         assert_eq!(shared_index_tree(&repo), head_tree());
 
@@ -35763,6 +46617,146 @@ mod tests {
             .expect("non-git storage root must yield a null generation, not a hard error");
         assert!(gen_plain.head.is_none());
         assert_eq!(gen_plain.index, ArchiveReadIndexStamp::default());
+    }
+
+    fn assert_unreadable_archive_tree_preserves_history(
+        damaged_subtree: Option<&str>,
+        coalesced: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let historical = [
+            ("messages/2026/12/older.md", "older message"),
+            ("messages/2026/12/sibling.md", "sibling message"),
+            ("agents/BlueLake/profile.json", "historical identity"),
+        ];
+        for (path, body) in historical {
+            let path = tmp.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let (original_head, damaged_tree, historical_blobs, index_before) = {
+            let repo = Repository::init(tmp.path()).unwrap();
+            let updates: Vec<_> = historical
+                .iter()
+                .map(|&(path, body)| (path, Some(body)))
+                .collect();
+            let head = recent_history_fixture_commit(&repo, &[], &updates, 1_000, "history");
+            recent_history_fixture_head(&repo, head);
+            let tree = repo.find_commit(head).unwrap().tree().unwrap();
+            let damaged_tree = damaged_subtree.map_or_else(
+                || tree.id(),
+                |path| tree.get_path(Path::new(path)).unwrap().id(),
+            );
+            let historical_blobs: Vec<_> = historical
+                .iter()
+                .map(|&(path, _)| (path, tree.get_path(Path::new(path)).unwrap().id()))
+                .collect();
+
+            // Staged-only evidence must also survive the failed publication,
+            // including its index-based fallback. It belongs to another writer.
+            fs::write(tmp.path().join("staged-only.txt"), "unpublished evidence").unwrap();
+            let mut index = repo.index().unwrap();
+            index.read_tree(&tree).unwrap();
+            index.add_path(Path::new("staged-only.txt")).unwrap();
+            index.write().unwrap();
+            (
+                head,
+                damaged_tree,
+                historical_blobs,
+                fs::read(repo.path().join("index")).unwrap(),
+            )
+        };
+
+        // Preserve the real loose object so the same repository can recover.
+        // Every repository handle above is closed before making it unreadable;
+        // libgit2 must not satisfy the fault from an earlier object cache.
+        let object_name = damaged_tree.to_string();
+        let object_path = tmp
+            .path()
+            .join(".git/objects")
+            .join(&object_name[..2])
+            .join(&object_name[2..]);
+        let object_bytes = fs::read(&object_path).unwrap();
+        let quarantine = tmp.path().join("quarantined-tree-object");
+        fs::rename(&object_path, &quarantine).unwrap();
+        {
+            let repo = Repository::open(tmp.path()).unwrap();
+            assert!(repo.find_tree(damaged_tree).is_err());
+            assert!(
+                !head_target_object_is_unloadable(&repo),
+                "a readable parent commit must not authorize broken-HEAD recovery"
+            );
+        }
+
+        let new_path = "messages/2026/12/new.md";
+        fs::write(tmp.path().join(new_path), "newly accepted message").unwrap();
+        let publish = || {
+            if coalesced {
+                coalescer_commit_with_retry(
+                    tmp.path(),
+                    &config,
+                    "publish new message",
+                    &[new_path.to_string()],
+                )
+            } else {
+                commit_paths_with_retry(tmp.path(), &config, "publish new message", &[new_path])
+            }
+        };
+        let error = publish().expect_err("unreadable history must refuse the whole publication");
+        assert!(matches!(error, StorageError::Git(_)), "{error}");
+        assert_eq!(
+            Repository::open(tmp.path())
+                .unwrap()
+                .refname_to_id("HEAD")
+                .unwrap(),
+            original_head,
+            "neither the fast path nor its fallback may replace unknown history"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join(".git/index")).unwrap(),
+            index_before
+        );
+        assert_eq!(fs::read(&quarantine).unwrap(), object_bytes);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(new_path)).unwrap(),
+            "newly accepted message"
+        );
+
+        fs::rename(&quarantine, &object_path).unwrap();
+        publish().expect("the identical publication must succeed after object repair");
+        let repo = Repository::open(tmp.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_ne!(head.id(), original_head);
+        assert_eq!(head.parent_id(0).unwrap(), original_head);
+        let tree = head.tree().unwrap();
+        for (path, blob) in historical_blobs {
+            assert_eq!(
+                tree.get_path(Path::new(path)).unwrap().id(),
+                blob,
+                "repair and retry must retain historical content at {path}"
+            );
+        }
+        let new_blob = tree.get_path(Path::new(new_path)).unwrap().id();
+        assert_eq!(
+            repo.find_blob(new_blob).unwrap().content(),
+            b"newly accepted message"
+        );
+        assert!(tree.get_path(Path::new("staged-only.txt")).is_err());
+    }
+
+    #[test]
+    fn unreadable_archive_root_tree_refuses_publication_and_recovers() {
+        for coalesced in [false, true] {
+            assert_unreadable_archive_tree_preserves_history(None, coalesced);
+        }
+    }
+
+    #[test]
+    fn unreadable_archive_nested_tree_refuses_publication_and_recovers() {
+        for coalesced in [false, true] {
+            assert_unreadable_archive_tree_preserves_history(Some("messages/2026/12"), coalesced);
+        }
     }
 
     #[test]
@@ -36777,6 +47771,737 @@ mod tests {
         );
     }
 
+    fn commit_retry_releases_fence_and_reloads_work(hold_advisory: bool) {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp.path().join("blocked"));
+        let archive = ensure_archive(&config, "blocked").unwrap();
+        let sibling = ensure_archive(&config, "sibling").unwrap();
+        let other_config = test_config(&tmp.path().join("other"));
+        let other_archive = ensure_archive(&other_config, "other").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let initial = repo.head().unwrap().peel_to_commit().unwrap();
+        // Exercise the existing index-lock retry classifier with a real locked
+        // reference. No hook supplies a synthetic Git error.
+        let branch = "refs/heads/index.lock-contention";
+        repo.reference(branch, initial.id(), false, "retry fixture")
+            .unwrap();
+        repo.set_head(branch).unwrap();
+
+        let requested = "projects/blocked/request.txt";
+        let sibling_path = "projects/sibling/progress.txt";
+        let other_path = "projects/other/progress.txt";
+        fs::write(archive.repo_root.join(requested), b"first attempt").unwrap();
+        fs::write(other_archive.repo_root.join(other_path), b"other root").unwrap();
+        fs::write(
+            archive.repo_root.join("staged-only.txt"),
+            b"staged evidence",
+        )
+        .unwrap();
+        let mut shared_index = repo.index().unwrap();
+        shared_index.add_path(Path::new("staged-only.txt")).unwrap();
+        shared_index.write().unwrap();
+        let index_before = fs::read(repo.path().join("index")).unwrap();
+        let epoch_before = archive_mutation_epoch();
+        let token_before = read_archive_epoch_token(repo.path()).unwrap();
+        let sm = &mcp_agent_mail_core::global_metrics().storage;
+        let fallbacks_before = sm.lockfree_commit_fallbacks_total.load();
+        let retries_before = sm.git_index_lock_retries_total.load();
+
+        let lock_path = commit_lock_path(&archive.repo_root, &[requested]);
+        let held_advisory = hold_advisory.then(|| {
+            let mut lock = FileLock::new(lock_path.clone());
+            lock.acquire().unwrap();
+            lock
+        });
+        let mut held_ref = repo.transaction().unwrap();
+        held_ref.lock_ref(branch).unwrap();
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let writer_root = archive.repo_root.clone();
+        let writer_config = config.clone();
+        let hook_lock_path = lock_path.clone();
+        let other_root = other_archive.repo_root.clone();
+        let writer = std::thread::spawn(move || {
+            let hook: Box<dyn FnOnce()> = Box::new(move || {
+                assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                assert_eq!(archive_mutations_active(), 0);
+                let mut probe = FileLock::new(hook_lock_path)
+                    .with_timeout(Duration::ZERO)
+                    .with_max_retries(0);
+                let acquired = probe.acquire();
+                if hold_advisory {
+                    assert!(matches!(acquired, Err(StorageError::LockTimeout(_))));
+                } else {
+                    acquired.expect("a failed Git attempt must release its advisory lease");
+                    probe.release().unwrap();
+                }
+                // A different thread must enter the actual fence and publish a
+                // different root while the original Git owner remains held.
+                std::thread::spawn(move || {
+                    let _admission = ArchiveMutationGuard::try_begin_repair(&other_root, || false)
+                        .expect("a commit wait must release the publication fence");
+                    commit_paths_with_retry(
+                        &other_root,
+                        &other_config,
+                        "Unrelated root progresses during commit wait",
+                        &[other_path],
+                    )
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+                paused_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            if hold_advisory {
+                COMMIT_BEFORE_ADVISORY_WAIT_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(hook);
+                });
+            } else {
+                COMMIT_BEFORE_RETRY_BACKOFF_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(hook);
+                });
+            }
+            let result = commit_paths_with_retry(
+                &writer_root,
+                &writer_config,
+                "Retry the requested archive path",
+                &[requested],
+            );
+            assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+            result
+        });
+
+        // The timeout is only a deadlock failbound. The held reference forces
+        // fallback, and the one-shot hook identifies the actual wait boundary.
+        let paused = paused_rx.recv_timeout(Duration::from_secs(10));
+        drop(held_ref);
+        let mut intervening_commit = None;
+        if paused.is_ok() {
+            // Keep the first project's advisory owner held while a second
+            // project publishes and replaces the requested working bytes.
+            let mutation = ArchiveMutationGuard::try_begin_repair(&archive.repo_root, || false)
+                .expect("the paused retry must own no publication fence");
+            fs::write(archive.repo_root.join(requested), b"fresh retry bytes").unwrap();
+            fs::write(sibling.root.join("progress.txt"), b"sibling progress").unwrap();
+            commit_paths_with_retry(
+                &archive.repo_root,
+                &config,
+                "Sibling project progresses before retry",
+                &[sibling_path],
+            )
+            .unwrap();
+            intervening_commit = repo.head().unwrap().target();
+            drop(mutation);
+        }
+        drop(held_advisory);
+        let _ = resume_tx.send(());
+        let result = writer.join().unwrap();
+        paused.expect("the real contention boundary must be observed");
+        result.unwrap();
+
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(commit.parent_id(0).unwrap(), intervening_commit.unwrap());
+        let tree = commit.tree().unwrap();
+        for (path, expected) in [
+            (requested, b"fresh retry bytes".as_slice()),
+            (sibling_path, b"sibling progress".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+        }
+        assert!(tree.get_path(Path::new("staged-only.txt")).is_err());
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), index_before);
+        assert!(head_tree_contains(
+            &Repository::open(&other_archive.repo_root).unwrap(),
+            Path::new(other_path),
+        ));
+        assert_eq!(
+            sm.lockfree_commit_fallbacks_total.load(),
+            fallbacks_before + 1
+        );
+        assert_eq!(
+            sm.git_index_lock_retries_total.load(),
+            retries_before + u64::from(!hold_advisory),
+        );
+        assert!(!lock_path.exists());
+        assert!(!repo.path().join("index.lock.owner").exists());
+        assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+        assert_eq!(archive_mutations_active(), 0);
+        assert!(archive_publication_fence_holder().is_none());
+        assert!(archive_mutation_epoch() > epoch_before);
+        assert_ne!(read_archive_epoch_token(repo.path()).unwrap(), token_before);
+        assert!(ARCHIVE_PUBLICATION_FENCE.try_lock().is_ok());
+    }
+
+    #[test]
+    fn commit_advisory_wait_releases_fence_and_reloads_head() {
+        if !isolated_coalescer_regression(
+            "tests::commit_advisory_wait_releases_fence_and_reloads_head",
+        ) {
+            return;
+        }
+        commit_retry_releases_fence_and_reloads_work(true);
+    }
+
+    #[test]
+    fn commit_retry_backoff_releases_fence_and_private_index() {
+        if !isolated_coalescer_regression(
+            "tests::commit_retry_backoff_releases_fence_and_private_index",
+        ) {
+            return;
+        }
+        commit_retry_releases_fence_and_reloads_work(false);
+    }
+
+    #[test]
+    fn recovery_flush_joins_inflight_archive_claim_and_commits_requeued_debt() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_flush_joins_inflight_archive_claim_and_commits_requeued_debt",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        for claim_inflight in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "overlap").unwrap();
+            let ordinary = "projects/overlap/ordinary.txt";
+            let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
+            fs::write(archive.repo_root.join(ordinary), b"ordinary commit").unwrap();
+            let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .unwrap();
+            recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+            drop(conn);
+            let pending = config
+                .storage_root
+                .join("recovery-state/.git-pending.jsonl");
+            let debt = fs::read(&pending).unwrap();
+            assert!(!debt.is_empty());
+            let claim = claim_inflight
+                .then(|| recovery_state::claim_archive_paths(&config.storage_root).unwrap());
+            let coalescer = get_commit_coalescer();
+            coalescer.enqueue(
+                archive.repo_root.clone(),
+                &config,
+                "ordinary commit shares the recovery flush budget".into(),
+                vec![ordinary.to_owned()],
+            );
+
+            let (sent, received) = std::sync::mpsc::channel();
+            let flush = std::thread::Builder::new()
+                .name("bounded-recovery-flush".to_string())
+                .stack_size(mcp_agent_mail_core::worker_stack_size())
+                .spawn(move || {
+                    sent.send(flush_async_commits_with_timeout(Duration::from_millis(50)))
+                        .unwrap();
+                })
+                .unwrap();
+            // The owner remains held throughout this observation. A regression
+            // that performs foreground publication cannot report its timeout.
+            let bounded = received.recv_timeout(Duration::from_secs(2));
+            let retained = fs::read(&pending).unwrap();
+            drop(claim); // An interrupted publisher must restore its own debt.
+            drop(fence);
+            flush.join().unwrap();
+            assert!(
+                matches!(
+                    &bounded,
+                    Ok(AsyncCommitFlushStatus::TimedOut {
+                        pending_requests: 1..,
+                        recovery_roots: Some(1),
+                        ..
+                    })
+                ),
+                "claim_inflight={claim_inflight}: {bounded:?}"
+            );
+            assert_eq!(retained, debt);
+            assert_eq!(
+                flush_async_commits_with_timeout(Duration::from_secs(10)),
+                AsyncCommitFlushStatus::Drained
+            );
+            assert!(fs::read(&pending).unwrap().is_empty());
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            assert!(head_tree_contains(
+                &repo,
+                Path::new("recovery-state/active.json")
+            ));
+            assert!(head_tree_contains(&repo, Path::new(ordinary)));
+            assert!(!recovery_state::pending_archive_roots(true).contains(&config.storage_root));
+        }
+    }
+
+    #[test]
+    fn recovery_only_flush_defers_uninitialized_archive_and_retries_after_creation() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_only_flush_defers_uninitialized_archive_and_retries_after_creation",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+        let pending = config
+            .storage_root
+            .join("recovery-state/.git-pending.jsonl");
+        let debt = fs::read(&pending).unwrap();
+        assert!(!debt.is_empty());
+        assert!(COMMIT_COALESCER.get().is_none());
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(5)),
+            AsyncCommitFlushStatus::Deferred {
+                recovery_roots: 1,
+                retired_requests: 0,
+            }
+        );
+        assert!(COMMIT_COALESCER.get().is_some());
+        assert!(!config.storage_root.join(".git").exists());
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(recovery_state::pending_archive_roots(true).contains(&config.storage_root));
+
+        let archive = ensure_archive(&config, "created-after-flush").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = flush_async_commits_with_timeout(Duration::from_secs(2));
+            if status == AsyncCommitFlushStatus::Drained {
+                break;
+            }
+            assert!(
+                matches!(status, AsyncCommitFlushStatus::Deferred { .. })
+                    && Instant::now() < deadline,
+                "publication must resume after archive creation: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fs::read(&pending).unwrap().is_empty());
+        assert!(!recovery_state::pending_archive_roots(true).contains(&config.storage_root));
+        assert!(head_tree_contains(
+            &Repository::open(&archive.repo_root).unwrap(),
+            Path::new("recovery-state/active.json")
+        ));
+    }
+
+    #[test]
+    fn concurrent_flush_timeout_keeps_other_callers_urgent_and_bounds_control_waits() {
+        if !isolated_coalescer_regression(
+            "tests::concurrent_flush_timeout_keeps_other_callers_urgent_and_bounds_control_waits",
+        ) {
+            return;
+        }
+
+        let coalescer = get_commit_coalescer();
+        let repos = coalescer.repos.lock().unwrap();
+        let long = std::thread::Builder::new()
+            .name("long-archive-flush".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(|| flush_async_commits_with_timeout(Duration::from_secs(10)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while coalescer.active_flushes.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let long_started = coalescer.active_flushes.load(Ordering::Acquire) == 1;
+        let (sent, received) = std::sync::mpsc::channel();
+        let short = std::thread::Builder::new()
+            .name("short-archive-flush".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                sent.send(flush_async_commits_with_timeout(Duration::from_millis(50)))
+                    .unwrap();
+            })
+            .unwrap();
+        let short_status = received.recv_timeout(Duration::from_secs(2));
+        let long_still_urgent = coalescer.active_flushes.load(Ordering::Acquire) == 1;
+        drop(repos);
+        short.join().unwrap();
+        let long_status = long.join().unwrap();
+        assert!(long_started);
+        assert!(matches!(
+            short_status,
+            Ok(AsyncCommitFlushStatus::TimedOut { .. })
+        ));
+        assert!(
+            long_still_urgent,
+            "one timeout cleared another flush's urgency"
+        );
+        assert_eq!(long_status, AsyncCommitFlushStatus::Drained);
+        assert_eq!(coalescer.active_flushes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn background_recovery_yields_busy_archive_fence_and_retries_the_same_debt() {
+        if !isolated_coalescer_regression(
+            "tests::background_recovery_yields_busy_archive_fence_and_retries_the_same_debt",
+        ) {
+            return;
+        }
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "busy-publication").unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+        let pending = config
+            .storage_root
+            .join("recovery-state/.git-pending.jsonl");
+        let initial = fs::read(&pending).unwrap();
+        assert!(!initial.is_empty());
+
+        let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
+        let epoch = archive_mutation_epoch();
+        let (sent, received) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let busy = publish_pending_recovery_state();
+            sent.send(busy)
+        });
+        let yielded = received.recv_timeout(Duration::from_secs(3));
+        let retained = fs::read(&pending).unwrap();
+        let epoch_after = archive_mutation_epoch();
+        drop(fence);
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            yielded,
+            Ok(true),
+            "background publication waited for the owner"
+        );
+        assert_eq!(retained, initial);
+        assert_eq!(epoch_after, epoch, "deferral opened a mutation window");
+
+        // Model a second coalescer worker while the publisher is between
+        // admission and its first fence attempt. The fence itself is now free.
+        let publisher = RECOVERY_ARCHIVE_PUBLISHER.lock().unwrap();
+        let epoch = archive_mutation_epoch();
+        let deferred = publish_pending_recovery_state();
+        let epoch_after = archive_mutation_epoch();
+        let retained = fs::read(&pending).unwrap();
+        drop(publisher);
+        assert!(deferred, "a second worker entered recovery publication");
+        assert_eq!(epoch_after, epoch, "a second worker opened the fence");
+        assert_eq!(retained, initial);
+
+        assert!(!publish_pending_recovery_state());
+        assert!(fs::read(&pending).unwrap().is_empty());
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        assert!(head_tree_contains(
+            &repo,
+            Path::new("recovery-state/active.json")
+        ));
+    }
+
+    #[test]
+    fn recovery_state_lock_contention_leaves_ordinary_commits_and_idle_retry_live() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_state_lock_contention_leaves_ordinary_commits_and_idle_retry_live",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "active").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+
+        let state = config.storage_root.join("recovery-state");
+        let pending = state.join(".git-pending.jsonl");
+        let debt = fs::read(&pending).unwrap();
+        assert!(!debt.is_empty());
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(state.join(".state.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&writer).unwrap();
+        assert!(publish_pending_recovery_state());
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(archive_publication_fence_holder().is_none());
+
+        let ordinary = "projects/active/work.txt";
+        fs::write(archive.repo_root.join(ordinary), b"ordinary progress").unwrap();
+        let coalescer = CommitCoalescer::new(Duration::from_millis(10));
+        coalescer.enqueue(
+            archive.repo_root.clone(),
+            &config,
+            "ordinary commit while recovery writer holds its lock".into(),
+            vec![ordinary.to_owned()],
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !head_tree_contains(&repo, Path::new(ordinary)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(head_tree_contains(&repo, Path::new(ordinary)));
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(!head_tree_contains(
+            &repo,
+            Path::new("recovery-state/active.json")
+        ));
+        drop(writer);
+
+        // No new enqueue, flush, or read-side repair should wake the worker.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::metadata(&pending).unwrap().len() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fs::read(&pending).unwrap().is_empty());
+        assert!(head_tree_contains(
+            &repo,
+            Path::new("recovery-state/active.json")
+        ));
+        assert!(head_tree_contains(&repo, Path::new(ordinary)));
+        drop(coalescer);
+    }
+
+    #[test]
+    fn failed_recovery_publication_is_retried_less_often_and_then_completes() {
+        if !isolated_coalescer_regression(
+            "tests::failed_recovery_publication_is_retried_less_often_and_then_completes",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "unfinished").unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        // A receipt without its message stops the first checkpoint after it has
+        // recorded that it owes Git a baseline, so there is nothing to commit.
+        conn.execute_raw(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO projects(id,slug,human_key,created_at) VALUES (7,'unfinished','/work/unfinished',1); \
+             INSERT INTO agents(id,project_id,name,program,model,task_description,inception_ts,last_active_ts) \
+                 VALUES (17,7,'BlueLake','test','test','',1,1); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts) VALUES (41,17,'to',5);",
+        )
+        .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap_err();
+        // Only a completed publication leaves a wakeup hint by itself.
+        recovery_state::note_pending_archive_paths(
+            &config.storage_root,
+            ["recovery-state/active.json".to_string()],
+        );
+
+        let attempts = 5;
+        for failures in 1..=attempts {
+            assert!(publish_pending_recovery_state());
+            assert_eq!(
+                RECOVERY_PUBLICATION_FAILURES.load(Ordering::Relaxed),
+                failures
+            );
+        }
+        let pause = |failures| recovery_retry_delay(failures, false);
+        assert_eq!(pause(0), Duration::from_millis(100));
+        assert_eq!(pause(attempts), Duration::from_millis(3_200));
+        assert_eq!(pause(u32::MAX), Duration::from_millis(25_600));
+        assert_eq!(
+            recovery_retry_delay(u32::MAX, true),
+            Duration::from_millis(100),
+            "a flush must not sit out the pause"
+        );
+
+        conn.execute_raw("DELETE FROM message_recipients WHERE message_id = 41")
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        assert!(!publish_pending_recovery_state());
+        assert_eq!(RECOVERY_PUBLICATION_FAILURES.load(Ordering::Relaxed), 0);
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        assert!(head_tree_contains(
+            &repo,
+            Path::new("recovery-state/active.json")
+        ));
+    }
+
+    #[test]
+    fn nested_recovery_commit_contention_preserves_debt_for_next_publication() {
+        if !isolated_coalescer_regression(
+            "tests::nested_recovery_commit_contention_preserves_debt_for_next_publication",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        for hold_advisory in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "recoverable").unwrap();
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let initial = repo.head().unwrap().peel_to_commit().unwrap();
+            let branch = "refs/heads/index.lock-recovery";
+            repo.reference(branch, initial.id(), false, "recovery retry fixture")
+                .unwrap();
+            repo.set_head(branch).unwrap();
+            let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES (7,'recoverable','/work/recoverable',1);",
+            )
+            .unwrap();
+            let manifest = recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+            drop(conn);
+            let pending_path = config
+                .storage_root
+                .join("recovery-state/.git-pending.jsonl");
+            let debt_before = fs::read(&pending_path).unwrap();
+            assert_ne!(debt_before.as_slice(), b"");
+            let mut held_ref = repo.transaction().unwrap();
+            held_ref.lock_ref(branch).unwrap();
+            let held_advisory = hold_advisory.then(|| {
+                let mut lock = FileLock::new(archive.repo_root.join(".commit.lock"));
+                lock.acquire().unwrap();
+                lock
+            });
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let publisher = std::thread::spawn(move || {
+                COMMIT_BEFORE_ADVISORY_WAIT_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|| {
+                        panic!("a nested publication must defer instead of waiting");
+                    }));
+                });
+                COMMIT_BEFORE_RETRY_BACKOFF_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|| {
+                        panic!("a nested publication must defer instead of backoff");
+                    }));
+                });
+                publish_pending_recovery_state();
+                done_tx.send(()).unwrap();
+            });
+            let completed_while_owned = done_rx.recv_timeout(Duration::from_secs(10));
+            let debt_after = fs::read(&pending_path).unwrap();
+            let head_after = repo.head().unwrap().target().unwrap();
+            drop(held_advisory);
+            drop(held_ref);
+            publisher.join().unwrap();
+
+            completed_while_owned
+                .expect("the outer recovery window must defer while locks are held");
+            assert_eq!(
+                debt_after, debt_before,
+                "failed publication cannot acknowledge debt"
+            );
+            assert_eq!(head_after, initial.id());
+            assert_eq!(archive_mutations_active(), 0);
+            assert!(archive_publication_fence_holder().is_none());
+            // Retry the actual outer publisher, not its inner commit helper:
+            // the retained hint rebuilds one current, locked recovery snapshot.
+            publish_pending_recovery_state();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in [
+                "recovery-state/active.json".to_string(),
+                "recovery-state/read-revision.json".to_string(),
+                format!("recovery-state/g{}/baseline.jsonl", manifest.generation),
+            ] {
+                let entry = tree.get_path(Path::new(&path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    fs::read(config.storage_root.join(path)).unwrap(),
+                );
+            }
+            assert_eq!(fs::read(pending_path).unwrap().as_slice(), b"");
+            assert_eq!(recovery_state::take_pending_archive_paths().len(), 0);
+            assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+            assert_eq!(archive_mutations_active(), 0);
+            assert!(ARCHIVE_PUBLICATION_FENCE.try_lock().is_ok());
+        }
+    }
+
+    #[test]
+    fn deferred_repository_initialization_retries_metadata_before_caching() {
+        if !isolated_coalescer_regression(
+            "tests::deferred_repository_initialization_retries_metadata_before_caching",
+        ) {
+            return;
+        }
+
+        for unborn in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let repo = Repository::init(tmp.path()).unwrap();
+            let branch = "refs/heads/index.lock-initialization";
+            repo.set_head(branch).unwrap();
+            fs::write(tmp.path().join(".gitattributes"), b"*.json text eol=lf\n").unwrap();
+            fs::write(
+                tmp.path().join(".gitignore"),
+                b"# retained operator rule\n*.bak\n",
+            )
+            .unwrap();
+            if unborn {
+                // An interrupted first initialization left valid working
+                // metadata but no committed HEAD and no process-local cache.
+                ensure_archive_gitignore(tmp.path()).unwrap();
+            } else {
+                commit_paths_lockfree(
+                    &repo,
+                    &config,
+                    "Existing archive before runtime ignore update",
+                    &[".gitattributes", ".gitignore"],
+                )
+                .unwrap();
+            }
+            assert!(!repo_cache_contains(tmp.path()));
+            let mut held_ref = repo.transaction().unwrap();
+            held_ref.lock_ref(branch).unwrap();
+            let mut held_advisory = FileLock::new(tmp.path().join(".commit.lock"));
+            held_advisory.acquire().unwrap();
+
+            let retry_root = tmp.path().to_path_buf();
+            let retry_config = config.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let initializer = std::thread::spawn(move || {
+                done_tx
+                    .send(ensure_repo(&retry_root, &retry_config))
+                    .unwrap();
+            });
+            let refused_while_owned = done_rx.recv_timeout(Duration::from_secs(10));
+            held_advisory.release().unwrap();
+            drop(held_ref);
+            initializer.join().unwrap();
+            assert!(
+                matches!(refused_while_owned, Ok(Err(StorageError::LockTimeout(_)))),
+                "a busy nested initialization must remain retryable: {refused_while_owned:?}",
+            );
+            assert!(!repo_cache_contains(tmp.path()));
+            let ignore = fs::read(tmp.path().join(".gitignore")).unwrap();
+            assert!(!ensure_archive_gitignore(tmp.path()).unwrap());
+
+            // The next ordinary initialization must retry the commit even
+            // though ensure_archive_gitignore no longer changes working bytes.
+            assert!(!ensure_repo(tmp.path(), &config).unwrap());
+            assert!(repo_cache_contains(tmp.path()));
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for (path, expected) in [
+                (".gitignore", ignore),
+                (".gitattributes", b"*.json text eol=lf\n".to_vec()),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+            }
+            assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+            assert_eq!(archive_mutations_active(), 0);
+            assert!(archive_publication_fence_holder().is_none());
+        }
+    }
+
     #[test]
     fn run_with_lock_owner_cleans_up_on_error() {
         let tmp = TempDir::new().unwrap();
@@ -37230,6 +48955,7 @@ mod tests {
             latest_enqueued_wall: Utc::now(),
             dirty_all: false,
             paths: BTreeSet::new(),
+            retry_groups: None,
             git_author_name: "test".to_string(),
             git_author_email: "test@test".to_string(),
             message_first_lines: VecDeque::new(),
@@ -38527,7 +50253,15 @@ Test body.
         fs::rename(&saved_head, &head_path).unwrap();
         assert!(!ensure_repo(root, &config).expect("open restored archive"));
         let restored = Repository::open(root).unwrap();
-        assert_eq!(restored.head().unwrap().target(), Some(original_tip));
+        let published = restored.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(published.parent_count(), 1);
+        assert_eq!(published.parent_id(0).unwrap(), original_tip);
+        let tree = published.tree().unwrap();
+        let entry = tree.get_path(Path::new(".gitignore")).unwrap();
+        assert_eq!(
+            restored.find_blob(entry.id()).unwrap().content(),
+            ignore_bytes
+        );
         assert!(restored.find_commit(original_tip).is_ok());
     }
 }

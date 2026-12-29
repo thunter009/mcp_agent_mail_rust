@@ -29,7 +29,7 @@ sha1.workspace = true
 sha2.workspace = true
 hex = "0.4"
 fs2.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["user"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 base64 = "0.23"
 thiserror.workspace = true
@@ -40,6 +40,11 @@ fastmcp-core.workspace = true
 mime_guess = "2.0"
 # Reconciliation publishes private, fsynced candidates without replacing evidence.
 tempfile = "3"
+# Retain directory authorities while publishing recovered message artifacts.
+cap-std.workspace = true
+cap-fs-ext.workspace = true
+same-file.workspace = true
+rustix.workspace = true
 
 [features]
 default = ["mcp-agent-mail-db/default"]

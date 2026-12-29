@@ -737,6 +737,14 @@ pub struct TuiSharedState {
     db_stats_gen: AtomicU64,
     /// Whether the DB poller most recently observed a usable MCP Agent Mail DB context.
     db_context_available: AtomicBool,
+    /// Whether its last look failed. Neither is set until it has looked once.
+    db_context_lost: AtomicBool,
+    /// What the poller found when it looked for a readable mailbox. `None`
+    /// while no poller runs beside this state.
+    observed_mailbox: Mutex<Option<crate::TerminalMailbox>>,
+    /// Messages sent or received by each listed agent, once the poller has
+    /// counted them.
+    agent_message_counts: Mutex<Option<Arc<[crate::tui_poller::AgentMessageCount]>>>,
     /// Fast-path latch for urgent inactive-screen cadence based on pending acks.
     urgent_ack_pending: AtomicBool,
     /// Earliest active reservation expiry timestamp used for urgent cadence checks.
@@ -798,6 +806,9 @@ impl TuiSharedState {
             boot_archive_preflight: Mutex::new(None),
             db_stats_gen: AtomicU64::new(0),
             db_context_available: AtomicBool::new(false),
+            db_context_lost: AtomicBool::new(false),
+            observed_mailbox: Mutex::new(None),
+            agent_message_counts: Mutex::new(None),
             urgent_ack_pending: AtomicBool::new(false),
             next_active_reservation_expiry_micros: AtomicI64::new(0),
             request_gen: AtomicU64::new(0),
@@ -1093,16 +1104,83 @@ impl TuiSharedState {
     }
 
     pub fn mark_db_context_available(&self) {
+        self.db_context_lost.store(false, Ordering::Relaxed);
         self.db_context_available.store(true, Ordering::Relaxed);
     }
 
     pub fn mark_db_context_unavailable(&self) {
         self.db_context_available.store(false, Ordering::Relaxed);
+        self.db_context_lost.store(true, Ordering::Relaxed);
     }
 
     #[must_use]
     pub fn db_context_available(&self) -> bool {
         self.db_context_available.load(Ordering::Relaxed)
+    }
+
+    /// Whether the poller looked and could not read the mailbox. Before its
+    /// first look the mailbox is neither available nor lost.
+    #[must_use]
+    pub fn db_context_lost(&self) -> bool {
+        self.db_context_lost.load(Ordering::Relaxed)
+    }
+
+    /// Tell the screens what the poller found; `None` once no poller runs.
+    pub(crate) fn publish_observed_mailbox(&self, mailbox: Option<crate::TerminalMailbox>) {
+        *self
+            .observed_mailbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mailbox;
+    }
+
+    /// Where a screen reads the mailbox right now.
+    pub(crate) fn terminal_mailbox(&self) -> crate::TerminalMailbox {
+        let cfg = self.config_snapshot();
+        let storage_root = PathBuf::from(cfg.storage_root);
+        let observed = self
+            .observed_mailbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match observed {
+            Some(crate::TerminalMailbox::Observed(mailbox))
+                if !mailbox.serves(&cfg.raw_database_url, &storage_root) =>
+            {
+                crate::TerminalMailbox::Unwatched {
+                    database_url: cfg.raw_database_url,
+                    storage_root,
+                }
+            }
+            Some(mailbox) => mailbox,
+            None => crate::TerminalMailbox::Unwatched {
+                database_url: cfg.raw_database_url,
+                storage_root,
+            },
+        }
+    }
+
+    /// Replace the counts. Equal counts keep their identity, so a screen can
+    /// tell by the pointer whether anything changed.
+    pub(crate) fn publish_agent_message_counts(
+        &self,
+        counts: Vec<crate::tui_poller::AgentMessageCount>,
+    ) {
+        let mut published = self
+            .agent_message_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published.as_deref() != Some(counts.as_slice()) {
+            *published = Some(counts.into());
+        }
+    }
+
+    pub(crate) fn agent_message_counts(
+        &self,
+    ) -> Option<Arc<[crate::tui_poller::AgentMessageCount]>> {
+        self.agent_message_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn request_shutdown(&self) {
@@ -2051,12 +2129,15 @@ mod tests {
         let config = Config::default();
         let state = TuiSharedState::new(&config);
         assert!(!state.db_context_available());
+        assert!(!state.db_context_lost());
 
         state.mark_db_context_available();
         assert!(state.db_context_available());
+        assert!(!state.db_context_lost());
 
         state.mark_db_context_unavailable();
         assert!(!state.db_context_available());
+        assert!(state.db_context_lost());
     }
 
     #[test]

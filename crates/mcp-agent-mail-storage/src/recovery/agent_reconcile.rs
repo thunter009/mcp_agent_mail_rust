@@ -6,6 +6,7 @@
 //! maintenance pass repairs those profiles without changing mailbox rows or
 //! relying on another registration, message, or client read.
 
+mod durability;
 mod observation;
 mod retry;
 
@@ -25,6 +26,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use self::retry::{Candidate, ConflictCache, Failure, RetryQueue};
+use super::reservation_reconcile::HistoryPace;
+use super::{CommittedDirectories, CommittedEntry};
 use crate::{ProjectArchive, StorageError};
 
 const IDS_PER_BATCH: i64 = 32;
@@ -79,12 +82,14 @@ const SOURCE_SQL: &str = "SELECT a.id, a.name, a.program, a.model, a.task_descri
 /// round; cursors never authorize a write or a deletion. Transient failures
 /// retain only IDs in a bounded retry lane instead of waiting for a full round.
 /// Proven conflicts retain bounded fingerprints; every roster visit checks
-/// their current authority before suppressing a repeated refusal.
+/// their current authority before suppressing a repeated refusal. A finished
+/// round rests in proportion to its own length; retries keep their deadlines.
 #[derive(Debug, Default)]
 pub struct AgentReconcileCursor {
     source_identity: String,
     after: i64,
     ceiling: Option<i64>,
+    pace: HistoryPace,
     retries: RetryQueue,
     conflicts: ConflictCache,
     next_lane_is_retry: bool,
@@ -189,6 +194,7 @@ struct AgentSelection {
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
+    config: &Config,
     cursor: &mut AgentReconcileCursor,
 ) -> Result<Vec<Candidate>, String> {
     let identity = pool.sqlite_identity_key();
@@ -198,6 +204,7 @@ fn select_ids(
             ..Default::default()
         };
     }
+    durability::seed_retries(config, cursor);
     let conn = outcome(block_on(pool.acquire(cx)))?;
     // Discovery gates both the roster and retries. Quarantine a failed reader
     // without catching publication or replacing the retry queue's lifetime lock.
@@ -241,7 +248,9 @@ fn select_ids_from_connection(
     }
     let mut after = cursor.after;
     let mut ceiling = cursor.ceiling;
-    if ceiling.is_none() {
+    let now = Instant::now();
+    // Without a ceiling the roster page below is empty and only retries run.
+    if ceiling.is_none() && !cursor.pace.resting(now) {
         let rows = query("SELECT COALESCE(MAX(id), 0) AS max_id FROM agents", &[])?;
         ceiling = Some(
             rows.first()
@@ -253,7 +262,7 @@ fn select_ids_from_connection(
     }
     // Snapshot the ready lane once. A first deferral in this batch cannot be
     // attempted again until the next call, and selection never removes debt.
-    let retries = cursor.retries.ready_ids(Instant::now());
+    let retries = cursor.retries.ready_ids(now);
     let scan_limit = IDS_PER_BATCH - i64::try_from(retries.len()).expect("bounded retry count");
     let rows = query(
         "SELECT id FROM agents WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
@@ -438,11 +447,32 @@ pub(super) fn committed_artifact(
 ) -> crate::Result<Option<Artifact>> {
     let Some(tree) = tree else { return Ok(None) };
     let entry = match tree.get_path(Path::new(path)) {
-        Ok(entry) => entry,
+        Ok(entry) => CommittedEntry::of(&entry),
         Err(error) if error.code() == ErrorCode::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if entry.kind() != Some(ObjectType::Blob) || !matches!(entry.filemode(), 0o100644 | 0o100755) {
+    listed_artifact(repo, entry).map(Some)
+}
+
+/// The same through the directories of a pass, which lists each one once: with
+/// thousands of leases, reading theirs again was most of a check. The file
+/// itself is read every time.
+pub(super) fn committed_artifact_in(
+    directories: &CommittedDirectories,
+    repo: &Repository,
+    tree: Option<&Tree<'_>>,
+    path: &str,
+) -> crate::Result<Option<Artifact>> {
+    let Some(tree) = tree else { return Ok(None) };
+    directories
+        .lookup(repo, tree.id(), path)?
+        .map(|entry| listed_artifact(repo, entry))
+        .transpose()
+}
+
+/// The metadata file a committed directory lists.
+fn listed_artifact(repo: &Repository, entry: CommittedEntry) -> crate::Result<Artifact> {
+    if entry.kind() != ObjectType::Blob || !matches!(entry.filemode(), 0o100644 | 0o100755) {
         return Err(invalid("committed agent metadata is not a regular file"));
     }
     let (size, kind) = repo.odb()?.read_header(entry.id())?;
@@ -451,7 +481,7 @@ pub(super) fn committed_artifact(
             "committed agent metadata exceeds the artifact byte bound",
         ));
     }
-    decode_artifact(repo.find_blob(entry.id())?.content().to_vec()).map(Some)
+    decode_artifact(repo.find_blob(entry.id())?.content().to_vec())
 }
 
 fn profile_timestamp(value: &Value) -> Option<i64> {
@@ -798,12 +828,16 @@ pub fn reconcile_agent_batch(
     if corruption_circuit_breaker().is_tripped() {
         return Err("agent reconciliation refused: source corruption breaker is open".into());
     }
+    let round_was_open = cursor.ceiling.is_some();
     let candidates = {
         let _selection = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
             .ok_or("agent reconciliation deferred: recovery promotion or admission contention")?;
         validate_source(pool, config)?;
-        select_ids(cx, pool, cursor)?
+        select_ids(cx, pool, config, cursor)?
     };
+    if !round_was_open && cursor.ceiling.is_some() {
+        cursor.pace.begin(Instant::now());
+    }
     let selected_identity = cursor.source_identity.clone();
     let scan_started_after = cursor.after;
     let mut attempted = HashSet::new();
@@ -845,8 +879,17 @@ pub fn reconcile_agent_batch(
                 "agent reconciliation source changed after selection; rescan required".into(),
             );
         }
-        let result = read_source(cx, pool, id)
-            .and_then(|source| reconcile_agent(cx, pool, config, &source, stop));
+        let result = read_source(cx, pool, id).and_then(|source| {
+            let tickets =
+                crate::recovery::message_reconcile::database::durability::profiles::tickets_for(
+                    config,
+                    &source.project_slug,
+                    &source.profile,
+                );
+            let repaired = reconcile_agent(cx, pool, config, &source, stop)?;
+            durability::confirm_repaired(cx, pool, config, &selected_identity, id, &tickets, stop);
+            Ok(repaired)
+        });
         // Do not keep database-promotion exclusion alive across diagnostics.
         // An interrupted publication leaves its files for the same cursor to
         // verify on retry, not a captured profile queued for later overwrite.
@@ -893,6 +936,9 @@ pub fn reconcile_agent_batch(
                     report.suppressed_conflicts += 1;
                 } else {
                     report.deferred += 1;
+                    if !candidate.retry {
+                        cursor.pace.record_deferred(1);
+                    }
                     tracing::warn!(
                         target: "maintenance", event = "agent_archive_reconcile_deferred",
                         agent_id = id, reason = %reason.detail, transient = reason.transient,
@@ -905,6 +951,9 @@ pub fn reconcile_agent_batch(
         if !candidate.retry {
             cursor.advance(id);
         }
+    }
+    if cursor.ceiling.is_none() {
+        cursor.pace.finish(Instant::now());
     }
     report.retry_len = cursor.retries.len();
     report.scan_advanced = cursor.after != scan_started_after;
@@ -1118,7 +1167,7 @@ mod tests {
         true
     }
 
-    fn with_mailbox(test: impl FnOnce(&Cx, &DbPool, &Config, &Path)) {
+    pub(super) fn with_mailbox(test: impl FnOnce(&Cx, &DbPool, &Config, &Path)) {
         if isolate_admission_test() {
             return;
         }
@@ -1161,13 +1210,13 @@ mod tests {
         .unwrap()
     }
 
-    fn profile_path(config: &Config) -> std::path::PathBuf {
+    pub(super) fn profile_path(config: &Config) -> std::path::PathBuf {
         config
             .storage_root
             .join("projects/project/agents/BlueLake/profile.json")
     }
 
-    fn assert_profile_committed(config: &Config) -> Value {
+    pub(super) fn assert_profile_committed(config: &Config) -> Value {
         let path = profile_path(config);
         let bytes = fs::read(&path).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("never-archive-this-secret"));
@@ -1396,7 +1445,7 @@ mod tests {
                     cursor.retries.defer(101, ready_since);
                     let saved = format!("{cursor:?}");
                     DISCOVERY_READ_FAULT.with(|slot| slot.set(Some((failing_query, panic))));
-                    let error = select_ids(cx, pool, &mut cursor)
+                    let error = select_ids(cx, pool, config, &mut cursor)
                         .expect_err("the selected discovery read must fail");
                     assert!(DISCOVERY_READ_FAULT.with(|slot| slot.get().is_none()));
                     assert_eq!(format!("{cursor:?}"), saved);
@@ -1471,7 +1520,7 @@ mod tests {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             conn.execute_raw("PRAGMA query_only = ON").unwrap();
             drop(conn);
-            let error = select_ids(cx, pool, &mut cursor)
+            let error = select_ids(cx, pool, config, &mut cursor)
                 .expect_err("a query-only source cannot authorize repair");
             assert!(error.contains("query-only"), "{error}");
             assert_eq!(format!("{cursor:?}"), saved);
@@ -1513,7 +1562,7 @@ mod tests {
             cursor.retries.defer(101, Instant::now());
             let saved = format!("{cursor:?}");
             DISCOVERY_READ_FAULT.with(|slot| slot.set(Some((3, false))));
-            assert!(select_ids(cx, pool, &mut cursor).is_err());
+            assert!(select_ids(cx, pool, config, &mut cursor).is_err());
             assert!(DISCOVERY_READ_FAULT.with(|slot| slot.get().is_none()));
             assert_eq!(format!("{cursor:?}"), saved);
             assert_eq!(fs::read(profile_path(config)).unwrap(), previous);
@@ -2950,6 +2999,68 @@ mod tests {
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
             let entry = tree.get_path(Path::new(relative)).unwrap();
             assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+        });
+    }
+
+    #[test]
+    fn gh383_long_roster_round_rests_without_delaying_retries() {
+        with_mailbox(|cx, pool, config, _| {
+            let add_agent = |id: i64| {
+                let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                conn.execute_sync(
+                    "INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES(?, 101, ?, 'test', 'test', 'coordination', 1000000, 2000000)",
+                    &[id.into(), format!("Agent{id}").into()],
+                )
+                .unwrap();
+            };
+            let is_archived = |id: i64| {
+                config
+                    .storage_root
+                    .join(format!("projects/project/agents/Agent{id}/profile.json"))
+                    .exists()
+            };
+            let stop = AtomicBool::new(false);
+            let started = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(100))
+                .expect("the host has been up for 100 seconds");
+            // The last page of a round that began 100 seconds ago.
+            let mut cursor = AgentReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                ceiling: Some(101),
+                ..Default::default()
+            };
+            cursor.pace.begin(started);
+            let last = reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((last.scanned, last.repaired), (1, 1), "{last:?}");
+            assert_eq!(cursor.ceiling, None);
+            assert!(cursor.pace.resting(Instant::now()));
+
+            // While the roster rests, a known failure is still repaired.
+            add_agent(102);
+            add_agent(103);
+            cursor.retries.defer(103, Instant::now());
+            let resting = reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((resting.scanned, resting.repaired), (1, 1), "{resting:?}");
+            assert!(!resting.budget_exhausted, "{resting:?}");
+            assert_eq!((cursor.after, cursor.ceiling), (101, None));
+            assert!(is_archived(103) && !is_archived(102));
+
+            // A six-second round earns 72 seconds of rest, which are over.
+            cursor.pace.begin(started);
+            cursor
+                .pace
+                .finish(started + std::time::Duration::from_secs(6));
+            let resumed = reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (resumed.scanned, resumed.repaired),
+                (3, 1),
+                "the next round starts at the first agent: {resumed:?}"
+            );
+            assert!(is_archived(102));
+            assert!(
+                !cursor.pace.resting(Instant::now()),
+                "a short round keeps the ordinary minute"
+            );
         });
     }
 

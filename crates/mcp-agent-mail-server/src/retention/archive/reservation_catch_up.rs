@@ -26,6 +26,28 @@ const MAX_BATCHES_PER_TURN: usize = 8;
 const MAX_TURN_ACTIVE_TIME: Duration = ACTIVE_QUANTUM;
 const DISK_PRESSURE_DEFERRED: &str = "reservation reconciliation deferred: critical disk pressure";
 
+#[derive(Default)]
+struct PublicationProgress {
+    completed: bool,
+    fence_busy: bool,
+}
+
+impl PublicationProgress {
+    fn observe(&mut self, report: &ReservationReconcileReport) {
+        // GH#428: a narrow opening may let us verify a current release before
+        // the next ID hits the fence. Keep that progress across batches in
+        // this turn. Active rows and scan movement never prove admission.
+        self.completed |= report.repaired > 0 || report.verified_releases > 0;
+        self.fence_busy = report.publication_fence_busy;
+    }
+
+    fn contention_hint(&self) -> Option<WorkHint> {
+        self.fence_busy.then_some(WorkHint::Contended {
+            progressed: self.completed,
+        })
+    }
+}
+
 /// Run existing bounded storage passes, retaining their individual reports.
 /// Each pass admits at most 32 source candidates and attempts four releases.
 /// Priority metadata discovery has a separate bounded primary-key page.
@@ -44,6 +66,7 @@ pub(super) fn run(
     let mut blocked = None;
     let mut scan_pending = false;
     let mut progressed = false;
+    let mut publication = PublicationProgress::default();
     let follow_up = run_with(
         || {
             let result = with_disk_admission(
@@ -68,6 +91,7 @@ pub(super) fn run(
         |report| {
             scan_pending = report.budget_exhausted;
             progressed |= report.repaired > 0 || report.unchanged > 0 || report.scan_advanced;
+            publication.observe(report);
             observe(report);
         },
         || turn.elapsed(Instant::now()),
@@ -75,6 +99,9 @@ pub(super) fn run(
     )?;
     if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
         return Ok(WorkHint::Interrupted);
+    }
+    if let Some(hint) = publication.contention_hint() {
+        return Ok(hint);
     }
     if let Some(hint) = blocked {
         return Ok(match hint {
@@ -159,6 +186,9 @@ fn run_with(
         observe(&report);
         if report.interrupted || cancelled() {
             return Ok(false);
+        }
+        if report.publication_fence_busy {
+            return Ok(true);
         }
         let backlog = needs_follow_up(&report);
         // A healthy page can advance towards a missing release without
@@ -469,6 +499,53 @@ mod tests {
             .unwrap();
             assert!(backlog);
             assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn gh428_only_completed_releases_reset_fence_backoff_across_batches() {
+        for (first, current, progressed) in [
+            (healthy_page(), 0, false),
+            (healthy_page(), 1, true),
+            (
+                ReservationReconcileReport {
+                    verified_releases: 1,
+                    ..healthy_page()
+                },
+                0,
+                true,
+            ),
+            (busy_report(), 0, true),
+        ] {
+            let mut pending = VecDeque::from([
+                first,
+                ReservationReconcileReport {
+                    scanned: 2,
+                    unchanged: 1,
+                    verified_releases: current,
+                    scan_advanced: true,
+                    deferred: 1,
+                    deferred_transient: 1,
+                    retry_len: 1,
+                    publication_fence_busy: true,
+                    ..Default::default()
+                },
+            ]);
+            let mut publication = PublicationProgress::default();
+            assert!(
+                run_with(
+                    || Ok(pending.pop_front().expect("yield at the fence")),
+                    |report| publication.observe(report),
+                    || Duration::ZERO,
+                    || false,
+                )
+                .unwrap()
+            );
+            assert!(pending.is_empty());
+            assert_eq!(
+                publication.contention_hint(),
+                Some(WorkHint::Contended { progressed })
+            );
         }
     }
 
@@ -890,13 +967,7 @@ mod tests {
         names
     }
 
-    #[test]
-    fn worker_discovers_and_commits_a_release_behind_healthy_live_rows() {
-        // The production publication fence is global. Use a separate process
-        // rather than weakening assertions when unrelated libtests hold it.
-        if isolated() {
-            return;
-        }
+    fn worker_fixture() -> (tempfile::TempDir, Config, DbPool, Cx) {
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
             database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
@@ -925,6 +996,144 @@ mod tests {
             "INSERT OR REPLACE INTO db_identity(singleton, generation_id) VALUES(0, 'aabb')",
         )
         .unwrap();
+        drop(conn);
+        (temp, config, pool, cx)
+    }
+
+    #[test]
+    fn gh428_persistent_fence_pressure_backs_off_without_multiplying_release_debt() {
+        use super::super::schedule::{Lane, RepairSchedule};
+        use std::sync::mpsc;
+
+        if isolated() {
+            return;
+        }
+        let (_temp, config, pool, cx) = worker_fixture();
+        let conn = fastmcp_core::block_on(pool.acquire(&cx))
+            .into_result()
+            .unwrap();
+        let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+        for (id, expires) in [
+            (401, 9_000_000),
+            (402, 9_000_000),
+            (403, future),
+            (404, future),
+        ] {
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 VALUES({id}, 71, 81, 'worker/{id}.rs', 1, 'before', 1000000, {expires}, 5000000)"
+            )).unwrap();
+        }
+        drop(conn);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30))
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Only advance the outer worker clock. The first retained ID stays
+        // due throughout, so its deadline must not bypass lane contention.
+        let mut cursor = ReservationReconcileCursor::default();
+        let stop = AtomicBool::new(false);
+        let mut schedule = RepairSchedule::new(Duration::from_mins(1), [false, false, true, false]);
+        let start = Instant::now();
+        let mut passes = Vec::new();
+        for second in 0..123 {
+            let now = start + Duration::from_secs(second);
+            let result = schedule.run_if_due(
+                Lane::Reservations,
+                || now,
+                || {
+                    Some(super::run(
+                        &cx,
+                        &pool,
+                        &config,
+                        &mut cursor,
+                        &stop,
+                        &MaintenanceTurn::new(Instant::now()),
+                        |report| {
+                            assert!(report.publication_fence_busy);
+                            assert_eq!((report.retry_len, report.attempted), (1, 0));
+                            passes.push((second, report.scanned, report.deferred_transient));
+                        },
+                    ))
+                },
+            );
+            if let Some(hint) = result {
+                assert_eq!(hint.unwrap(), WorkHint::Contended { progressed: false });
+            }
+        }
+        release_tx.send(()).unwrap();
+        owner.join().unwrap().unwrap();
+        assert_eq!(
+            passes,
+            [
+                (0, 1, 1),
+                (1, 0, 0),
+                (3, 0, 0),
+                (7, 0, 0),
+                (15, 0, 0),
+                (31, 0, 0),
+                (63, 0, 0),
+            ]
+        );
+        assert!(!config.storage_root.join("projects").exists());
+
+        let conn = fastmcp_core::block_on(pool.acquire(&cx))
+            .into_result()
+            .unwrap();
+        conn.execute_raw("UPDATE file_reservations SET reason='after'")
+            .unwrap();
+        drop(conn);
+        let resumed = schedule.run_if_due(
+            Lane::Reservations,
+            || start + Duration::from_secs(123),
+            || {
+                Some(super::run(
+                    &cx,
+                    &pool,
+                    &config,
+                    &mut cursor,
+                    &stop,
+                    &MaintenanceTurn::new(Instant::now()),
+                    |report| {
+                        assert!(!report.publication_fence_busy);
+                        assert_eq!(
+                            (report.repaired, report.deferred, report.retry_len),
+                            (4, 0, 0)
+                        );
+                    },
+                ))
+            },
+        );
+        assert_eq!(resumed, Some(Ok(WorkHint::Idle)));
+        let repo = git2::Repository::open(&config.storage_root).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for id in 401..=404 {
+            let path = format!("projects/project/file_reservations/id-{id}-gaabb.json");
+            let bytes = std::fs::read(config.storage_root.join(&path)).unwrap();
+            let artifact: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(artifact["reason"], "after");
+            let entry = tree.get_path(std::path::Path::new(&path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+        }
+    }
+
+    #[test]
+    fn worker_discovers_and_commits_a_release_behind_healthy_live_rows() {
+        // The production publication fence is global. Use a separate process
+        // rather than weakening assertions when unrelated libtests hold it.
+        if isolated() {
+            return;
+        }
+        let (temp, config, pool, cx) = worker_fixture();
+        let conn = fastmcp_core::block_on(pool.acquire(&cx))
+            .into_result()
+            .unwrap();
         for id in 401..483 {
             conn.execute_raw(&format!(
                 "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES({id}, 71, 81, 'worker/{id}.rs', 1, 'unchanged', 1000000, 9000000, NULL)"

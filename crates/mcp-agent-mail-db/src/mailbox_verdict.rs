@@ -1069,12 +1069,13 @@ fn probe_archive_accessible(archive_root: &Path) -> ProbeResult {
 
 /// Probe: Archive directory is writable.
 fn probe_archive_writable(archive_root: &Path) -> ProbeResult {
-    let test_file = archive_root.join(".write_probe");
-    match std::fs::write(&test_file, b"probe") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&test_file);
-            ProbeResult::ok("archive_writable", "Archive directory is writable")
-        }
+    // A health probe must never truncate or unlink an existing archive entry.
+    // Each probe owns an anonymous file, so concurrent probes also cannot
+    // overwrite or clean up one another's work through a shared pathname.
+    match tempfile::tempfile_in(archive_root)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"probe"))
+    {
+        Ok(()) => ProbeResult::ok("archive_writable", "Archive directory is writable"),
         Err(e) => ProbeResult::warn(
             "archive_writable",
             format!("Archive directory not writable: {e}"),
@@ -1235,6 +1236,18 @@ pub fn inspect_mailbox_archive_drift(
     }
 
     let archive_inventory = scan_archive_message_inventory(archive_root);
+    compare_mailbox_archive_inventory(db_path, &archive_inventory)
+}
+
+pub(crate) fn compare_mailbox_archive_inventory(
+    db_path: &Path,
+    archive_inventory: &crate::reconstruct::ArchiveMessageInventory,
+) -> MailboxArchiveDriftVerdict {
+    // A damaged message is no drift while the database holds it. If it does
+    // not, what the archive lost is unknown.
+    let parse_errors = archive_inventory.parse_errors;
+    let counted = archive_inventory.counting_damaged_messages();
+    let archive_inventory = counted.as_ref().unwrap_or(archive_inventory);
     let db_inventory = match inspect_mailbox_db_inventory(db_path) {
         Ok(inventory) => inventory,
         Err(error) => {
@@ -1254,7 +1267,7 @@ pub fn inspect_mailbox_archive_drift(
         }
     };
     let missing_projects =
-        archive_missing_project_identities(&archive_inventory, &db_inventory.project_identities);
+        archive_missing_project_identities(archive_inventory, &db_inventory.project_identities);
     let archive_message_count = archive_inventory.unique_message_ids;
     let db_message_count = db_inventory.messages;
     let archive_messages_ahead = archive_message_count > db_message_count;
@@ -1281,7 +1294,7 @@ pub fn inspect_mailbox_archive_drift(
         || db_latest_id_ahead
         || (!(archive_messages_ahead || archive_latest_id_ahead)
             && (db_projects_ahead || db_agents_ahead));
-    let state = if archive_inventory.parse_errors != 0 {
+    let state = if counted.is_none() || (parse_errors != 0 && archive_ahead) {
         MailboxArchiveDriftState::Unknown
     } else if archive_inventory.projects == 0
         && archive_inventory.agents == 0
@@ -1341,8 +1354,7 @@ pub fn inspect_mailbox_archive_drift(
                 db_inventory.messages
             ),
             MailboxArchiveDriftState::Unknown => format!(
-                "Archive inventory is incomplete: {} unreadable or malformed artifacts or directory entries; archive/DB drift cannot be established",
-                archive_inventory.parse_errors
+                "Archive inventory is incomplete: {parse_errors} unreadable or malformed artifacts or directory entries; archive/DB drift cannot be established"
             ),
             MailboxArchiveDriftState::Skipped => "Archive drift state unavailable".to_string(),
         },
@@ -2377,6 +2389,127 @@ mod tests {
         )];
         let verdict = verdict_from_probes(probes, true);
         assert_eq!(verdict.state, MailboxState::Broken);
+    }
+
+    #[test]
+    fn fast_verdict_write_probe_preserves_existing_archive_entry() {
+        let dir = tempfile::tempdir().expect("private mailbox");
+        let archive = dir.path().join("archive");
+        std::fs::create_dir(&archive).expect("archive directory");
+        let sentinel = archive.join(".write_probe");
+        let original = b"existing archive evidence must survive a health request";
+        std::fs::write(&sentinel, original).expect("archive sentinel");
+        let database = dir.path().join("missing.sqlite3");
+
+        let verdict = compute_mailbox_verdict(
+            &format!("sqlite:///{}", database.display()),
+            &archive,
+            &VerdictOptions::fast(),
+        );
+        let writable = verdict
+            .probes
+            .iter()
+            .find(|probe| probe.name == "archive_writable")
+            .expect("real writable probe");
+        assert!(writable.passed, "{writable:?}");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("preserved sentinel"),
+            original
+        );
+        assert!(
+            !database.exists(),
+            "health must not initialize the database"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&archive)
+            .expect("archive entries")
+            .map(|entry| entry.expect("archive entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(".write_probe")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_write_probe_preserves_symlinks_and_their_targets() {
+        for dangling in [false, true] {
+            let dir = tempfile::tempdir().expect("private mailbox");
+            let archive = dir.path().join("archive");
+            std::fs::create_dir(&archive).expect("archive directory");
+            let outside = dir.path().join("outside-evidence");
+            let original = b"outside data must not be overwritten";
+            if !dangling {
+                std::fs::write(&outside, original).expect("outside sentinel");
+            }
+            let link = archive.join(".write_probe");
+            std::os::unix::fs::symlink(&outside, &link).expect("probe-name symlink");
+
+            let probe = probe_archive_writable(&archive);
+            assert!(probe.passed, "{probe:?}");
+            assert_eq!(std::fs::read_link(&link).expect("preserved link"), outside);
+            if dangling {
+                assert!(!outside.exists(), "health must not create a symlink target");
+            } else {
+                assert_eq!(std::fs::read(&outside).expect("outside sentinel"), original);
+            }
+            assert_eq!(
+                std::fs::read_dir(&archive)
+                    .expect("archive entries")
+                    .count(),
+                1,
+                "the owned probe must not leave another archive entry"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_archive_write_probes_preserve_existing_evidence() {
+        let dir = tempfile::tempdir().expect("private archive");
+        let sentinel = dir.path().join(".write_probe");
+        let original = b"retained while concurrent diagnostics run";
+        std::fs::write(&sentinel, original).expect("archive sentinel");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = &barrier;
+                let archive = dir.path();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        let probe = probe_archive_writable(archive);
+                        assert!(probe.passed, "{probe:?}");
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            std::fs::read(&sentinel).expect("preserved sentinel"),
+            original
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("archive entries")
+            .map(|entry| entry.expect("archive entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(".write_probe")]);
+    }
+
+    #[test]
+    fn archive_write_probe_reports_missing_and_non_directory_roots() {
+        let dir = tempfile::tempdir().expect("private archive parent");
+        let missing = dir.path().join("missing");
+        let probe = probe_archive_writable(&missing);
+        assert!(!probe.passed);
+        assert_eq!(probe.severity, ProbeSeverity::Warning);
+        assert!(
+            !missing.exists(),
+            "a writable probe must not create its root"
+        );
+
+        let file = dir.path().join("ordinary-file");
+        std::fs::write(&file, b"keep").expect("non-directory fixture");
+        let probe = probe_archive_writable(&file);
+        assert!(!probe.passed);
+        assert_eq!(probe.severity, ProbeSeverity::Warning);
+        assert_eq!(std::fs::read(&file).expect("preserved file"), b"keep");
     }
 
     #[test]

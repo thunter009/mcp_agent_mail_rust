@@ -14,7 +14,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 use ftui::Style;
 use ftui::layout::Rect;
-use ftui::text::{Line, Span, Text};
+use ftui::text::{Line, Span, Text, display_width};
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
 use ftui::widgets::borders::{BorderType, Borders};
@@ -47,6 +47,8 @@ use ftui_widgets::sparkline::Sparkline;
 
 /// Max event log entries kept in scroll-back.
 const EVENT_LOG_CAPACITY: usize = 2000;
+/// Budget for the strings owned by scrollback, independent of the source ring.
+const EVENT_LOG_MAX_TEXT_BYTES: usize = crate::tui_events::EVENT_RING_MAX_BYTES;
 const EVENT_INGEST_BATCH_LIMIT: usize = 1024;
 const SHIMMER_WINDOW_MICROS: i64 = 500_000;
 const SHIMMER_MAX_ROWS: usize = 5;
@@ -59,11 +61,15 @@ const STAT_REFRESH_TICKS: u64 = 10;
 
 // ── Panel budgets ────────────────────────────────────────────────────
 
-/// Summary band height (`MetricTile` row) by terminal class.
-const fn summary_band_height(tc: TerminalClass) -> u16 {
+/// Width from which all summary tiles of a wide terminal stand in one row.
+const SUMMARY_SINGLE_ROW_WIDTH: u16 = 13 * summary_tile_min_width(DensityHint::Detailed);
+
+/// Summary band height (`MetricTile` rows) by terminal class.
+const fn summary_band_height(tc: TerminalClass, width: u16) -> u16 {
     match tc {
         TerminalClass::Tiny => 1,
         TerminalClass::UltraWide => 4,
+        TerminalClass::Wide if width < SUMMARY_SINGLE_ROW_WIDTH => 4,
         TerminalClass::Wide => 3,
         _ => 2,
     }
@@ -317,6 +323,7 @@ pub struct DashboardScreen {
     event_log: VecDeque<EventEntry>,
     /// Lower-cased searchable keys parallel to `event_log` for cheap query matching.
     event_log_search_keys: VecDeque<String>,
+    event_log_text_bytes: usize,
     /// Last sequence number consumed from the ring buffer.
     last_seq: u64,
     /// Scroll offset from the bottom (0 = auto-follow).
@@ -527,6 +534,7 @@ impl DashboardScreen {
         Self {
             event_log: VecDeque::with_capacity(EVENT_LOG_CAPACITY),
             event_log_search_keys: VecDeque::with_capacity(EVENT_LOG_CAPACITY),
+            event_log_text_bytes: 0,
             last_seq: 0,
             scroll_offset: 0,
             auto_follow: true,
@@ -609,9 +617,7 @@ impl DashboardScreen {
 
     /// Restore operator state after the deterministic replay loops.
     pub fn restore_interaction(&mut self, snapshot: &DashboardInteractionSnapshot) {
-        self.quick_query_input.set_value(&snapshot.query);
-        self.quick_query_input.set_focused(snapshot.query_active);
-        self.quick_query_active = snapshot.query_active;
+        self.set_query_interaction(&snapshot.query, snapshot.query_active);
         self.quick_filter = snapshot.quick_filter;
         self.type_filter.clone_from(&snapshot.type_filter);
         self.verbosity = snapshot.verbosity;
@@ -625,7 +631,10 @@ impl DashboardScreen {
     /// Set the browser-visible live-query editor state without exposing the
     /// underlying text widget implementation.
     pub fn set_query_interaction(&mut self, query: &str, active: bool) {
-        self.quick_query_input.set_value(query);
+        // Insert rather than `set_value`, which leaves the caret where it was:
+        // at the start of a new screen, so typing would go before the query.
+        self.quick_query_input.clear();
+        self.quick_query_input.insert_text(query);
         self.quick_query_input.set_focused(active);
         self.quick_query_active = active;
         self.invalidate_visible_cache();
@@ -644,7 +653,6 @@ impl DashboardScreen {
             }
             self.push_event_entry(format_event(event));
         }
-        self.trim_event_log();
         true
     }
 
@@ -707,7 +715,6 @@ impl DashboardScreen {
                     self.push_event_entry(format_event(&synthetic));
                     changed = true;
                 }
-                self.trim_event_log();
             }
             return changed;
         }
@@ -777,20 +784,27 @@ impl DashboardScreen {
         self.last_db_messages = snapshot.messages;
         self.last_db_reservations = snapshot.file_reservations;
         self.last_db_stats_gen = db_stats_gen;
-        self.trim_event_log();
         changed
     }
 
-    fn trim_event_log(&mut self) {
-        while self.event_log.len() > EVENT_LOG_CAPACITY {
-            self.event_log.pop_front();
-            self.event_log_search_keys.pop_front();
-        }
-    }
-
     fn push_event_entry(&mut self, entry: EventEntry) {
-        self.event_log_search_keys
-            .push_back(event_entry_search_key(&entry));
+        let search_key = event_entry_search_key(&entry);
+        let entry_bytes = event_entry_text_bytes(&entry, search_key.capacity());
+        if entry_bytes > EVENT_LOG_MAX_TEXT_BYTES {
+            return;
+        }
+        while self.event_log.len() >= EVENT_LOG_CAPACITY
+            || self.event_log_text_bytes > EVENT_LOG_MAX_TEXT_BYTES - entry_bytes
+        {
+            let oldest = self.event_log.pop_front().expect("scrollback has an entry");
+            let key = self
+                .event_log_search_keys
+                .pop_front()
+                .expect("scrollback entries and search keys stay in sync");
+            self.event_log_text_bytes -= event_entry_text_bytes(&oldest, key.capacity());
+        }
+        self.event_log_text_bytes += entry_bytes;
+        self.event_log_search_keys.push_back(search_key);
         self.event_log.push_back(entry);
     }
 
@@ -1330,10 +1344,11 @@ impl DashboardScreen {
     fn clamp_scroll_offset(&mut self) {
         if self.auto_follow {
             self.scroll_offset = 0;
-            return;
+        } else if self.scroll_offset > 0 {
+            self.refresh_visible_cache();
+            let max_scroll = self.cached_visible_indices.borrow().len().saturating_sub(1);
+            self.scroll_offset = self.scroll_offset.min(max_scroll);
         }
-        let max_scroll = self.visible_entries().len().saturating_sub(1);
-        self.scroll_offset = self.scroll_offset.min(max_scroll);
     }
 }
 
@@ -1533,21 +1548,25 @@ impl MailScreen for DashboardScreen {
         let mut current_gen = state.data_generation();
         let dirty = super::dirty_since(&self.last_data_gen, &current_gen);
 
-        if dirty.events && self.ingest_events(state) {
+        let events_changed = dirty.events && self.ingest_events(state);
+        if events_changed {
             self.invalidate_visible_cache();
             // The shared tick batch can end before the ring's tail. Each
             // admitted push consumes one sequence, so keep the unseen suffix
             // dirty until a later tick reaches it or finds no retained events.
             current_gen.event_total_pushed = current_gen.event_total_pushed.min(self.last_seq);
         }
-        if dirty.db_stats || !self.db_delta_baseline_ready {
+        let db_stats_changed = dirty.db_stats || !self.db_delta_baseline_ready;
+        if db_stats_changed {
             // Synthesize dashboard-friendly deltas from polled DB counters so
             // message/reservation movement remains visible even when no matching
             // domain events were emitted into the ring buffer.
             if self.ingest_db_delta_events(state, current_gen.db_stats_gen) {
                 self.invalidate_visible_cache();
             }
-            // Keep scroll offset in-bounds.
+        }
+        if events_changed || db_stats_changed {
+            // Byte-based event eviction can shrink the visible window on its own.
             self.clamp_scroll_offset();
         }
 
@@ -1672,9 +1691,9 @@ impl MailScreen for DashboardScreen {
         // ── Panel budgets (explicit per terminal class) ──────────
         let title_h = title_band_height(tc);
         let summary_h = if mega_dense_surface {
-            summary_band_height(tc).min(2)
+            summary_band_height(tc, area.width).min(2)
         } else {
-            summary_band_height(tc)
+            summary_band_height(tc, area.width)
         };
         let anomaly_h = if mega_dense_surface && !self.anomalies.is_empty() {
             anomaly_rail_height(tc, self.anomalies.len()).min(2)
@@ -2081,6 +2100,10 @@ fn event_entry_search_key(entry: &EventEntry) -> String {
         entry.icon
     )
     .to_lowercase()
+}
+
+fn event_entry_text_bytes(entry: &EventEntry, search_key_capacity: usize) -> usize {
+    entry.timestamp.capacity() + entry.summary.capacity() + search_key_capacity
 }
 
 fn parse_tool_end_duration(summary: &str) -> Option<(String, u64)> {
@@ -2657,11 +2680,13 @@ fn render_gradient_title(frame: &mut Frame<'_>, area: Rect, effects_enabled: boo
 const fn summary_tile_min_width(density: DensityHint) -> u16 {
     match density {
         DensityHint::Minimal | DensityHint::Compact => 9,
-        DensityHint::Normal => 11,
+        DensityHint::Normal => 10,
         DensityHint::Detailed => 12,
     }
 }
 
+/// Columns, rows and number of tiles that fit. A row of tiles needs a line for
+/// the labels and one for the figures, so only a taller band gets a second row.
 fn summary_tile_grid_plan(
     area: Rect,
     tile_count: usize,
@@ -2673,12 +2698,10 @@ fn summary_tile_grid_plan(
 
     let min_tile_w = summary_tile_min_width(density).max(1);
     let max_cols = usize::from((area.width / min_tile_w).max(1));
-    let cols = max_cols.min(tile_count).max(1);
-    let row_budget = usize::from(area.height.max(1));
-    let mut rows = tile_count.div_ceil(cols);
-    if rows > row_budget {
-        rows = row_budget;
-    }
+    let row_budget = usize::from((area.height / 2).max(1));
+    let rows = tile_count.div_ceil(max_cols).min(row_budget);
+    // Rows of about the same length, not one full row and a rest.
+    let cols = tile_count.div_ceil(rows).min(max_cols);
 
     let visible_tiles = cols.saturating_mul(rows).min(tile_count);
     (cols, rows, visible_tiles)
@@ -6108,6 +6131,24 @@ fn pulsing_severity_badge(
     )
 }
 
+fn event_log_line(entry: &EventEntry, width: usize) -> String {
+    let mut line = format!(
+        "{:>6} {} {:<3} {} {:<10} ",
+        entry.seq,
+        entry.timestamp,
+        entry.severity.badge(),
+        entry.icon,
+        entry.kind.compact_label(),
+    );
+    let prefix_width = display_width(&line);
+    if prefix_width > width {
+        line.truncate(truncate(&line, width).len());
+    } else {
+        line.push_str(&truncate(&entry.summary, width - prefix_width));
+    }
+    line
+}
+
 /// Render the scrollable event log.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_event_log(
@@ -6232,16 +6273,7 @@ fn render_event_log(
         .iter()
         .enumerate()
         .map(|(idx, entry)| {
-            let raw_line = format!(
-                "{:>6} {} {:<3} {} {:<10} {}",
-                entry.seq,
-                entry.timestamp,
-                entry.severity.badge(),
-                entry.icon,
-                entry.kind.compact_label(),
-                entry.summary
-            );
-            let line = truncate(&raw_line, line_width_budget).into_owned();
+            let line = event_log_line(entry, line_width_budget);
             if let Some(progress) = shimmer_progresses.get(idx).and_then(|p| *p) {
                 shimmerize_plain_text(&line, progress, SHIMMER_HIGHLIGHT_WIDTH)
             } else {
@@ -7606,11 +7638,13 @@ mod tests {
 
     #[test]
     fn panel_budget_heights_match_terminal_classes() {
-        assert_eq!(summary_band_height(TerminalClass::Tiny), 1);
-        assert_eq!(summary_band_height(TerminalClass::Compact), 2);
-        assert_eq!(summary_band_height(TerminalClass::Normal), 2);
-        assert_eq!(summary_band_height(TerminalClass::Wide), 3);
-        assert_eq!(summary_band_height(TerminalClass::UltraWide), 4);
+        assert_eq!(summary_band_height(TerminalClass::Tiny, 38), 1);
+        assert_eq!(summary_band_height(TerminalClass::Compact, 60), 2);
+        assert_eq!(summary_band_height(TerminalClass::Normal, 80), 2);
+        assert_eq!(summary_band_height(TerminalClass::Wide, 120), 4);
+        assert_eq!(summary_band_height(TerminalClass::Wide, 155), 4);
+        assert_eq!(summary_band_height(TerminalClass::Wide, 156), 3);
+        assert_eq!(summary_band_height(TerminalClass::UltraWide, 200), 4);
 
         assert_eq!(anomaly_rail_height(TerminalClass::Tiny, 2), 0);
         assert_eq!(anomaly_rail_height(TerminalClass::Compact, 2), 2);
@@ -7902,6 +7936,86 @@ mod tests {
 
         assert!(screen.ingest_events(&state));
         assert_eq!(screen.event_log.len(), 2);
+    }
+
+    #[test]
+    fn dashboard_scrollback_bounds_rendered_events_and_search_keys() {
+        let state = TuiSharedState::new(&Config::default());
+        let mut screen = DashboardScreen::new();
+        let long_path = "a".repeat(128 * 1024);
+        let mut seq = 0;
+        // The events fit in the source ring. Their formatted summaries and
+        // lowercased search keys together exceed that ring's byte budget.
+        for tick in 1..=8 {
+            for _ in 0..40 {
+                seq += 1;
+                let prefix = if seq <= 2 { "early/" } else { "" };
+                assert!(state.push_event(MailEvent::reservation_granted(
+                    "BlueFox",
+                    vec![format!("{prefix}event-{seq:04}/{long_path}")],
+                    false,
+                    300,
+                    "project",
+                )));
+            }
+            screen.tick(tick, &state);
+            assert_eq!(screen.last_seq, seq);
+            if tick == 1 {
+                screen.set_query_interaction("early/", false);
+                let home = Event::Key(ftui::KeyEvent::new(KeyCode::Home));
+                screen.update(&home, &state);
+                assert_eq!(screen.scroll_offset, 1);
+            }
+        }
+
+        let retained_bytes: usize = screen
+            .event_log
+            .iter()
+            .zip(&screen.event_log_search_keys)
+            .map(|(event, key)| {
+                event.timestamp.capacity() + event.summary.capacity() + key.capacity()
+            })
+            .sum();
+        assert!(
+            retained_bytes <= crate::tui_events::EVENT_RING_MAX_BYTES,
+            "dashboard retained {retained_bytes} bytes of formatted event text"
+        );
+        assert_eq!(screen.event_log.len(), screen.event_log_search_keys.len());
+        assert!(screen.event_log.front().unwrap().seq > 1);
+        assert_eq!(screen.event_log.back().unwrap().seq, seq);
+        assert_eq!(screen.scroll_offset, 0);
+        assert_eq!(screen.visible_entries(), [] as [&EventEntry; 0]);
+
+        screen.set_query_interaction("event-0320", false);
+        let visible = screen.visible_entries();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].seq, seq);
+        assert!(visible[0].summary.ends_with(&long_path));
+    }
+
+    #[test]
+    fn event_log_line_preserves_clipping_with_a_long_summary() {
+        let entry = format_event(&MailEvent::reservation_granted(
+            "BlueFox",
+            vec![format!("界{}", "a".repeat(128 * 1024))],
+            false,
+            300,
+            "project",
+        ));
+        let full_line = format!(
+            "{:>6} {} {:<3} {} {:<10} {}",
+            entry.seq,
+            entry.timestamp,
+            entry.severity.badge(),
+            entry.icon,
+            entry.kind.compact_label(),
+            entry.summary,
+        );
+        for width in [1, 16, 48, 120] {
+            let line = event_log_line(&entry, width);
+            assert_eq!(line.as_str(), truncate(&full_line, width).as_ref());
+            assert!(line.capacity() < entry.summary.len());
+        }
     }
 
     #[test]
@@ -9299,12 +9413,66 @@ mod tests {
     }
 
     #[test]
-    fn summary_tile_grid_plan_wraps_when_width_is_tight() {
-        let (cols, rows, visible) =
-            summary_tile_grid_plan(Rect::new(0, 0, 40, 2), 8, DensityHint::Detailed);
-        assert_eq!(cols, 3);
-        assert_eq!(rows, 2);
-        assert_eq!(visible, 6);
+    fn summary_tile_grid_plan_wraps_only_where_both_lines_of_a_tile_fit() {
+        let plan = |width, height, tiles, density| {
+            summary_tile_grid_plan(Rect::new(0, 0, width, height), tiles, density)
+        };
+        assert_eq!(plan(40, 4, 8, DensityHint::Detailed), (3, 2, 6));
+        assert_eq!(plan(40, 2, 8, DensityHint::Detailed), (3, 1, 3));
+        assert_eq!(plan(80, 2, 8, DensityHint::Normal), (8, 1, 8));
+        assert_eq!(plan(120, 4, 13, DensityHint::Detailed), (7, 2, 13));
+        assert_eq!(plan(156, 3, 13, DensityHint::Detailed), (13, 1, 13));
+    }
+
+    /// Every figure of the summary band is on screen, whatever the size.
+    #[test]
+    fn the_summary_band_shows_a_figure_with_every_label() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let figures = DbStatSnapshot {
+            messages: 203_565,
+            ack_pending: 207_480,
+            file_reservations: 6_101,
+            agents: 12_238,
+            contact_links: 712,
+            projects: 243,
+            timestamp_micros: 1,
+            ..DbStatSnapshot::default()
+        };
+        for (width, height) in [
+            (36, 9),
+            (40, 12),
+            (79, 24),
+            (80, 24),
+            (100, 30),
+            (120, 40),
+            (155, 40),
+            (156, 40),
+            (160, 48),
+            (179, 48),
+            (200, 50),
+        ] {
+            let area = Rect::new(0, 0, width, height);
+            let tc = TerminalClass::from_rect(area);
+            let density = DensityHint::from_terminal_class(tc);
+            let band = Rect::new(0, 0, width, summary_band_height(tc, width));
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = Frame::new(width, height, &mut pool);
+            render_summary_band(&mut frame, band, &state, &figures, &figures, density);
+            let text = frame_text(&frame);
+            let mut wanted = vec!["203565", "207480", "6101"];
+            if density >= DensityHint::Normal {
+                wanted.extend(["12238", "712", "0ms", "0.0%"]);
+            }
+            if density >= DensityHint::Detailed {
+                wanted.extend(["243", "0%", "Uptime", "Drops"]);
+            }
+            for figure in wanted {
+                assert!(
+                    text.contains(figure),
+                    "{figure} at {width}x{height}:\n{text}"
+                );
+            }
+        }
     }
 
     #[test]

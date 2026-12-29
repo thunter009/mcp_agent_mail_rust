@@ -71,6 +71,13 @@ success** — one line, revert, next lever, no retraction narrative.
 1. Update it to `main`
 2. Ensure `master` is synchronized: `git push origin main:master`
 
+### Use only the primary checkout
+
+Use the primary checkout on `main` for all repository work. Never create or use
+a linked Git worktree for this project, including for reviews, experiments,
+builds, tests, release validation, or recovery. Coordinate concurrent edits
+through file reservations and integrate changes on `main`.
+
 ---
 
 ## Toolchain: Rust & Cargo
@@ -103,8 +110,8 @@ We only use **Cargo** in this project, NEVER any other package manager.
 |-------|---------|
 | `asupersync` (`=0.5.0`, Git revision `2946438a5d2bd164c9aee73a5ea079afe0c13907`) | Structured async runtime (channels, sync, regions, HTTP, testing); immutable 0.5 repair returns HTTP errors for malformed request heads and includes the resume-factory Send fix, without splitting the shared runtime type graph |
 | `fastmcp-rust` (`0.13.0`, crates.io; imported as `fastmcp`) | MCP protocol implementation; `Cargo.lock` selects the 0.13.0 registry family on Asupersync 0.5 |
-| `sqlmodel` (`=0.5.1`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; core/pool/FrankenSQLite driver use immutable revision `ca959f89` for cancellation-safe acquisition, bounded teardown and synchronous driver retirement. Runtime `DbConn` uses FrankenSQLite `=0.4.13` with only `fsqlite-core` patched to immutable Git revision `e7ffeff4` (package version 0.4.14) for transaction-bound archive headers and bounded zero-filled WAL certificate recovery with validated enclosing records; its other 19 engine packages remain registry 0.4.13 |
-| `sqlmodel-sqlite` (`=0.5.1`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
+| `sqlmodel` (`=0.5.1`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; core/pool/FrankenSQLite driver use immutable revision `ca959f89` for cancellation-safe acquisition, bounded teardown and synchronous driver retirement. Runtime `DbConn` uses FrankenSQLite `=0.4.13` with `fsqlite-core` patched to immutable Git revision `66b5e651` (package version 0.4.14) for transaction-bound archive headers, bounded zero-filled WAL certificate recovery with validated enclosing records, one `busy_timeout` per refused COMMIT, a COMMIT wait that does not block the lock owner, a commit count that stays exact across checkpoints and compiled programs that survive a connection's own COMMIT, `fsqlite-vfs` patched to `b3f0e53f` (0.4.13 plus the truncated `-shm` SIGBUS fix), `fsqlite-btree` patched to `d5938125` (0.4.13 plus the stale index freeblock fix), `fsqlite-pager` patched to `0e0d7fb2` (0.4.13 plus the stale free-page list fixes and its half of the exact commit count; move it together with `fsqlite-core`) and `fsqlite-vdbe` patched to `5afea745` (0.4.13 without the 25 MB of empty cursor places per connection); its other 15 engine packages remain registry 0.4.13 |
+| `sqlmodel-sqlite` (`=0.5.1`, bundles C SQLite statically) | `CanonicalDbConn` handles verification and recovery cross-checks (doctor double-probe, reconstruct, legacy import) and the separate live ATC telemetry sidecar `atc.sqlite3`. Runtime mail reads and writes use FrankenSQLite. |
 | `ftui` / `ftui-*` (`0.7.0`, FrankenTUI) | TUI rendering for operations console; facade defaults disabled, platform-specific backends selected by the server |
 | `frankensearch` (`0.6.1`, git revision `616c9a7a6bdada97d81f760808996911ba3be294`, aligned with dist.yml's `FRANKENSEARCH_COMMIT`) | Optional `hybrid` integration for semantic retrieval and reranking; portable lexical Search V3 uses the local `TantivyBridge`. Cargo uses the immutable revision directly; no sibling checkout is required. Its reranker shares the Asupersync 0.5 caller context, and its rustix 1.1.5 requirement agrees with FastMCP |
 | `br` (installed external CLI) | Issue tracking integration; database-free directory discovery through `br --no-db config path --json`, then workspace-pinned read-only queries. No embedded Beads storage engine |
@@ -117,14 +124,18 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 ### Release Profile
 
-The release build optimizes for performance:
+The workspace `Cargo.toml` overrides the number of codegen units for the server to limit peak compiler memory.
 
 ```toml
 [profile.release]
-opt-level = 3       # Maximum performance optimization
-lto = true          # Link-time optimization
-codegen-units = 1   # Single codegen unit for better optimization
-strip = true        # Remove debug symbols
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.release.package."mcp-agent-mail-server"]
+codegen-units = 16
 ```
 
 ### Release Coordination
@@ -709,6 +720,13 @@ effective values with `am config atc` / `am flags list --subsystem atc`; a unit
 test fails if code reads an `AM_ATC_*` variable that is not registered and
 documented (GH#290).
 
+For claims about ATC decisions, check the method ledger in
+`crates/mcp-agent-mail-core/src/atc_transparency.rs`. It marks empirical
+Bayes shrinkage, regret-bounded adaptation, survival analysis and
+value-of-information scheduling inactive in the learning loop.
+`atc_assumptions.rs` lists the sequential probability ratio test for
+liveness as a placeholder.
+
 ### Exit Codes
 
 | Code | Meaning |
@@ -766,8 +784,8 @@ configured endpoint, it defaults to an attach/takeover/quit prompt
 (`AM_ATTACH_MODE=ask`). Enter chooses a read-only `/mail/ws-state` attachment;
 it takes no mutation lock, leaves the service running, and exits with `Ctrl-C`.
 Set `AM_ATTACH_MODE=attach` to select it without prompting. Choosing takeover,
-passing `--takeover`, or setting `AM_ATTACH_MODE=takeover` explicitly selects the
-supervised replacement path; a managed service is restored when the local
+running `am serve-http --takeover`, or setting `AM_ATTACH_MODE=takeover` can
+stop the current server. A managed service is restored when the local
 session ends. If this decision runs without interactive stdin, the default is
 read-only attachment.
 
@@ -791,20 +809,20 @@ Use it when you need structured snapshots quickly (especially in automated loops
 | `am robot inbox` | Actionable inbox with urgency/ack synthesis | `--urgent`, `--ack-overdue`, `--unread`, `--all`, `--limit`, `--include-bodies` |
 | `am robot timeline` | Project event stream (last 24h unless `--since`) | `--since`, `--kind`, `--source` |
 | `am robot overview` | Cross-project summary of actionable state (every project; `--project`/`--agent` do not scope it) | `--format`, `--counts` |
-| `am robot thread <id>` | Full thread rendering | `--limit`, `--since`, `--format` |
-| `am robot search <query>` | Full-text search with facets/relevance | `--kind`, `--importance`, `--since`, `--format` |
-| `am robot message <id>` | Single-message deep view with context | `--format`, `--project` |
-| `am robot navigate <resource://...>` | Resolve resources into robot-formatted output | `--format`, `--project`, `--agent` |
-| `am robot reservations` | Reservation view with conflict/expiry awareness | `--all`, `--conflicts`, `--expiring`, `--agent` |
+| `am robot thread <id>` | Full thread rendering | `--limit`, `--since`, `--format`, `--server` |
+| `am robot search <query>` | Full-text search with facets/relevance | `--kind`, `--importance`, `--since`, `--limit`, `--cursor`, `--format` |
+| `am robot message <id>` | Single-message deep view with context | `--format`, `--project`, `--server` |
+| `am robot navigate <resource://...>` | Resolve resources into robot-formatted output | `--format`, `--project`, `--agent`, `--server` (reservation resources only) |
+| `am robot reservations` | Reservation view with conflict/expiry awareness | `--all`, `--conflicts`, `--expiring`, `--agent`, `--server` |
 | `am robot metrics` | Tool call rates, failures, latency percentiles (server-wide) | `--format` |
 | `am robot health` | Runtime/system diagnostics synthesis (server-wide) | `--format`, `--include-host` |
 | `am robot analytics` | Anomaly and remediation summary | `--format`, `--project`, `--agent` |
-| `am robot agents` | Agent roster and activity overview | `--active`, `--sort` |
+| `am robot agents` | Agent roster, activity and optional health grades | `--active`, `--sort`, `--health` (optional agent name), `--threshold` (grade or worse) |
 | `am robot contacts` | Contact graph (incoming cross-project requests included) and policy surface | `--format`, `--project`, `--agent` (links on either side) |
 | `am robot projects` | Per-project aggregate stats (every project) | `--format` |
 | `am robot attachments` | Attachment inventory | `--format`, `--project` |
 | `am robot atc` | Live ATC snapshot over `/mail/ws-state` with local SQLite fallback | `--since`, `--stratum`, `--summary-only`, `--limit` |
-| `am robot handoff` | Read-only stale bead ownership and handoff dashboard | `--stale-minutes`, `--active-minutes`, `--fresh-comment-minutes`, `--include-fresh`, `--dry-run` |
+| `am robot handoff` | Read-only stale bead ownership and handoff dashboard | `--stale-minutes`, `--active-minutes`, `--fresh-comment-minutes`, `--include-fresh`, `--limit`, `--max-seconds`, `--dry-run` |
 | `am robot tui-dump` (alias of `am tui-dump`) | TUI freeze escape hatch: the live situational snapshot the TUI renders, never interactive | `--format` |
 
 #### Output Formats
@@ -868,7 +886,7 @@ Use these reproducible checks after docs changes:
 
 ```bash
 # Section and command discoverability
-rg -n '^### Robot Mode \\(` AGENTS.md
+rg -n '^### Robot Mode \(`am robot`\)$' AGENTS.md
 rg -n 'am robot (status|inbox|timeline|overview|thread|search|message|navigate|reservations|metrics|health|analytics|agents|contacts|projects|attachments|atc|handoff|tui-dump)' AGENTS.md
 
 # CLI command surface validation

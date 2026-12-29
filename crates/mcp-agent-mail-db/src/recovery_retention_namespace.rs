@@ -408,9 +408,12 @@ fn validate_delete_inventory(file: &File, expected: &Metadata) -> io::Result<()>
 /// Remove an inventoried, empty native rotation directory.
 ///
 /// The caller owns naming/policy admission; this boundary refuses live
-/// leases, open readers, replaced inodes and symlinked ancestors. `rmdir`
+/// leases, known open readers, replaced inodes and symlinked ancestors. `rmdir`
 /// atomically refuses any child added after inventory, so this can never
-/// remove recovery evidence.
+/// remove recovery evidence. A process whose descriptors the kernel hides
+/// (`systemd --user`, `sshd-session`, `ssh-agent`) therefore does not refuse:
+/// one is present on nearly every login host, and it could hold at most a
+/// handle to a directory without bytes.
 pub fn delete_empty_reclaim_directory(source: &Path, inventoried: &Metadata) -> io::Result<()> {
     delete_empty_reclaim_directory_with(
         source,
@@ -457,7 +460,7 @@ where
         return Err(invalid("empty rotation directory changed after inventory"));
     }
     fs2::FileExt::try_lock_exclusive(&directory)?;
-    ensure_no_other_file_readers(&source, &directory)?;
+    ensure_no_known_directory_readers(&source, &directory)?;
     let expected = rustix::fs::fstat(&directory)?;
     sync(&parent)?;
     validate_directory(parent_path, &parent)?;
@@ -581,6 +584,18 @@ where
             .flatten(),
         reader_inventory_incomplete,
     };
+    // A WAL or namespace record can arrive while integrity, lineage and
+    // reader verification run, without changing the main inode. Inspect
+    // the directory used by unlinkat, including dangling companion links.
+    for suffix in crate::pool::sqlite_recovery_companion_suffixes() {
+        let mut companion = name.to_os_string();
+        companion.push(suffix);
+        match rustix::fs::statat(&parent, companion.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(invalid("generation has companion recovery state")),
+        }
+    }
     unlink(&parent, name)?;
     drop(file);
     if let Err(error) = sync(&parent).and_then(|()| validate_directory(parent_path, &parent)) {
@@ -681,7 +696,13 @@ fn inspect_snapshot_file_readers(
     inventoried: &Metadata,
     excluded_descriptor: Option<&File>,
 ) -> io::Result<SnapshotReaderEvidence> {
-    inspect_file_readers(source, inventoried, excluded_descriptor, true, false)
+    inspect_file_readers(
+        source,
+        inventoried,
+        excluded_descriptor,
+        OpaqueReaderPolicy::AllowSupersededSnapshot,
+        false,
+    )
 }
 
 /// Inspect private worker tables before opening a verifier so closing it cannot
@@ -690,7 +711,7 @@ fn inspect_snapshot_file_readers(
 /// alone, when inspecting workers with unshared tables.
 #[cfg(target_os = "linux")]
 fn preflight_own_file_readers(source: &Path, inventoried: &Metadata) -> io::Result<()> {
-    inspect_file_readers(source, inventoried, None, false, true).map(|_| ())
+    inspect_file_readers(source, inventoried, None, OpaqueReaderPolicy::Refuse, true).map(|_| ())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -707,11 +728,29 @@ fn ensure_no_other_file_readers(source: &Path, retained: &File) -> io::Result<()
     ensure_no_file_readers(source, &retained.metadata()?, Some(retained))
 }
 
+#[cfg(target_os = "linux")]
+fn ensure_no_known_directory_readers(source: &Path, retained: &File) -> io::Result<()> {
+    inspect_file_readers(
+        source,
+        &retained.metadata()?,
+        Some(retained),
+        OpaqueReaderPolicy::AllowEmptyDirectory,
+        false,
+    )
+    .map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_no_known_directory_readers(source: &Path, retained: &File) -> io::Result<()> {
+    ensure_no_other_file_readers(source, retained)
+}
+
 /// External readers do not necessarily participate in snapshot admission.
 /// A strict scan requires same-owner processes to be observable. Snapshot
 /// authority has a separate, explicit unlink-only policy for verified,
-/// superseded regular files, recording denied inventories as uncertainty.
-/// Neither policy atomically excludes arbitrary external opens.
+/// superseded regular files, recording denied inventories as uncertainty,
+/// and removing an empty directory cannot lose bytes to a hidden reader.
+/// No policy atomically excludes arbitrary external opens.
 #[cfg(target_os = "linux")]
 fn is_proc_task_gone(error: &io::Error) -> bool {
     // Linux procfs returns ENOENT when `/proc/<pid>` vanishes before open and
@@ -733,7 +772,27 @@ fn ensure_no_file_readers(
     retained_identity: &Metadata,
     excluded_descriptor: Option<&File>,
 ) -> io::Result<()> {
-    inspect_file_readers(source, retained_identity, excluded_descriptor, false, false).map(|_| ())
+    inspect_file_readers(
+        source,
+        retained_identity,
+        excluded_descriptor,
+        OpaqueReaderPolicy::Refuse,
+        false,
+    )
+    .map(|_| ())
+}
+
+/// What another process with a typed, kernel-denied inventory means for this
+/// removal. A known reader, an exhausted bound and every other IO failure
+/// refuse under each policy, as does our own unobservable process.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpaqueReaderPolicy {
+    Refuse,
+    /// Verified, superseded regular files in an owned, non-shared directory.
+    AllowSupersededSnapshot,
+    /// `rmdir` proves emptiness atomically, so no reader can lose any bytes.
+    AllowEmptyDirectory,
 }
 
 /// An actual, persistent procfs denial with readable kernel identity evidence
@@ -791,27 +850,218 @@ impl RetainedReaderDescriptor<'_> {
         Ok(())
     }
 
-    fn matches(
+    #[allow(clippy::unnecessary_cast)]
+    fn matches_in_dirs(
         &self,
-        process: &Path,
-        descriptor: &std::fs::DirEntry,
+        fd_dir: &std::os::fd::OwnedFd,
+        fdinfo_dir: &std::os::fd::OwnedFd,
+        name: &std::ffi::CStr,
+        fd_num: Option<u32>,
         retained: &Metadata,
     ) -> io::Result<bool> {
-        if descriptor
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<i32>().ok())
-            != Some(self.number())
-        {
+        if fd_num.and_then(|num| i32::try_from(num).ok()) != Some(self.number()) {
             return Ok(false);
         }
-        let info = File::open(process.join("fdinfo").join(descriptor.file_name()))?;
+        let info = File::from(
+            rustix::fs::openat(
+                fdinfo_dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
         if !read_descriptor_flock(info, retained, self.owner_pid)? {
             return Ok(false);
         }
-        let observed = std::fs::metadata(descriptor.path())?;
-        Ok(observed.dev() == retained.dev() && observed.ino() == retained.ino())
+        let observed =
+            rustix::fs::statat(fd_dir, name, AtFlags::empty()).map_err(io::Error::from)?;
+        Ok(observed.st_dev as u64 == retained.dev() && observed.st_ino as u64 == retained.ino())
     }
+}
+
+#[cfg(target_os = "linux")]
+const MAX_READER_INVENTORY_ENTRIES: usize = 131_072;
+
+#[cfg(target_os = "linux")]
+const MAX_SHARED_WORKER_FD_RECHECKS: usize = 4_194_304;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum ReaderEntry {
+    Proc,
+    Task,
+    Mapping,
+    Descriptor,
+    WorkerRecheck,
+}
+
+/// Tracks both the primary bounded inventory budget (top-level processes, task
+/// entries, memory mappings, leader descriptors, and novel/divergent worker
+/// descriptors) and a separate bounded recheck cap for worker descriptors whose
+/// kernel identity matches the leader's already-charged entry (GH#425).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct ReaderInventoryBudget {
+    proc_entries: usize,
+    task_entries: usize,
+    mappings: usize,
+    descriptors: usize,
+    worker_rechecks: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl ReaderInventoryBudget {
+    const fn primary_used(&self) -> usize {
+        self.proc_entries + self.task_entries + self.mappings + self.descriptors
+    }
+
+    fn charge(&mut self, entry: ReaderEntry) -> io::Result<()> {
+        let exhausted = match entry {
+            ReaderEntry::WorkerRecheck => self.worker_rechecks >= MAX_SHARED_WORKER_FD_RECHECKS,
+            _ => self.primary_used() >= MAX_READER_INVENTORY_ENTRIES,
+        };
+        if exhausted {
+            return Err(io::Error::other(format!(
+                "open-reader inventory exceeded its bounded scan at {entry:?} \
+                 (primary={}/{MAX_READER_INVENTORY_ENTRIES}, proc_entries={}, tasks={}, \
+                 mappings={}, descriptors={}, worker_rechecks={}/{MAX_SHARED_WORKER_FD_RECHECKS})",
+                self.primary_used(),
+                self.proc_entries,
+                self.task_entries,
+                self.mappings,
+                self.descriptors,
+                self.worker_rechecks,
+            )));
+        }
+        match entry {
+            ReaderEntry::Proc => self.proc_entries += 1,
+            ReaderEntry::Task => self.task_entries += 1,
+            ReaderEntry::Mapping => self.mappings += 1,
+            ReaderEntry::Descriptor => self.descriptors += 1,
+            ReaderEntry::WorkerRecheck => self.worker_rechecks += 1,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ReaderInventoryCharge<'a> {
+    Budget(&'a mut ReaderInventoryBudget),
+    #[cfg(test)]
+    Callback {
+        primary: &'a mut dyn FnMut() -> io::Result<()>,
+        duplicate_worker_rechecks_remaining: usize,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl ReaderInventoryCharge<'_> {
+    fn charge(&mut self, entry: ReaderEntry) -> io::Result<()> {
+        match self {
+            Self::Budget(budget) => budget.charge(entry),
+            #[cfg(test)]
+            Self::Callback {
+                duplicate_worker_rechecks_remaining,
+                primary,
+            } => {
+                if !matches!(entry, ReaderEntry::WorkerRecheck) {
+                    return primary();
+                }
+                *duplicate_worker_rechecks_remaining = duplicate_worker_rechecks_remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| {
+                        io::Error::other("open-reader inventory exceeded its bounded scan")
+                    })?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, PartialEq, Eq)]
+enum LeaderFdObservation {
+    /// Non-filesystem target (`socket:[...]`, `pipe:[...]`, `anon_inode:[...]`).
+    NonFilesystem(Box<[u8]>),
+    /// Filesystem descriptor whose kernel `fdinfo` `ino:` was already verified
+    /// not to match `retained_identity.ino()`.
+    FilesystemInode(u64),
+    /// Retained, exclusively flocked verifier descriptor in our own process.
+    ExcludedVerifier,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LeaderDescriptorSnapshot {
+    dense: Vec<Option<LeaderFdObservation>>,
+    sparse: std::collections::HashMap<u32, LeaderFdObservation>,
+}
+
+#[cfg(target_os = "linux")]
+impl LeaderDescriptorSnapshot {
+    const DENSE_LIMIT: usize = 65_536;
+
+    fn insert(&mut self, fd_num: u32, observation: LeaderFdObservation) {
+        if let Ok(index) = usize::try_from(fd_num)
+            && index < Self::DENSE_LIMIT
+        {
+            if self.dense.len() <= index {
+                self.dense.resize(index + 1, None);
+            }
+            self.dense[index] = Some(observation);
+        } else {
+            self.sparse.insert(fd_num, observation);
+        }
+    }
+
+    fn get(&self, fd_num: u32) -> Option<&LeaderFdObservation> {
+        if let Ok(index) = usize::try_from(fd_num)
+            && index < Self::DENSE_LIMIT
+        {
+            self.dense.get(index).and_then(Option::as_ref)
+        } else {
+            self.sparse.get(&fd_num)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum LeaderScanMode<'a> {
+    None,
+    Record(&'a mut LeaderDescriptorSnapshot),
+    VerifyAgainst(&'a LeaderDescriptorSnapshot),
+}
+
+#[cfg(target_os = "linux")]
+struct ReaderScanContext<'a> {
+    self_status: &'a ProcessStatusSummary,
+    retained_identity: &'a Metadata,
+    canonical_source_bytes: &'a [u8],
+    excluded_descriptor: Option<&'a RetainedReaderDescriptor<'a>>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_fd_number(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+#[cfg(target_os = "linux")]
+fn active_file_reader_error(process_id: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("backup has an active file reader in process/task {process_id}"),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -819,10 +1069,41 @@ fn inspect_file_readers(
     source: &Path,
     retained_identity: &Metadata,
     excluded_descriptor: Option<&File>,
-    superseded_snapshot: bool,
+    opaque_readers: OpaqueReaderPolicy,
     own_process_only: bool,
 ) -> io::Result<SnapshotReaderEvidence> {
-    const MAX_READER_INVENTORY_ENTRIES: usize = 131_072;
+    let mut budget = ReaderInventoryBudget::default();
+    let result = inspect_file_readers_with_budget(
+        source,
+        retained_identity,
+        excluded_descriptor,
+        opaque_readers,
+        own_process_only,
+        &mut budget,
+    );
+    tracing::debug!(
+        ?budget,
+        primary_limit = MAX_READER_INVENTORY_ENTRIES,
+        recheck_limit = MAX_SHARED_WORKER_FD_RECHECKS,
+        own_process_only,
+        ?opaque_readers,
+        outcome = ?result.as_ref().map_err(io::Error::kind),
+        "Linux backup reader inventory"
+    );
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_file_readers_with_budget(
+    source: &Path,
+    retained_identity: &Metadata,
+    excluded_descriptor: Option<&File>,
+    opaque_readers: OpaqueReaderPolicy,
+    own_process_only: bool,
+    budget: &mut ReaderInventoryBudget,
+) -> io::Result<SnapshotReaderEvidence> {
+    use std::os::unix::ffi::OsStrExt as _;
+
     let canonical_source = source.canonicalize()?;
     // `/proc` may be mounted from an ancestor PID namespace. getpid() then
     // names a different task in this mount (or no task at all), so only the
@@ -840,12 +1121,12 @@ fn inspect_file_readers(
     if let Some(excluded) = &excluded_descriptor {
         excluded.validate(retained_identity)?;
     }
-    let mut remaining = MAX_READER_INVENTORY_ENTRIES;
-    let mut charge = || -> io::Result<()> {
-        remaining = remaining
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("open-reader inventory exceeded its bounded scan"))?;
-        Ok(())
+    let mut charge = ReaderInventoryCharge::Budget(budget);
+    let own_ctx = ReaderScanContext {
+        self_status: &self_status,
+        retained_identity,
+        canonical_source_bytes: canonical_source.as_os_str().as_bytes(),
+        excluded_descriptor: excluded_descriptor.as_ref(),
     };
     // Never hide a same-process reader behind an unrelated opaque task. The
     // current thread may have unshared its descriptor table from the leader.
@@ -853,11 +1134,9 @@ fn inspect_file_readers(
     inspect_pinned_process_reader_inventory(
         &own_thread,
         own_pid,
-        &self_status,
-        retained_identity,
-        &canonical_source,
-        excluded_descriptor.as_ref(),
+        &own_ctx,
         false,
+        None,
         &mut false,
         &mut charge,
     )?;
@@ -867,19 +1146,27 @@ fn inspect_file_readers(
     // below inspects them too, while sharing successful mapping coverage.
     let mut evidence = SnapshotReaderEvidence::default();
     if own_process_only {
-        inspect_process_reader_inventory(
+        let own_only_ctx = ReaderScanContext {
+            excluded_descriptor: None,
+            ..own_ctx
+        };
+        inspect_pinned_process_reader_inventory(
             &Path::new("/proc").join(own_process),
             own_pid,
-            &self_status,
-            retained_identity,
-            &canonical_source,
+            &own_only_ctx,
+            true,
             None,
+            &mut false,
             &mut charge,
         )?;
         return Ok(evidence);
     }
+    let external_ctx = ReaderScanContext {
+        excluded_descriptor: None,
+        ..own_ctx
+    };
     for entry in std::fs::read_dir("/proc")? {
-        charge()?;
+        charge.charge(ReaderEntry::Proc)?;
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if is_proc_task_gone(&error) => continue,
@@ -892,20 +1179,23 @@ fn inspect_file_readers(
         else {
             continue;
         };
-        let result = inspect_process_reader_inventory(
+        let ctx = if pid == own_pid {
+            &own_ctx
+        } else {
+            &external_ctx
+        };
+        let result = inspect_pinned_process_reader_inventory(
             &entry.path(),
             pid,
-            &self_status,
-            retained_identity,
-            &canonical_source,
-            (pid == own_pid)
-                .then_some(excluded_descriptor.as_ref())
-                .flatten(),
+            ctx,
+            true,
+            None,
+            &mut false,
             &mut charge,
         );
         match result {
             Err(error)
-                if superseded_snapshot
+                if opaque_readers != OpaqueReaderPolicy::Refuse
                     && pid != own_pid
                     && is_unobservable_reader_inventory(&error) =>
             {
@@ -918,7 +1208,10 @@ fn inspect_file_readers(
         }
     }
     if evidence.incomplete {
-        validate_opaque_snapshot_scope(source, retained_identity, self_status.uids[3])?;
+        match opaque_readers {
+            OpaqueReaderPolicy::AllowEmptyDirectory if retained_identity.is_dir() => {}
+            _ => validate_opaque_snapshot_scope(source, retained_identity, self_status.uids[3])?,
+        }
     }
     Ok(evidence)
 }
@@ -934,13 +1227,22 @@ fn validate_opaque_snapshot_scope(
 ) -> io::Result<()> {
     let source = absolute_spelling(source)?;
     let current = std::fs::symlink_metadata(&source)?;
-    let parent = open_directory(
-        source
-            .parent()
-            .ok_or_else(|| invalid("backup has no parent"))?,
-        false,
-    )?;
-    let parent = parent.metadata()?;
+    let parent_path = source
+        .parent()
+        .ok_or_else(|| invalid("backup has no parent"))?;
+    let parent = open_directory(parent_path, false)?.metadata()?;
+    // An ordinary umask of 002 creates this state, and it stops every automatic
+    // backup. Name the path and the command that corrects it (br-zrvju).
+    for (path, metadata) in [(parent_path, &parent), (source.as_path(), &current)] {
+        let mode = metadata.mode() & 0o7777;
+        if mode & 0o022 != 0 && !metadata.file_type().is_symlink() {
+            return Err(invalid(format!(
+                "unobservable readers require a non-shared snapshot namespace, but {} has mode {mode:04o} (writable by group or others); to resume backups run: chmod go-w '{}'",
+                path.display(),
+                path.display(),
+            )));
+        }
+    }
     if !current.is_file()
         || !inventoried.is_file()
         || current.nlink() != 1
@@ -949,12 +1251,10 @@ fn validate_opaque_snapshot_scope(
         || current.ino() != inventoried.ino()
         || current.uid() != filesystem_uid
         || inventoried.uid() != filesystem_uid
-        || current.mode() & 0o022 != 0
         || parent.uid() != filesystem_uid
-        || parent.mode() & 0o022 != 0
     {
         return Err(invalid(
-            "unobservable readers require an owned, non-shared, single-link snapshot namespace",
+            "unobservable readers require an owned, unchanged, single-link snapshot namespace",
         ));
     }
     Ok(())
@@ -978,7 +1278,7 @@ fn retry_process_reader_scan(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn inspect_process_reader_inventory(
     process: &Path,
     process_id: u32,
@@ -988,14 +1288,24 @@ fn inspect_process_reader_inventory(
     excluded_descriptor: Option<&RetainedReaderDescriptor<'_>>,
     mut charge: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let ctx = ReaderScanContext {
+        self_status,
+        retained_identity,
+        canonical_source_bytes: canonical_source.as_os_str().as_bytes(),
+        excluded_descriptor,
+    };
+    let mut charge = ReaderInventoryCharge::Callback {
+        primary: &mut charge,
+        duplicate_worker_rechecks_remaining: MAX_SHARED_WORKER_FD_RECHECKS,
+    };
     inspect_pinned_process_reader_inventory(
         process,
         process_id,
-        self_status,
-        retained_identity,
-        canonical_source,
-        excluded_descriptor,
+        &ctx,
         true,
+        None,
         &mut false,
         &mut charge,
     )
@@ -1005,13 +1315,11 @@ fn inspect_process_reader_inventory(
 fn inspect_pinned_process_reader_inventory(
     process: &Path,
     process_id: u32,
-    self_status: &ProcessStatusSummary,
-    retained_identity: &Metadata,
-    canonical_source: &Path,
-    excluded_descriptor: Option<&RetainedReaderDescriptor<'_>>,
+    ctx: &ReaderScanContext<'_>,
     inspect_workers: bool,
+    leader_snapshot: Option<&LeaderDescriptorSnapshot>,
     mappings_covered: &mut bool,
-    mut charge: &mut dyn FnMut() -> io::Result<()>,
+    charge: &mut ReaderInventoryCharge<'_>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
@@ -1037,16 +1345,27 @@ fn inspect_pinned_process_reader_inventory(
             // from the preceding attempt cannot hide a newly added mapping.
             *mappings_covered = earlier_mappings_covered;
             let mut unobservable = None;
+            // Only allocate a per-process leader descriptor snapshot when this
+            // process actually has multiple threads; single-threaded processes
+            // never enter the worker scan. Missing/unreadable status here is
+            // ignored so fd/maps/task error reporting remains unchanged.
+            let mut recorded_leader = (inspect_workers
+                && read_process_status_summary(&anchored).is_ok_and(|summary| summary.threads > 1))
+            .then(LeaderDescriptorSnapshot::default);
+            let mode = match (&mut recorded_leader, leader_snapshot) {
+                (Some(snapshot), _) => LeaderScanMode::Record(snapshot),
+                (None, Some(snapshot)) => LeaderScanMode::VerifyAgainst(snapshot),
+                (None, None) => LeaderScanMode::None,
+            };
             record_reader_inventory_result(
-                inspect_process_file_readers_once(
+                inspect_process_file_readers_with_fd(
+                    &directory,
                     &anchored,
                     process_id,
-                    self_status,
-                    retained_identity,
-                    canonical_source,
-                    excluded_descriptor,
+                    ctx,
+                    mode,
                     mappings_covered,
-                    &mut charge,
+                    charge,
                 ),
                 &mut unobservable,
             )?;
@@ -1057,12 +1376,10 @@ fn inspect_pinned_process_reader_inventory(
                     inspect_surviving_thread_readers(
                         &anchored,
                         process_id,
-                        self_status,
-                        retained_identity,
-                        canonical_source,
-                        excluded_descriptor,
+                        ctx,
+                        recorded_leader.as_ref(),
                         mappings_covered,
-                        &mut charge,
+                        charge,
                     ),
                     &mut unobservable,
                 )?;
@@ -1124,7 +1441,8 @@ fn record_reader_inventory_result(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
 fn inspect_process_file_readers_once(
     process: &Path,
     process_id: u32,
@@ -1135,27 +1453,68 @@ fn inspect_process_file_readers_once(
     mappings_covered: &mut bool,
     mut charge: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let directory = match rustix::fs::open(
+        process,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => directory,
+        Err(error) if is_proc_task_gone(&io::Error::from(error)) => return Ok(()),
+        Err(error) => return Err(proc_entry_error(process, &io::Error::from(error))),
+    };
+    let ctx = ReaderScanContext {
+        self_status,
+        retained_identity,
+        canonical_source_bytes: canonical_source.as_os_str().as_bytes(),
+        excluded_descriptor,
+    };
+    let mut charge = ReaderInventoryCharge::Callback {
+        primary: &mut charge,
+        duplicate_worker_rechecks_remaining: MAX_SHARED_WORKER_FD_RECHECKS,
+    };
+    inspect_process_file_readers_with_fd(
+        &directory,
+        process,
+        process_id,
+        &ctx,
+        LeaderScanMode::None,
+        mappings_covered,
+        &mut charge,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_process_file_readers_with_fd(
+    process_dir: &std::os::fd::OwnedFd,
+    process: &Path,
+    process_id: u32,
+    ctx: &ReaderScanContext<'_>,
+    leader_mode: LeaderScanMode<'_>,
+    mappings_covered: &mut bool,
+    charge: &mut ReaderInventoryCharge<'_>,
+) -> io::Result<()> {
     let mut unobservable = None;
     record_reader_inventory_result(
-        inspect_process_descriptor_readers_once(
+        inspect_process_descriptor_readers_with_fd(
+            process_dir,
             process,
             process_id,
-            self_status,
-            retained_identity,
-            canonical_source,
-            excluded_descriptor,
-            &mut charge,
+            ctx,
+            leader_mode,
+            charge,
         ),
         &mut unobservable,
     )?;
-    if retained_identity.file_type().is_file() && !*mappings_covered {
+    if ctx.retained_identity.file_type().is_file() && !*mappings_covered {
         record_reader_inventory_result(
             ensure_no_mapped_file_readers(
                 process,
                 process_id,
-                self_status,
-                retained_identity,
-                &mut charge,
+                ctx.self_status,
+                ctx.retained_identity,
+                || charge.charge(ReaderEntry::Mapping),
             )
             .map(|covered| *mappings_covered = covered),
             &mut unobservable,
@@ -1165,118 +1524,445 @@ fn inspect_process_file_readers_once(
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_process_descriptor_readers_once(
+enum FdinfoDirState {
+    Unopened,
+    Open(std::os::fd::OwnedFd),
+    SkippedDenied,
+    UnobservableDenied,
+    TaskGone,
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_fdinfo_dir<'a>(
+    state: &'a mut FdinfoDirState,
+    process_dir: &std::os::fd::OwnedFd,
+    process: &Path,
+    ctx: &ReaderScanContext<'_>,
+    unobservable: &mut Option<io::Error>,
+) -> io::Result<Option<&'a std::os::fd::OwnedFd>> {
+    if matches!(state, FdinfoDirState::Unopened) {
+        match rustix::fs::openat(process_dir, "fdinfo", DIRECTORY_FLAGS, Mode::empty()) {
+            Ok(dir) => *state = FdinfoDirState::Open(dir),
+            Err(error) => {
+                let error = io::Error::from(error);
+                if is_proc_task_gone(&error) {
+                    *state = FdinfoDirState::TaskGone;
+                } else if error.kind() == io::ErrorKind::PermissionDenied {
+                    if reader_inventory_denial_can_be_skipped(
+                        process,
+                        ctx.self_status,
+                        ctx.retained_identity.uid(),
+                    )? {
+                        *state = FdinfoDirState::SkippedDenied;
+                    } else {
+                        record_reader_inventory_result(
+                            unobservable_reader_inventory(process, &process.join("fdinfo"), &error),
+                            unobservable,
+                        )?;
+                        *state = FdinfoDirState::UnobservableDenied;
+                    }
+                } else {
+                    return Err(proc_entry_error(&process.join("fdinfo"), &error));
+                }
+            }
+        }
+    }
+    Ok(match state {
+        FdinfoDirState::Open(dir) => Some(dir),
+        FdinfoDirState::Unopened
+        | FdinfoDirState::SkippedDenied
+        | FdinfoDirState::UnobservableDenied
+        | FdinfoDirState::TaskGone => None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn descriptor_matches_inode_in_fd_dir(
+    fd_dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    retained: &Metadata,
+) -> io::Result<bool> {
+    let observed = rustix::fs::statat(fd_dir, name, AtFlags::empty()).map_err(io::Error::from)?;
+    Ok(observed.st_dev as u64 == retained.dev() && observed.st_ino as u64 == retained.ino())
+}
+
+#[cfg(target_os = "linux")]
+fn read_descriptor_inode_in_dir(
+    fdinfo_dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> io::Result<u64> {
+    let info = File::from(
+        rustix::fs::openat(
+            fdinfo_dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    read_descriptor_inode(info)
+}
+
+#[cfg(target_os = "linux")]
+fn handle_descriptor_io_error(
+    error: &io::Error,
+    process: &Path,
+    entry_path: &Path,
+    ctx: &ReaderScanContext<'_>,
+    unobservable: &mut Option<io::Error>,
+) -> io::Result<()> {
+    if is_proc_task_gone(error) {
+        return Ok(());
+    }
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        if reader_inventory_denial_can_be_skipped(
+            process,
+            ctx.self_status,
+            ctx.retained_identity.uid(),
+        )? {
+            return Ok(());
+        }
+        return record_reader_inventory_result(
+            unobservable_reader_inventory(process, entry_path, error),
+            unobservable,
+        );
+    }
+    Err(proc_entry_error(entry_path, error))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_absolute_descriptor_inode(
+    fd_dir: &std::os::fd::OwnedFd,
+    fdinfo_state: &mut FdinfoDirState,
+    process_dir: &std::os::fd::OwnedFd,
     process: &Path,
     process_id: u32,
-    self_status: &ProcessStatusSummary,
-    retained_identity: &Metadata,
-    canonical_source: &Path,
-    excluded_descriptor: Option<&RetainedReaderDescriptor<'_>>,
-    mut charge: impl FnMut() -> io::Result<()>,
-) -> io::Result<()> {
-    let mut unobservable = None;
-    let descriptors = match std::fs::read_dir(process.join("fd")) {
-        Ok(descriptors) => Some(descriptors),
-        Err(error) if is_proc_task_gone(&error) => return Ok(()),
-        Err(error)
-            if error.kind() == io::ErrorKind::PermissionDenied
-                && reader_inventory_denial_can_be_skipped(
-                    process,
-                    self_status,
-                    retained_identity.uid(),
-                )? =>
-        {
-            None
-        }
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            record_reader_inventory_result(
-                unobservable_reader_inventory(process, &process.join("fd"), &error),
-                &mut unobservable,
-            )?;
-            None
-        }
-        Err(error) => return Err(proc_entry_error(&process.join("fd"), &error)),
+    name: &std::ffi::CStr,
+    entry_path: &dyn Fn() -> PathBuf,
+    ctx: &ReaderScanContext<'_>,
+    unobservable: &mut Option<io::Error>,
+) -> io::Result<Option<u64>> {
+    let Some(fdinfo_dir) =
+        ensure_fdinfo_dir(fdinfo_state, process_dir, process, ctx, unobservable)?
+    else {
+        return Ok(None);
     };
-    for descriptor in descriptors.into_iter().flatten() {
-        charge()?;
-        let descriptor = match descriptor {
-            Ok(descriptor) => descriptor,
-            Err(error) if is_proc_task_gone(&error) => continue,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                record_reader_inventory_result(
-                    unobservable_reader_inventory(process, &process.join("fd"), &error),
-                    &mut unobservable,
-                )?;
-                continue;
-            }
-            Err(error) => return Err(proc_entry_error(&process.join("fd"), &error)),
-        };
-        if let Some(excluded) = excluded_descriptor {
-            match excluded.matches(process, &descriptor, retained_identity) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) if is_proc_task_gone(&error) => continue,
-                Err(error) => return Err(proc_entry_error(&descriptor.path(), &error)),
+    let inode = match read_descriptor_inode_in_dir(fdinfo_dir, name) {
+        Ok(inode) => inode,
+        Err(error) => {
+            handle_descriptor_io_error(&error, process, &entry_path(), ctx, unobservable)?;
+            return Ok(None);
+        }
+    };
+    if inode == ctx.retained_identity.ino() {
+        match descriptor_matches_inode_in_fd_dir(fd_dir, name, ctx.retained_identity) {
+            Ok(true) => return Err(active_file_reader_error(process_id)),
+            Ok(false) => {}
+            Err(error) => {
+                handle_descriptor_io_error(&error, process, &entry_path(), ctx, unobservable)?;
+                return Ok(None);
             }
         }
-        let target = match std::fs::read_link(descriptor.path()) {
-            Ok(target) => target,
-            Err(error) if is_proc_task_gone(&error) => continue,
-            Err(error)
-                if error.kind() == io::ErrorKind::PermissionDenied
-                    && reader_inventory_denial_can_be_skipped(
-                        process,
-                        self_status,
-                        retained_identity.uid(),
-                    )? =>
+    }
+    Ok(Some(inode))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+fn inspect_process_descriptor_readers_with_fd(
+    process_dir: &std::os::fd::OwnedFd,
+    process: &Path,
+    process_id: u32,
+    ctx: &ReaderScanContext<'_>,
+    mut leader_mode: LeaderScanMode<'_>,
+    charge: &mut ReaderInventoryCharge<'_>,
+) -> io::Result<()> {
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut unobservable = None;
+    let fd_dir = match rustix::fs::openat(process_dir, "fd", DIRECTORY_FLAGS, Mode::empty()) {
+        Ok(fd_dir) => fd_dir,
+        Err(error) => {
+            let error = io::Error::from(error);
+            if is_proc_task_gone(&error) {
+                return Ok(());
+            }
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                if reader_inventory_denial_can_be_skipped(
+                    process,
+                    ctx.self_status,
+                    ctx.retained_identity.uid(),
+                )? {
+                    return Ok(());
+                }
+                return unobservable_reader_inventory(process, &process.join("fd"), &error);
+            }
+            return Err(proc_entry_error(&process.join("fd"), &error));
+        }
+    };
+    let mut fdinfo_state = FdinfoDirState::Unopened;
+    let mut dir_buf = [MaybeUninit::uninit(); 8192];
+    let mut link_buf = Vec::with_capacity(256);
+    let mut entries = rustix::fs::RawDir::new(&fd_dir, &mut dir_buf);
+
+    while let Some(entry) = entries.next() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let error = io::Error::from(error);
+                if is_proc_task_gone(&error) {
+                    break;
+                }
+                charge.charge(ReaderEntry::Descriptor)?;
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    record_reader_inventory_result(
+                        unobservable_reader_inventory(process, &process.join("fd"), &error),
+                        &mut unobservable,
+                    )?;
+                    break;
+                }
+                return Err(proc_entry_error(&process.join("fd"), &error));
+            }
+        };
+        let name = entry.file_name();
+        let name_bytes = name.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let fd_num = parse_fd_number(name_bytes);
+        let entry_path = || process.join("fd").join(OsStr::from_bytes(name_bytes));
+
+        if let LeaderScanMode::VerifyAgainst(leader_table) = &leader_mode {
+            let leader_obs = fd_num.and_then(|num| leader_table.get(num));
+            if let Some(excluded) = ctx.excluded_descriptor
+                && fd_num.and_then(|num| i32::try_from(num).ok()) == Some(excluded.number())
             {
-                continue;
-            }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                record_reader_inventory_result(
-                    unobservable_reader_inventory(process, &descriptor.path(), &error),
+                let Some(fdinfo_dir) = ensure_fdinfo_dir(
+                    &mut fdinfo_state,
+                    process_dir,
+                    process,
+                    ctx,
                     &mut unobservable,
-                )?;
+                )?
+                else {
+                    charge.charge(ReaderEntry::Descriptor)?;
+                    continue;
+                };
+                match excluded.matches_in_dirs(
+                    &fd_dir,
+                    fdinfo_dir,
+                    name,
+                    fd_num,
+                    ctx.retained_identity,
+                ) {
+                    Ok(true) => {
+                        if matches!(leader_obs, Some(LeaderFdObservation::ExcludedVerifier)) {
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
+                        } else {
+                            charge.charge(ReaderEntry::Descriptor)?;
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) if is_proc_task_gone(&error) => {
+                        charge.charge(ReaderEntry::WorkerRecheck)?;
+                        continue;
+                    }
+                    Err(error) => {
+                        charge.charge(ReaderEntry::Descriptor)?;
+                        return Err(proc_entry_error(&entry_path(), &error));
+                    }
+                }
+            }
+
+            match leader_obs {
+                Some(LeaderFdObservation::FilesystemInode(leader_ino)) => {
+                    let Some(fdinfo_dir) = ensure_fdinfo_dir(
+                        &mut fdinfo_state,
+                        process_dir,
+                        process,
+                        ctx,
+                        &mut unobservable,
+                    )?
+                    else {
+                        if matches!(
+                            fdinfo_state,
+                            FdinfoDirState::TaskGone | FdinfoDirState::SkippedDenied
+                        ) {
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
+                        } else {
+                            charge.charge(ReaderEntry::Descriptor)?;
+                        }
+                        continue;
+                    };
+                    match read_descriptor_inode_in_dir(fdinfo_dir, name) {
+                        Ok(inode) if inode == ctx.retained_identity.ino() => {
+                            charge.charge(ReaderEntry::Descriptor)?;
+                            match descriptor_matches_inode_in_fd_dir(
+                                &fd_dir,
+                                name,
+                                ctx.retained_identity,
+                            ) {
+                                Ok(true) => return Err(active_file_reader_error(process_id)),
+                                Ok(false) => {}
+                                Err(error) => {
+                                    handle_descriptor_io_error(
+                                        &error,
+                                        process,
+                                        &entry_path(),
+                                        ctx,
+                                        &mut unobservable,
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(inode) if inode == *leader_ino => {
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
+                        }
+                        Ok(_) => {
+                            charge.charge(ReaderEntry::Descriptor)?;
+                        }
+                        Err(error) if is_proc_task_gone(&error) => {
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
+                        }
+                        Err(error) => {
+                            charge.charge(ReaderEntry::Descriptor)?;
+                            handle_descriptor_io_error(
+                                &error,
+                                process,
+                                &entry_path(),
+                                ctx,
+                                &mut unobservable,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
+                Some(LeaderFdObservation::NonFilesystem(leader_target)) => {
+                    match rustix::fs::readlinkat(&fd_dir, name, std::mem::take(&mut link_buf)) {
+                        Ok(target) => {
+                            link_buf = target.into_bytes();
+                            if !link_buf.starts_with(b"/") {
+                                if link_buf.as_slice() == leader_target.as_ref() {
+                                    charge.charge(ReaderEntry::WorkerRecheck)?;
+                                } else {
+                                    charge.charge(ReaderEntry::Descriptor)?;
+                                }
+                                continue;
+                            }
+                            charge.charge(ReaderEntry::Descriptor)?;
+                            if link_buf.as_slice() == ctx.canonical_source_bytes {
+                                return Err(active_file_reader_error(process_id));
+                            }
+                            let _ = verify_absolute_descriptor_inode(
+                                &fd_dir,
+                                &mut fdinfo_state,
+                                process_dir,
+                                process,
+                                process_id,
+                                name,
+                                &entry_path,
+                                ctx,
+                                &mut unobservable,
+                            )?;
+                        }
+                        Err(error) => {
+                            let error = io::Error::from(error);
+                            if is_proc_task_gone(&error) {
+                                charge.charge(ReaderEntry::WorkerRecheck)?;
+                            } else {
+                                charge.charge(ReaderEntry::Descriptor)?;
+                                handle_descriptor_io_error(
+                                    &error,
+                                    process,
+                                    &entry_path(),
+                                    ctx,
+                                    &mut unobservable,
+                                )?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                None | Some(LeaderFdObservation::ExcludedVerifier) => {}
+            }
+        }
+
+        // Leader scan, single-threaded scan, or novel/divergent worker entry.
+        charge.charge(ReaderEntry::Descriptor)?;
+        if let Some(excluded) = ctx.excluded_descriptor
+            && fd_num.and_then(|num| i32::try_from(num).ok()) == Some(excluded.number())
+        {
+            if let Some(fdinfo_dir) = ensure_fdinfo_dir(
+                &mut fdinfo_state,
+                process_dir,
+                process,
+                ctx,
+                &mut unobservable,
+            )? {
+                match excluded.matches_in_dirs(
+                    &fd_dir,
+                    fdinfo_dir,
+                    name,
+                    fd_num,
+                    ctx.retained_identity,
+                ) {
+                    Ok(true) => {
+                        if let LeaderScanMode::Record(snapshot) = &mut leader_mode
+                            && let Some(num) = fd_num
+                        {
+                            snapshot.insert(num, LeaderFdObservation::ExcludedVerifier);
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) if is_proc_task_gone(&error) => continue,
+                    Err(error) => return Err(proc_entry_error(&entry_path(), &error)),
+                }
+            } else {
                 continue;
             }
-            Err(error) => return Err(proc_entry_error(&descriptor.path(), &error)),
+        }
+        let target = match rustix::fs::readlinkat(&fd_dir, name, std::mem::take(&mut link_buf)) {
+            Ok(target) => {
+                link_buf = target.into_bytes();
+                link_buf.as_slice()
+            }
+            Err(error) => {
+                let error = io::Error::from(error);
+                handle_descriptor_io_error(&error, process, &entry_path(), ctx, &mut unobservable)?;
+                continue;
+            }
         };
         // Non-filesystem descriptors (`socket:[...]`, `pipe:[...]`,
         // `anon_inode:[...]`) never reference a regular file inode on disk.
-        if !target.is_absolute() {
+        if !target.starts_with(b"/") {
+            if let LeaderScanMode::Record(snapshot) = &mut leader_mode
+                && let Some(num) = fd_num
+            {
+                snapshot.insert(num, LeaderFdObservation::NonFilesystem(target.into()));
+            }
             continue;
         }
-        let same_inode = if target == canonical_source {
-            true
-        } else {
-            match descriptor_references_inode(process, &descriptor, retained_identity) {
-                Ok(same_inode) => same_inode,
-                Err(error) if is_proc_task_gone(&error) => continue,
-                Err(error)
-                    if error.kind() == io::ErrorKind::PermissionDenied
-                        && reader_inventory_denial_can_be_skipped(
-                            process,
-                            self_status,
-                            retained_identity.uid(),
-                        )? =>
-                {
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    record_reader_inventory_result(
-                        unobservable_reader_inventory(process, &descriptor.path(), &error),
-                        &mut unobservable,
-                    )?;
-                    continue;
-                }
-                Err(error) => return Err(proc_entry_error(&descriptor.path(), &error)),
-            }
-        };
-        if same_inode {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("backup has an active file reader in process/task {process_id}"),
-            ));
+        if target == ctx.canonical_source_bytes {
+            return Err(active_file_reader_error(process_id));
+        }
+        if let Some(inode) = verify_absolute_descriptor_inode(
+            &fd_dir,
+            &mut fdinfo_state,
+            process_dir,
+            process,
+            process_id,
+            name,
+            &entry_path,
+            ctx,
+            &mut unobservable,
+        )? && let LeaderScanMode::Record(snapshot) = &mut leader_mode
+            && let Some(num) = fd_num
+        {
+            snapshot.insert(num, LeaderFdObservation::FilesystemInode(inode));
         }
     }
     unobservable.map_or(Ok(()), Err)
@@ -1286,12 +1972,10 @@ fn inspect_process_descriptor_readers_once(
 fn inspect_surviving_thread_readers(
     process: &Path,
     process_id: u32,
-    self_status: &ProcessStatusSummary,
-    retained_identity: &Metadata,
-    canonical_source: &Path,
-    excluded_descriptor: Option<&RetainedReaderDescriptor<'_>>,
+    ctx: &ReaderScanContext<'_>,
+    leader_snapshot: Option<&LeaderDescriptorSnapshot>,
     mappings_covered: &mut bool,
-    mut charge: impl FnMut() -> io::Result<()>,
+    charge: &mut ReaderInventoryCharge<'_>,
 ) -> io::Result<()> {
     let summary = match read_process_status_summary(process) {
         Ok(summary) => summary,
@@ -1309,7 +1993,7 @@ fn inspect_surviving_thread_readers(
     };
     let mut unobservable = None;
     for task in tasks {
-        charge()?;
+        charge.charge(ReaderEntry::Task)?;
         let task = match task {
             Ok(task) => task,
             Err(error) if is_proc_task_gone(&error) => continue,
@@ -1332,13 +2016,11 @@ fn inspect_surviving_thread_readers(
             inspect_pinned_process_reader_inventory(
                 &task.path(),
                 task_id,
-                self_status,
-                retained_identity,
-                canonical_source,
-                excluded_descriptor,
+                ctx,
                 false,
+                leader_snapshot,
                 mappings_covered,
-                &mut charge,
+                charge,
             ),
             &mut unobservable,
         )?;
@@ -1802,10 +2484,29 @@ fn ensure_no_file_readers(
     use std::os::fd::AsRawFd;
 
     let excluded_descriptor = excluded_descriptor.map(AsRawFd::as_raw_fd);
-    let output = std::process::Command::new("lsof")
-        .args(["-n", "-P", "-Fpf", "--"])
-        .arg(source)
-        .output()?;
+    let mut command = std::process::Command::new("lsof");
+    command.args(["-n", "-P", "-Fpf", "--"]).arg(source);
+    ensure_no_file_readers_with_command(
+        command,
+        excluded_descriptor,
+        std::time::Duration::from_secs(5),
+        4 * 1024 * 1024,
+    )
+}
+
+/// Reader discovery runs while retention owns the recovery/publication locks.
+/// Bound both the process and its pipes: a blocked host inventory, excessive
+/// output, or a descendant retaining a pipe must refuse admission rather than
+/// hold those locks indefinitely. Stderr remains part of the refusal policy.
+#[cfg(any(test, not(target_os = "linux")))]
+fn ensure_no_file_readers_with_command(
+    command: std::process::Command,
+    excluded_descriptor: Option<std::os::fd::RawFd>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> io::Result<()> {
+    let output =
+        mcp_agent_mail_core::run_command_bounded(command, timeout, max_output_bytes, true)?;
     if excluded_descriptor.is_none()
         && output.status.code() == Some(1)
         && output.stdout.is_empty()
@@ -2018,6 +2719,180 @@ mod tests {
         root
     }
 
+    fn lsof_fixture_command(stdout: &str, stderr: &str, status: i32) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%s' \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"",
+            "reader-inventory-fixture",
+            stdout,
+            stderr,
+            &status.to_string(),
+        ]);
+        command
+    }
+
+    #[test]
+    fn lsof_inventory_preserves_reader_and_failure_refusals() {
+        let own_reader = format!("p{}\nf7\n", std::process::id());
+        let another_reader = format!("{own_reader}f8\n");
+        let foreign_reader = "p1\nf7\n";
+        let cases = [
+            ("", "", 1, None, None),
+            (own_reader.as_str(), "", 0, Some(7), None),
+            (
+                another_reader.as_str(),
+                "",
+                0,
+                Some(7),
+                Some(io::ErrorKind::WouldBlock),
+            ),
+            (foreign_reader, "", 0, None, Some(io::ErrorKind::WouldBlock)),
+            ("", "", 0, Some(7), Some(io::ErrorKind::Other)),
+            ("", "inventory warning", 1, None, Some(io::ErrorKind::Other)),
+            (
+                own_reader.as_str(),
+                "inventory warning",
+                0,
+                Some(7),
+                Some(io::ErrorKind::Other),
+            ),
+            ("", "", 2, None, Some(io::ErrorKind::Other)),
+        ];
+        for (stdout, stderr, status, excluded, expected) in cases {
+            let result = ensure_no_file_readers_with_command(
+                lsof_fixture_command(stdout, stderr, status),
+                excluded,
+                std::time::Duration::from_secs(5),
+                4096,
+            );
+            assert_eq!(result.err().map(|error| error.kind()), expected);
+        }
+    }
+
+    #[test]
+    fn lsof_inventory_bounds_process_lifetime_and_reaps_the_child() {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        use std::time::{Duration, Instant};
+
+        let root = fixture();
+        let pid_file = root.join("reader-inventory.pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30",
+                "reader-inventory-fixture",
+            ])
+            .arg(&pid_file);
+        let started = Instant::now();
+        let error =
+            ensure_no_file_readers_with_command(command, None, Duration::from_secs(1), 4096)
+                .unwrap_err();
+        let elapsed = started.elapsed();
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < Duration::from_secs(3));
+        assert_eq!(
+            kill(Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[test]
+    fn lsof_inventory_bounds_stdout_and_stderr_together() {
+        let error = ensure_no_file_readers_with_command(
+            lsof_fixture_command("1234", "56789", 0),
+            None,
+            std::time::Duration::from_secs(5),
+            8,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lsof_inventory_bounds_descendant_pipe_lifetime() {
+        use nix::sys::prctl::set_child_subreaper;
+        use nix::sys::signal::{Signal, kill};
+        use nix::sys::wait::waitpid;
+        use nix::unistd::Pid;
+        use std::time::{Duration, Instant};
+
+        struct Descendant(Pid);
+        impl Drop for Descendant {
+            fn drop(&mut self) {
+                let _ = kill(self.0, Signal::SIGKILL);
+                let _ = waitpid(self.0, None);
+            }
+        }
+
+        const WORKER_ENV: &str = "AM_TEST_LSOF_PIPE_WORKER";
+        // Keep subreaper ownership out of the test runner's shared process.
+        // The isolated worker kills/reaps its own pipe-holding grandchild.
+        if std::env::var_os(WORKER_ENV).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "recovery_retention::namespace::tests::lsof_inventory_bounds_descendant_pipe_lifetime",
+                    "--nocapture",
+                ])
+                .env(WORKER_ENV, "1");
+            let output = mcp_agent_mail_core::run_command_bounded(
+                command,
+                Duration::from_secs(10),
+                64 * 1024,
+                true,
+            )
+            .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("reader descendant reaped"));
+            return;
+        }
+
+        set_child_subreaper(true).unwrap();
+        let root = fixture();
+        let pid_file = root.join("pipe-holder.pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & printf '%s\\n' \"$!\" > \"$1\"; exit 0",
+                "reader-inventory-fixture",
+            ])
+            .arg(&pid_file);
+        let started = Instant::now();
+        let result =
+            ensure_no_file_readers_with_command(command, None, Duration::from_secs(1), 4096);
+        let elapsed = started.elapsed();
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let descendant = Descendant(Pid::from_raw(pid));
+        assert_eq!(
+            kill(descendant.0, None),
+            Ok(()),
+            "pipe holder is still alive"
+        );
+        drop(descendant);
+        assert_eq!(
+            kill(Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < Duration::from_secs(3));
+        println!("reader descendant reaped");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn descriptor_inode_reassembles_short_reads_and_retries_interrupts() {
@@ -2143,6 +3018,89 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         drop(reader);
         delete_empty_reclaim_directory(&path, &inventoried).unwrap();
+        assert!(!path.exists());
+    }
+
+    /// Every login host runs same-owner processes whose descriptors the kernel
+    /// hides. They stopped each empty batch from being removed, so batches
+    /// accumulated until they exhausted the inventory (br-5nr0m).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_directory_reclamation_proceeds_past_an_opaque_process() {
+        use std::io::{BufRead as _, Write as _};
+        use std::process::Stdio;
+
+        const CHILD: &str = "MCP_AGENT_MAIL_RECLAIM_OPAQUE_BYSTANDER";
+        const READY: &str = "opaque bystander ready";
+        if std::env::var_os(CHILD).is_some() {
+            nix::sys::prctl::set_dumpable(false).unwrap();
+            println!("{READY}");
+            std::io::stdout().flush().unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+            return;
+        }
+        let _scan_guard = reader_scan_test_guard();
+        let root = fixture();
+        let path = root.join("rotation");
+        std::fs::create_dir(&path).unwrap();
+        let inventoried = std::fs::metadata(&path).unwrap();
+        let evidence_file = root.join("generation");
+        std::fs::write(&evidence_file, b"strict recovery evidence").unwrap();
+        let evidence = std::fs::metadata(&evidence_file).unwrap();
+        let full_name = concat!(
+            module_path!(),
+            "::empty_directory_reclamation_proceeds_past_an_opaque_process"
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                full_name.split_once("::").unwrap().1,
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains(READY) {
+            line.clear();
+            assert_ne!(
+                output.read_line(&mut line).unwrap(),
+                0,
+                "bystander exited before readiness"
+            );
+        }
+        let opaque = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
+
+        // Uncertainty never hides a reader the scan can see.
+        let reader = File::open(&path).unwrap();
+        let known = delete_empty_reclaim_directory(&path, &inventoried);
+        let kept = path.is_dir();
+        drop(reader);
+        // The same bystander still refuses a file that holds evidence.
+        let strict = delete_inventoried_file(&evidence_file, &evidence);
+        let removed = delete_empty_reclaim_directory(&path, &inventoried);
+        writeln!(child.stdin.take().unwrap(), "release").unwrap();
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(known.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(kept);
+        if opaque {
+            assert_eq!(
+                strict.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "an opaque process must still protect a file"
+            );
+            assert_eq!(
+                std::fs::read(&evidence_file).unwrap(),
+                b"strict recovery evidence"
+            );
+        }
+        removed.unwrap();
         assert!(!path.exists());
     }
 
@@ -3204,6 +4162,37 @@ mapping.close()
             std::fs::read(&source).unwrap(),
             b"permission-protected backup"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_preserves_companions_created_after_reader_verification() {
+        let _scan_guard = reader_scan_test_guard();
+        for (suffix, evidence) in [
+            ("-wal", None),
+            ("-fsqlite-ns-gate", Some(SnapshotReaderEvidence::default())),
+        ] {
+            let root = fixture();
+            let source = root.join("generation");
+            std::fs::write(&source, b"backup generation").unwrap();
+            let identity = std::fs::metadata(&source).unwrap();
+            let companion = root.join(format!("generation{suffix}"));
+            let error = delete_inventoried_file_with_evidence(
+                &source,
+                &identity,
+                evidence,
+                |_, _| panic!("late companion must prevent unlink"),
+                |parent| {
+                    std::fs::write(&companion, b"new recovery state")?;
+                    parent.sync_all()
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("companion recovery state"));
+            assert!(CompletedReclaimDelete::from_io_error(&error).is_none());
+            assert_eq!(std::fs::read(&source).unwrap(), b"backup generation");
+            assert_eq!(std::fs::read(&companion).unwrap(), b"new recovery state");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4535,10 +5524,19 @@ mapping.close()
         assert!(validate_opaque_snapshot_scope(&source, &identity, identity.uid()).is_err());
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
         validate_opaque_snapshot_scope(&source, &identity, identity.uid()).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let shared_parent = validate_opaque_snapshot_scope(&source, &identity, identity.uid());
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(shared_parent.is_err());
+        // 0775 is what umask 002 gives; the refusal must say how to clear it.
+        for mode in [0o777, 0o775] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+            let shared_parent = validate_opaque_snapshot_scope(&source, &identity, identity.uid());
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let refusal = shared_parent.unwrap_err().to_string();
+            assert!(refusal.contains(&format!("{mode:04o}")), "{refusal}");
+            assert!(
+                refusal.contains(&format!("chmod go-w '{}'", root.display())),
+                "{refusal}"
+            );
+            validate_opaque_snapshot_scope(&source, &identity, identity.uid()).unwrap();
+        }
         let symbolic = root.join("symbolic");
         std::os::unix::fs::symlink(&source, &symbolic).unwrap();
         assert!(validate_opaque_snapshot_scope(&symbolic, &identity, identity.uid()).is_err());
@@ -5188,5 +6186,151 @@ elif handle is not None:
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_shared_worker_descriptors_avoid_primary_budget_exhaustion_while_catching_divergent_worker()
+     {
+        let root = fixture();
+        let source = root.join("generation");
+        std::fs::write(&source, b"gh425 shared vs unshared worker fixture").unwrap();
+        let identity = std::fs::metadata(&source).unwrap();
+        let unrelated = root.join("unrelated");
+        std::fs::write(&unrelated, b"unrelated file").unwrap();
+        let unrelated_identity = std::fs::metadata(&unrelated).unwrap();
+        let diverged = root.join("diverged");
+        std::fs::write(&diverged, b"diverged worker file").unwrap();
+        let diverged_identity = std::fs::metadata(&diverged).unwrap();
+        let caller = read_process_status_summary(Path::new("/proc/thread-self")).unwrap();
+
+        let process = root.join("4242");
+        let make_task = |path: &Path, threads: u32, fd5_target: Option<(&Path, u64)>| {
+            std::fs::create_dir_all(path.join("fd")).unwrap();
+            std::fs::create_dir_all(path.join("fdinfo")).unwrap();
+            std::fs::write(path.join("maps"), b"").unwrap();
+            std::fs::write(
+                path.join("status"),
+                format!(
+                    "Name:\tworker\nState:\tS (sleeping)\nFDSize:\t64\nVmSize:\t1024 kB\nThreads:\t{threads}\nUid:\t{0}\t{0}\t{0}\t{0}\n",
+                    caller.uids[0]
+                ),
+            )
+            .unwrap();
+            for fd in 0_u32..16 {
+                let name = fd.to_string();
+                if fd == 5
+                    && let Some((target, ino)) = fd5_target
+                {
+                    std::os::unix::fs::symlink(target, path.join("fd").join(&name)).unwrap();
+                    std::fs::write(path.join("fdinfo").join(&name), format!("ino:\t{ino}\n"))
+                        .unwrap();
+                } else if fd % 2 == 0 {
+                    std::os::unix::fs::symlink(&unrelated, path.join("fd").join(&name)).unwrap();
+                    std::fs::write(
+                        path.join("fdinfo").join(&name),
+                        format!("ino:\t{}\n", unrelated_identity.ino()),
+                    )
+                    .unwrap();
+                } else {
+                    std::os::unix::fs::symlink(
+                        format!("socket:[{}]", 10_000 + fd),
+                        path.join("fd").join(&name),
+                    )
+                    .unwrap();
+                }
+            }
+        };
+
+        make_task(&process, 5, None);
+        std::fs::create_dir(process.join("task")).unwrap();
+        std::fs::create_dir(process.join("task/4242")).unwrap();
+        for tid in 4243_u32..=4246 {
+            let override_fd5 =
+                (tid == 4246).then_some((diverged.as_path(), diverged_identity.ino()));
+            make_task(&process.join("task").join(tid.to_string()), 5, override_fd5);
+        }
+
+        let mut primary_charges = 0_usize;
+        inspect_process_reader_inventory(&process, 4242, &caller, &identity, &source, None, || {
+            primary_charges += 1;
+            Ok(())
+        })
+        .unwrap();
+        // 16 leader FDs + 5 task entries + 1 divergent fd 5 on tid 4246 = 22
+        // primary charges (not 16 + 5 + 4 * 16 = 85).
+        assert_eq!(primary_charges, 22);
+
+        // Now place the candidate on the exact same fd 5 of worker 4246 (even
+        // behind a different symlink spelling than canonical_source) and verify
+        // the worker scan still catches it via kernel fdinfo inode matching.
+        let alias = root.join("alias");
+        std::fs::hard_link(&source, &alias).unwrap();
+        let worker_fd5 = process.join("task/4246/fd/5");
+        let worker_fdinfo5 = process.join("task/4246/fdinfo/5");
+        std::fs::remove_file(&worker_fd5).unwrap();
+        std::os::unix::fs::symlink(&alias, &worker_fd5).unwrap();
+        std::fs::write(&worker_fdinfo5, format!("ino:\t{}\n", identity.ino())).unwrap();
+
+        let error = inspect_process_reader_inventory(
+            &process,
+            4242,
+            &caller,
+            &identity,
+            &source,
+            None,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("active file reader"), "{error}");
+        assert!(error.to_string().contains("4246"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_inventory_reports_distinct_bounds_and_does_not_borrow_capacity() {
+        let mut budget = ReaderInventoryBudget {
+            proc_entries: 1,
+            task_entries: 256,
+            mappings: 50,
+            descriptors: MAX_READER_INVENTORY_ENTRIES - 308,
+            worker_rechecks: MAX_SHARED_WORKER_FD_RECHECKS - 3,
+        };
+        let mut charge = ReaderInventoryCharge::Budget(&mut budget);
+        charge.charge(ReaderEntry::Descriptor).unwrap();
+        for entry in [
+            ReaderEntry::Proc,
+            ReaderEntry::Task,
+            ReaderEntry::Mapping,
+            ReaderEntry::Descriptor,
+        ] {
+            let error = charge.charge(entry).unwrap_err().to_string();
+            assert!(error.contains("primary=131072/131072"), "{error}");
+            assert!(error.contains("proc_entries=1, tasks=256, mappings=50, descriptors=130765"));
+        }
+        for _ in 0..3 {
+            charge.charge(ReaderEntry::WorkerRecheck).unwrap();
+        }
+        let exhausted = charge.charge(ReaderEntry::WorkerRecheck).unwrap_err();
+        assert!(
+            exhausted
+                .to_string()
+                .contains("open-reader inventory exceeded its bounded scan"),
+            "{exhausted}"
+        );
+        assert!(
+            exhausted
+                .to_string()
+                .contains("worker_rechecks=4194304/4194304")
+        );
+        let mut rechecks_only = ReaderInventoryBudget {
+            worker_rechecks: MAX_SHARED_WORKER_FD_RECHECKS,
+            ..ReaderInventoryBudget::default()
+        };
+        rechecks_only
+            .charge(ReaderEntry::WorkerRecheck)
+            .unwrap_err();
+        rechecks_only.charge(ReaderEntry::Task).unwrap();
     }
 }

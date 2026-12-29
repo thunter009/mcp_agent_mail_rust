@@ -11,9 +11,10 @@ mod attachments;
 mod cancellable_tests;
 pub mod database;
 mod identity;
+mod publication;
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -74,7 +75,7 @@ impl RepairControl<'_> {
 
     #[track_caller]
     fn begin_at(self, path: &Path) -> crate::Result<crate::ArchiveMutationGuard> {
-        crate::ArchiveMutationGuard::begin_message_repair(path, || self.cancelled())
+        crate::ArchiveMutationGuard::begin_repair(path, || self.cancelled())
     }
 }
 
@@ -220,7 +221,7 @@ fn reconcile_message_bundle_inner(
     // only decides whether a full historical identity scan is necessary.
     let mut initial_message_files_missing = false;
     for (path, expected) in &targets {
-        initial_message_files_missing |= artifact_missing(path, expected)?;
+        initial_message_files_missing |= artifact_missing(path, expected, control)?;
     }
     let canonical = crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical)?;
     let expected = Oid::hash_object(ObjectType::Blob, full.as_bytes())?;
@@ -284,7 +285,7 @@ fn reconcile_message_bundle_inner(
         // the canonical file. The publication primitive rechecks collisions.
         let missing = targets
             .iter()
-            .map(|(path, expected)| artifact_missing(path, expected))
+            .map(|(path, expected)| artifact_missing(path, expected, control))
             .collect::<crate::Result<Vec<_>>>()?;
         let message_files_missing = missing
             .iter()
@@ -334,7 +335,7 @@ fn reconcile_message_bundle_inner(
     }?;
 
     checkpoint(control)?;
-    let git_commit_needed = !head_contains(&repo, &rel_paths, &expected_oids)?;
+    let git_commit_needed = !head_contains(&repo, &rel_paths, &expected_oids, control)?;
     if git_commit_needed {
         checkpoint(control)?;
         let refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
@@ -347,7 +348,7 @@ fn reconcile_message_bundle_inner(
         // Open afresh: a queued/coalesced commit or an old cached HEAD cannot
         // substitute for evidence that these exact blobs reached Git.
         let verified = Repository::open(repo_root)?;
-        if !head_contains(&verified, &rel_paths, &expected_oids)? {
+        if !head_contains(&verified, &rel_paths, &expected_oids, control)? {
             return Err(invalid(
                 "archive reconciliation Git verification failed; files retained",
             ));
@@ -422,6 +423,8 @@ struct CanonicalScanBudget<'a> {
     entries_left: usize,
     bytes_left: u64,
     control: Option<RepairControl<'a>>,
+    /// Set only for an observation that authorizes nothing.
+    directories: Option<&'a super::CommittedDirectories>,
 }
 
 impl Default for CanonicalScanBudget<'_> {
@@ -430,6 +433,7 @@ impl Default for CanonicalScanBudget<'_> {
             entries_left: MAX_CANONICAL_SCAN_ENTRIES,
             bytes_left: MAX_CANONICAL_SCAN_BYTES,
             control: None,
+            directories: None,
         }
     }
 }
@@ -461,6 +465,20 @@ fn scan_checkpoint(control: Option<RepairControl<'_>>, stage: &'static str) -> c
         .into());
     }
     Ok(())
+}
+
+/// Whether the shared index certainly holds none of these files. While it is
+/// the file the last sync wrote, that is known without reading it. `false`
+/// proves nothing.
+fn synced_index_lacks(repo: &Repository, files: &[String]) -> bool {
+    crate::synced_archive_index_tree(repo).is_some_and(|tree| {
+        let budget = CanonicalScanBudget::default();
+        files.iter().all(|relative| {
+            // An unavailable directory object is an error here, not an absence.
+            let entry = identity::committed_path_entry(repo, Some(&tree), relative, &budget);
+            matches!(entry, Ok(None))
+        })
+    })
 }
 
 impl CanonicalScanBudget<'_> {
@@ -651,7 +669,7 @@ fn reject_committed_message_conflicts(
         let Some(entry) = identity::committed_path_entry(repo, Some(&tree), path, &budget)? else {
             continue;
         };
-        if entry.kind() != Some(ObjectType::Blob)
+        if entry.kind() != ObjectType::Blob
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
             || entry.id() != *expected
         {
@@ -663,7 +681,12 @@ fn reject_committed_message_conflicts(
     Ok(())
 }
 
-fn head_contains(repo: &Repository, paths: &[String], oids: &[Oid]) -> crate::Result<bool> {
+fn head_contains(
+    repo: &Repository,
+    paths: &[String],
+    oids: &[Oid],
+    control: Option<RepairControl<'_>>,
+) -> crate::Result<bool> {
     if paths.len() != oids.len() {
         return Err(invalid("archive verification path/object count mismatch"));
     }
@@ -678,6 +701,7 @@ fn head_contains(repo: &Repository, paths: &[String], oids: &[Oid]) -> crate::Re
     let odb = repo.odb()?;
     let mut checked = HashSet::new();
     for (path, expected) in paths.iter().zip(oids) {
+        scan_checkpoint(control, "committed artifact verification")?;
         match tree.get_path(Path::new(path)) {
             Ok(entry)
                 if entry.kind() == Some(ObjectType::Blob)
@@ -706,10 +730,18 @@ fn head_contains(repo: &Repository, paths: &[String], oids: &[Oid]) -> crate::Re
             }
         }
     }
+    checkpoint(control)?;
     Ok(true)
 }
 
-fn artifact_missing(path: &Path, expected: &[u8]) -> crate::Result<bool> {
+const ARTIFACT_COMPARE_CHUNK: usize = 64 * 1024;
+
+fn artifact_missing(
+    path: &Path,
+    mut expected: &[u8],
+    control: Option<RepairControl<'_>>,
+) -> crate::Result<bool> {
+    checkpoint(control)?;
     if crate::path_existing_prefix_has_symlink(path)? {
         return Err(invalid(
             "archive reconciliation refuses a symlinked artifact authority",
@@ -729,68 +761,54 @@ fn artifact_missing(path: &Path, expected: &[u8]) -> crate::Result<bool> {
         Ok(_) => {}
     }
     let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
-    let mut observed = Vec::new();
-    file.take(expected.len() as u64 + 1)
-        .read_to_end(&mut observed)?;
-    if observed != expected {
-        return Err(invalid(
-            "archive artifact conflicts with authoritative message; preserved",
-        ));
+    // This comparison also runs with publication excluded. Compare through EOF
+    // on the opened handle without allocating a second bundle-sized payload.
+    // A concurrent truncate or append after the length check is a conflict.
+    let mut reader =
+        BufReader::with_capacity(expected.len().clamp(1, ARTIFACT_COMPARE_CHUNK), file);
+    loop {
+        scan_checkpoint(control, "artifact comparison")?;
+        let observed = match reader.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if observed.is_empty() && expected.is_empty() {
+            return Ok(false);
+        }
+        if observed.is_empty() || !expected.starts_with(observed) {
+            return Err(invalid(
+                "archive artifact conflicts with authoritative message; preserved",
+            ));
+        }
+        let consumed = observed.len();
+        expected = &expected[consumed..];
+        reader.consume(consumed);
     }
-    Ok(false)
 }
 
 fn publish_missing_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
-    crate::ensure_parent_dir(path)?;
-    if crate::path_existing_prefix_has_symlink(path)? {
-        return Err(invalid(
-            "archive reconciliation authority changed before publication",
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("archive artifact has no parent"))?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(".message-reconcile-")
-        .tempfile_in(parent)?;
-    staged.write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    match staged.persist_noclobber(path) {
-        Ok(file) => {
-            file.sync_all()?;
-            #[cfg(unix)]
-            std::fs::File::open(parent)?.sync_all()?;
-            Ok(())
-        }
-        Err(error) => {
-            // Preserve the candidate too: a raced-in destination is never
-            // replaced, and the error does not erase either piece of evidence.
-            let kept = error.file.keep().map_err(|error| error.error)?;
-            drop(kept.0);
-            Err(crate::recovery::contextual_io_error(
-                format!(
-                    "archive publication refused; candidate retained at {}",
-                    kept.1.display(),
-                ),
-                error.error,
-            )
-            .into())
-        }
-    }
+    publication::publish_missing_file(path, bytes).map_err(StorageError::from)
 }
 
 /// Read a surviving canonical/outbox artifact with a bounded no-follow open.
 /// Used by the DB reconciler to retain archive-only metadata such as `reply_to`.
 pub fn read_surviving_message(path: &Path) -> crate::Result<Option<(serde_json::Value, String)>> {
+    let mut remaining = MAX_MESSAGE_ARTIFACT_BYTES;
+    read_surviving_message_bounded(path, &mut remaining)
+}
+
+fn read_surviving_message_bounded(
+    path: &Path,
+    remaining: &mut usize,
+) -> crate::Result<Option<(serde_json::Value, String)>> {
+    let limit = MAX_MESSAGE_ARTIFACT_BYTES.min(*remaining);
     if crate::path_existing_prefix_has_symlink(path)? {
         return Err(invalid("archive recovery source has a symlinked authority"));
     }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
-        Ok(metadata)
-            if !metadata.is_file() || metadata.len() > MAX_MESSAGE_ARTIFACT_BYTES as u64 =>
-        {
+        Ok(metadata) if !metadata.is_file() || metadata.len() > limit as u64 => {
             return Err(invalid(
                 "archive recovery source is nonregular or exceeds its byte bound",
             ));
@@ -799,11 +817,11 @@ pub fn read_surviving_message(path: &Path) -> crate::Result<Option<(serde_json::
     }
     let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_MESSAGE_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_MESSAGE_ARTIFACT_BYTES {
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(invalid("archive recovery source grew past its byte bound"));
     }
+    *remaining -= bytes.len();
     let text =
         std::str::from_utf8(&bytes).map_err(|_| invalid("archive recovery source is not UTF-8"))?;
     let (frontmatter, body) = text
@@ -818,6 +836,7 @@ pub fn read_surviving_message(path: &Path) -> crate::Result<Option<(serde_json::
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write as _;
     use std::path::PathBuf;
 
     pub(super) fn fixture() -> (
@@ -1357,9 +1376,9 @@ mod tests {
         .unwrap();
         let paths = vec!["message.md".to_string()];
         reject_committed_message_conflicts(&repo, &paths, &[oid], None).unwrap();
-        assert!(!head_contains(&repo, &paths, &[oid]).unwrap());
+        assert!(!head_contains(&repo, &paths, &[oid], None).unwrap());
         assert_eq!(repo.blob(bytes).unwrap(), oid);
-        assert!(head_contains(&repo, &paths, &[oid]).unwrap());
+        assert!(head_contains(&repo, &paths, &[oid], None).unwrap());
     }
 
     #[test]

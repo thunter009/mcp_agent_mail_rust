@@ -13,6 +13,7 @@ use mcp_agent_mail_core::{
     append_tail_latency_evidence_if_configured,
 };
 use mcp_agent_mail_db::queries::ThreadMessageRow;
+use mcp_agent_mail_db::search_planner::MessageSearchCursorScope;
 use mcp_agent_mail_db::{DbError, DbPool, ProductRow, micros_to_iso};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,17 +110,22 @@ fn parse_fetch_inbox_product_limit(limit: Option<i32>) -> McpResult<usize> {
     })
 }
 
-fn parse_product_since_ts(since_ts: Option<&str>) -> Option<i64> {
-    since_ts.and_then(|raw| {
-        let parsed = mcp_agent_mail_db::iso_to_micros(raw);
-        if parsed.is_none() {
-            tracing::debug!(
-                since_ts = raw,
-                "ignoring invalid fetch_inbox_product since_ts to preserve Python parity"
-            );
-        }
-        parsed
-    })
+fn parse_product_since_ts(since_ts: Option<&str>) -> McpResult<Option<i64>> {
+    since_ts
+        .map(|timestamp| {
+            mcp_agent_mail_db::iso_to_micros(timestamp).ok_or_else(|| {
+                legacy_tool_error(
+                    "INVALID_TIMESTAMP",
+                    format!("Invalid since_ts format: {timestamp:?}. Expected ISO-8601."),
+                    true,
+                    serde_json::json!({
+                        "provided": timestamp,
+                        "expected_format": "YYYY-MM-DDTHH:MM:SS+HH:MM",
+                    }),
+                )
+            })
+        })
+        .transpose()
 }
 
 fn validate_product_inbox_agent_name(agent_name: &str) -> McpResult<()> {
@@ -209,6 +215,15 @@ fn parse_product_search_limit(limit: Option<i32>) -> usize {
         _ => 20,
     };
     max_results_raw.unsigned_abs() as usize
+}
+
+fn invalid_product_search_cursor() -> McpError {
+    legacy_tool_error(
+        "INVALID_ARGUMENT",
+        "invalid product search cursor. Use next_cursor from the same product, linked projects, query, filters, and read route, or start again without cursor.",
+        true,
+        serde_json::json!({"field": "cursor"}),
+    )
 }
 
 fn missing_linked_project_placeholder(project_id: i64) -> String {
@@ -334,22 +349,16 @@ pub async fn ensure_product(
     }
 
     let pool = get_db_pool_for_request(ctx)?;
-    if let Some(existing) = get_product_by_key(ctx.cx(), &pool, key_raw).await? {
-        let response = ProductResponse {
-            id: existing.id.unwrap_or(0),
-            product_uid: existing.product_uid,
-            name: existing.name,
-            created_at: micros_to_iso(existing.created_at),
-        };
-        return serde_json::to_string(&response)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")));
-    }
-
+    let requested_uid = product_key
+        .as_deref()
+        .filter(|key| is_hex_uid(key))
+        .map(|key| key.trim().to_ascii_lowercase());
+    let lookup_key = requested_uid.as_deref().unwrap_or(key_raw);
+    let existing_by_key = get_product_by_key(ctx.cx(), &pool, lookup_key).await?;
     let now = mcp_agent_mail_db::now_micros();
-    let uid = match product_key.as_deref() {
-        Some(pk) if is_hex_uid(pk) => pk.trim().to_ascii_lowercase(),
-        _ => generate_product_uid(now),
-    };
+    let mut uid = requested_uid
+        .clone()
+        .unwrap_or_else(|| generate_product_uid(now));
     let display_name_raw = name.as_deref().unwrap_or(key_raw);
     let mut display_name = collapse_whitespace(display_name_raw)
         .chars()
@@ -363,24 +372,40 @@ pub async fn ensure_product(
     // "core-suite", name "Core Suite") misses the lookup above; without this
     // a repeat call would collide with the UNIQUE name instead of returning
     // the product it created.
-    let existing_by_name = if display_name == key_raw {
-        None
-    } else {
+    let existing_by_name = if existing_by_key.is_none() && display_name != lookup_key {
         get_product_by_key(ctx.cx(), &pool, &display_name).await?
-    };
-    let row = if let Some(existing) = existing_by_name {
-        existing
     } else {
-        db_outcome_to_mcp_result(
-            mcp_agent_mail_db::queries::ensure_product(
-                ctx.cx(),
-                &pool,
-                Some(uid.as_str()),
-                Some(display_name.as_str()),
-            )
-            .await,
-        )?
+        None
     };
+    if let Some(existing) = existing_by_key.or(existing_by_name) {
+        if requested_uid
+            .as_deref()
+            .is_some_and(|requested| requested != existing.product_uid)
+        {
+            return Err(db_error_to_mcp_error(DbError::InvalidArgument {
+                field: "product_key",
+                message: format!(
+                    "requested product uid {uid:?} conflicts with product {:?} ({:?})",
+                    existing.product_uid, existing.name
+                ),
+            }));
+        }
+        uid = existing.product_uid;
+        if name.is_none() {
+            display_name = existing.name;
+        }
+    }
+    // Existing products also use the mutation helper so every path validates
+    // the stable uid/name binding.
+    let row = db_outcome_to_mcp_result(
+        mcp_agent_mail_db::queries::ensure_product(
+            ctx.cx(),
+            &pool,
+            Some(uid.as_str()),
+            Some(display_name.as_str()),
+        )
+        .await,
+    )?;
 
     let response = ProductResponse {
         id: row.id.unwrap_or(0),
@@ -598,6 +623,11 @@ pub async fn search_messages_product(
     phase.mark("product_scope_resolution");
 
     let trimmed = query.trim();
+    if let Some(token) = cursor.as_deref()
+        && (trimmed.is_empty() || !MessageSearchCursorScope::accepts_product_syntax(token))
+    {
+        return Err(invalid_product_search_cursor());
+    }
     if trimmed.is_empty() {
         let product_projects = db_outcome_to_mcp_result(
             mcp_agent_mail_db::queries::list_product_projects(ctx.cx(), &pool, product_id).await,
@@ -669,8 +699,8 @@ pub async fn search_messages_product(
     let product_projects = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::list_product_projects(ctx.cx(), &pool, product_id).await,
     )?;
-    // The planner applies a project filter instead of the product join, so a
-    // project outside the product would leak its messages into the results.
+    // Reject an unrelated project explicitly. The planner also enforces
+    // membership at execution time, including for inline project hints.
     if let Some(project) = &scoped_project
         && !product_projects
             .iter()
@@ -689,8 +719,8 @@ pub async fn search_messages_product(
     let partial_failures = product_partial_failures_for_projects(&product_projects);
     phase.mark("product_project_scope_resolution");
 
-    // Build planner query with product scope and facets
-    let search_query = mcp_agent_mail_db::search_planner::SearchQuery {
+    // Resolve the complete request before accepting its continuation.
+    let mut search_query = mcp_agent_mail_db::search_planner::SearchQuery {
         text: trimmed.to_string(),
         doc_kind: mcp_agent_mail_db::search_planner::DocKind::Message,
         project_id: scoped_project_id,
@@ -703,11 +733,40 @@ pub async fn search_messages_product(
         time_range,
         ranking: ranking_mode,
         limit: Some(max_results),
-        cursor,
+        cursor: None,
         // Collect explain internally to derive deterministic degraded diagnostics.
         explain: true,
         ..Default::default()
     };
+    let project_slug = scoped_project.as_ref().map(|project| project.slug.as_str());
+    let cursor_scope = if pool.live_sqlite_path().is_some() {
+        MessageSearchCursorScope::product_live(
+            &product.product_uid,
+            project_slug,
+            &product_projects,
+            pool.source_sqlite_path(),
+            pool.storage_root(),
+            &search_query,
+        )
+    } else {
+        MessageSearchCursorScope::product_snapshot(
+            &product.product_uid,
+            project_slug,
+            &product_projects,
+            pool.source_sqlite_path(),
+            pool.storage_root(),
+            &search_query,
+        )
+    };
+    search_query.cursor = cursor
+        .as_deref()
+        .map(|token| {
+            cursor_scope
+                .position(token)
+                .map(str::to_owned)
+                .ok_or_else(invalid_product_search_cursor)
+        })
+        .transpose()?;
     phase.mark("planner_query_build");
 
     // Product search always routes through the unified Search V3 service.
@@ -762,7 +821,10 @@ pub async fn search_messages_product(
     let response = ProductSearchResponse {
         result,
         assistance: planner_response.assistance,
-        next_cursor: planner_response.next_cursor,
+        next_cursor: planner_response
+            .next_cursor
+            .as_deref()
+            .map(|position| cursor_scope.bind(position)),
         diagnostics,
         partial_failures,
     };
@@ -800,6 +862,16 @@ pub async fn fetch_inbox_product(
         return Err(worktrees_required());
     }
 
+    // Validate the caller's scope before any mailbox admission or lookup. An
+    // invalid incremental timestamp must never turn into an unfiltered inbox.
+    let max_messages = parse_fetch_inbox_product_limit(limit)?;
+    let urgent = urgent_only.unwrap_or(false);
+    let with_bodies = include_bodies.unwrap_or(false);
+    phase.set_include_bodies(with_bodies);
+    let since_micros = parse_product_since_ts(since_ts.as_deref())?;
+    validate_product_inbox_agent_name(&agent_name)?;
+    phase.mark("argument_validation");
+
     let pool = get_read_db_pool(ctx.cx()).await?;
     let product = get_product_by_key(ctx.cx(), &pool, product_key.trim())
         .await?
@@ -819,14 +891,6 @@ pub async fn fetch_inbox_product(
     )?;
     let partial_failures = product_partial_failures_for_projects(&product_projects);
     phase.mark("product_project_scope_resolution");
-
-    let max_messages = parse_fetch_inbox_product_limit(limit)?;
-    let urgent = urgent_only.unwrap_or(false);
-    let with_bodies = include_bodies.unwrap_or(false);
-    phase.set_include_bodies(with_bodies);
-    let since_micros = parse_product_since_ts(since_ts.as_deref());
-    validate_product_inbox_agent_name(&agent_name)?;
-    phase.mark("argument_validation");
 
     // Resolve canonical viewers once, before returning any project data.
     // Pin the fan-in to those exact IDs so concurrent link/registration
@@ -1046,6 +1110,246 @@ mod tests {
     /// exercise archive snapshot fallback when the live mailbox is behind.
     fn seed_pool() -> mcp_agent_mail_db::DbPool {
         get_db_pool().expect("db pool").clone()
+    }
+
+    async fn call_product_search_tool(
+        ctx: &McpContext,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let router = fastmcp_server::ServerBuilder::new("product-search-cursor-test", "0")
+            .tool(crate::SearchMessagesProduct)
+            .build()
+            .into_router();
+        let response = router
+            .handle_tools_call(
+                ctx,
+                fastmcp::CallToolParams {
+                    name: "search_messages_product".to_string(),
+                    arguments: Some(arguments.clone()),
+                    meta: None,
+                },
+                fastmcp_core::SessionState::new(),
+                None,
+                None,
+            )
+            .await
+            .expect("registered product search tool call");
+        assert_eq!(
+            response.content.len(),
+            1,
+            "one serialized product search result"
+        );
+        let fastmcp::legacy_2024::LegacyContent::Text { text, .. } = &response.content[0] else {
+            panic!("product search must return JSON text content");
+        };
+        if response.is_error {
+            Err(crate::test_support::search_refusal(
+                &crate::SearchMessagesProduct,
+                ctx,
+                arguments,
+                text,
+            )
+            .await)
+        } else {
+            Ok(serde_json::from_str(text).expect("product search JSON"))
+        }
+    }
+
+    #[test]
+    fn product_search_cursor_binds_request_and_preserves_aliases_and_page_controls() {
+        use mcp_agent_mail_db::search_planner::SearchCursor;
+        use mcp_agent_mail_db::sqlmodel_core::Value;
+
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &TEST_LOCK,
+            "product search continuation",
+            &[
+                ("WORKTREES_ENABLED", "1"),
+                ("MESSAGING_SESSION_IDENTITY", "0"),
+                ("AM_SEARCH_ENGINE", "lexical"),
+                ("AM_SEARCH_ENGINE_FOR_SEARCH_MESSAGES_PRODUCT", "lexical"),
+            ],
+            |_| {
+                Config::reset_cached();
+                RuntimeBuilder::current_thread().build().expect("runtime").block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let pool = seed_pool();
+                    let conn = pool.acquire(&cx).await.into_result().expect("corpus connection");
+                    conn.execute_raw(
+                        "BEGIN IMMEDIATE;
+                         INSERT INTO projects (id,slug,human_key,created_at) VALUES
+                            (1,'cursor-alpha','/cursor-alpha',1),
+                            (2,'cursor-beta','/cursor-beta',1),
+                            (3,'cursor-outside','/cursor-outside',1);
+                         INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts) VALUES
+                            (1,1,'BlueLake','test','test',1,1),
+                            (2,1,'RedFox','test','test',1,1),
+                            (3,2,'BlueLake','test','test',1,1),
+                            (4,2,'RedFox','test','test',1,1),
+                            (5,3,'BlueLake','test','test',1,1),
+                            (6,3,'RedFox','test','test',1,1);
+                         INSERT INTO products (id,product_uid,name,created_at) VALUES
+                            (1,'11111111111111111111111111111111','cursor-product-a',1),
+                            (2,'22222222222222222222222222222222','cursor-product-b',1);
+                         INSERT INTO product_project_links (product_id,project_id,created_at) VALUES
+                            (1,1,1),(1,2,1),(2,3,1);",
+                    ).expect("linked product corpus");
+                    for id in 1_i64..=8 {
+                        let project_id = if id % 2 == 0 { 2 } else { 1 };
+                        let sender_id = if project_id == 1 { 1 } else { 3 };
+                        let importance = if id % 2 == 0 { "normal" } else { "high" };
+                        conn.execute_sync(
+                            "INSERT INTO messages (id,project_id,sender_id,subject,body_md,thread_id,importance,created_ts)
+                             VALUES (?,?,?,'needle','needle body','thread-needle',?,?)",
+                            &[
+                                Value::BigInt(id), Value::BigInt(project_id), Value::BigInt(sender_id),
+                                Value::Text(importance.to_string()), Value::BigInt(id * 1_000_000),
+                            ],
+                        ).expect("product message");
+                        conn.execute_sync(
+                            "INSERT INTO message_recipients (message_id,agent_id,kind) VALUES (?,?,'to')",
+                            &[Value::BigInt(id), Value::BigInt(sender_id + 1)],
+                        ).expect("product delivery");
+                    }
+                    conn.execute_raw(
+                        "INSERT INTO messages (id,project_id,sender_id,subject,body_md,created_ts)
+                            VALUES (100,3,5,'needle','foreign product body',100000000);
+                         INSERT INTO message_recipients (message_id,agent_id,kind) VALUES (100,6,'to');
+                         COMMIT;",
+                    ).expect("foreign product message");
+                    drop(conn);
+
+                    let ctx = McpContext::new(cx, 1);
+                    let arguments = serde_json::json!({
+                        "product_key": "cursor-product-a",
+                        "query": "needle",
+                        "limit": 2,
+                        "ranking": "recency",
+                        "sender": "BlueLake",
+                        "importance": "normal,high",
+                        "date_start": "1970-01-01T00:00:00Z",
+                        "date_end": "1970-01-02T00:00:00Z",
+                    });
+                    let first = call_product_search_tool(&ctx, arguments.clone())
+                        .await.expect("first linked-product page");
+                    assert_eq!(first["result"][0]["id"], 8);
+                    assert_eq!(first["result"][1]["id"], 7);
+                    assert_eq!(first["result"][0]["project_id"], 2);
+                    assert_eq!(first["result"][1]["project_id"], 1);
+                    let cursor = first["next_cursor"].as_str().expect("continuation");
+                    assert!(cursor.starts_with("pl2:"));
+
+                    for (field, value) in [
+                        ("product_key", "cursor-product-b"),
+                        ("query", "body"),
+                        ("query", "needle thread:other"),
+                        ("query", "   "),
+                        ("project", "cursor-alpha"),
+                        ("sender", "RedFox"),
+                        ("importance", "normal"),
+                        ("thread_id", "other"),
+                        ("ranking", "relevance"),
+                        ("date_start", "1970-01-01T00:00:01Z"),
+                        ("date_end", "1970-01-03T00:00:00Z"),
+                    ] {
+                        let mut changed = arguments.clone();
+                        changed["cursor"] = cursor.into();
+                        changed[field] = value.into();
+                        let error = call_product_search_tool(&ctx, changed)
+                            .await.expect_err("different request must restart pagination");
+                        assert_eq!(error["error"]["type"], "INVALID_ARGUMENT", "{field}");
+                        assert_eq!(error["error"]["data"]["field"], "cursor", "{field}");
+                    }
+                    // Unsupported modes fail validation before cursor binding.
+                    let mut invalid_mode = arguments.clone();
+                    invalid_mode["cursor"] = cursor.into();
+                    invalid_mode["ranking"] = "oldest".into();
+                    let error = call_product_search_tool(&ctx, invalid_mode)
+                        .await.expect_err("unsupported ranking must be rejected");
+                    assert_eq!(error["error"]["type"], "INVALID_ARGUMENT");
+                    assert_eq!(error["error"]["data"]["field"], "ranking");
+                    assert_eq!(error["error"]["data"]["provided"], "oldest");
+
+                    let suffix = cursor.split_once(':').unwrap().1;
+                    for token in [
+                        "garbage".to_string(),
+                        SearchCursor { score: -8_000_000.0, id: 8 }.encode(),
+                        format!("pl1:{suffix}"),
+                        format!("ml2:{suffix}"),
+                        format!("ms2:{suffix}"),
+                        format!("ps2:{suffix}"),
+                    ] {
+                        let mut changed = arguments.clone();
+                        changed["cursor"] = token.into();
+                        let error = call_product_search_tool(&ctx, changed)
+                            .await.expect_err("invalid or foreign cursor must not restart silently");
+                        assert_eq!(error["error"]["data"]["field"], "cursor");
+                    }
+
+                    let mut continued = arguments.clone();
+                    continued["cursor"] = cursor.into();
+                    continued["product_key"] = "11111111111111111111111111111111".into();
+                    continued["query"] = "  needle  ".into();
+                    continued["limit"] = 3.into();
+                    continued["include_body_md"] = true.into();
+                    continued["sender"] = serde_json::Value::Null;
+                    continued["from_agent"] = "BlueLake".into();
+                    continued["importance"] = "HIGH,normal,high".into();
+                    continued["date_start"] = serde_json::Value::Null;
+                    continued["after"] = "1970-01-01T01:00:00+01:00".into();
+                    continued["date_end"] = "1970-01-02T01:00:00+01:00".into();
+                    let second = call_product_search_tool(&ctx, continued.clone())
+                        .await.expect("normalized continuation");
+                    let ids: Vec<_> = second["result"].as_array().unwrap().iter()
+                        .map(|hit| hit["id"].as_i64().unwrap()).collect();
+                    assert_eq!(ids, [6, 5, 4]);
+                    assert_eq!(second["result"][0]["body_md"], "needle body");
+                    continued["cursor"] = second["next_cursor"].clone();
+                    continued["limit"] = 10.into();
+                    let last = call_product_search_tool(&ctx, continued)
+                        .await.expect("last linked-product page");
+                    let ids: Vec<_> = last["result"].as_array().unwrap().iter()
+                        .map(|hit| hit["id"].as_i64().unwrap()).collect();
+                    assert_eq!(ids, [3, 2, 1]);
+                    assert!(last["next_cursor"].is_null());
+
+                    let mut scoped = arguments.clone();
+                    scoped["project"] = "cursor-alpha".into();
+                    scoped["limit"] = 1.into();
+                    let first = call_product_search_tool(&ctx, scoped.clone())
+                        .await.expect("project-filtered first page");
+                    assert_eq!(first["result"][0]["id"], 7);
+                    scoped["cursor"] = first["next_cursor"].clone();
+                    scoped["project"] = serde_json::Value::Null;
+                    scoped["project_key_filter"] = "/cursor-alpha".into();
+                    scoped["limit"] = 2.into();
+                    let next = call_product_search_tool(&ctx, scoped)
+                        .await.expect("same resolved project through its path alias");
+                    assert_eq!(next["result"][0]["id"], 5);
+                    assert_eq!(next["result"][1]["id"], 3);
+
+                    // Message 100 would be missed entirely by continuing from
+                    // message 7 after linking the previously foreign project.
+                    let conn = pool.acquire(ctx.cx()).await.into_result().expect("link connection");
+                    conn.execute_raw(
+                        "INSERT INTO product_project_links (product_id,project_id,created_at)
+                         VALUES (1,3,1);",
+                    ).expect("expand membership");
+                    drop(conn);
+                    let mut stale = arguments.clone();
+                    stale["cursor"] = cursor.into();
+                    let error = call_product_search_tool(&ctx, stale)
+                        .await.expect_err("new membership requires a fresh search");
+                    assert_eq!(error["error"]["type"], "INVALID_ARGUMENT");
+                    assert_eq!(error["error"]["data"]["field"], "cursor");
+                    let restarted = call_product_search_tool(&ctx, arguments)
+                        .await.expect("restart without cursor");
+                    assert_eq!(restarted["result"][0]["id"], 100);
+                    assert_eq!(restarted["result"][1]["id"], 8);
+                });
+            },
+        );
     }
 
     #[test]
@@ -1287,6 +1591,25 @@ mod tests {
                     assert_eq!(urgent.iter().map(|row|row["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![110,100]);
                     let since: Vec<serde_json::Value> = serde_json::from_str(&invoke(false,false,Some(micros_to_iso(110)),10).await.unwrap()).unwrap();
                     assert_eq!(since.iter().map(|row|row["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![111]);
+                    let offset_since: Vec<serde_json::Value> = serde_json::from_str(
+                        &invoke(false, false, Some("1970-01-01T01:00:00.000110+01:00".into()), 10)
+                            .await.unwrap(),
+                    ).unwrap();
+                    assert_eq!(offset_since, since, "equivalent instants preserve the strict lower bound");
+                    for invalid in ["", " ", "2026/03/09 12:00:00", "2026-02-30T00:00:00Z"] {
+                        tracker.reset();
+                        let error = invoke(true, false, Some(invalid.into()), 10)
+                            .await.expect_err("invalid scope must not return linked-project messages");
+                        let payload = error.data.expect("structured timestamp error");
+                        assert_eq!(payload["error"]["type"], "INVALID_TIMESTAMP");
+                        assert_eq!(payload["error"]["recoverable"], true);
+                        assert_eq!(payload["error"]["data"]["provided"], invalid);
+                        assert_eq!(tracker.snapshot().total, 0, "invalid scope must fail before product lookup");
+                    }
+                    let unfiltered: Vec<serde_json::Value> = serde_json::from_str(
+                        &invoke(false, false, None, 10).await.unwrap(),
+                    ).unwrap();
+                    assert_eq!(unfiltered.iter().map(|row| row["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![111, 110, 101, 100]);
                     let conn=pool.acquire(&cx).await.into_result().unwrap();
                     let activity=conn.query_sync("SELECT last_active_ts FROM agents WHERE name='BlueLake'",&[]).unwrap();
                     assert!(activity.iter().all(|row|row.get_named::<i64>("last_active_ts").unwrap()==7));
@@ -2004,6 +2327,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ensure_product_keeps_explicit_uid_bound_to_its_own_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage_root = temp.path().join("storage");
+        let db_path = temp.path().join("product-identity.sqlite3");
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
+                ("STORAGE_ROOT", &storage_root.display().to_string()),
+                ("WORKTREES_ENABLED", "1"),
+            ],
+            || {
+                Config::reset_cached();
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let ctx = McpContext::new(cx.clone(), 1);
+                    let first: ProductResponse = serde_json::from_str(
+                        &ensure_product(
+                            &ctx,
+                            Some("abcdef1234".to_string()),
+                            Some("My Product".to_string()),
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    for (uid, name) in [
+                        ("fedcba4321", "My Product"),
+                        ("abcdef1234", "Different Product"),
+                    ] {
+                        let error =
+                            ensure_product(&ctx, Some(uid.to_string()), Some(name.to_string()))
+                                .await
+                                .expect_err("conflicting uid/name must never select another scope");
+                        assert_eq!(
+                            crate::tool_util::tool_error_code(&error),
+                            Some("INVALID_ARGUMENT")
+                        );
+                    }
+                    let again: ProductResponse = serde_json::from_str(
+                        &ensure_product(&ctx, Some("ABCDEF1234".to_string()), None)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(again.id, first.id);
+                    assert_eq!(again.name, "My Product");
+                    let pool = seed_pool();
+                    assert!(matches!(
+                        mcp_agent_mail_db::queries::get_product_by_uid(&cx, &pool, "fedcba4321")
+                            .await,
+                        Outcome::Err(DbError::NotFound { .. })
+                    ));
+                });
+            },
+        );
+    }
+
     /// `search_messages_product` for "deploy", narrowed to project `slug`.
     async fn search_product_within(
         ctx: &McpContext,
@@ -2133,6 +2515,20 @@ mod tests {
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
                         .expect("disable foreign keys for orphaned product link fixture");
+                    // 8b32425d refuses a link to a project that does not exist,
+                    // so make the orphan the way a legacy mailbox has one: link
+                    // the project, then lose it.
+                    direct
+                        .execute_sync(
+                            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+                            &[
+                                Value::BigInt(999),
+                                Value::Text("removed-project-999".to_string()),
+                                Value::Text("/removed-project-999".to_string()),
+                                Value::BigInt(mcp_agent_mail_db::now_micros()),
+                            ],
+                        )
+                        .expect("insert the project the orphaned link will name");
                     direct
                         .execute_sync(
                             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
@@ -2143,6 +2539,9 @@ mod tests {
                             ],
                         )
                         .expect("insert orphaned product project link");
+                    direct
+                        .execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(999)])
+                        .expect("remove the linked project");
                     drop(direct);
 
                     match mcp_agent_mail_db::queries::create_message_with_recipients(
@@ -2276,8 +2675,77 @@ mod tests {
     }
 
     #[test]
-    fn fetch_inbox_product_invalid_since_ts_is_ignored() {
-        assert_eq!(parse_product_since_ts(Some("2026/03/09 12:00:00")), None);
+    fn fetch_inbox_product_since_ts_preserves_valid_instants_and_rejects_invalid_filters() {
+        assert_eq!(parse_product_since_ts(None).unwrap(), None);
+        for valid in [
+            "1970-01-01T00:00:00.000110Z",
+            "1970-01-01T01:00:00.000110+01:00",
+        ] {
+            assert_eq!(parse_product_since_ts(Some(valid)).unwrap(), Some(110));
+        }
+        for invalid in ["", " ", "2026/03/09 12:00:00", "2026-02-30T00:00:00Z"] {
+            let error = parse_product_since_ts(Some(invalid))
+                .expect_err("a supplied malformed timestamp cannot remove the time filter");
+            let payload = error.data.expect("structured timestamp error");
+            assert_eq!(payload["error"]["type"], "INVALID_TIMESTAMP");
+            assert_eq!(payload["error"]["recoverable"], true);
+            assert_eq!(payload["error"]["data"]["provided"], invalid);
+        }
+    }
+
+    #[test]
+    fn fetch_inbox_product_rejects_invalid_scope_before_missing_mailbox_admission() {
+        let temp = tempfile::tempdir().expect("private test root");
+        let database = temp.path().join("uncreated-db").join("mail.sqlite3");
+        let archive = temp.path().join("uncreated-archive");
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &format!("sqlite:///{}", database.display())),
+                ("STORAGE_ROOT", &archive.display().to_string()),
+                ("WORKTREES_ENABLED", "1"),
+            ],
+            || {
+                Config::reset_cached();
+                RuntimeBuilder::current_thread()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+                        let ctx = McpContext::new(Cx::current().expect("runtime context"), 1);
+                        for invalid in ["", "2026/03/09 12:00:00"] {
+                            let error = fetch_inbox_product(
+                                &ctx,
+                                "missing-product".into(),
+                                "BlueLake".into(),
+                                Some(10),
+                                Some(false),
+                                Some(true),
+                                Some(invalid.into()),
+                            )
+                            .await
+                            .expect_err("invalid scope must win over missing mailbox and product");
+                            let payload = error.data.expect("structured timestamp error");
+                            assert_eq!(payload["error"]["type"], "INVALID_TIMESTAMP");
+                            assert_eq!(payload["error"]["data"]["provided"], invalid);
+                        }
+                    });
+                Config::reset_cached();
+            },
+        );
+        assert!(
+            !database.exists(),
+            "invalid input must not bootstrap a database"
+        );
+        assert!(
+            !archive.exists(),
+            "invalid input must not initialize an archive"
+        );
+        assert!(
+            std::fs::read_dir(temp.path())
+                .expect("private test root")
+                .next()
+                .is_none(),
+            "invalid input must leave no mailbox directories or recovery artifacts"
+        );
     }
 
     #[test]
@@ -2685,6 +3153,20 @@ mod tests {
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
                         .expect("disable foreign keys for orphaned product link fixture");
+                    // 8b32425d refuses a link to a project that does not exist,
+                    // so make the orphan the way a legacy mailbox has one: link
+                    // the project, then lose it.
+                    direct
+                        .execute_sync(
+                            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+                            &[
+                                Value::BigInt(1_001),
+                                Value::Text("removed-project-1001".to_string()),
+                                Value::Text("/removed-project-1001".to_string()),
+                                Value::BigInt(mcp_agent_mail_db::now_micros()),
+                            ],
+                        )
+                        .expect("insert the project the orphaned link will name");
                     direct
                         .execute_sync(
                             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
@@ -2695,6 +3177,9 @@ mod tests {
                             ],
                         )
                         .expect("insert orphaned product project link");
+                    direct
+                        .execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(1_001)])
+                        .expect("remove the linked project");
                     drop(direct);
 
                     match mcp_agent_mail_db::queries::create_message_with_recipients(
@@ -3036,6 +3521,20 @@ mod tests {
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
                         .expect("disable foreign keys for orphaned product link fixture");
+                    // 8b32425d refuses a link to a project that does not exist,
+                    // so make the orphan the way a legacy mailbox has one: link
+                    // the project, then lose it.
+                    direct
+                        .execute_sync(
+                            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+                            &[
+                                Value::BigInt(1_777),
+                                Value::Text("removed-project-1777".to_string()),
+                                Value::Text("/removed-project-1777".to_string()),
+                                Value::BigInt(mcp_agent_mail_db::now_micros()),
+                            ],
+                        )
+                        .expect("insert the project the orphaned link will name");
                     direct
                         .execute_sync(
                             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
@@ -3046,6 +3545,9 @@ mod tests {
                             ],
                         )
                         .expect("insert orphaned product project link");
+                    direct
+                        .execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(1_777)])
+                        .expect("remove the linked project");
                     drop(direct);
 
                     match mcp_agent_mail_db::queries::create_message_with_recipients(
@@ -3228,6 +3730,64 @@ archive body
                             .is_some_and(|body| body.contains("archive body")),
                         "expected archive body in fetched message: {value}"
                     );
+
+                    // Pagination must bind the acquired original mailbox, not
+                    // the temporary filename of this reconstructed read pool.
+                    let add_archive_message = |id: i64, created_ts: &str| {
+                        let _publication =
+                            crate::archive_read::WriteGuard::begin(&storage_root, Some(&db_path));
+                        let metadata = serde_json::json!({
+                            "id": id, "from": "Alice", "to": ["Bob"],
+                            "subject": "Archive inbox", "importance": "high",
+                            "created_ts": created_ts,
+                        });
+                        std::fs::write(
+                            messages_dir.join(format!(
+                                "{}__archive__{id}.md",
+                                created_ts.replace(':', "-")
+                            )),
+                            format!("---json\n{metadata}\n---\n\narchive body\n"),
+                        )
+                        .expect("publish another archived message");
+                    };
+                    add_archive_message(10, "2026-04-01T12:00:01Z");
+                    let first_pool = get_read_db_pool(&cx).await.expect("first archive pool");
+                    assert!(first_pool.live_sqlite_path().is_none());
+                    assert_eq!(
+                        first_pool.source_sqlite_path(),
+                        db_path.canonicalize().unwrap(),
+                    );
+                    let mut arguments = serde_json::json!({
+                        "product_key": "prod-stale", "query": "archive",
+                        "ranking": "recency", "limit": 1,
+                    });
+                    let first = call_product_search_tool(&ctx, arguments.clone())
+                        .await
+                        .expect("first archive search page");
+                    assert_eq!(first["result"][0]["id"], 10);
+                    assert!(first["next_cursor"].as_str().unwrap().starts_with("ps2:"));
+
+                    add_archive_message(11, "2026-04-01T12:00:02Z");
+                    let second_pool = get_read_db_pool(&cx).await.expect("rebuilt archive pool");
+                    assert!(second_pool.live_sqlite_path().is_none());
+                    assert_ne!(first_pool.sqlite_path(), second_pool.sqlite_path());
+                    assert_eq!(
+                        first_pool.source_sqlite_path(),
+                        second_pool.source_sqlite_path()
+                    );
+                    arguments["cursor"] = first["next_cursor"].clone();
+                    arguments["include_body_md"] = true.into();
+                    let next = call_product_search_tool(&ctx, arguments)
+                        .await
+                        .expect("continue across private snapshot reconstruction");
+                    assert_eq!(next["result"].as_array().unwrap().len(), 1);
+                    assert_eq!(next["result"][0]["id"], 9);
+                    assert!(
+                        next["result"][0]["body_md"]
+                            .as_str()
+                            .unwrap()
+                            .contains("archive body")
+                    );
                 });
             },
         );
@@ -3368,7 +3928,7 @@ archive body
     }
 
     #[test]
-    fn products_link_accepts_orphaned_product_placeholder() {
+    fn products_link_refuses_orphaned_product_placeholder() {
         let temp = tempfile::tempdir().expect("tempdir");
         let storage_root = temp.path().join("storage");
         let db_path = temp.path().join("product-placeholder-link.sqlite3");
@@ -3445,24 +4005,30 @@ archive body
                     )
                     .expect("delete products row");
 
+                    // 8b32425d refuses a new link to a product whose row is gone:
+                    // no recovery checkpoint could restore it. The refusal is
+                    // permanent and typed, not a database error that reads as
+                    // transient, and nothing is written.
                     let ctx = McpContext::new(cx.clone(), 1);
-                    let response = products_link(
+                    let refusal = products_link(
                         &ctx,
                         format!("[unknown-product-{product_id}]"),
                         target_project.human_key.clone(),
                     )
                     .await
-                    .expect("products_link should succeed");
-                    let parsed: ProductsLinkResponse =
-                        serde_json::from_str(&response).expect("parse products_link response");
-                    assert_eq!(parsed.product.id, product_id);
-                    assert_eq!(
-                        parsed.product.product_uid,
-                        format!("[unknown-product-{product_id}]")
+                    .expect_err("linking a deleted product must be refused");
+                    let data = refusal.data.as_ref().expect("refusal data");
+                    assert_eq!(data["error"]["type"], "PRODUCT_DELETED", "{refusal:?}");
+                    assert_eq!(data["error"]["recoverable"], false, "{refusal:?}");
+                    let message = data["error"]["message"].as_str().unwrap_or_default();
+                    assert!(
+                        message.contains(&format!("Product {product_id} no longer exists")),
+                        "{message}"
                     );
-                    assert_eq!(parsed.project.id, target_project.id.unwrap_or(0));
-                    assert_eq!(parsed.project.slug, target_project.slug);
-                    assert!(parsed.linked, "expected idempotent link success");
+                    assert!(
+                        !message.to_ascii_lowercase().contains("try again"),
+                        "{message}"
+                    );
 
                     let linked_projects = match mcp_agent_mail_db::queries::list_product_projects(
                         &cx, &pool, product_id,
@@ -3473,13 +4039,13 @@ archive body
                         other => panic!("list_product_projects failed: {other:?}"),
                     };
                     assert_eq!(
-                        linked_projects.len(),
-                        2,
-                        "expected both the seeded and new project links to remain visible"
+                        linked_projects
+                            .iter()
+                            .map(|project| project.id)
+                            .collect::<Vec<_>>(),
+                        vec![existing_project.id],
+                        "the refused link must not be written; the seeded link stays"
                     );
-                    assert!(linked_projects.iter().any(|project| {
-                        project.id == target_project.id && project.slug == target_project.slug
-                    }));
                 });
             },
         );

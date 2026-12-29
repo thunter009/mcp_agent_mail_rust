@@ -25,7 +25,7 @@ const SAVEPOINT: &str = "SAVEPOINT am_unified_inbox_read";
 const RELEASE: &str = "RELEASE SAVEPOINT am_unified_inbox_read";
 // Both ordering terms let the runtime use a reverse timestamp-index range seek.
 // The first page's inclusive bound retains even the largest valid timestamp.
-const FIRST_HEADERS: &str = "SELECT id, project_id, sender_id, created_ts, importance FROM messages WHERE created_ts <= 9223372036854775807 ORDER BY created_ts DESC, id DESC LIMIT 256";
+const FIRST_HEADERS: &str = "SELECT id, project_id, sender_id, created_ts, importance FROM messages WHERE created_ts <= 9223372036854775807 ORDER BY created_ts DESC, id DESC LIMIT ?";
 const NEXT_HEADERS: &str = "SELECT id, project_id, sender_id, created_ts, importance FROM messages WHERE created_ts <= ? ORDER BY created_ts DESC, id DESC LIMIT 256 OFFSET ?";
 
 type Roster = BTreeMap<i64, BTreeSet<i64>>;
@@ -262,40 +262,29 @@ struct SelectedMessage {
     recipients: Vec<Receipt>,
 }
 
-#[derive(Default)]
 pub(super) struct UnifiedPage {
     pub(super) messages: Vec<UnifiedMessageAggregate>,
     pub(super) agents: ProjectAgents,
+    pub(super) projects: Vec<ProjectRow>,
 }
 
 struct SelectedPage {
     messages: Vec<SelectedMessage>,
     agents: ProjectAgents,
-    message_projects: Vec<ProjectRow>,
+    projects: Vec<ProjectRow>,
 }
 
 pub(super) fn collect(
     cx: &Cx,
     pool: &DbPool,
-    projects: &[ProjectRow],
     limit: usize,
     importance: Option<&str>,
 ) -> Result<UnifiedPage, (u16, String)> {
-    if projects.is_empty() {
-        return Ok(UnifiedPage::default());
-    }
-    let project_ids: Vec<_> = projects
-        .iter()
-        .map(|project| project.id.unwrap_or(0))
-        .collect();
-    let SelectedPage {
-        messages: selected,
-        agents,
-        ..
-    } = block_on_outcome(cx, fetch(cx, pool, Some(&project_ids), limit, importance))?;
+    let page = block_on_outcome(cx, fetch(cx, pool, true, limit, importance))?;
     Ok(UnifiedPage {
-        messages: aggregate(selected, projects)?,
-        agents,
+        messages: aggregate(page.messages, &page.projects)?,
+        agents: page.agents,
+        projects: page.projects,
     })
 }
 
@@ -308,8 +297,8 @@ pub(super) fn collect_messages(
     limit: usize,
     importance: Option<&str>,
 ) -> Result<Vec<UnifiedMessageAggregate>, (u16, String)> {
-    let page = block_on_outcome(cx, fetch(cx, pool, None, limit, importance))?;
-    aggregate(page.messages, &page.message_projects)
+    let page = block_on_outcome(cx, fetch(cx, pool, false, limit, importance))?;
+    aggregate(page.messages, &page.projects)
 }
 
 fn aggregate(
@@ -360,7 +349,7 @@ fn aggregate(
 async fn fetch(
     cx: &Cx,
     pool: &DbPool,
-    project_ids: Option<&[i64]>,
+    include_navigation: bool,
     limit: usize,
     importance: Option<&str>,
 ) -> Outcome<SelectedPage, DbError> {
@@ -369,13 +358,6 @@ async fn fetch(
     }
     if i64::try_from(limit).is_err() {
         return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
-    }
-    if project_ids.is_some_and(<[i64]>::is_empty) {
-        return Outcome::Ok(SelectedPage {
-            messages: Vec::new(),
-            agents: ProjectAgents::new(),
-            message_projects: Vec::new(),
-        });
     }
     let connection = match pool.acquire(cx).await {
         Outcome::Ok(connection) => connection,
@@ -397,8 +379,10 @@ async fn fetch(
         interrupted: std::cell::Cell::new(false),
     };
     let result = in_snapshot(&checked, || {
-        if let Some(project_ids) = project_ids {
-            let roster = read_roster(&checked, project_ids)?;
+        if include_navigation {
+            let projects = read_navigation_projects(&checked)?;
+            let project_ids: Vec<_> = projects.iter().filter_map(|p| p.id).collect();
+            let roster = read_roster(&checked, &project_ids)?;
             let messages = read(
                 &checked,
                 &roster.selected,
@@ -409,15 +393,15 @@ async fn fetch(
             Ok(SelectedPage {
                 messages,
                 agents: roster.agents,
-                message_projects: Vec::new(),
+                projects,
             })
         } else {
             let messages = read_all_projects(&checked, limit, importance)?;
-            let message_projects = read_message_projects(&checked, &messages)?;
+            let projects = read_message_projects(&checked, &messages)?;
             Ok(SelectedPage {
                 messages,
                 agents: ProjectAgents::new(),
-                message_projects,
+                projects,
             })
         }
     });
@@ -651,22 +635,33 @@ fn read_with_viewers(
     let mut skip_at_ceiling = 0_i64;
     let mut last_key = None;
     loop {
-        let (sql, params) = ceiling.map_or_else(
-            || (FIRST_HEADERS, Vec::new()),
+        // A small page of visible recent mail can be answered without loading
+        // receipts and entire project rosters for older, discarded headers.
+        // If the first page is sparse, resume with the full scan batch size.
+        let first_size = limit.min(PAGE_SIZE);
+        let (sql, params, page_size) = ceiling.map_or_else(
+            || {
+                (
+                    FIRST_HEADERS,
+                    vec![Value::BigInt(i64::try_from(first_size).unwrap())],
+                    first_size,
+                )
+            },
             |created| {
                 (
                     NEXT_HEADERS,
                     vec![Value::BigInt(created), Value::BigInt(skip_at_ceiling)],
+                    PAGE_SIZE,
                 )
             },
         );
         let rows = conn.query_sync(sql, &params).map_err(database_error)?;
-        if rows.len() > PAGE_SIZE {
+        if rows.len() > page_size {
             return Err(DbError::Internal(
                 "unified inbox header page exceeded its bound".into(),
             ));
         }
-        let finished = rows.len() < PAGE_SIZE;
+        let finished = rows.len() < page_size;
         let mut candidates = BTreeMap::new();
         let mut last_ts = ceiling;
         let mut trailing_count = skip_at_ceiling;
@@ -748,6 +743,48 @@ fn read_with_viewers(
     let mut selected: Vec<_> = window.into_values().rev().collect();
     expand_shared_receipts(conn, &viewers, &mut selected)?;
     hydrate(conn, selected)
+}
+
+/// Navigation renders only projects with agents. Starting at the roster avoids
+/// discovering project IDs from every message, reservation and product link.
+/// Look up recovery timestamps only for missing project rows that can appear
+/// in this view. Keep the same creation order as the complete project list.
+fn read_navigation_projects(conn: &impl SyncQuery) -> Result<Vec<ProjectRow>, DbError> {
+    let rows = conn
+        .query_sync(
+            "SELECT refs.project_id, p.id, p.slug, p.human_key, p.created_at \
+             FROM (SELECT DISTINCT project_id FROM agents WHERE project_id IS NOT NULL) refs \
+             LEFT JOIN projects p ON p.id = refs.project_id",
+            &[],
+        )
+        .map_err(database_error)?;
+    let now_us = mcp_agent_mail_db::timestamps::now_micros();
+    let mut projects = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(id) = row.get(0).and_then(value_as_i64) else {
+            continue;
+        };
+        let project = if row.get(1).and_then(value_as_i64).is_some() {
+            ProjectRow {
+                id: Some(id),
+                slug: row.get_named("slug").map_err(database_error)?,
+                human_key: row.get_named("human_key").map_err(database_error)?,
+                created_at: row.get(4).and_then(value_as_i64).unwrap_or_default(),
+            }
+        } else {
+            let (sql, params) =
+                mcp_agent_mail_db::queries::orphan_project_creation_query(id, now_us);
+            let timestamps = conn.query_sync(sql, &params).map_err(database_error)?;
+            let created_at = timestamps
+                .first()
+                .and_then(|row| row.get(0).and_then(value_as_i64))
+                .unwrap_or_default();
+            mcp_agent_mail_db::queries::orphaned_project_placeholder(id, created_at)
+        };
+        projects.push(project);
+    }
+    projects.sort_by_key(|project| (project.created_at, project.id.unwrap_or_default()));
+    Ok(projects)
 }
 
 /// Message labels do not need the complete recovery/navigation inventory.
@@ -1086,6 +1123,47 @@ mod tests {
     }
 
     #[test]
+    fn navigation_resolves_only_rostered_projects_and_preserves_orphan_order() {
+        let (_dir, conn) = navigation_fixture();
+        conn.execute_raw(
+            "CREATE TABLE file_reservations(id INTEGER PRIMARY KEY, project_id INTEGER, created_ts INTEGER, released_ts INTEGER, expires_ts INTEGER);
+             CREATE TABLE file_reservation_releases(reservation_id INTEGER PRIMARY KEY);
+             CREATE TABLE product_project_links(product_id INTEGER, project_id INTEGER, created_at INTEGER);
+             INSERT INTO projects VALUES(4,'empty','/empty',-100);
+             INSERT INTO agents(id,project_id,name,inception_ts) VALUES(30,3,'AgentOnly',-10);
+             INSERT INTO messages(id,project_id,created_ts) VALUES(99,5,-100);
+             INSERT INTO file_reservations VALUES(1,6,-200,NULL,9223372036854775807);
+             INSERT INTO product_project_links VALUES(1,7,-300);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let traced = Traced {
+            conn: &conn,
+            statements: RefCell::new(Vec::new()),
+        };
+        let projects = in_snapshot(&traced, || read_navigation_projects(&traced)).unwrap();
+        let rows: Vec<_> = projects
+            .iter()
+            .map(|p| (p.id.unwrap(), p.slug.as_str(), p.created_at))
+            .collect();
+        // Message time wins over the earlier agent's inception in project 2.
+        assert_eq!(
+            rows,
+            [
+                (3, "[unknown-project-3]", -10),
+                (1, "one", 0),
+                (2, "[unknown-project-2]", 500),
+            ]
+        );
+        let statements = traced.statements.borrow();
+        assert_eq!(statements.len(), 3);
+        for (sql, params) in &statements[1..] {
+            assert!(sql.contains("MIN(m.created_ts)"));
+            assert!(matches!(params.first(), Some(Value::BigInt(2 | 3))));
+        }
+    }
+
+    #[test]
     fn message_only_page_preserves_orphans_aliases_and_lifecycle_visibility() {
         let (_dir, conn) = navigation_fixture();
         conn.execute_raw("INSERT INTO agents(id,project_id,name,inception_ts,retired_at,contact_policy,last_active_ts) VALUES(16,1,'bluelake',0,1,'auto',10); INSERT INTO message_recipients VALUES(2,16,'bcc',17,18); INSERT INTO agent_deregistrations VALUES(12,1); PRAGMA query_only=ON").unwrap();
@@ -1133,7 +1211,13 @@ mod tests {
         for id in 100..700 {
             conn.execute_raw(&format!("INSERT INTO messages(id,project_id,sender_id,created_ts,importance) VALUES({id},1,10,{id}+100000,'normal'); INSERT INTO message_recipients VALUES({id},11,'to',NULL,NULL)")).unwrap();
         }
-        conn.execute_raw("COMMIT; PRAGMA query_only=ON").unwrap();
+        // Place an unrelated project immediately below the requested page,
+        // inside the old fixed 256-header read. Opening that entire roster
+        // both wastes work and makes unrelated legacy data break this page.
+        conn.execute_raw(
+            "UPDATE messages SET project_id=3 WHERE id=679; COMMIT; PRAGMA query_only=ON",
+        )
+        .unwrap();
         let traced = Traced {
             conn: &conn,
             statements: RefCell::new(Vec::new()),
@@ -1154,6 +1238,12 @@ mod tests {
             .collect();
         assert_eq!(rosters.len(), 1);
         assert!(matches!(rosters[0].1.as_slice(), [Value::BigInt(1)]));
+        let direct_reads: Vec<_> = statements
+            .iter()
+            .filter(|(sql, _)| sql.contains("FROM message_recipients WHERE message_id IN"))
+            .collect();
+        assert_eq!(direct_reads.len(), 1);
+        assert_eq!(direct_reads[0].1.len(), 20);
         let labels: Vec<_> = statements
             .iter()
             .filter(|(sql, _)| sql.contains("FROM projects"))
@@ -1817,7 +1907,7 @@ mod tests {
     fn newest_header_pages_seek_the_timestamp_index_and_stop_at_the_visible_limit() {
         let (_dir, conn) = fixture();
         for (sql, params) in [
-            (FIRST_HEADERS, Vec::new()),
+            (FIRST_HEADERS, vec![Value::BigInt(7)]),
             (
                 NEXT_HEADERS,
                 vec![Value::BigInt(i64::MAX), Value::BigInt(0)],
@@ -1946,7 +2036,7 @@ mod tests {
                 .iter()
                 .filter(|(sql, _)| sql == FIRST_HEADERS || sql == NEXT_HEADERS)
                 .count(),
-            4,
+            5,
             "foreign projects, undelivered mail and unselected recipients must all advance the cursor"
         );
         let body_reads: Vec<_> = statements
@@ -2209,7 +2299,7 @@ mod tests {
                         &cx, &pool, &projects, limit, importance,
                     )
                     .unwrap();
-                    let current = collect(&cx, &pool, &projects, limit, importance).unwrap();
+                    let current = collect(&cx, &pool, limit, importance).unwrap();
                     let message_only = collect_messages(&cx, &pool, limit, importance).unwrap();
                     let original = project(original);
                     assert_eq!(current.agents[&71].len(), 3);
