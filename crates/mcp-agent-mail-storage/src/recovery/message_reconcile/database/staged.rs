@@ -721,15 +721,19 @@ mod tests {
         .0
         .canonical;
         let mut expected_bytes = 0;
-        for (number, relative) in [
+        // APFS is case-insensitive by default, so the capitalized namespace
+        // aliases `project` and would add a third in-prefix candidate there.
+        let paths = [
             "projects/project/messages/2025/01/a.md",
             "projects/project/messages/2025/01/b.md",
             "projects/project/messages-other/2025/01/c.md",
             "projects/project-other/messages/2025/01/d.md",
             "projects/Project/messages/2025/01/e.md",
-        ]
-        .into_iter()
-        .enumerate()
+        ];
+        for (number, relative) in paths
+            .into_iter()
+            .filter(|path| !cfg!(target_os = "macos") || !path.starts_with("projects/Project/"))
+            .enumerate()
         {
             let mut message = original.message.clone();
             message["id"] = if number < 2 {

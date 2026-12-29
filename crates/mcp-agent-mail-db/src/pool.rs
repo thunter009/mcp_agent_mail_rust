@@ -7080,8 +7080,7 @@ impl FrozenDirectoryAuthority {
                 self.authority_name
             ))
         })?;
-        if stat_dir_identity(&anchor_live_stat)
-            != stat_dir_identity(&walk_final_stat)
+        if stat_dir_identity(&anchor_live_stat) != stat_dir_identity(&walk_final_stat)
             || anchor_live_stat.st_nlink == 0
         {
             return Err(SqlError::Custom(format!(
@@ -7150,8 +7149,7 @@ impl FrozenDirectoryAuthority {
                             self.authority_name
                         ))
                     })?;
-                    if stat_dir_identity(&next_stat)
-                        != stat_dir_identity(&entry_stat)
+                    if stat_dir_identity(&next_stat) != stat_dir_identity(&entry_stat)
                         || FileType::from_raw_mode(next_stat.st_mode) != FileType::Directory
                     {
                         return Err(SqlError::Custom(format!(
@@ -14232,13 +14230,13 @@ fn stage_native_family_for_health_probe(
     // family on this path too; otherwise the private copy reruns
     // compatibility repairs and stops representing the live read path.
     let migration_state = sqlite_sidecar_path(source, FSQLITE_MIGRATION_STATE_SUFFIX);
-    if let Ok(metadata) = std::fs::symlink_metadata(&migration_state) {
-        if metadata.file_type().is_file() {
-            copy_file_without_overwrite(
-                &migration_state,
-                &sqlite_sidecar_path(&staged_path, FSQLITE_MIGRATION_STATE_SUFFIX),
-            )?;
-        }
+    if let Ok(metadata) = std::fs::symlink_metadata(&migration_state)
+        && metadata.file_type().is_file()
+    {
+        copy_file_without_overwrite(
+            &migration_state,
+            &sqlite_sidecar_path(&staged_path, FSQLITE_MIGRATION_STATE_SUFFIX),
+        )?;
     }
     Ok(Some(SqliteHealthProbeSource {
         _directory: directory,
