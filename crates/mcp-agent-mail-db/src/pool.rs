@@ -49818,9 +49818,11 @@ mod tests {
         };
         let refusal = |base: &Path, open: &dyn Fn() -> DbResult<DbPool>| {
             let base = base.to_str().expect("UTF-8 path");
-            let text = with_process_env_overrides_for_test(&[("AM_EPHEMERAL_ROOT", base)], || {
-                open().map(|_| ()).expect_err("a closed folder").to_string()
-            });
+            let storage_root = format!("{base}/mailbox");
+            let text = with_process_env_overrides_for_test(
+                &[("AM_EPHEMERAL_ROOT", base), ("STORAGE_ROOT", &storage_root)],
+                || open().map(|_| ()).expect_err("a closed folder").to_string(),
+            );
             assert!(text.contains(base), "{text}");
             assert!(text.contains("AM_EPHEMERAL_ROOT"), "{text}");
             assert!(!db_path.exists());

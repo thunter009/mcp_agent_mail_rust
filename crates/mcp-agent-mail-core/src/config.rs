@@ -1556,6 +1556,9 @@ pub fn check_ephemeral_storage_access(root: &Path, config: &Config) -> io::Resul
     {
         use nix::unistd::{AccessFlags, access};
 
+        if !nearest_existing(root).is_dir() {
+            return Err(unwritable_ephemeral_storage(root));
+        }
         let needed = AccessFlags::W_OK | AccessFlags::X_OK;
         if access(nearest_existing(root), needed).is_err() {
             return Err(unwritable_ephemeral_storage(root));

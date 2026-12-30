@@ -2478,7 +2478,7 @@ fn reader_inventory_denial_can_be_skipped(
 #[cfg(not(target_os = "linux"))]
 fn ensure_no_file_readers(
     source: &Path,
-    _retained_identity: &Metadata,
+    retained_identity: &Metadata,
     excluded_descriptor: Option<&File>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -2489,6 +2489,7 @@ fn ensure_no_file_readers(
     ensure_no_file_readers_with_command(
         command,
         excluded_descriptor,
+        retained_identity.dev(),
         std::time::Duration::from_secs(5),
         4 * 1024 * 1024,
     )
@@ -2502,21 +2503,24 @@ fn ensure_no_file_readers(
 fn ensure_no_file_readers_with_command(
     command: std::process::Command,
     excluded_descriptor: Option<std::os::fd::RawFd>,
+    source_device: u64,
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> io::Result<()> {
     let output =
         mcp_agent_mail_core::run_command_bounded(command, timeout, max_output_bytes, true)?;
+    let unrelated_filesystem_warning =
+        lsof_stderr_is_unrelated_filesystem_warning(&output.stderr, source_device);
     if excluded_descriptor.is_none()
         && output.status.code() == Some(1)
         && output.stdout.is_empty()
-        && output.stderr.is_empty()
+        && (output.stderr.is_empty() || unrelated_filesystem_warning)
     {
         // lsof reports no matches with status 1. No descriptor was opened by
         // preflight itself, so an empty, otherwise clean inventory is expected.
         return Ok(());
     }
-    if !output.status.success() || !output.stderr.is_empty() {
+    if !output.status.success() || (!output.stderr.is_empty() && !unrelated_filesystem_warning) {
         return Err(io::Error::other("open-reader inventory unavailable"));
     }
     let output = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
@@ -2545,6 +2549,32 @@ fn ensure_no_file_readers_with_command(
         ));
     }
     Ok(())
+}
+
+/// lsof on macOS can warn that it cannot stat an unrelated mounted filesystem
+/// (commonly a disconnected Time Machine SMBFS mount). It reports that mount's
+/// device number and continues its inventory. Such a warning cannot hide a
+/// descriptor for `source`, which belongs to a different filesystem; warnings
+/// for the source device or any unrecognized stderr remain a hard refusal.
+#[cfg(any(test, not(target_os = "linux")))]
+fn lsof_stderr_is_unrelated_filesystem_warning(stderr: &[u8], source_device: u64) -> bool {
+    let Ok(stderr) = std::str::from_utf8(stderr) else {
+        return false;
+    };
+    let lines = stderr.lines().collect::<Vec<_>>();
+    if lines.is_empty() || lines.len() % 3 != 0 {
+        return false;
+    }
+    lines.chunks(3).all(|warning| {
+        warning[0].starts_with("lsof: WARNING: can't stat() ")
+            && warning[0].contains(" file system ")
+            && warning[1] == "      Output information may be incomplete."
+            && warning[2]
+                .strip_prefix("      assuming \"dev=")
+                .and_then(|line| line.strip_suffix("\" from mount table"))
+                .and_then(|device| u64::from_str_radix(device, 16).ok())
+                .is_some_and(|device| device != source_device)
+    })
 }
 
 pub(super) fn move_recovery_debris_into(
@@ -2763,11 +2793,33 @@ mod tests {
             let result = ensure_no_file_readers_with_command(
                 lsof_fixture_command(stdout, stderr, status),
                 excluded,
+                1,
                 std::time::Duration::from_secs(5),
                 4096,
             );
             assert_eq!(result.err().map(|error| error.kind()), expected);
         }
+    }
+
+    #[test]
+    fn lsof_inventory_ignores_only_unrelated_filesystem_warnings() {
+        let warning = concat!(
+            "lsof: WARNING: can't stat() smbfs file system /Volumes/backup\n",
+            "      Output information may be incomplete.\n",
+            "      assuming \"dev=360003d1\" from mount table\n"
+        );
+        assert!(lsof_stderr_is_unrelated_filesystem_warning(
+            warning.as_bytes(),
+            16_777_231
+        ));
+        assert!(!lsof_stderr_is_unrelated_filesystem_warning(
+            warning.as_bytes(),
+            905_970_641
+        ));
+        assert!(!lsof_stderr_is_unrelated_filesystem_warning(
+            b"inventory warning",
+            16_777_231
+        ));
     }
 
     #[test]
@@ -2788,7 +2840,7 @@ mod tests {
             .arg(&pid_file);
         let started = Instant::now();
         let error =
-            ensure_no_file_readers_with_command(command, None, Duration::from_secs(1), 4096)
+            ensure_no_file_readers_with_command(command, None, 1, Duration::from_secs(1), 4096)
                 .unwrap_err();
         let elapsed = started.elapsed();
         let pid = std::fs::read_to_string(pid_file)
@@ -2809,6 +2861,7 @@ mod tests {
         let error = ensure_no_file_readers_with_command(
             lsof_fixture_command("1234", "56789", 0),
             None,
+            1,
             std::time::Duration::from_secs(5),
             8,
         )
@@ -2870,7 +2923,7 @@ mod tests {
             .arg(&pid_file);
         let started = Instant::now();
         let result =
-            ensure_no_file_readers_with_command(command, None, Duration::from_secs(1), 4096);
+            ensure_no_file_readers_with_command(command, None, 1, Duration::from_secs(1), 4096);
         let elapsed = started.elapsed();
         let pid = std::fs::read_to_string(pid_file)
             .unwrap()

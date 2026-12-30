@@ -110,10 +110,11 @@ fn record_cursor_ceiling(
     if cursor < 0 {
         return Err(error("cannot archive a negative delivery cursor"));
     }
-    let directory = JournalDirectory::open(storage_root, CURSOR_DIRECTORY, true).map_err(error)?;
+    let directory = JournalDirectory::open(storage_root, CURSOR_DIRECTORY, true)
+        .map_err(|cause| error(format!("open journal directory: {cause}")))?;
     let lock = directory
         .open_file(CURSOR_LOCK, JournalFileMode::Lock)
-        .map_err(error)?;
+        .map_err(|cause| error(format!("open cursor lock: {cause}")))?;
     let started = Instant::now();
     // Renew a block at half its length, while a busy lock costs no poll its
     // answer: the cursor is still protected.
