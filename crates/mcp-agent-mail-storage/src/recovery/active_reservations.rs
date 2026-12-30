@@ -1559,6 +1559,34 @@ mod tests {
     }
 
     #[test]
+    fn repeated_active_reservation_refusal_warns_once_but_counts_each_pass() {
+        fixture(|cx, pool, config| {
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            assert_eq!(pass(cx, pool, &safe_config).repaired, 1);
+            let project = safe_config
+                .storage_root
+                .join("projects/project/project.json");
+            crate::write_json(
+                &project,
+                &json!({"slug":"project", "human_key":"/foreign-project"}),
+                true,
+            )
+            .unwrap();
+            fs::remove_file(target(&safe_config)).unwrap();
+            let first = super::super::captured_logs(|| {
+                assert_eq!(pass(cx, pool, &safe_config).deferred, 1);
+            });
+            let second = super::super::captured_logs(|| {
+                assert_eq!(pass(cx, pool, &safe_config).deferred, 1);
+            });
+            let warning = "active reservation repair deferred; existing evidence preserved";
+            assert_eq!(first.matches(warning).count(), 1, "{first}");
+            assert_eq!(second.matches(warning).count(), 0, "{second}");
+        });
+    }
+
+    #[test]
     fn embedded_grant_bypasses_only_grace_and_replays_current_authority() {
         fixture(|cx, pool, config| {
             let created = mcp_agent_mail_db::now_micros();

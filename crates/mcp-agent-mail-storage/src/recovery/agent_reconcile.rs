@@ -1242,6 +1242,34 @@ mod tests {
         });
     }
 
+    #[test]
+    fn repeated_agent_profile_refusal_warns_once_but_counts_each_pass() {
+        with_mailbox(|cx, pool, config, _| {
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            assert_eq!(reconcile(cx, pool, &safe_config).repaired, 1);
+            let project = safe_config
+                .storage_root
+                .join("projects/project/project.json");
+            crate::write_json(
+                &project,
+                &json!({"slug":"project", "human_key":"/foreign-project"}),
+                true,
+            )
+            .unwrap();
+            let first = super::super::captured_logs(|| {
+                assert_eq!(reconcile(cx, pool, &safe_config).deferred, 1);
+            });
+            let second = super::super::captured_logs(|| {
+                assert_eq!(reconcile(cx, pool, &safe_config).deferred, 1);
+            });
+            let warning =
+                "agent profile repair deferred; mailbox and conflicting evidence retained";
+            assert_eq!(first.matches(warning).count(), 1, "{first}");
+            assert_eq!(second.matches(warning).count(), 0, "{second}");
+        });
+    }
+
     pub(super) fn assert_profile_committed(config: &Config) -> Value {
         let path = profile_path(config);
         let bytes = fs::read(&path).unwrap();
