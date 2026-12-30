@@ -836,6 +836,23 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn first_refusal_warns_once_per_lane_id_reason() {
+        for (lane, id) in [
+            ("active_reservation", i64::MAX - 10),
+            ("agent_profile", i64::MAX - 11),
+        ] {
+            let logs = captured_logs(|| {
+                for _ in 0..2 {
+                    if first_refusal(lane, id, "unique warn-once test refusal") {
+                        tracing::warn!("{lane} repair deferred");
+                    }
+                }
+            });
+            assert_eq!(logs.matches("repair deferred").count(), 1, "{lane}: {logs}");
+        }
+    }
+
+    #[test]
     fn a_pass_keeps_a_bounded_number_of_directory_entries() {
         let entry = CommittedEntry {
             id: Oid::hash_object(ObjectType::Blob, b"entry").unwrap(),

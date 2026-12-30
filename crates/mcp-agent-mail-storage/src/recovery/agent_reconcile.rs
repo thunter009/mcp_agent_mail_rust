@@ -551,8 +551,9 @@ fn validate_project(source: &AgentSource, metadata: &Value) -> crate::Result<()>
     if metadata.get("slug").and_then(Value::as_str) != Some(source.project_slug.as_str())
         || key.is_none_or(|key| {
             !Path::new(key).is_absolute()
-                || mcp_agent_mail_core::resolve_project_path(key)
+                || (mcp_agent_mail_core::resolve_project_path(key)
                     != mcp_agent_mail_core::resolve_project_path(&source.project_key)
+                    && !super::placeholder_covers(&source.project_slug, &source.project_key, key))
         })
     {
         return Err(invalid(
@@ -939,12 +940,14 @@ pub fn reconcile_agent_batch(
                     if !candidate.retry {
                         cursor.pace.record_deferred(1);
                     }
-                    tracing::warn!(
-                        target: "maintenance", event = "agent_archive_reconcile_deferred",
-                        agent_id = id, reason = %reason.detail, transient = reason.transient,
-                        conflict_retained = reason.conflict_fingerprint.is_some(),
-                        "agent profile repair deferred; mailbox and conflicting evidence retained"
-                    );
+                    if super::first_refusal("agent_profile", id, &reason.detail) {
+                        tracing::warn!(
+                            target: "maintenance", event = "agent_archive_reconcile_deferred",
+                            agent_id = id, reason = %reason.detail, transient = reason.transient,
+                            conflict_retained = reason.conflict_fingerprint.is_some(),
+                            "agent profile repair deferred; mailbox and conflicting evidence retained"
+                        );
+                    }
                 }
             }
         }
@@ -1214,6 +1217,57 @@ mod tests {
         config
             .storage_root
             .join("projects/project/agents/BlueLake/profile.json")
+    }
+
+    #[test]
+    fn agent_project_validation_accepts_placeholder_coverage_only() {
+        with_mailbox(|cx, pool, _, _| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let source = read_source_connection(&conn, 101).unwrap();
+            let real = "//project";
+            assert!(
+                validate_project(&source, &json!({"slug":"project", "human_key":real})).is_ok()
+            );
+            assert!(
+                validate_project(
+                    &source,
+                    &json!({"slug":"project", "human_key":"/foreign-project"})
+                )
+                .is_err()
+            );
+            assert!(
+                validate_project(&source, &json!({"slug":"project", "human_key":"relative"}))
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn repeated_agent_profile_refusal_warns_once_but_counts_each_pass() {
+        with_mailbox(|cx, pool, config, _| {
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            assert_eq!(reconcile(cx, pool, &safe_config).repaired, 1);
+            let project = safe_config
+                .storage_root
+                .join("projects/project/project.json");
+            crate::write_json(
+                &project,
+                &json!({"slug":"project", "human_key":"/foreign-project"}),
+                true,
+            )
+            .unwrap();
+            let first = super::super::captured_logs(|| {
+                assert_eq!(reconcile(cx, pool, &safe_config).deferred, 1);
+            });
+            let second = super::super::captured_logs(|| {
+                assert_eq!(reconcile(cx, pool, &safe_config).deferred, 1);
+            });
+            let warning =
+                "agent profile repair deferred; mailbox and conflicting evidence retained";
+            assert_eq!(first.matches(warning).count(), 1, "{first}");
+            assert_eq!(second.matches(warning).count(), 0, "{second}");
+        });
     }
 
     pub(super) fn assert_profile_committed(config: &Config) -> Value {

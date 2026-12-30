@@ -588,7 +588,12 @@ impl Observation {
             .flatten()
             .any(|project| {
                 project.value["slug"] != source.slug
-                    || project.value["human_key"] != source.artifact["project"]
+                    || (project.value["human_key"] != source.artifact["project"]
+                        && !project.value["human_key"].as_str().is_some_and(|archived| {
+                            source.artifact["project"].as_str().is_some_and(|live| {
+                                super::placeholder_covers(&source.slug, live, archived)
+                            })
+                        }))
             });
         if foreign_project {
             return Ok(None);
@@ -705,7 +710,14 @@ fn repair_one(
         .flatten()
         {
             if artifact.value["slug"] != original.slug
-                || artifact.value["human_key"] != original.artifact["project"]
+                || (artifact.value["human_key"] != original.artifact["project"]
+                    && !artifact.value["human_key"]
+                        .as_str()
+                        .is_some_and(|archived| {
+                            original.artifact["project"].as_str().is_some_and(|live| {
+                                super::placeholder_covers(&original.slug, live, archived)
+                            })
+                        }))
             {
                 return Err(invalid(
                     "archived project conflicts with active reservation source",
@@ -1215,9 +1227,11 @@ pub fn reconcile_active_reservations(
             }
             Err(failure) => {
                 report.deferred += 1;
-                tracing::warn!(target: "maintenance", reservation_id = id,
-                    reason = %failure.detail, transient = failure.transient,
-                    "active reservation repair deferred; existing evidence preserved");
+                if super::first_refusal("active_reservation", id, &failure.detail) {
+                    tracing::warn!(target: "maintenance", reservation_id = id,
+                        reason = %failure.detail, transient = failure.transient,
+                        "active reservation repair deferred; existing evidence preserved");
+                }
                 if failure.transient {
                     report.deferred_transient += 1;
                     if !cursor.retries.defer(id, Instant::now()) {
@@ -1510,6 +1524,66 @@ mod tests {
         config
             .storage_root
             .join("projects/project/file_reservations/id-401-gaabb.json")
+    }
+
+    #[test]
+    fn project_json_accepts_placeholder_coverage_and_refuses_a_different_path() {
+        fixture(|cx, pool, config| {
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            let initial = pass(cx, pool, &safe_config);
+            assert_eq!(initial.repaired, 1, "{initial:?}");
+            let project = safe_config
+                .storage_root
+                .join("projects/project/project.json");
+            let real = "//project";
+            crate::write_json(&project, &json!({"slug":"project", "human_key":real}), true)
+                .unwrap();
+            fs::remove_file(target(&safe_config)).unwrap();
+            assert_eq!(pass(cx, pool, &safe_config).repaired, 1);
+            assert_eq!(
+                read_artifact(&target(&safe_config)).unwrap().unwrap().value["id"],
+                401
+            );
+            crate::write_json(
+                &project,
+                &json!({"slug":"project", "human_key":"/foreign-project"}),
+                true,
+            )
+            .unwrap();
+            fs::remove_file(target(&safe_config)).unwrap();
+            let report = pass(cx, pool, &safe_config);
+            assert_eq!(report.deferred, 1);
+            assert!(!target(&safe_config).exists());
+        });
+    }
+
+    #[test]
+    fn repeated_active_reservation_refusal_warns_once_but_counts_each_pass() {
+        fixture(|cx, pool, config| {
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            assert_eq!(pass(cx, pool, &safe_config).repaired, 1);
+            let project = safe_config
+                .storage_root
+                .join("projects/project/project.json");
+            crate::write_json(
+                &project,
+                &json!({"slug":"project", "human_key":"/foreign-project"}),
+                true,
+            )
+            .unwrap();
+            fs::remove_file(target(&safe_config)).unwrap();
+            let first = super::super::captured_logs(|| {
+                assert_eq!(pass(cx, pool, &safe_config).deferred, 1);
+            });
+            let second = super::super::captured_logs(|| {
+                assert_eq!(pass(cx, pool, &safe_config).deferred, 1);
+            });
+            let warning = "active reservation repair deferred; existing evidence preserved";
+            assert_eq!(first.matches(warning).count(), 1, "{first}");
+            assert_eq!(second.matches(warning).count(), 0, "{second}");
+        });
     }
 
     #[test]
