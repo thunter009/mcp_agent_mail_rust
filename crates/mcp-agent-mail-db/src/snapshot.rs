@@ -1975,7 +1975,8 @@ mod tests {
         assert!(
             verification_error
                 .to_string()
-                .contains("failed full verification")
+                .contains("failed full verification"),
+            "{verification_error}"
         );
         assert_eq!(
             std::fs::read(&last_valid).unwrap(),

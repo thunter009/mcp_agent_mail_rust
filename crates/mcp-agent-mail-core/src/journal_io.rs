@@ -507,6 +507,7 @@ fn open_directory_at(parent: &File, name: &str, create: bool) -> io::Result<File
 
 #[cfg(unix)]
 fn open_file_at(parent: &File, name: &str, mode: JournalFileMode) -> io::Result<File> {
+    use nix::errno::Errno;
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     let access = match mode {
@@ -515,14 +516,30 @@ fn open_file_at(parent: &File, name: &str, mode: JournalFileMode) -> io::Result<
         JournalFileMode::Append => OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_APPEND,
         JournalFileMode::CreateNew => OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
     };
-    openat(
-        parent,
-        name,
-        access | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
+    let mut missing_retries = 0;
+    loop {
+        match openat(
+            parent,
+            name,
+            access | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        ) {
+            Ok(file) => return Ok(File::from(file)),
+            Err(Errno::ENOENT)
+                if cfg!(target_os = "macos")
+                    && mode != JournalFileMode::Read
+                    && missing_retries < 8 =>
+            {
+                // On macOS, concurrent first opens of the same O_CREAT journal
+                // entry can briefly report ENOENT after another opener creates
+                // it. The retained parent is unchanged, so retrying the exact
+                // no-follow operation cannot cross directory authority.
+                missing_retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[cfg(unix)]
