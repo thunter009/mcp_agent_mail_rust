@@ -31,6 +31,7 @@ Recent releases; the earlier version history continues below.
 
 ## Unreleased
 
+- Active-reservation and agent-profile repair now accepts matching reconstructed project paths, logs repeated refusals once, and targeted release repair recovers real paths from aliases without writing aliases.
 - Background archive repair warns once per process for each refused message or reservation and reason, instead of on every history round; pass counts still include every refusal.
 - Archive repair accepts an archived project path where the database holds the reconstructed `/<slug>` placeholder, if that path is absolute and slugifies to the same slug. Written files keep the real path. Retention pruning still requires an exact match.
 - The archive commit coalescer isolates bad batch members, gives healthy work a turn, and renders NUL bytes in Git messages as `␀` (GH#418). After eight chargeable failures it writes a private repair record in the Git directory and releases the request. Repository outages retain their work. Inconclusive errors count only when Git's tip has advanced since that request's preceding observation. `health_check` reports parked requests separately from successful drains.

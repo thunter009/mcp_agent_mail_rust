@@ -797,7 +797,23 @@ fn prepare_release_targets(
             paths.push((dir.join(format!("id-{}.json", original.id)), true));
         }
     }
-    let project = surviving_project_path(archive, repo, tree, original, &paths, verification)?;
+    // StableOnly owns only the stable destination, but aliases may be the only
+    // surviving copies that still carry the real path behind a DB placeholder.
+    // Observe them for path recovery without adding them to the write targets.
+    let mut scan_paths = paths.clone();
+    if selection == ReleaseTargets::StableOnly {
+        let digest = hex::encode(Sha1::digest(
+            original.artifact["path_pattern"]
+                .as_str()
+                .expect("source path")
+                .as_bytes(),
+        ));
+        scan_paths.push((dir.join(format!("{digest}.json")), true));
+        if original.generation.is_some() {
+            scan_paths.push((dir.join(format!("id-{}.json", original.id)), true));
+        }
+    }
+    let project = surviving_project_path(archive, repo, tree, original, &scan_paths, verification)?;
     let mut targets = Vec::new();
     let mut preserved_alias = false;
     for (path, optional) in paths {
@@ -1106,7 +1122,12 @@ impl PassVerification {
             let metadata: Value = serde_json::from_slice(bytes)?;
             if !metadata.is_object()
                 || metadata["slug"] != source.project_slug
-                || metadata["human_key"] != source.artifact["project"]
+                || (metadata["human_key"] != source.artifact["project"]
+                    && !metadata["human_key"].as_str().is_some_and(|archived| {
+                        source.artifact["project"].as_str().is_some_and(|live| {
+                            super::placeholder_covers(&source.project_slug, live, archived)
+                        })
+                    }))
             {
                 return Err(invalid(
                     "archived project identity conflicts with reservation source; preserved",
@@ -1555,6 +1576,36 @@ mod tests {
         assert_eq!(project(SOURCE_SQL), project(PREVIOUS_SOURCE_SQL), "id={id}");
     }
 
+    #[test]
+    fn project_verification_accepts_only_matching_placeholder_paths() {
+        fixture(|cx, pool, config| {
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            let archive = crate::ensure_archive(&safe_config, &source.project_slug).unwrap();
+            let path = archive.root.join("project.json");
+            let repo = Repository::open(&safe_config.storage_root).unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            let real = "//project";
+            crate::write_json(&path, &json!({"slug":"project", "human_key":real}), true).unwrap();
+            let mut verification = PassVerification::default();
+            verification
+                .verify_project(&repo, None, &path, &relative, &source)
+                .unwrap();
+            crate::write_json(
+                &path,
+                &json!({"slug":"project", "human_key":"/foreign-project"}),
+                true,
+            )
+            .unwrap();
+            assert!(
+                verification
+                    .verify_project(&repo, None, &path, &relative, &source)
+                    .is_err()
+            );
+        });
+    }
+
     std::thread_local! {
         static CHECKOUT_PENDING: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
             const { std::cell::RefCell::new(None) };
@@ -1928,6 +1979,46 @@ mod tests {
         let bytes = serde_json::to_vec_pretty(&value).unwrap();
         fs::write(&path, &bytes).unwrap();
         (path, bytes)
+    }
+
+    #[test]
+    fn stable_only_recovers_real_project_path_from_alias_without_writing_alias() {
+        fixture(|cx, pool, config| {
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let mut safe_config = config.clone();
+            safe_config.storage_root = fs::canonicalize(&config.storage_root).unwrap();
+            let archive = crate::ensure_archive(&safe_config, &source.project_slug).unwrap();
+            let dir = archive.root.join("file_reservations");
+            let digest = hex::encode(Sha1::digest(
+                source.artifact["path_pattern"].as_str().unwrap().as_bytes(),
+            ));
+            let alias = dir.join(format!("{digest}.json"));
+            let stable = dir.join(reservation_artifact_filename(
+                source.generation.as_deref(),
+                source.id,
+            ));
+            let real = "//project";
+            let mut alias_value = source.artifact.clone();
+            alias_value["project"] = json!(real);
+            crate::write_json(&alias, &alias_value, true).unwrap();
+            let alias_before = fs::read(&alias).unwrap();
+            let mut state = ReservationArchiveState::default();
+            publish_release(
+                cx,
+                pool,
+                &safe_config,
+                &source,
+                ReleaseTargets::StableOnly,
+                ReleaseAdmission::Immediate,
+                &mut false,
+                &mut state,
+                &mut PassVerification::default(),
+            )
+            .unwrap();
+            let stable_value = read_artifact(&stable).unwrap().unwrap().value;
+            assert_eq!(stable_value["project"], real);
+            assert_eq!(fs::read(&alias).unwrap(), alias_before);
+        });
     }
 
     #[test]
