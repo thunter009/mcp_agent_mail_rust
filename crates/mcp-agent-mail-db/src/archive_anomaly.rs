@@ -1262,6 +1262,11 @@ fn scan_project_messages(
             continue;
         };
 
+        // The server writes thread digests to `messages/threads/`.
+        if year_name == "threads" {
+            continue;
+        }
+
         // Validate year directory name: must be exactly 4 ASCII digits.
         if year_name.len() != 4 || !year_name.bytes().all(|b| b.is_ascii_digit()) {
             report.record(ArchiveAnomalyKind::InvalidDateDirectory {
@@ -2534,6 +2539,27 @@ mod tests {
         };
         assert_eq!(kind.severity(), AnomalySeverity::Warning);
         assert_eq!(kind.remediation_class(), RemediationClass::ReportOnly);
+    }
+
+    #[test]
+    fn thread_digest_directory_is_not_an_invalid_date_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let messages = temp.path().join("projects/foo/messages");
+        for dir in ["threads", "2026/01", "notes"] {
+            std::fs::create_dir_all(messages.join(dir)).expect("create message dir");
+        }
+        std::fs::write(messages.join("threads/br-1.md"), "# Thread br-1\n").expect("write digest");
+
+        let report = scan_archive_anomalies(temp.path());
+        let invalid: Vec<&str> = report
+            .anomalies
+            .iter()
+            .filter_map(|anomaly| match &anomaly.kind {
+                ArchiveAnomalyKind::InvalidDateDirectory { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invalid, ["notes"]);
     }
 
     #[test]
